@@ -10,6 +10,10 @@ const NAMES = {
   "continue": "Continue",
   "pi": "Pi",
   "hermes": "Hermes",
+  // Codex names itself by how it runs (User-Agent, captured from 0.172 on 26 Nov): `codex exec` sends
+  // `codex_exec/…`, the interactive terminal UI `codex-tui/…`.
+  "codex_exec": "Codex",
+  "codex-tui": "Codex",
 };
 
 /** What to call the tool behind a pin's client name. */

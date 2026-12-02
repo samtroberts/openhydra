@@ -5,7 +5,11 @@ import { html, setHTML } from "./html";
 import { nextQuery, matches } from "./menufilter.js";
 
 let toastEl, toastT;
-export function toast(m) { if (!toastEl) { toastEl = document.createElement("div"); toastEl.className = "toast"; document.body.appendChild(toastEl); } toastEl.textContent = m; toastEl.classList.add("show"); clearTimeout(toastT); toastT = setTimeout(() => toastEl.classList.remove("show"), 1600); }
+// `ms`: how long it stays. A click puts it away sooner.
+export function toast(m, ms = 1600) { if (!toastEl) { toastEl = document.createElement("div"); toastEl.className = "toast"; toastEl.onclick = () => { clearTimeout(toastT); toastEl.classList.remove("show"); }; document.body.appendChild(toastEl); } toastEl.textContent = m; toastEl.classList.add("show"); clearTimeout(toastT); toastT = setTimeout(() => toastEl.classList.remove("show"), ms); }
+// An error stays long enough to read: 6 s, longer for a long one (up to 15 s). At 1.6 s a config
+// parse error was gone before it could be read (26 Nov).
+export function errorToast(m) { toast(m, Math.min(15000, Math.max(6000, m.length * 70))); }
 
 let menuFor = null;
 // Keyboard for an open menu: ↑/↓ move, Enter picks, Escape closes.
@@ -40,7 +44,7 @@ document.addEventListener("keydown", (e) => {
 // A command the user declined in its native confirmation dialog rejects with "Cancelled": not an
 // error to report. failToast reports anything else as "<what>: <error>".
 export const isCancelled = (e) => String(e) === "Cancelled";
-export function failToast(what, e) { if (!isCancelled(e)) toast(`${what}: ${e}`); }
+export function failToast(what, e) { if (!isCancelled(e)) errorToast(`${what}: ${e}`); }
 export function closeMenus() { $$(".menu").forEach((m) => m.remove()); menuFor = null; }
 export function menu(anchor, items, opts = {}) {
   if (menuFor === anchor) { closeMenus(); return; }
@@ -54,20 +58,26 @@ export function menu(anchor, items, opts = {}) {
 
 // In-app confirm dialog. window.confirm() does nothing in the Tauri webview, so every "are you sure"
 // goes through this. Resolves true (OK) or false (Cancel, backdrop click, Escape).
-export function confirmModal(title, body, okLabel) {
+// `opts.okOnly`: an information box, with OK and no Cancel (round 2: an "OK / Cancel" box for
+// something already done read as a question).
+export function confirmModal(title, body, okLabel, opts = {}) {
   return new Promise((resolve) => {
     const back = document.createElement("div");
     back.className = "cmodal-back";
+    const cancel = opts.okOnly ? "" : html`<button class="btn ghost sm cx">Cancel</button>`;
     setHTML(back, html`<div class="cmodal"><div class="cmodal-h"><b>${title}</b></div>
       <div class="cmodal-b"><div class="cmodal-path" style="white-space:pre-line">${body}</div></div>
-      <div class="cmodal-f"><button class="btn ghost sm cx">Cancel</button><button class="btn sm cok">${okLabel || "OK"}</button></div></div>`);
+      <div class="cmodal-f">${cancel}<button class="btn sm cok">${okLabel || "OK"}</button></div></div>`);
     document.body.appendChild(back);
-    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(false); } };
+    // Escape closes this box only: no other handler (a modal beneath, the view's own) sees it.
+    const onKey = (e) => { if (e.key === "Escape") { e.stopImmediatePropagation(); e.preventDefault(); done(false); } };
     const done = (v) => { document.removeEventListener("keydown", onKey, true); back.remove(); resolve(v); };
     document.addEventListener("keydown", onKey, true);
-    $(".cx", back).onclick = () => done(false);
+    const cx = $(".cx", back);
+    if (cx) cx.onclick = () => done(false);
     $(".cok", back).onclick = () => done(true);
     back.onclick = (e) => { if (e.target === back) done(false); };
-    $(".cx", back).focus();   // a stray Enter/Space cancels instead of re-triggering the button behind
+    // A stray Enter/Space cancels instead of re-triggering the button behind (an info box has only OK).
+    (cx || $(".cok", back)).focus();
   });
 }

@@ -3142,7 +3142,8 @@ fn connector_preview(state: tauri::State<'_, AppState>, key: String) -> Result<c
 
 /// Write the OpenHydra block into `key`'s config (backs up any existing file first). Called only
 /// after the user confirms the preview. `models` declares specific network model ids in the tool's
-/// own picker (opencode/pi/continue only); omit/empty ⇒ just `openhydra/auto`.
+/// own picker (OpenCode, Pi and Continue list several; Claude Code and Codex take the first as their
+/// one model); omit/empty ⇒ just `openhydra/auto`.
 #[tauri::command(async)]
 fn connector_apply(
     app: tauri::AppHandle,
@@ -3153,12 +3154,18 @@ fn connector_apply(
     let origin = gateway_origin(&state)?;
     // Writes into another program's config file: say which one, and that it's backed up first.
     let preview = connectors::preview(&key, &origin)?;
-    let msg = format!(
+    let mut msg = format!(
         "Connect {} to OpenHydra? This {} {} so it sends its requests to your local OpenHydra gateway. An existing file is backed up first; Disconnect restores it.",
         dialog_text(&preview.kind, 40),
         if preview.action == "create" { "creates" } else { "updates" },
         dialog_text(&preview.path, 160),
     );
+    // What else it will do or change (a YAML file reformatted; on Windows, the tool's installs in
+    // WSL wired too): said before the user agrees, not after (review 26 Nov).
+    if let Some(w) = &preview.warning {
+        msg.push_str("\n\n");
+        msg.push_str(&dialog_text(w, 400));
+    }
     if !native_confirm(&app, "Connect tool?", &msg, "Connect") {
         return Err(CANCELLED.into());
     }
@@ -3166,8 +3173,9 @@ fn connector_apply(
 }
 
 /// Un-wire `key`: restore the pristine pre-OpenHydra config from its backup, or delete a file we
-/// created. The inverse of `connector_apply` (the Disconnect button).
-#[tauri::command]
+/// created. The inverse of `connector_apply` (the Disconnect button). Off the main thread: on Windows
+/// it also undoes configs inside WSL, whose file access can wait for a stopped distro to boot.
+#[tauri::command(async)]
 fn connector_disconnect(key: String) -> Result<connectors::DisconnectReport, String> {
     connectors::disconnect(&key)
 }

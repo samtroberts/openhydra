@@ -41,6 +41,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use openhydra_network::handle::NetworkHandle;
 
+/// The OpenAI Responses API (`POST /v1/responses`), for Codex.
+#[path = "gateway_responses.rs"]
+mod responses;
+
 /// Global backstop on concurrent generation workers (G3b), independent of the per-identity
 /// rate-limiter and always on. Each chat completion spawns a blocking OS thread that ties up
 /// a generation for seconds; without a ceiling a flood spread across many identities (each
@@ -560,15 +564,24 @@ fn pick_auto(
 }
 
 /// Whether a concrete `requested` model is used as named because some provider serves it. Not on
-/// the Anthropic surface (`anthropic`) for a `claude-*` id: that is Claude Code's own placeholder
-/// (it rejects other names), and no open model is called that, so a peer announcing one would be
+/// the Anthropic surface (`anthropic`) for a `claude-*` id: that is Claude Code's own default when
+/// nothing names another model (any other id it sends as given, so a model named in its settings or
+/// `--model` is used as named), and no open model is called that, so a peer announcing one would be
 /// impersonating it to take every Claude Code request. Such an id routes like `auto` (or a
 /// `/model` pin) instead.
 fn served_as_named(requested: &str, anthropic: bool, known: &[String]) -> bool {
-    if anthropic && requested.trim().to_ascii_lowercase().starts_with("claude") {
+    if bridged_claude_id(requested, anthropic) {
         return false;
     }
     known.iter().any(|m| m == requested)
+}
+
+/// Whether `requested` is Claude Code's own model id on the Anthropic surface (`claude-…`): the id
+/// it sends when the user named no model, which OpenHydra answers with a model of its choosing.
+/// Any other id there is one the user named (Connect or `launch --model`; Claude Code sends any id
+/// as given, 2.1.327) and goes to the network as named, never silently swapped for another.
+fn bridged_claude_id(requested: &str, anthropic: bool) -> bool {
+    anthropic && requested.trim().to_ascii_lowercase().starts_with("claude")
 }
 
 /// The providers that earned `model` its place at `step` of [`pick_auto`]: the only ones the
@@ -814,10 +827,12 @@ fn mark_auto_fallback(mut resp: Response, model: &str) -> Response {
 ///
 /// - `auto` / `openhydra/auto` → a live model via [`pick_auto_model`].
 /// - a concrete model that **is** served → itself.
-/// - a concrete model that is **not** served → falls back to `auto` iff `fallback_unservable`.
-///   The Anthropic `/v1/messages` path sets this: Claude Code can only send `claude-*` ids it
-///   validates client-side, so an id OpenHydra doesn't serve means "route with OpenHydra's
-///   models." The OpenAI path leaves it `false` (stays strict → a real "no provider" error).
+/// - a concrete model that is **not** served → falls back to `auto` only for Claude Code's own
+///   `claude-*` ids on the Anthropic `/v1/messages` path (`fallback_unservable`): the id it sends
+///   when the user named no model, meaning "route with OpenHydra's models." Any other id, there or
+///   on the OpenAI path, stays strict: dispatch looks it up itself and answers a real "no
+///   provider" error if nobody serves it. (Review 26 Nov: a model the user chose but discovery
+///   hadn't listed yet was silently replaced by another.)
 async fn resolve_model(
     state: &AppState,
     requested: &str,
@@ -835,6 +850,11 @@ async fn resolve_model(
     // Fast path: a concrete model on the strict (OpenAI) surface needs no discovery query.
     // An explicit concrete model in the request always wins over any `/model` session pin.
     if !auto && !fallback_unservable {
+        return Ok((requested.to_string(), Route::Requested, None, Vec::new()));
+    }
+    // A model the user named on the Anthropic surface goes as named, listed here or not: no need to
+    // ask the network first.
+    if !auto && !bridged_claude_id(requested, fallback_unservable) {
         return Ok((requested.to_string(), Route::Requested, None, Vec::new()));
     }
     let node = state.node.clone();
@@ -910,8 +930,8 @@ async fn resolve_model(
 /// plus the client's name from its `User-Agent`. Every tool the app connects shares one gateway
 /// key, so the key alone gave them one shared pin: a `/model` typed in OpenCode steered Claude
 /// Code too (audit 11 Nov, finding 5).
-fn session_key(headers: &axum::http::HeaderMap) -> String {
-    let base = session_base(headers);
+fn session_key(headers: &axum::http::HeaderMap, api_key: Option<&str>) -> String {
+    let base = session_base(headers, api_key);
     match headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name) {
         Some(client) => format!("{base}|{client}"),
         None => base,
@@ -919,13 +939,32 @@ fn session_key(headers: &axum::http::HeaderMap) -> String {
 }
 
 /// The caller's part of a session key: its API key (or `local`), without the client name.
-fn session_base(headers: &axum::http::HeaderMap) -> String {
+///
+/// On a gateway with a key, that key, whichever header carried it: a request is let in when either
+/// header holds it ([`require_api_key`]), and the other can hold anything (Claude Code sends our key
+/// in `x-api-key` and, when the user has another service's `ANTHROPIC_AUTH_TOKEN` exported, that
+/// token as the Bearer). Keyed by the header that wasn't ours, its `/model` pins were filed where
+/// the app (which asks with our key) could neither list nor clear them (reviews 26 Nov). Without a
+/// key, `x-api-key` and then the Bearer tell callers apart. The key is kept as a short hash, so no
+/// client credential is held as a map key.
+fn session_base(headers: &axum::http::HeaderMap, api_key: Option<&str>) -> String {
+    let hashed = |k: &str| {
+        use sha2::Digest;
+        format!("key:{}", &hex::encode(sha2::Sha256::digest(k.as_bytes()))[..16])
+    };
+    if let Some(key) = api_key {
+        return hashed(key);
+    }
     headers
-        .get(axum::http::header::AUTHORIZATION)
+        .get("x-api-key")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()))
-        .map(|k| format!("key:{k}"))
+        .or_else(|| {
+            headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+        })
+        .map(hashed)
         .unwrap_or_else(|| "local".to_string())
 }
 
@@ -948,7 +987,7 @@ fn caller_pins(sessions: &SessionModels, base: &str) -> Vec<(String, String, u64
 
 /// `GET /v1/openhydra/pins`: the caller's live `/model` choices, so the app can show them.
 async fn list_pins(State(state): State<AppState>, headers: axum::http::HeaderMap) -> Response {
-    let pins: Vec<Value> = caller_pins(&state.sessions, &session_base(&headers))
+    let pins: Vec<Value> = caller_pins(&state.sessions, &session_base(&headers, state.api_key.as_deref().map(String::as_str)))
         .into_iter()
         .map(|(client, model, left)| json!({ "client": client, "model": model, "expires_in_secs": left }))
         .collect();
@@ -958,7 +997,7 @@ async fn list_pins(State(state): State<AppState>, headers: axum::http::HeaderMap
 /// `POST /v1/openhydra/pins/clear` `{"client": "claude-cli"}`: drop the caller's `/model` choice for
 /// that client, so its `auto` requests are chosen automatically again.
 async fn clear_pin(State(state): State<AppState>, headers: axum::http::HeaderMap, Json(body): Json<Value>) -> Response {
-    let base = session_base(&headers);
+    let base = session_base(&headers, state.api_key.as_deref().map(String::as_str));
     let client = body.get("client").and_then(Value::as_str).unwrap_or("");
     let key = if client.is_empty() { base } else { format!("{base}|{client}") };
     let cleared = state.sessions.clear(&key);
@@ -994,25 +1033,45 @@ fn latest_user_text(messages: &[ChatMessage]) -> Option<&str> {
     }
 }
 
+/// `text` after any `<system-reminder>…</system-reminder>` sections it starts with ("" when one
+/// is left open).
+fn after_reminders(mut text: &str) -> &str {
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    loop {
+        let t = text.trim_start();
+        let Some(rest) = t.strip_prefix(OPEN) else { return t };
+        match rest.find(CLOSE) {
+            Some(end) => text = &rest[end + CLOSE.len()..],
+            None => return "",
+        }
+    }
+}
+
 /// The plain text of the latest Anthropic user turn, iff it's an ordinary text message (bare
 /// string or text-only blocks). A turn carrying any `tool_result` / `tool_use` / non-text block
 /// is not a command and returns `None`.
 fn latest_ant_user_text(messages: &[AntMessage]) -> Option<String> {
-    let last = messages.last()?;
+    // Claude Code (2.1.327, 26 Nov) ends a request with a `role:"system"` turn of environment
+    // details, after the user's: the command is in the last turn before it. That turn's text
+    // blocks are a `<system-reminder>` of Claude Code's own, then the words typed.
+    let last = messages.iter().rev().find(|m| m.role != "system")?;
     if last.role != "user" {
         return None;
     }
     let text = match &last.content {
         AntContent::Text(s) => s.clone(),
         AntContent::Blocks(blocks) => {
-            let mut out = String::new();
+            let mut texts = Vec::new();
             for b in blocks {
                 match b {
-                    AntBlock::Text { text } => out.push_str(text),
+                    AntBlock::Text { text } => texts.push(text.as_str()),
                     _ => return None, // tool_result / tool_use / image / … ⇒ not a plain command turn
                 }
             }
-            out
+            // The last block with words of the user's own: Claude Code's reminders (whole blocks,
+            // or leading sections of the typed block) and blank blocks are not a command.
+            texts.into_iter().rev().map(after_reminders).find(|t| !t.trim().is_empty())?.to_string()
         }
     };
     if text.trim().is_empty() {
@@ -1527,7 +1586,7 @@ async fn chat_completions(
     let created = unix_now();
     let want_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
     let stream = req.stream;
-    let skey = session_key(&headers);
+    let skey = session_key(&headers, state.api_key.as_deref().map(String::as_str));
     // Gateway `/`-commands (`/models`, `/model <id>`, `/help`): handled here (before AUP/dispatch)
     // and answered as an ordinary assistant message — no inference, no receipt. Only a plain user
     // turn whose whole text is a recognized command is intercepted; anything else routes normally.
@@ -1685,7 +1744,7 @@ async fn spawn_dispatch(
     } else {
         let own_machine = matches!(route, Route::Auto(AutoStep::OwnMachine, _));
         // An `auto` choice is remembered for the session once it served, for `/model` to report.
-        let remember = matches!(route, Route::Auto(..)).then(|| (state.last_auto.clone(), session_key(headers)));
+        let remember = matches!(route, Route::Auto(..)).then(|| (state.last_auto.clone(), session_key(headers, state.api_key.as_deref().map(String::as_str))));
         let first = (model.clone(), only, own_machine);
         let next = next.into_iter().map(|(m, step, only)| (m, only, step == AutoStep::OwnMachine)).collect();
         spawn_worker(state.node.clone(), first, next, messages, max_tokens, temperature, tools, think, min_authenticity, fallback, whole, gen_permit, remember)
@@ -2125,8 +2184,19 @@ fn to_chat_messages(system: Option<&AntSystem>, messages: &[AntMessage]) -> Vec<
             out.push(ChatMessage::new("system", s));
         }
     }
+    // A user turn made of nothing but a system turn's text, still last when the conversation ends
+    // (Claude Code's environment turn after a tool result): moved into the system prompt below.
+    let mut reminder_turn: Option<(usize, String)> = None;
     for m in messages {
+        if m.role == "system" {
+            let text = ant_text(&m.content);
+            if fold_system_turn(&mut out, &text) {
+                reminder_turn = out.last().map(|t| (out.len() - 1, t.content.clone()));
+            }
+            continue;
+        }
         match &m.content {
+            AntContent::Text(s) if m.role == "user" => push_user_text(&mut out, s.clone()),
             AntContent::Text(s) => out.push(ChatMessage::new(&m.role, s.clone())),
             AntContent::Blocks(blocks) if m.role == "assistant" => {
                 let mut text = String::new();
@@ -2151,12 +2221,20 @@ fn to_chat_messages(system: Option<&AntSystem>, messages: &[AntMessage]) -> Vec<
                 });
             }
             // user (or any non-assistant) turn with blocks: tool_result → `role:"tool"` messages,
-            // text → a trailing user message (matching OpenAI's assistant→tool→user ordering).
+            // text → a trailing user message (matching OpenAI's assistant→tool→user ordering). Its
+            // text blocks are separate passages (Claude Code sends its reminders and the prompt as
+            // separate blocks), so they are joined by a blank line.
             AntContent::Blocks(blocks) => {
                 let mut text = String::new();
                 for b in blocks {
                     match b {
-                        AntBlock::Text { text: t } => text.push_str(t),
+                        AntBlock::Text { text: t } if t.is_empty() => {}
+                        AntBlock::Text { text: t } => {
+                            if !text.is_empty() {
+                                text.push_str("\n\n");
+                            }
+                            text.push_str(t);
+                        }
                         AntBlock::ToolResult { tool_use_id, content } => out.push(ChatMessage {
                             role: "tool".to_string(),
                             content: ant_tool_result_text(content),
@@ -2168,12 +2246,101 @@ fn to_chat_messages(system: Option<&AntSystem>, messages: &[AntMessage]) -> Vec<
                     }
                 }
                 if !text.is_empty() {
-                    out.push(ChatMessage::new("user", text));
+                    push_user_text(&mut out, text);
                 }
             }
         }
     }
+    settle_reminder_turn(&mut out, reminder_turn);
     out
+}
+
+/// The text of a message's content (its text blocks joined).
+fn ant_text(content: &AntContent) -> String {
+    match content {
+        AntContent::Text(s) => s.clone(),
+        // Separate passages (Claude Code's environment block, then a reminder): a blank line between
+        // them, as the user-turn blocks get, not run together.
+        AntContent::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(|b| match b {
+                AntBlock::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    }
+}
+
+/// A `role:"system"` turn inside `messages`. Claude Code sends one after the user's prompt
+/// (environment details, reminders; seen with 2.1.327, 26 Nov), for its own models and for any
+/// other id. Chat templates take a system turn only first, and passed on as a user turn it became
+/// the latest thing the model was asked, after the user's own question (a 3B model then answered
+/// the reminder, not the question). Before any conversation it joins the system prompt; after, it
+/// goes into the user turn it follows, ahead of the user's words (where Claude Code itself puts
+/// its reminders), or starts the next user turn, whose words then follow it. True when it started
+/// a user turn of its own (which [`to_chat_messages`] moves to the system prompt if nothing follows).
+fn fold_system_turn(out: &mut Vec<ChatMessage>, text: &str) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    if out.iter().all(|m| m.role == "system") {
+        match out.first_mut() {
+            Some(sys) => {
+                sys.content.push_str("\n\n");
+                sys.content.push_str(text);
+            }
+            None => out.push(ChatMessage::new("system", text.to_string())),
+        }
+        return false;
+    }
+    let reminder = format!("<system-reminder>\n{text}\n</system-reminder>");
+    match out.last_mut() {
+        Some(last) if last.role == "user" && last.tool_calls.is_none() && last.tool_call_id.is_none() => {
+            last.content = format!("{reminder}\n\n{}", last.content);
+            false
+        }
+        _ => {
+            out.push(ChatMessage::new("user", reminder));
+            true
+        }
+    }
+}
+
+/// Move the user turn [`fold_system_turn`] started (`(index, content)`) into the system prompt
+/// when it is still the conversation's last turn, unchanged: left there it would be the latest
+/// thing the model was asked, and a small model answers it instead of carrying on with the tool
+/// result before it (review 26 Nov, round 2).
+fn settle_reminder_turn(out: &mut Vec<ChatMessage>, reminder_turn: Option<(usize, String)>) {
+    let Some((i, content)) = reminder_turn else { return };
+    if i + 1 != out.len() || out[i].content != content {
+        return;
+    }
+    out.pop();
+    let text = content
+        .strip_prefix("<system-reminder>\n")
+        .and_then(|c| c.strip_suffix("\n</system-reminder>"))
+        .unwrap_or(&content)
+        .to_string();
+    match out.first_mut() {
+        Some(sys) if sys.role == "system" => {
+            sys.content.push_str("\n\n");
+            sys.content.push_str(&text);
+        }
+        _ => out.insert(0, ChatMessage::new("system", text)),
+    }
+}
+
+/// Add user text, joining it to a plain user turn just before (two user turns in a row are one to
+/// Anthropic's API, and some chat templates refuse them).
+fn push_user_text(out: &mut Vec<ChatMessage>, text: String) {
+    match out.last_mut() {
+        Some(last) if last.role == "user" && last.tool_calls.is_none() && last.tool_call_id.is_none() => {
+            last.content.push_str("\n\n");
+            last.content.push_str(&text);
+        }
+        _ => out.push(ChatMessage::new("user", text)),
+    }
 }
 
 /// Anthropic tool defs → OpenAI `tools` (the shape the engine already forwards).
@@ -2332,7 +2499,7 @@ async fn messages(
 
     let id = next_msg_id();
     let stream = req.stream;
-    let skey = session_key(&headers);
+    let skey = session_key(&headers, state.api_key.as_deref().map(String::as_str));
     // Gateway `/`-commands work through Claude Code too (before dispatch; answered as an assistant
     // message). Only a plain-text user turn whose whole content is a command is intercepted.
     if let Some(cmd) = latest_ant_user_text(&req.messages).and_then(|t| slash::parse(&t)) {
@@ -2676,14 +2843,18 @@ async fn require_api_key(State(state): State<AppState>, req: Request, next: Next
     }
     if let Some(key) = &state.api_key {
         // Accept OpenAI-style `Authorization: Bearer <key>` and Anthropic-style `x-api-key: <key>`
-        // (so `/v1/messages` clients like Claude Code authenticate with their native header).
-        let presented = req
-            .headers()
+        // (so `/v1/messages` clients like Claude Code authenticate with their native header). Either
+        // one carrying the key will do: Claude Code sends both when an `ANTHROPIC_AUTH_TOKEN` is set
+        // beside our `ANTHROPIC_API_KEY`, and which of a shell-exported token and the one Connect
+        // writes to settings.json wins was seen both ways (Claude Code 2.1.327, 26 Nov), so either
+        // header can be another service's token while the other is ours.
+        let headers = req.headers();
+        let bearer = headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .or_else(|| req.headers().get("x-api-key").and_then(|v| v.to_str().ok()));
-        let ok = presented.is_some_and(|t| constant_time_eq(t, key));
+            .and_then(|v| v.strip_prefix("Bearer "));
+        let x_api_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+        let ok = [bearer, x_api_key].into_iter().flatten().any(|t| constant_time_eq(t, key));
         if !ok {
             return openai_error(
                 StatusCode::UNAUTHORIZED,
@@ -2700,16 +2871,21 @@ async fn require_api_key(State(state): State<AppState>, req: Request, next: Next
 /// `X-Forwarded-For`. The raw XFF header is client-spoofable, so it is honored only when
 /// `trusted_proxy` is set; otherwise an attacker could forge a fresh identity per request.
 fn rate_limit_identity(state: &AppState, peer: SocketAddr, req: &Request) -> String {
+    // `require_api_key` runs first (it is the outer layer), so with a key configured every request
+    // here presented that one key, and the address tells its holders apart (one key shared by a
+    // team's machines must not share one bucket; review 26 Nov, round 2). Not the raw Bearer: a
+    // request is let in with our key in `x-api-key` and anything at all as its Bearer, so keying by
+    // the Bearer let a client pick a fresh identity (and fresh limits) per request (round 1).
+    let ip = client_ip(state, peer, req);
     if state.api_key.is_some() {
-        if let Some(token) = req
-            .headers()
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-        {
-            return format!("key:{token}");
-        }
+        return format!("key|ip:{ip}");
     }
+    format!("ip:{ip}")
+}
+
+/// The client's address for rate limiting: the socket peer, or behind a trusted proxy the address
+/// that proxy recorded.
+fn client_ip(state: &AppState, peer: SocketAddr, req: &Request) -> String {
     if state.trusted_proxy {
         // G3c: take the RIGHTMOST X-Forwarded-For entry, not the leftmost. Behind an appending
         // proxy (nginx `$proxy_add_x_forwarded_for`) the trusted hop appends the peer IP it saw
@@ -2724,10 +2900,10 @@ fn rate_limit_identity(state: &AppState, peer: SocketAddr, req: &Request) -> Str
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return format!("ip:{ip}");
+            return ip.to_string();
         }
     }
-    format!("ip:{}", peer.ip())
+    peer.ip().to_string()
 }
 
 /// Ingress DoS rate-limit middleware: per-identity concurrency cap + token bucket. Runs after
@@ -3022,6 +3198,7 @@ pub fn router(
     let v1 = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
+        .route("/v1/responses", post(responses::responses))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/models", get(list_models))
         .route("/v1/openhydra/pins", get(list_pins))
@@ -3265,6 +3442,10 @@ mod tests {
     /// Serve the real gateway router on a loopback port; returns the port (the node and its temp dir
     /// live for the test).
     async fn serve_test_gateway(api_key: Option<&str>) -> (u16, tempfile::TempDir) {
+        serve_test_gateway_limited(api_key, RateLimitConfig::disabled()).await
+    }
+
+    async fn serve_test_gateway_limited(api_key: Option<&str>, limits: RateLimitConfig) -> (u16, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         // A test node stays off the developer's LAN (mDNS dials what it finds).
         openhydra_network::node::disable_mdns();
@@ -3285,7 +3466,7 @@ mod tests {
             api_key.map(str::to_string),
             None,
             AupPolicy::default(),
-            RateLimitConfig::disabled(),
+            limits,
             false,
             ByokConfig::empty(),
             EmbeddingConfig::empty(),
@@ -3327,6 +3508,19 @@ mod tests {
         out.lines().next().unwrap_or_default().to_string()
     }
 
+    /// Review 26 Nov: with our key in `x-api-key`, any Bearer at all gets in, and the rate limiter
+    /// keyed callers by that unchecked Bearer, so a fresh random one per request dodged the limits.
+    #[tokio::test]
+    async fn a_random_bearer_beside_our_key_gets_no_fresh_rate_limit() {
+        let key = format!("oh-{}", "cd".repeat(32));
+        let limits = RateLimitConfig { rps: 0.001, burst: 1.0, max_inflight: 0, max_tracked: 100 };
+        let (port, _dir) = serve_test_gateway_limited(Some(&key), limits).await;
+        let ours = format!("x-api-key: {key}");
+        assert!(models_status(port, &[&ours, "Authorization: Bearer random-1"]).await.contains(" 200 "), "the one request the bucket holds");
+        let second = models_status(port, &[&ours, "Authorization: Bearer random-2"]).await;
+        assert!(second.contains(" 429 "), "a different Bearer is the same caller: {second}");
+    }
+
     #[tokio::test]
     async fn a_keyed_gateway_refuses_requests_without_its_key() {
         let key = format!("oh-{}", "ab".repeat(32));
@@ -3335,6 +3529,12 @@ mod tests {
         assert!(models_status(port, &["Authorization: Bearer oh-local"]).await.contains(" 401 "), "the old placeholder");
         assert!(models_status(port, &[&format!("Authorization: Bearer {key}")]).await.contains(" 200 "));
         assert!(models_status(port, &[&format!("x-api-key: {key}")]).await.contains(" 200 "), "Anthropic-style header");
+        // Claude Code with another service's token left in ANTHROPIC_AUTH_TOKEN: a foreign Bearer
+        // beside our x-api-key is let in, and a foreign key in both is not.
+        let foreign = "Authorization: Bearer sk-other-service";
+        assert!(models_status(port, &[foreign, &format!("x-api-key: {key}")]).await.contains(" 200 "), "our key in x-api-key");
+        assert!(models_status(port, &[foreign, "x-api-key: sk-other"]).await.contains(" 401 "), "neither is ours");
+        assert!(models_status(port, &[&format!("Authorization: Bearer {key}"), "x-api-key: sk-other"]).await.contains(" 200 "));
         // `/metrics` names the models served and who served them: it takes the key too.
         assert!(get_status(port, "/metrics", &[]).await.contains(" 401 "), "metrics without the key");
         assert!(get_status(port, "/metrics", &[&format!("Authorization: Bearer {key}")]).await.contains(" 200 "));
@@ -3764,6 +3964,11 @@ mod tests {
         assert!(served_as_named("qwen3:8b", true, &known));
         assert!(served_as_named("claude-sonnet-4-5-20250929", false, &known));
         assert!(!served_as_named("llama3.2:1b", true, &known));
+        // Only Claude Code's own ids are bridged; an unlisted model the user named goes as named
+        // (review 26 Nov: it was swapped for another without a word).
+        assert!(bridged_claude_id("claude-opus-5-5", true) && bridged_claude_id(" Claude-Haiku ", true));
+        assert!(!bridged_claude_id("llama3.2:1b", true) && !bridged_claude_id("qwen3-coder:30b", true));
+        assert!(!bridged_claude_id("claude-opus-5-5", false), "the OpenAI surface is always strict");
     }
 
     #[test]
@@ -3829,6 +4034,66 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!((msgs[0].role.as_str(), msgs[0].content.as_str()), ("system", "be brief"));
         assert_eq!((msgs[1].role.as_str(), msgs[1].content.as_str()), ("user", "hi"));
+    }
+
+    /// The shape Claude Code 2.1.327 sends (captured 26 Nov): the user's prompt, then a `system`
+    /// turn of block content. It is attached to the prompt, not made the latest user turn.
+    #[test]
+    fn a_system_turn_after_the_prompt_joins_it() {
+        let req: MessagesRequest = serde_json::from_value(json!({
+            "model": "qwen3:8b", "max_tokens": 16,
+            "thinking": { "type": "adaptive" }, "output_config": { "effort": "high" },
+            "system": [{ "type": "text", "text": "You are Claude Code." }],
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": "hi" }] },
+                { "role": "system", "content": [{ "type": "text", "text": "# Environment\ncwd: /x" }] }
+            ]
+        }))
+        .unwrap();
+        let msgs = to_chat_messages(req.system.as_ref(), &req.messages);
+        let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["system", "user"]);
+        assert_eq!(msgs[1].content, "<system-reminder>\n# Environment\ncwd: /x\n</system-reminder>\n\nhi", "the user's words stay last");
+
+        // After an assistant turn it starts the next user turn, which the user's text then joins;
+        // before any conversation it joins the system prompt.
+        let req: MessagesRequest = serde_json::from_value(json!({
+            "model": "m", "max_tokens": 16,
+            "messages": [
+                { "role": "system", "content": "early" },
+                { "role": "user", "content": "a" },
+                { "role": "assistant", "content": "b" },
+                { "role": "system", "content": "note" },
+                { "role": "user", "content": "c" }
+            ]
+        }))
+        .unwrap();
+        let msgs = to_chat_messages(None, &req.messages);
+        let got: Vec<(&str, &str)> = msgs.iter().map(|m| (m.role.as_str(), m.content.as_str())).collect();
+        assert_eq!(got, [
+            ("system", "early"),
+            ("user", "a"),
+            ("assistant", "b"),
+            ("user", "<system-reminder>\nnote\n</system-reminder>\n\nc"),
+        ]);
+
+        // After a tool result with nothing following, it joins the system prompt: a trailing user
+        // turn of reminders would be what the model answers (review 26 Nov, round 2).
+        let req: MessagesRequest = serde_json::from_value(json!({
+            "model": "m", "max_tokens": 16,
+            "system": "sys",
+            "messages": [
+                { "role": "user", "content": "list files" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "t1", "name": "ls", "input": {} }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "a.txt" }] },
+                { "role": "system", "content": "# Environment\ncwd: /x" }
+            ]
+        }))
+        .unwrap();
+        let msgs = to_chat_messages(req.system.as_ref(), &req.messages);
+        let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool"], "the tool result stays last");
+        assert_eq!(msgs[0].content, "sys\n\n# Environment\ncwd: /x");
     }
 
     #[test]
@@ -4265,6 +4530,33 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(latest_ant_user_text(&tr.messages), None);
+
+        // Claude Code 2.1.327's shape (captured 26 Nov): its own reminder block, the words typed,
+        // then a trailing system turn. `/models` must still be found.
+        let cc: MessagesRequest = serde_json::from_value(json!({
+            "model": "m", "messages": [
+                { "role": "user", "content": [
+                    { "type": "text", "text": "<system-reminder>\nAttribution for git commits…\n</system-reminder>" },
+                    { "type": "text", "text": "/models" }
+                ] },
+                { "role": "system", "content": "# Environment\ncwd: /x" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(latest_ant_user_text(&cc.messages).as_deref(), Some("/models"));
+        // The reminder inside the typed block, and a blank block after it (round 2).
+        let cc: MessagesRequest = serde_json::from_value(json!({
+            "model": "m", "messages": [
+                { "role": "user", "content": [
+                    { "type": "text", "text": "<system-reminder>\nx\n</system-reminder>\n<system-reminder>y</system-reminder>\n/models" },
+                    { "type": "text", "text": "  \n" }
+                ] }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(latest_ant_user_text(&cc.messages).as_deref(), Some("/models"));
+        assert_eq!(after_reminders("<system-reminder>open"), "");
+        assert_eq!(after_reminders("hi <system-reminder>x</system-reminder>"), "hi <system-reminder>x</system-reminder>");
     }
 
     #[test]
@@ -4283,25 +4575,42 @@ mod tests {
     #[test]
     fn session_key_prefers_api_key_else_local() {
         use axum::http::HeaderMap;
+        let hashed = |k: &str| {
+            use sha2::Digest;
+            format!("key:{}", &hex::encode(sha2::Sha256::digest(k.as_bytes()))[..16])
+        };
         let mut h = HeaderMap::new();
         h.insert(axum::http::header::AUTHORIZATION, "Bearer abc".parse().unwrap());
-        assert_eq!(session_key(&h), "key:abc");
+        assert_eq!(session_key(&h, None), hashed("abc"));
         let mut h = HeaderMap::new();
         h.insert("x-api-key", "xyz".parse().unwrap());
-        assert_eq!(session_key(&h), "key:xyz");
-        assert_eq!(session_key(&HeaderMap::new()), "local");
+        assert_eq!(session_key(&h, None), hashed("xyz"));
+        assert_eq!(session_key(&HeaderMap::new(), None), "local");
+        // Claude Code with another service's token as its Bearer and our key in x-api-key: the pin
+        // goes under our key, where the app looks for it (review 26 Nov).
+        let mut h = HeaderMap::new();
+        h.insert(axum::http::header::AUTHORIZATION, "Bearer foreign-token".parse().unwrap());
+        h.insert("x-api-key", "abc".parse().unwrap());
+        assert_eq!(session_key(&h, None), hashed("abc"));
+        assert!(!session_key(&h, None).contains("abc"), "no credential is kept as a map key");
+        // Our key as the Bearer and another service's in x-api-key: still our key's pin (round 2).
+        let mut h = HeaderMap::new();
+        h.insert(axum::http::header::AUTHORIZATION, "Bearer ours".parse().unwrap());
+        h.insert("x-api-key", "sk-foreign".parse().unwrap());
+        assert_eq!(session_key(&h, Some("ours")), hashed("ours"));
+        assert_eq!(session_key(&h, None), hashed("sk-foreign"), "an open gateway goes by the headers");
         // Tools sharing one key get a pin each, told apart by their client name.
         let with = |ua: &str| {
             let mut h = HeaderMap::new();
             h.insert(axum::http::header::AUTHORIZATION, "Bearer abc".parse().unwrap());
             h.insert(axum::http::header::USER_AGENT, ua.parse().unwrap());
-            session_key(&h)
+            session_key(&h, None)
         };
-        assert_eq!(with("claude-cli/2.0.1 (external, cli)"), "key:abc|claude-cli");
-        assert_eq!(with("opencode/0.15.3 ai-sdk/5"), "key:abc|opencode");
+        assert_eq!(with("claude-cli/2.0.1 (external, cli)"), format!("{}|claude-cli", hashed("abc")));
+        assert_eq!(with("opencode/0.15.3 ai-sdk/5"), format!("{}|opencode", hashed("abc")));
         assert_ne!(with("claude-cli/2.0.1"), with("opencode/0.15.3"));
         assert_eq!(with("claude-cli/2.0.1"), with("claude-cli/2.0.9"), "a version bump keeps the pin");
-        assert_eq!(with("///"), "key:abc", "no usable name: the key alone");
+        assert_eq!(with("///"), hashed("abc"), "no usable name: the key alone");
     }
 
     #[tokio::test]

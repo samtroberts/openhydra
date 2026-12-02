@@ -17,8 +17,8 @@
 //!
 //! Adding a tool is one `TOOLS` entry (+ an env arm in [`tool_env`] only if it's an env tool).
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::Command;
 
 use clap::Args;
 
@@ -26,14 +26,16 @@ use openhydra_agent::connect;
 
 #[derive(Debug, Args)]
 pub struct LaunchArgs {
-    /// The coding tool to launch (claude, opencode, hermes, pi). Omit only with `--list`.
+    /// The coding tool to launch (claude, codex, opencode, hermes, pi). Omit only with `--list`.
     pub tool: Option<String>,
     /// List supported tools (and whether each is installed) and exit.
     #[arg(long)]
     pub list: bool,
     /// Model to request through OpenHydra — the gateway resolves `openhydra/auto` to a live model.
-    #[arg(long, default_value = "openhydra/auto")]
-    pub model: String,
+    /// For Claude Code and Codex (one model each) it is saved in the tool's config; `auto` clears a
+    /// saved one. Left out, the tool keeps whatever model it is set to.
+    #[arg(long)]
+    pub model: Option<String>,
     /// Gateway origin.
     #[arg(long, default_value = "http://127.0.0.1:16527")]
     pub gateway: String,
@@ -81,13 +83,14 @@ struct ToolSpec {
 /// contract, so only add a tool once its wiring is verified.
 const TOOLS: &[ToolSpec] = &[
     ToolSpec {
-        // Claude Code validates the model id client-side and rejects non-`claude-*` names, so we
-        // do NOT pin ANTHROPIC_MODEL — it uses its own default id, which the gateway's
-        // `/v1/messages` bridges to a live OpenHydra model. Pin one with OPENHYDRA_AUTO_MODEL.
+        // Claude Code sends any model id it is given (checked with 2.1.327, 26 Nov), so a named
+        // `--model` is pinned with ANTHROPIC_MODEL. For `auto` nothing is pinned: Claude Code sends
+        // its own default `claude-*` id, which the gateway's `/v1/messages` routes like `auto`
+        // (a `/model` pin or OPENHYDRA_AUTO_MODEL steers it).
         key: "claude",
         bins: &["claude"],
         wiring: Wiring::Env(Api::Anthropic),
-        sets_model: false,
+        sets_model: true,
         default_args: &[],
         install_hint: "npm install -g @anthropic-ai/claude-code",
     },
@@ -119,6 +122,16 @@ const TOOLS: &[ToolSpec] = &[
         default_args: &["--provider", "openhydra", "--model", "{model}"],
         install_hint: "curl -fsSL https://pi.dev/install.sh | sh",
     },
+    ToolSpec {
+        // Codex reads ~/.codex/config.toml (or $CODEX_HOME); `connect` writes the OpenHydra provider
+        // and selects it with its model, so a bare `codex` routes through us (`/v1/responses`).
+        key: "codex",
+        bins: &["codex"],
+        wiring: Wiring::Config,
+        sets_model: false,
+        default_args: &[],
+        install_hint: "npm install -g @openai/codex",
+    },
 ];
 
 /// The env a tool needs to route through OpenHydra. Anthropic tools point at the origin (they
@@ -130,7 +143,7 @@ fn tool_env(spec: &ToolSpec, origin: &str, model: &str, key: &str) -> Vec<(Strin
                 ("ANTHROPIC_BASE_URL".to_string(), origin.to_string()),
                 ("ANTHROPIC_API_KEY".to_string(), key.to_string()),
             ];
-            if spec.sets_model {
+            if spec.sets_model && !is_auto(model) {
                 e.push(("ANTHROPIC_MODEL".to_string(), model.to_string()));
             }
             e
@@ -141,6 +154,12 @@ fn tool_env(spec: &ToolSpec, origin: &str, model: &str, key: &str) -> Vec<(Strin
         ],
         Wiring::Config => vec![],
     }
+}
+
+/// Whether `model` is the `auto` meta-model (`openhydra/auto` or bare `auto`).
+fn is_auto(model: &str) -> bool {
+    let m = model.trim();
+    m.eq_ignore_ascii_case("auto") || m.eq_ignore_ascii_case("openhydra/auto")
 }
 
 /// Prepend a tool's `default_args` (with `{model}` substituted) to the user's forwarded args.
@@ -168,61 +187,6 @@ fn build_argv(spec: &ToolSpec, model: &str, user_args: &[String]) -> Vec<String>
 fn spec_for(tool: &str) -> Option<&'static ToolSpec> {
     let t = tool.to_ascii_lowercase();
     TOOLS.iter().find(|s| s.key == t)
-}
-
-/// Resolve a tool binary to a runnable path — PATH first (a shell-launched CLI has it), then
-/// common install dirs + node/pipx/bun user bins (covers a minimal env, same rationale as the
-/// desktop engine resolver).
-fn resolve_tool_bin(bins: &[&str]) -> Option<PathBuf> {
-    let probe = if cfg!(windows) { "where" } else { "which" };
-    for b in bins {
-        // Capture the *full resolved path* (with extension on Windows, e.g. `…\claude.cmd`) — a bare
-        // name won't run on Windows, and the full path is what `exec_tool` needs to detect a shim.
-        if let Ok(out) = Command::new(probe).arg(b).stderr(Stdio::null()).output() {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-                // On Windows `where` may list an extensionless bash shim before the runnable
-                // `.cmd`/`.exe`; prefer a directly-runnable extension. Elsewhere the one `which`
-                // line is the answer.
-                let picked = if cfg!(windows) {
-                    lines
-                        .iter()
-                        .find(|l| {
-                            let low = l.to_ascii_lowercase();
-                            low.ends_with(".exe") || low.ends_with(".cmd") || low.ends_with(".bat")
-                        })
-                        .or_else(|| lines.first())
-                        .copied()
-                } else {
-                    lines.first().copied()
-                };
-                if let Some(p) = picked {
-                    return Some(PathBuf::from(p));
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
-                let c = Path::new(dir).join(b);
-                if c.exists() {
-                    return Some(c);
-                }
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            // `.opencode/bin` = OpenCode's official installer; `.local/bin` = npm-user / curl
-            // installers (pi, hermes); `.bun/bin`, `.npm-global/bin` = other JS toolchains.
-            for rel in [".opencode/bin", ".npm-global/bin", ".local/bin", ".bun/bin"] {
-                let c = Path::new(&home).join(rel).join(b);
-                if c.exists() {
-                    return Some(c);
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Best-effort TCP reachability of the gateway origin. Unparseable/unresolvable → treat as
@@ -265,7 +229,7 @@ fn wiring_label(w: Wiring) -> &'static str {
 fn print_tools() {
     println!("Supported tools (openhydra launch <tool>):");
     for s in TOOLS {
-        let found = if resolve_tool_bin(s.bins).is_some() { "installed" } else { "not found" };
+        let found = if connect::resolve_tool_bin(s.bins).is_some() { "installed" } else { "not found" };
         println!("  {:10} {:16} {}", s.key, wiring_label(s.wiring), found);
     }
 }
@@ -286,7 +250,9 @@ pub fn run(args: LaunchArgs) -> Result<(), String> {
     })?;
     let origin = args.gateway.trim_end_matches('/').to_string();
     let api_key = args.api_key.clone().unwrap_or_else(openhydra_agent::gateway_key::for_tools);
-    let env = tool_env(spec, &origin, &args.model, &api_key);
+    // The model asked for on this run (`auto` when none was given).
+    let model = args.model.clone().unwrap_or_else(|| "openhydra/auto".to_string());
+    let env = tool_env(spec, &origin, &model, &api_key);
 
     // `--print-env` is a dry run — show the wiring without needing the tool installed, a gateway up,
     // or (for config tools) touching any file.
@@ -315,7 +281,7 @@ pub fn run(args: LaunchArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    let bin = resolve_tool_bin(spec.bins).ok_or_else(|| {
+    let bin = connect::resolve_tool_bin(spec.bins).ok_or_else(|| {
         format!("'{tool}' is not installed / not on PATH. Install it: {}", spec.install_hint)
     })?;
 
@@ -331,14 +297,31 @@ pub fn run(args: LaunchArgs) -> Result<(), String> {
     // tool stays wired across future sessions, not just this one. Env tools ADDITIONALLY get endpoint
     // env vars on the spawned process (see `env`): a redundant, immediate guarantee independent of when
     // the tool re-reads its config.
-    let rep = connect::apply(spec.key, &origin)?;
+    // Keep the models the user declared in Connect (re-applying with none dropped them). A tool set
+    // to one model (Claude Code, Codex) takes a named `--model` into its config instead.
+    let single = connect::spec(spec.key).is_some_and(|s| s.single_model);
+    let rep = match (&args.model, single) {
+        // A tool set to one model, `--model` left out: its model stays as it is, whoever chose it
+        // (review 26 Nov: the declared model was re-applied, undoing a pick made in the tool since).
+        (None, true) => connect::apply_native_keeping_model(spec.key, &origin)?,
+        // Named: saved in the tool's config; `auto`: a saved one cleared.
+        (Some(m), true) => connect::apply_native(spec.key, &origin, &if is_auto(m) { Vec::new() } else { vec![m.clone()] })?,
+        // Multi-model tools keep the models declared in Connect.
+        (_, false) => connect::apply_native(spec.key, &origin, &connect::declared_models(spec.key))?,
+    };
+    // What the tool is now set to ask for, as written (not what this command was given), whoever
+    // chose it (round 2: a model picked in the tool since printed as `openhydra/auto`).
+    let configured = if single { connect::configured_model(spec.key) } else { None };
     let backup = rep
         .backup
         .as_ref()
         .map(|b| format!(" (original backed up → {b})"))
         .unwrap_or_default();
     eprintln!("openhydra launch: wired {tool} config → {}{}", rep.path, backup);
-    if matches!(spec.wiring, Wiring::Env(Api::Anthropic)) && !spec.sets_model {
+    for n in &rep.notes {
+        eprintln!("openhydra launch: note: {n}");
+    }
+    if matches!(spec.wiring, Wiring::Env(Api::Anthropic)) && is_auto(&model) && configured.is_none() {
         eprintln!(
             "openhydra launch: {tool} sends its own model id; OpenHydra routes it to a live model \
              (set OPENHYDRA_AUTO_MODEL on the gateway to pin one)."
@@ -346,13 +329,20 @@ pub fn run(args: LaunchArgs) -> Result<(), String> {
     }
 
     let model_note = match spec.wiring {
-        Wiring::Config => "model: openhydra/auto (via config)".to_string(),
-        _ if spec.sets_model => format!("model {}", args.model),
+        Wiring::Config => match &configured {
+            Some(m) => format!("model {m} (via config)"),
+            _ => "model: openhydra/auto (via config)".to_string(),
+        },
+        Wiring::Env(Api::Anthropic) if is_auto(&model) => match &configured {
+            Some(m) => format!("model {m} (via config)"),
+            None => "model: OpenHydra-routed".to_string(),
+        },
+        _ if spec.sets_model => format!("model {model}"),
         _ => "model: OpenHydra-routed".to_string(),
     };
     eprintln!("openhydra launch: starting {tool} → {origin} ({model_note})");
 
-    let argv = build_argv(spec, &args.model, &args.args);
+    let argv = build_argv(spec, &model, &args.args);
     exec_tool(&bin, &argv, &env)
 }
 
@@ -412,14 +402,18 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_env_points_at_origin_without_pinning_model() {
-        // Claude Code rejects non-`claude-*` model ids client-side, so we set only the endpoint +
-        // key and let the gateway bridge whatever id Claude Code sends. No ANTHROPIC_MODEL.
+    fn anthropic_env_points_at_origin_and_pins_only_a_named_model() {
+        // `auto`: only the endpoint + key; the gateway routes the `claude-*` id Claude Code sends.
         let s = spec_for("claude").unwrap();
-        let e = tool_env(s, "http://127.0.0.1:16527", "openhydra/auto", "k");
-        assert!(e.contains(&("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:16527".into())));
-        assert!(e.contains(&("ANTHROPIC_API_KEY".into(), "k".into())));
-        assert!(!e.iter().any(|(k, _)| k == "ANTHROPIC_MODEL"));
+        for auto in ["openhydra/auto", "auto"] {
+            let e = tool_env(s, "http://127.0.0.1:16527", auto, "k");
+            assert!(e.contains(&("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:16527".into())));
+            assert!(e.contains(&("ANTHROPIC_API_KEY".into(), "k".into())));
+            assert!(!e.iter().any(|(k, _)| k == "ANTHROPIC_MODEL"), "{auto}");
+        }
+        // A named model is pinned: Claude Code sends it as given.
+        let e = tool_env(s, "http://127.0.0.1:16527", "qwen3-coder:30b", "k");
+        assert!(e.contains(&("ANTHROPIC_MODEL".into(), "qwen3-coder:30b".into())));
     }
 
     #[test]
@@ -433,8 +427,9 @@ mod tests {
 
     #[test]
     fn config_tools_take_no_env() {
-        // Hermes + Pi are wired by their config file, not env — `launch` writes that via `connect`.
-        for key in ["hermes", "pi"] {
+        // Hermes, Pi and Codex are wired by their config file, not env — `launch` writes that via
+        // `connect`.
+        for key in ["hermes", "pi", "codex"] {
             let s = spec_for(key).unwrap();
             assert!(matches!(s.wiring, Wiring::Config), "{key} is a config tool");
             assert!(tool_env(s, "http://h", "m", "k").is_empty(), "{key} sets no env");
@@ -459,6 +454,12 @@ mod tests {
         let argv = build_argv(s, "openhydra/auto", &["--model".into(), "qwen3-coder".into(), "-p".into(), "hi".into()]);
         assert_eq!(argv, vec!["--provider", "openhydra", "--model", "qwen3-coder", "-p", "hi"]);
         assert_eq!(argv.iter().filter(|a| *a == "--model").count(), 1, "exactly one --model");
+    }
+
+    #[test]
+    fn codex_takes_its_model_from_the_config_not_the_command_line() {
+        let s = spec_for("codex").unwrap();
+        assert_eq!(build_argv(s, "qwen3-coder:30b", &["exec".into(), "hi".into()]), vec!["exec", "hi"]);
     }
 
     #[test]

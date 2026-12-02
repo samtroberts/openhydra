@@ -27,6 +27,9 @@ k256 = { version = "0.14", features = ["ecdsa"] } # a Base consumer's EVM wallet
 # Parse engine HTTP responses (Ollama /api/tags, /api/show, …).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Codex's config.toml, edited in place (keeps the user's comments and layout; review 26 Nov:
+# hand-rolled line editing broke on legal TOML). 0.25 is already in the desktop build.
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 # `connect` subcommand: Continue/Hermes tool configs are YAML. serde_yaml is archived-but-stable and
 # only ever touches a small config file. Shared with the desktop's Connect writers.
 serde_yaml = "0.9"

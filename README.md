@@ -14,7 +14,7 @@
 - **Bring your own engine.** Ollama, LM Studio, llama.cpp, vLLM, SGLang, Exo or ComfyUI. OpenHydra
   doesn't run models itself; it shares the ones your engine already serves.
 - **One local endpoint.** OpenAI and Anthropic APIs on `http://127.0.0.1:16527`, wired into
-  Claude Code, OpenCode, Hermes and Pi by one command.
+  Claude Code, Codex, OpenCode, Hermes and Pi by one command.
 - **Checked, not trusted.** Co-signed receipts, audits, token recounts and optional log-prob
   checks, and private to your own machines when you want. [What is and isn't checked](#trust-and-its-limits).
 
@@ -67,6 +67,7 @@ don't serve, never a refusal). The repo also contains draft settlement contracts
 |---|---|
 | `POST /v1/chat/completions` | OpenAI Chat Completions, streaming and non-streaming |
 | `POST /v1/messages` | Anthropic Messages API (what Claude Code speaks) |
+| `POST /v1/responses` | OpenAI Responses API (what Codex speaks), streaming and non-streaming |
 | `POST /v1/embeddings` | OpenAI embeddings |
 | `GET /v1/models` | models found on the network, plus `openhydra/auto` |
 | `GET /health` | liveness, no key needed |
@@ -91,17 +92,29 @@ curl http://127.0.0.1:16527/v1/chat/completions \
 
 ```bash
 openhydra launch claude      # Claude Code, through the gateway's own Anthropic API
+openhydra launch codex       # Codex, through the gateway's Responses API
 openhydra launch opencode    # also: hermes, pi
 openhydra connect <tool>     # only write the config;  openhydra disconnect <tool> restores it
 ```
 
 `launch` writes the tool's config (keeping a `.openhydra.bak` backup) and starts the tool. It
 doesn't start a gateway; run `openhydra serve` or the app first. In the app, the same thing is
-**Connectors → Connect**.
+**Connectors → Connect**. Disconnect gives back any setting Connect replaced, even after you've
+edited the file since.
+
+Pick a network model with `--model <id>` (`openhydra connect claude --model qwen3-coder:30b`):
+picker tools (OpenCode, Pi, Continue) list every one you give; Claude Code and Codex use it as
+their model, and `launch` without `--model` leaves whatever model they're set to (`--model auto`
+clears it). A model named this way is used as named: if no provider serves it, the request fails
+rather than going to another model. Without one, Claude Code sends its own `claude-*` id, which the
+gateway routes like `openhydra/auto`. On Windows, Connect also wires the tool's installs inside WSL, when WSL uses
+mirrored networking (`networkingMode=mirrored`), which it needs to reach the gateway on
+`127.0.0.1`.
 
 | Tool | Config written | What it points at |
 |---|---|---|
-| Claude Code | `~/.claude/settings.json` (`env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_API_KEY`) | `http://127.0.0.1:16527` |
+| Claude Code | `~/.claude/settings.json` (`env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_API_KEY`, and `env.ANTHROPIC_AUTH_TOKEN` if you already set one; when you pick a model, `model` and its `/model` entry `env.ANTHROPIC_CUSTOM_MODEL_OPTION`) | `http://127.0.0.1:16527` |
+| Codex | `~/.codex/config.toml` (provider `openhydra`, `wire_api = "responses"`), plus a model catalog `openhydra-models.json` beside it when the installed Codex accepts it | `http://127.0.0.1:16527/v1` |
 | OpenCode | `~/.config/opencode/opencode.json` (provider `openhydra`) | `http://127.0.0.1:16527/v1` |
 | Hermes | `~/.hermes/config.yaml` (`model:` block, `provider: custom`) | `http://127.0.0.1:16527/v1` |
 | Pi | `~/.pi/agent/models.json` (provider `openhydra`) | `http://127.0.0.1:16527/v1` |

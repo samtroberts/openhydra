@@ -8,7 +8,7 @@
 
 use serde::Serialize;
 
-use openhydra_agent::connect::{config_path, declared_models, is_connected, kind_str, Kind, ToolSpec, TOOLS};
+use openhydra_agent::connect::{config_path, config_problem, declared_models, is_connected, kind_str, Kind, ToolSpec, TOOLS};
 
 use crate::installer::resolve_program;
 
@@ -23,7 +23,7 @@ pub use openhydra_agent::connect::{
 pub struct ConnectorStatus {
     key: String,
     label: String,
-    /// "opencode" | "claude" | "continue" | "hermes" | "pi" — the config kind, for the UI.
+    /// "opencode" | "claude" | "continue" | "hermes" | "pi" | "codex" — the config kind, for the UI.
     kind: String,
     installed: bool,
     /// The resolved binary path, or the config dir that evidences an install.
@@ -32,8 +32,10 @@ pub struct ConnectorStatus {
     /// the header switcher + which run action ("run" copies `launch`; "open" opens the GUI).
     surfaces: Vec<String>,
     /// Whether declaring specific network models in this tool's picker is meaningful (shows the
-    /// model selector). Only opencode/pi/continue.
+    /// model selector): opencode/pi/continue (several), claude/codex (one).
     declares_models: bool,
+    /// The tool takes one model (Claude Code, Codex): the selector keeps a single choice.
+    single_model: bool,
     /// Whether the tool has a GUI to open (App/Editor surface). Enables the "Connect & Open" action.
     has_gui: bool,
     /// The tool's natural CLI verb, shown in its snippet + primary button: "launch" or "connect".
@@ -44,6 +46,11 @@ pub struct ConnectorStatus {
     /// Specific network models already declared in the tool's picker (excludes `auto`). Pre-populates
     /// the selector so a re-Connect doesn't drop them.
     declared_models: Vec<String>,
+    /// Why the tool's config can't be read (it doesn't parse), if it can't. The card says so and
+    /// offers neither Connect nor Disconnect until it's fixed.
+    config_error: Option<String>,
+    /// The config file the tool reads (shown with `config_error`).
+    config_path: Option<String>,
 }
 
 fn detect(spec: &ToolSpec) -> (bool, Option<String>) {
@@ -81,10 +88,13 @@ pub fn statuses() -> Vec<ConnectorStatus> {
                 detail,
                 surfaces: t.surfaces.iter().map(|s| s.as_str().to_string()).collect(),
                 declares_models: t.declares_models,
+                single_model: t.single_model,
                 has_gui: t.has_gui(),
                 natural_verb: t.natural_verb().into(),
                 connected: is_connected(t.key),
                 declared_models: if t.declares_models { declared_models(t.key) } else { vec![] },
+                config_error: config_problem(t.key),
+                config_path: config_path(t.kind).map(|p| p.display().to_string()),
             }
         })
         .collect()

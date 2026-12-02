@@ -1,0 +1,21 @@
+==============================================================================
+OpenAI Codex: model prompt
+Licence: Apache-2.0
+Source: https://github.com/openai/codex (tag rust-v0.172.0, codex-rs/models-manager/prompt.md)
+==============================================================================
+
+agent/vendor/codex/model-prompt.md is the prompt Codex gives a model it has no metadata for. It is
+written into the model catalog that `openhydra connect codex` installs, so Codex keeps giving
+OpenHydra's models that prompt. Modified: two sections about the `update_plan` tool are removed,
+as Codex 0.172 itself removes them when that tool isn't offered.
+
+--- NOTICE ---
+OpenAI Codex
+Copyright 2025 OpenAI
+
+This project includes code derived from [Ratatui](https://github.com/ratatui/ratatui), licensed under the MIT license.
+Copyright (c) 2016-2022 Florian Dehau
+Copyright (c) 2023-2025 The Ratatui Developers
+
+Licensed under the Apache License, Version 2.0; the licence text appears with the Rust crates
+listed in these notices.

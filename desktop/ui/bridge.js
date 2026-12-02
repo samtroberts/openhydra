@@ -151,21 +151,23 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       const c = (o) => ({ declared_models: [], ...o, connected: !!(mk.connected && mk.connected[o.key]) });
       return [
         c({ key: "opencode", label: "OpenCode", kind: "opencode", installed: true, detail: "/usr/local/bin/opencode", surfaces: ["terminal", "app"], declares_models: true, has_gui: true, natural_verb: "launch", declared_models: ["qwen2.5:7b"] }),
-        c({ key: "claude", label: "Claude Code", kind: "claude", installed: true, detail: "/usr/local/bin/claude", surfaces: ["terminal", "editor"], declares_models: false, has_gui: true, natural_verb: "launch" }),
+        c({ key: "claude", label: "Claude Code", kind: "claude", installed: true, detail: "/usr/local/bin/claude", surfaces: ["terminal", "editor"], declares_models: true, single_model: true, has_gui: true, natural_verb: "launch" }),
         c({ key: "continue", label: "Continue", kind: "continue", installed: false, detail: null, surfaces: ["editor"], declares_models: true, has_gui: true, natural_verb: "connect" }),
         c({ key: "pi", label: "Pi", kind: "pi", installed: true, detail: "~/.pi/agent", surfaces: ["terminal"], declares_models: true, has_gui: false, natural_verb: "launch" }),
         c({ key: "hermes", label: "Hermes", kind: "hermes", installed: false, detail: null, surfaces: ["terminal", "app"], declares_models: false, has_gui: true, natural_verb: "launch" }),
+        c({ key: "codex", label: "Codex", kind: "codex", installed: true, detail: "/usr/local/bin/codex", surfaces: ["terminal"], declares_models: true, single_model: true, has_gui: false, natural_verb: "launch" }),
       ];
     }
     if (cmd === "connector_preview") {
       const key = args?.key;
-      const paths = { opencode: "~/.config/opencode/opencode.json", claude: "~/.claude/settings.json", continue: "~/.continue/config.yaml", pi: "~/.pi/agent/models.json", hermes: "~/.hermes/config.yaml" };
+      const paths = { opencode: "~/.config/opencode/opencode.json", claude: "~/.claude/settings.json", continue: "~/.continue/config.yaml", pi: "~/.pi/agent/models.json", hermes: "~/.hermes/config.yaml", codex: "~/.codex/config.toml" };
       const previews = {
         opencode: '{\n  "$schema": "https://opencode.ai/config.json",\n  "provider": {\n    "openhydra": {\n      "npm": "@ai-sdk/openai-compatible",\n      "name": "OpenHydra",\n      "options": { "baseURL": "http://127.0.0.1:16527/v1", "apiKey": "oh-local" },\n      "models": { "openhydra/auto": { "name": "OpenHydra Auto" } }\n    }\n  },\n  "model": "openhydra/openhydra/auto"\n}',
         claude: '{\n  "env": {\n    "ANTHROPIC_BASE_URL": "http://127.0.0.1:16527",\n    "ANTHROPIC_API_KEY": "oh-local"\n  }\n}',
         continue: "models:\n- name: OpenHydra\n  provider: openai\n  model: openhydra/auto\n  apiBase: http://127.0.0.1:16527/v1\n  apiKey: oh-local\n  roles:\n  - chat\n  - edit\n  - apply\n",
         pi: '{\n  "providers": {\n    "openhydra": {\n      "baseUrl": "http://127.0.0.1:16527/v1",\n      "apiKey": "oh-local",\n      "api": "openai-completions",\n      "models": [{ "id": "openhydra/auto", "name": "OpenHydra Auto" }]\n    }\n  }\n}',
         hermes: "model:\n  provider: custom\n  base_url: http://127.0.0.1:16527/v1\n  api_key: oh-local\n  name: openhydra/auto\n",
+        codex: 'model_provider = "openhydra"\nmodel = "openhydra/auto"\n\n[model_providers.openhydra]\nname = "OpenHydra"\nbase_url = "http://127.0.0.1:16527/v1"\nwire_api = "responses"\nexperimental_bearer_token = "oh-local"\n',
       };
       return { key, kind: key, path: paths[key], action: "create", preview: previews[key] || "{}", warning: key === "continue" ? "Continue's config.yaml will be reformatted (comments/spacing are not preserved). The original is backed up." : (key === "hermes" ? "Hermes' config.yaml will be reformatted (comments/spacing are not preserved). The original is backed up." : null) };
     }

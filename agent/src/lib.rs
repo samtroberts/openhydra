@@ -33,7 +33,9 @@ pub mod aup;
 /// Engine auto-detection (`--engine-kind auto`) + the multi-engine union adapter.
 pub mod detect;
 pub mod byok;
+pub mod codex_catalog;
 pub mod connect;
+mod connect_wsl;
 pub mod consumer;
 pub mod gateway;
 pub mod gateway_key;
