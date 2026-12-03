@@ -187,6 +187,11 @@ pub struct SharePolicy {
     /// an older file keeps its meaning. Keyed by clean handle, like [`Self::scopes`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub swarms: BTreeMap<String, BTreeSet<String>>,
+    /// Credentials v2 (2 Dec 2026): the teams a Private model is shared with, model handle → team
+    /// names. A model with an entry is served only to a credential naming one of them (the
+    /// credential's signed `teams` claim); no entry, no team check.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub teams: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Serde default for [`SharePolicy::allow_remote_publish`] — see that field.
@@ -216,6 +221,7 @@ impl SharePolicy {
             default_global_consent: Some(consent_ts()),
             allow_remote_publish: default_allow_remote_publish(),
             swarms: BTreeMap::new(),
+            teams: BTreeMap::new(),
         }
     }
 
@@ -232,6 +238,7 @@ impl SharePolicy {
             default_global_consent: None,
             allow_remote_publish: default_allow_remote_publish(),
             swarms: BTreeMap::new(),
+            teams: BTreeMap::new(),
         }
     }
 
@@ -251,6 +258,7 @@ impl SharePolicy {
             default_global_consent: None,
             allow_remote_publish: default_allow_remote_publish(),
             swarms: BTreeMap::new(),
+            teams: BTreeMap::new(),
         }
     }
 
@@ -282,6 +290,7 @@ impl SharePolicy {
                 default_global_consent: Some(consent_ts()),
             allow_remote_publish: default_allow_remote_publish(),
             swarms: BTreeMap::new(),
+            teams: BTreeMap::new(),
             }
         }
     }
@@ -340,6 +349,17 @@ impl SharePolicy {
     /// (no entry, or an empty set). Only meaningful for a Private model.
     pub fn swarms_of(&self, engine_ref: &str) -> Option<&BTreeSet<String>> {
         self.swarms.get(engine_ref).filter(|s| !s.is_empty())
+    }
+
+    /// The teams `engine_ref` is limited to, or `None` (no team check).
+    pub fn teams_of(&self, engine_ref: &str) -> Option<&BTreeSet<String>> {
+        self.teams.get(engine_ref).filter(|t| !t.is_empty())
+    }
+
+    /// Whether any model is limited to teams (then a name the gate doesn't recognise is refused to a
+    /// caller, as it could be an alias for one of them).
+    pub fn any_teams(&self) -> bool {
+        self.teams.values().any(|t| !t.is_empty())
     }
 
     /// The swarms that may reach a name the gate doesn't recognise (see [`Self::strictest_scope`]):
@@ -620,6 +640,16 @@ impl PolicyWatcher {
     /// Fail-closed on a poisoned lock: an empty set, which no member's credential satisfies.
     pub fn swarms_of(&self, engine_ref: &str) -> Option<BTreeSet<String>> {
         self.policy.read().map(|p| p.swarms_of(engine_ref).cloned()).unwrap_or_else(|_| Some(BTreeSet::new()))
+    }
+
+    /// The teams `engine_ref` is limited to ([`SharePolicy::teams_of`]); fail-closed (an empty set,
+    /// which no credential satisfies) on a poisoned lock.
+    pub fn teams_of(&self, engine_ref: &str) -> Option<BTreeSet<String>> {
+        self.policy.read().map(|p| p.teams_of(engine_ref).cloned()).unwrap_or_else(|_| Some(BTreeSet::new()))
+    }
+
+    pub fn any_teams(&self) -> bool {
+        self.policy.read().map(|p| p.any_teams()).unwrap_or(true)
     }
 
     /// The swarms that may reach an unrecognised name ([`SharePolicy::strictest_swarms`]).

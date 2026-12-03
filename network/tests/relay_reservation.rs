@@ -99,6 +99,9 @@ fn a_dropped_relay_connection_is_reserved_on_again_exactly_once() {
         pcp_gateway: None,
         // A private deployment: its only relay is its bootstrap, the one above.
         public_relays: openhydra_network::relay::PublicRelays::Off,
+        reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+        consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+        provides: false,
     })
     .unwrap();
     let me = net.libp2p_peer_id().to_string();

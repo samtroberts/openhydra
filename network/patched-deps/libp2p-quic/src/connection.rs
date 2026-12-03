@@ -43,7 +43,9 @@ use std::{
 /// OpenHydra patch (25 Nov 2026): the QUIC application error code a [`Connection`] is closed with
 /// when its owner closes it (`StreamMuxer::poll_close`); 0, upstream's, until set. A handle, so the
 /// code can be set after the connection has gone into a boxed muxer. A connection dropped without
-/// being closed (the process quitting) still goes out with 0, quinn's implicit close.
+/// being closed goes out with the code too once one is set (28 Nov: the swarm drops a connection a
+/// behaviour refused without closing it, and the refusal's code must reach the peer); with none set
+/// (the process quitting), with 0, quinn's implicit close.
 #[derive(Clone, Debug, Default)]
 pub struct CloseCode(Arc<AtomicU32>);
 
@@ -106,6 +108,17 @@ impl Connection {
     /// OpenHydra patch: the peer's address (it can change if the peer migrates).
     pub fn remote_address(&self) -> SocketAddr {
         self.connection.remote_address()
+    }
+}
+
+/// OpenHydra patch (28 Nov 2026): a connection dropped unclosed goes out with its [`CloseCode`]
+/// when one was set, not quinn's implicit 0 (see [`CloseCode`]).
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let code = self.close_code.get();
+        if self.closing.is_none() && code != 0 {
+            self.connection.close(From::from(code), &[]);
+        }
     }
 }
 

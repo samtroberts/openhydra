@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use libp2p::{Multiaddr, PeerId};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// One persisted routing-table contact.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +40,8 @@ struct PersistedRoutingTable {
 const FORMAT_VERSION: u32 = 2;
 /// Addresses kept per contact, on save and on load.
 const MAX_ADDRS_PER_NODE: usize = 4;
+/// A cache not written for this long is ignored (see [`load`]).
+pub const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
 /// Derive the routing-cache path from the identity-key path: a sibling
 /// `routing_cache.json`. Keeping it next to the identity ties the cache to the
@@ -110,6 +112,14 @@ fn short_hash(text: &str) -> String {
 /// `kademlia.add_address`. Unparseable peer-ids / multiaddrs are skipped
 /// individually; a missing or corrupt file yields an empty list.
 pub fn load(path: &Path) -> Vec<(PeerId, Multiaddr)> {
+    // A cache last written more than a week ago (the node was off): its peers have mostly moved on,
+    // and dialling them only delays the start; the bootstraps are the way back in (review 1 Dec).
+    if let Some(age) = std::fs::metadata(path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()) {
+        if age > MAX_AGE {
+            info!(?path, days = age.as_secs() / 86_400, "routing_cache: older than a week; starting from the bootstraps");
+            return Vec::new();
+        }
+    }
     let data = match std::fs::read(path) {
         Ok(d) => d,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
@@ -188,6 +198,20 @@ pub fn save(path: &Path, entries: &[(PeerId, Vec<Multiaddr>)]) -> std::io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 1 Dec: a cache not written for over a week is ignored (its peers have moved on).
+    #[test]
+    fn a_cache_older_than_a_week_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing_cache.json");
+        let peer = PeerId::random();
+        save(&path, &[(peer, vec!["/ip4/198.51.100.7/tcp/4001".parse().unwrap()])]).unwrap();
+        assert_eq!(load(&path).len(), 1, "fresh: loaded");
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(std::time::SystemTime::now() - MAX_AGE - std::time::Duration::from_secs(60)).unwrap();
+        drop(f);
+        assert!(load(&path).is_empty(), "over a week old: ignored");
+    }
 
     #[test]
     fn test_cache_path_sibling_of_identity() {

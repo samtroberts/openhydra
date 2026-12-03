@@ -7,16 +7,21 @@
 //!               --role idle|provider|relayed-provider|active|flooder|junk
 //!               --count N [--first I] --dir DIR [--rate PER_SEC] [--duration SECS]
 //!               [--providers A-B] [--req-every SECS] [--req-bytes B] [--reply-bytes B]
+//!               [--models-per-user K] [--model-skew S]
 //!               [--sample-every K] [--models K] [--flood-rate PER_SEC] [--nat] [--vpc-is-public]
-//!               [--kad-replication off|SECS] [--announce-gossip-only] [--kad-refresh off|SECS] [--kad-slow SECS]
+//!               [--kad-refresh off|SECS]
+//!               [--reserve-all] [--v6-quic] [--consumer-held]
+//! `--consumer-held`: idle consumers stay connected (0.3.25 and before); by default they close
+//! their connections after 3 minutes unused and pull the model list now and then (phase 2b).
+//! `--v6-quic`: every peer also listens on the generator's IPv6 address over QUIC (as a real node
+//! does by default), so the relay IPv6 QUIC dial (P1) runs.
+//! `--reserve-all`: every peer reserves a relay slot on every bootstrap from the start (0.3.25 and
+//! before); by default only providers do, on two (phase 2, policy B).
 //! `--kad-refresh`: Kademlia's periodic routing-table refresh (default 300 s; off = only when the
-//! table runs low). `--kad-slow SECS`: Kademlia as a slow index (re-announce only on change or
-//! after SECS; records live 1.2 x SECS). `--role lookup`: a just-joined node times 10 lookups of
+//! table runs low). Since phase 4 (1 Dec 2026) providers announce by gossip only and Kademlia holds
+//! no records (`--announce-gossip-only`, `--kad-slow` and `--kad-replication` are gone).
+//! `--role lookup`: a just-joined node times 10 lookups of
 //! models from `--providers A-B` through the registry and through discovery (OH_SIM_LOOKUP lines).
-//! `--announce-gossip-only`: providers announce over gossip only (no Kademlia record or provider
-//! record), to measure what Kademlia announcements cost.
-//! `--kad-replication`: Kademlia's record-replication interval for every node (default 60 s), to
-//! measure what replication costs.
 //! `--vpc-is-public`: count 172.16.0.0/12 (the AWS simulation's VPC addresses) as public, so a
 //! node AutoNAT finds reachable there is promoted to DHT server as on the real internet (without it
 //! no simulated agent ever was: 20 Nov). 10/8 (the NAT homes) and 192.168/16 stay private.
@@ -77,6 +82,46 @@ struct Stats {
     errors: Mutex<std::collections::BTreeMap<String, u64>>,
 }
 
+/// `--reserve-all` (see the usage above).
+static RESERVE_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--consumer-held` (see the usage above).
+static CONSUMER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--v6-quic` (see the usage above).
+static V6_QUIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 30 Nov: `k` distinct model offsets (0..span) for user `i`, by popularity: rank r has weight
+/// 1/(r+1)^skew, and ranks map to offsets through a fixed shuffle (a hash order, the same in every
+/// process), so the popular models are spread over the providers whatever their role.
+fn pick_models(i: u64, k: usize, span: u64, skew: f64) -> Vec<u64> {
+    let mix = |x: u64| {
+        let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let mut order: Vec<u64> = (0..span).collect();
+    order.sort_by_key(|o| mix(*o));
+    let weights: Vec<f64> = (0..span).map(|r| 1.0 / ((r + 1) as f64).powf(skew)).collect();
+    let total: f64 = weights.iter().sum();
+    let k = k.min(span as usize);
+    let mut seed = mix(i ^ 0x5EED_0000_0000_0000);
+    let mut out: Vec<u64> = Vec::with_capacity(k);
+    while out.len() < k {
+        seed = mix(seed);
+        let mut x = (seed >> 11) as f64 / (1u64 << 53) as f64 * total;
+        let mut r = 0usize;
+        while r + 1 < weights.len() && x >= weights[r] {
+            x -= weights[r];
+            r += 1;
+        }
+        let m = order[r];
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    out
+}
+
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
@@ -114,6 +159,12 @@ fn main() {
     let rate: f64 = arg(&args, "--rate").and_then(|v| v.parse().ok()).unwrap_or(20.0);
     let duration: u64 = arg(&args, "--duration").and_then(|v| v.parse().ok()).unwrap_or(3600);
     let req_every: f64 = arg(&args, "--req-every").and_then(|v| v.parse().ok()).unwrap_or(10.0);
+    // 30 Nov: an active user keeps to K models (its own, picked at start) instead of a random one
+    // per request; picked by popularity, a Zipf curve of exponent S over the providers' models in
+    // a fixed shuffled order (the same on every generator, unrelated to which providers are
+    // relayed). Without --models-per-user: one random model per request, as before.
+    let models_per_user: Option<usize> = arg(&args, "--models-per-user").and_then(|v| v.parse().ok()).filter(|k| *k > 0);
+    let model_skew: f64 = arg(&args, "--model-skew").and_then(|v| v.parse().ok()).unwrap_or(1.0);
     let req_bytes: usize = arg(&args, "--req-bytes").and_then(|v| v.parse().ok()).unwrap_or(600);
     let reply_bytes: usize = arg(&args, "--reply-bytes").and_then(|v| v.parse().ok()).unwrap_or(4000);
     let sample_every: u64 = arg(&args, "--sample-every").and_then(|v| v.parse().ok()).unwrap_or(20);
@@ -129,7 +180,7 @@ fn main() {
     let v6_prefix: Option<std::net::Ipv6Addr> = arg(&args, "--v6-prefix").map(|v| v.parse().expect("--v6-prefix"));
     let announce_every: f64 = arg(&args, "--announce-every").and_then(|v| v.parse().ok()).unwrap_or(120.0);
     let listen_ip: Option<std::net::Ipv4Addr> = arg(&args, "--listen-ip").map(|v| v.parse().expect("--listen-ip"));
-    let opts = Opts { req_every, req_bytes, reply_bytes, prov_lo, prov_hi, models, flood_rate, nat, v6_prefix, announce_every, listen_ip };
+    let opts = Opts { req_every, req_bytes, reply_bytes, prov_lo, prov_hi, models, flood_rate, nat, v6_prefix, announce_every, listen_ip, models_per_user, model_skew };
     if bootstraps.is_empty() {
         eprintln!("oh-sim: --bootstrap required");
         std::process::exit(2);
@@ -139,14 +190,14 @@ fn main() {
     if let Some(v) = arg(&args, "--kad-refresh") {
         openhydra_network::swarm::sim_set_kad_refresh(if v == "off" { None } else { Some(v.parse().expect("--kad-refresh off|SECS")) });
     }
-    if let Some(v) = arg(&args, "--kad-slow") {
-        openhydra_network::swarm::sim_set_kad_slow(v.parse().expect("--kad-slow SECS"));
+    if args.iter().any(|a| a == "--consumer-held") {
+        CONSUMER_HELD.store(true, Relaxed);
     }
-    if args.iter().any(|a| a == "--announce-gossip-only") {
-        openhydra_network::event_loop::sim_announce_gossip_only();
+    if args.iter().any(|a| a == "--v6-quic") {
+        V6_QUIC.store(true, Relaxed);
     }
-    if let Some(v) = arg(&args, "--kad-replication") {
-        openhydra_network::swarm::sim_set_kad_replication(if v == "off" { None } else { Some(v.parse().expect("--kad-replication off|SECS")) });
+    if args.iter().any(|a| a == "--reserve-all") {
+        RESERVE_ALL.store(true, Relaxed);
     }
     if args.iter().any(|a| a == "--vpc-is-public") {
         openhydra_network::event_loop::sim_treat_172_16_as_public();
@@ -243,6 +294,8 @@ struct Opts {
     req_bytes: usize,
     reply_bytes: usize,
     prov_lo: u64,
+    models_per_user: Option<usize>,
+    model_skew: f64,
     prov_hi: u64,
     models: u64,
     flood_rate: f64,
@@ -264,7 +317,7 @@ fn run_peer(
 ) {
     // The lookup role checks its connection against these; the sampling thread below takes its own.
     let lookup_bootstraps = bootstrap_ids.clone();
-    let Opts { req_every, req_bytes, reply_bytes, prov_lo, prov_hi, models, flood_rate, nat, v6_prefix, announce_every, listen_ip } = opts;
+    let Opts { req_every, req_bytes, reply_bytes, prov_lo, prov_hi, models, flood_rate, nat, v6_prefix, announce_every, listen_ip, models_per_user, model_skew } = opts;
     let listen = if let Some(p) = v6_prefix {
         let a = std::net::Ipv6Addr::from(u128::from(p) + i as u128);
         vec![format!("/ip6/{a}/tcp/0")]
@@ -277,6 +330,10 @@ fn run_peer(
     } else {
         vec!["/ip4/0.0.0.0/tcp/0".to_string(), "/ip4/0.0.0.0/udp/0/quic-v1".to_string()]
     };
+    let mut listen = listen;
+    if V6_QUIC.load(Relaxed) {
+        listen.push("/ip6/::/udp/0/quic-v1".to_string());
+    }
     let config = NodeConfig {
         identity_path: dir.join(format!("{role}-{i}.key")),
         listen_addrs: listen,
@@ -285,6 +342,17 @@ fn run_peer(
         enable_connection_reversal: false,
         pcp_gateway: None,
         public_relays: openhydra_network::relay::PublicRelays::Off,
+        reserve_relays: if RESERVE_ALL.load(Relaxed) {
+            openhydra_network::relay::ReservePolicy::AllRelays
+        } else {
+            openhydra_network::relay::ReservePolicy::WhenSharing
+        },
+        consumer_connection: if CONSUMER_HELD.load(Relaxed) {
+            openhydra_network::on_demand::ConsumerConnection::Held
+        } else {
+            openhydra_network::on_demand::ConsumerConnection::OnDemand
+        },
+        provides: matches!(role, "provider" | "relayed-provider"),
     };
     let started_at = Instant::now();
     let net = match NetworkHandle::start(config) {
@@ -437,9 +505,13 @@ fn run_peer(
             let span = prov_hi.saturating_sub(prov_lo).max(1);
             let mut n: u64 = i.wrapping_mul(2654435761);
             let req = vec![b'q'; req_bytes];
+            let mine: Option<Vec<u64>> = models_per_user.map(|k| pick_models(i, k, span, model_skew));
             loop {
                 n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let model = format!("sim-{}", prov_lo + (n >> 33) % span);
+                let model = match &mine {
+                    Some(m) => format!("sim-{}", prov_lo + m[((n >> 33) % m.len() as u64) as usize]),
+                    None => format!("sim-{}", prov_lo + (n >> 33) % span),
+                };
                 let t = Instant::now();
                 match net.discover(model.clone()) {
                     Ok(peers) if !peers.is_empty() => {

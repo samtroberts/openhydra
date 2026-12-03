@@ -168,16 +168,6 @@ pub fn kad_address_filter(
     })
 }
 
-/// Simulator only (`oh_sim --kad-replication off|SECS`): the Kademlia record-replication interval for
-/// every node this process starts, to measure what replication costs (0 = the normal 60 s,
-/// `u64::MAX` = off). Not reachable from the agent's command line.
-static SIM_KAD_REPLICATION_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Simulator only: see [`SIM_KAD_REPLICATION_SECS`]. `None` turns replication off.
-pub fn sim_set_kad_replication(secs: Option<u64>) {
-    SIM_KAD_REPLICATION_SECS.store(secs.map_or(u64::MAX, |s| s.max(1)), std::sync::atomic::Ordering::Relaxed);
-}
-
 /// Simulator only (`oh_sim --kad-refresh off|SECS`): Kademlia's periodic routing-table refresh
 /// (0 = the normal 300 s, `u64::MAX` = off: Kademlia then refreshes only when its table runs low).
 static SIM_KAD_REFRESH_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -185,29 +175,6 @@ static SIM_KAD_REFRESH_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// Simulator only: see [`SIM_KAD_REFRESH_SECS`]. `None` turns the periodic refresh off.
 pub fn sim_set_kad_refresh(secs: Option<u64>) {
     SIM_KAD_REFRESH_SECS.store(secs.map_or(u64::MAX, |s| s.max(1)), std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Simulator only (`oh_sim --kad-slow SECS`): Kademlia as a slow index. A provider re-announces a
-/// model to Kademlia only when its record changes or after SECS (gossip still every announce), and
-/// records live 1.2 x SECS. 0 = off (records live 300 s, every announce goes to Kademlia).
-static SIM_KAD_SLOW_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Simulator only: see [`SIM_KAD_SLOW_SECS`].
-pub fn sim_set_kad_slow(secs: u64) {
-    SIM_KAD_SLOW_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The slow-index interval (`None` = normal announcing).
-pub fn kad_slow_interval() -> Option<Duration> {
-    match SIM_KAD_SLOW_SECS.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => None,
-        s => Some(Duration::from_secs(s)),
-    }
-}
-
-/// How long a Kademlia record and provider record live: 300 s, or 1.2 x the slow-index interval.
-pub fn kad_record_ttl() -> Duration {
-    kad_slow_interval().map_or(Duration::from_secs(300), |d| d * 6 / 5)
 }
 
 /// Whether `addr` goes through a relay (`/p2p-circuit`).
@@ -308,35 +275,13 @@ pub fn build_swarm(
     kad_config.set_parallelism(alpha);
     kad_config.disjoint_query_paths(true);
 
-    // Republication coherence — reconcile every lifetime knob against the 300 s TTL
-    // so records never silently expire:
-    //   record TTL / provider TTL        = 300 s   (hard expiry)
-    //   the agent's re-announce          = 120 s   (a fresh signed record and provider record;
-    //                                               at most ANNOUNCE_REFRESH_MAX, 150 s)
-    //   Kad's own (re)publication        =  off    (#13: it repeated the agent's)
-    //   record replication interval      =  60 s   (spread copies to K closest between
-    //                                               publications — directly addresses
-    //                                               "records aren't deliberately spread")
-    // A record is re-announced at least twice and re-replicated ~5× before it can lapse.
-    // #13: Kad's own publication of a node's records is off. The agent re-announces each of them
-    // every 120 s ([`ANNOUNCE_REFRESH_MAX`] at most), a fresh signed record each time, so Kad
-    // republishing the same ones on the same cadence sent every announce twice (measured: about
-    // 116 announces per provider per 120 s, half of them Kad's).
-    kad_config.set_record_ttl(Some(kad_record_ttl()));
-    kad_config.set_provider_record_ttl(Some(kad_record_ttl()));
+    // Phase 4 (1 Dec 2026): Kademlia holds no model records (announcements go by gossip, lookups to
+    // the bootstraps' registries), so nothing is published, replicated or cached; it is kept for
+    // finding peers. (The record settings tuned for the 300 s records went with them.)
     kad_config.set_publication_interval(None);
     kad_config.set_provider_publication_interval(None);
-    kad_config.set_replication_interval(match SIM_KAD_REPLICATION_SECS.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => Some(Duration::from_secs(60)),
-        u64::MAX => None,
-        secs => Some(Duration::from_secs(secs)),
-    });
-
-    // Learned-record caching — on a successful lookup, cache the record at the
-    // closest nodes that didn't return it (up to max_peers), so a popular model's
-    // record stops re-hitting the network on every repeat discover. Default is 1;
-    // 3 widens the cache footprint for hot keys at negligible cost.
-    kad_config.set_caching(kad::Caching::Enabled { max_peers: 3 });
+    kad_config.set_replication_interval(None);
+    kad_config.set_caching(kad::Caching::Disabled);
 
     // Active maintenance — periodically re-run bootstrap() to refresh buckets and
     // evict dead nodes (pairs with R-DHT-6's persistent routing table). Explicit
@@ -368,8 +313,12 @@ pub fn build_swarm(
     let store = kad::store::MemoryStore::new(peer_id);
     let mut kademlia = kad::Behaviour::with_config(peer_id, store, kad_config);
 
-    // Add bootstrap peers to Kademlia routing table.
-    for (peer, addr) in &opts.bootstrap_peers {
+    // Add bootstrap peers to Kademlia routing table: each over the address family it is dialled
+    // over (#4, `bootstrap_dial_plan`; the IPv6 one is added if that dial fails). With both, Kademlia's
+    // own dials reached a bootstrap over IPv6 as well (27 Nov: 935 of 1,100 nodes held two TCP
+    // connections to it, one per family).
+    let (seeded, _held) = crate::event_loop::bootstrap_dial_plan(&opts.bootstrap_peers, &Default::default(), crate::event_loop::BOOTSTRAP_PREFER_V6);
+    for (peer, addr) in &seeded {
         kademlia.add_address(peer, addr.clone());
     }
 
@@ -395,22 +344,7 @@ pub fn build_swarm(
     // that the peer reaches a confident Private/Public verdict *before*
     // the first DCUtR hole-punch attempt. Previously ``refresh_interval``
     // Identify (peer metadata exchange).
-    let identify = identify::Behaviour::new(
-        identify::Config::new(opts.protocol_version.clone(), keypair.public())
-            // Which network we're on (`net=…`), so a node of another one on the same LAN isn't
-            // joined to ours (review 2026-10-29).
-            .with_agent_version(format!(
-                "openhydra-agent/{} net={} {} {}",
-                env!("CARGO_PKG_VERSION"),
-                opts.network_id,
-                crate::kad_idle::AGENT_TOKEN,
-                crate::kad_idle::CODE_TOKEN
-            ))
-            .with_push_listen_addr_updates(true)
-            // No address cache: identify would offer every address a peer claims (its loopback, its
-            // LAN) to our dials. The admissible ones reach Kademlia, which offers those (L10).
-            .with_cache_size(0),
-    );
+    let identify = identify::Behaviour::new(identify_config(opts.protocol_version.clone(), keypair.public(), &opts.network_id));
 
     // mDNS (LAN discovery), unless turned off (`--no-mdns`). Always off on a private network: mDNS
     // announces our peer id and addresses to anyone on the LAN, and a private deployment's members
@@ -445,11 +379,15 @@ pub fn build_swarm(
 
     // gRPC proxy (cross-ISP tunneling through relay).
     let grpc_proxy = crate::proxy::proxy_behaviour();
-    // C7: registry query — this node only ever *asks* a bootstrap "who serves model X?", so it
-    // advertises Outbound support only (bootstraps run the Inbound responder).
+    // C7: registry query — this node asks a bootstrap "who serves model X?"; since phase 4 (1 Dec
+    // 2026) it also answers a peer's snapshot query with the provider records it knows
+    // (`peer_snapshot`), so it runs both sides.
     let registry_query = crate::registry_proto::registry_behaviour(
-        libp2p::request_response::ProtocolSupport::Outbound,
+        libp2p::request_response::ProtocolSupport::Full,
     );
+    // Private swarms: every node asks, and answers members' lookups and (a swarm owner's node)
+    // enrollment.
+    let swarm_req = crate::swarm_proto::swarm_behaviour(libp2p::request_response::ProtocolSupport::Full);
 
     // PR-3 (B1) — Gossipsub over a single topic, signed with our Ed25519
     // identity so recipients can verify the message came from a real swarm
@@ -560,7 +498,8 @@ pub fn build_swarm(
         };
 
     let behaviour = OpenHydraBehaviour {
-        ip_limits: crate::ip_limits::Behaviour::new(crate::ip_limits::IpLimitsConfig::PEER),
+        ip_limits: crate::ip_limits::Behaviour::new(crate::ip_limits::IpLimitsConfig::PEER)
+            .with_close_codes(opts.quic_close.clone()),
         fence: crate::fence::Behaviour::new(opts.fence_openhydra.then(crate::fence::Fenced::openhydra)),
         connection_limits: libp2p::connection_limits::Behaviour::new(crate::behaviour::peer_connection_limits()),
         address_book: crate::address_book::Behaviour::new(),
@@ -573,6 +512,7 @@ pub fn build_swarm(
         mdns,
         grpc_proxy,
         registry_query,
+        swarm_req,
         gossipsub,
         ping,
         upnp,
@@ -586,7 +526,7 @@ pub fn build_swarm(
     // the known_peers reaper are what actually detect a dead peer here, not this
     // timeout. Kept at 300 s deliberately; revisit only if idle-conn count grows.
     let swarm_config = SwarmConfig::with_tokio_executor()
-        .with_idle_connection_timeout(Duration::from_secs(300));
+        .with_idle_connection_timeout(idle_connection_timeout());
 
     let combined_transport = if opts.fence_openhydra {
         crate::fence::FenceTransport::new(combined_transport, crate::fence::Fenced::openhydra()).boxed()
@@ -649,5 +589,68 @@ mod tests {
             assert!(!f.allows(&peer, &circuit));
         }
         assert!(is_circuit(&circuit) && !is_circuit(&direct));
+    }
+}
+
+/// How often identify re-runs on each connection: 10 min, longer than the idle-connection timeout
+/// (30 Nov 2026). Identify's default, 5 min, equalled the 300 s timeout, and its stream restarts the
+/// idle timer: it came 12 ms before the timer ran out (test, 30 Nov), every 5 min from the
+/// connection's start whatever the traffic, so no connection ever stayed idle for 300 s and none
+/// closed for being idle (relayed ones included, which held their relay's circuits). Changes to
+/// our listen addresses still go to connected peers at once (`with_push_listen_addr_updates`);
+/// other changes (external addresses confirmed by AutoNAT or a port mapping, our address as
+/// peers observe it) reach existing connections at the next identify, now up to 10 min apart
+/// instead of 5 (adversarial review 30 Nov).
+pub const IDENTIFY_INTERVAL: Duration = Duration::from_secs(600);
+
+/// The agent's identify configuration (one place, so the test below checks what the swarm uses).
+pub fn identify_config(protocol_version: String, public: libp2p::identity::PublicKey, network_id: &str) -> identify::Config {
+    identify::Config::new(protocol_version, public)
+        // Which network we're on (`net=…`), so a node of another one on the same LAN isn't
+        // joined to ours (review 2026-10-29).
+        .with_agent_version(format!(
+            "openhydra-agent/{} net={} {} {}",
+            env!("CARGO_PKG_VERSION"),
+            network_id,
+            crate::kad_idle::AGENT_TOKEN,
+            crate::kad_idle::CODE_TOKEN
+        ))
+        .with_push_listen_addr_updates(true)
+        .with_interval(IDENTIFY_INTERVAL)
+        // No address cache: identify would offer every address a peer claims (its loopback, its
+        // LAN) to our dials. The admissible ones reach Kademlia, which offers those (L10).
+        .with_cache_size(0)
+}
+
+/// The swarm's idle-connection timeout: 300 s (see the note where the swarm is built), unless a test
+/// set another ([`override_idle_connection_timeout_for_tests`]).
+pub fn idle_connection_timeout() -> Duration {
+    match IDLE_CONNECTION_TIMEOUT_OVERRIDE_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => Duration::from_secs(300),
+        ms => Duration::from_millis(ms),
+    }
+}
+
+static IDLE_CONNECTION_TIMEOUT_OVERRIDE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tests: the idle-connection timeout of every swarm this process builds from now on (30 Nov 2026,
+/// network/tests/gossip_relayed_idle.rs: an idle relayed connection closes after it).
+#[doc(hidden)]
+pub fn override_idle_connection_timeout_for_tests(after: Duration) {
+    IDLE_CONNECTION_TIMEOUT_OVERRIDE_MS.store(after.as_millis().max(1) as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod identify_interval_tests {
+    use super::*;
+
+    #[test]
+    fn identify_reruns_less_often_than_a_connection_may_stay_idle() {
+        // Otherwise every idle window holds an identify stream, and no connection closes as idle.
+        assert!(IDENTIFY_INTERVAL > Duration::from_secs(300) && IDENTIFY_INTERVAL > idle_connection_timeout());
+        // And the swarm's identify really uses it (review 30 Nov: the constant alone proved nothing).
+        let cfg = identify_config("p".into(), libp2p::identity::Keypair::generate_ed25519().public(), "test");
+        assert_eq!(cfg.interval, IDENTIFY_INTERVAL);
+        assert!(cfg.push_listen_addr_updates);
     }
 }

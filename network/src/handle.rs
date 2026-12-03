@@ -38,6 +38,176 @@ impl StatusClient {
     }
 }
 
+/// A cloneable handle for private swarms' blobs (2 Dec 2026): the agent's swarm loop puts and gets
+/// them from its own thread.
+#[derive(Clone)]
+pub struct SwarmClient {
+    cmd_tx: mpsc::Sender<SwarmCommand>,
+}
+
+impl SwarmClient {
+    /// Leave a sealed blob on a bootstrap (the first in hold order that keeps it). Returns the
+    /// verdict ("ok", or why it wasn't kept); an error when no bootstrap could take it.
+    pub fn put(&self, blob: crate::swarm_blob::SealedBlob) -> Result<String, String> {
+        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::SwarmPut { blob, reply })?
+    }
+
+    /// Send an enrollment message to a swarm owner's node (its peer id and addresses, from an invite).
+    pub fn enroll(&self, owner_peer_id: &str, addrs: &[String], wire: crate::swarm_enroll::EnrollWire) -> Result<crate::swarm_enroll::EnrollReply, String> {
+        let peer: libp2p::PeerId = owner_peer_id.parse().map_err(|e| format!("owner peer id: {e}"))?;
+        let addrs = addrs.iter().filter_map(|a| a.parse().ok()).collect();
+        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::EnrollSend { peer, addrs, wire, reply })?
+    }
+
+    /// Fix plan A: where this node can be reached now ([`crate::swarm_enroll::reach_addrs`]), for its
+    /// owner locator.
+    pub fn reach_addrs(&self, include_lan: bool) -> Result<Vec<String>, String> {
+        let s: crate::types::StatusSnapshot = send_and_wait(&self.cmd_tx, |reply| SwarmCommand::Status { reply })?;
+        Ok(crate::swarm_enroll::reach_addrs(&s.external_addrs, &s.relay_reservations, &s.listen_addrs, include_lan))
+    }
+
+    /// Fix plan I: the swarm blobs under `tags` from each bootstrap on its own, and from each of
+    /// `peers`: one answer per source that answered (its peer id and blobs), so a caller can tell how
+    /// many independent sources agree.
+    pub fn get_from_each(&self, tags: Vec<String>, peers: Vec<String>) -> Result<Vec<(String, Vec<crate::swarm_blob::SealedBlob>)>, String> {
+        let s: crate::types::StatusSnapshot = send_and_wait(&self.cmd_tx, |reply| SwarmCommand::Status { reply })?;
+        let mut sources: Vec<String> = s.bootstrap_ids;
+        for p in peers {
+            if !sources.contains(&p) {
+                sources.push(p);
+            }
+        }
+        let mut out = Vec::new();
+        for src in sources {
+            if let Ok(b) = self.get_from_peers(tags.clone(), Vec::new(), vec![src.clone()]) {
+                out.push((src, b));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fix plan I (D5): the sealed blobs filed under `tags` on `peer`, waiting `within` at most (a
+    /// member asked during a restore: one offline must not hold it up). Not connected to it, it is
+    /// also tried through each connected bootstrap's relay. An error when it didn't answer in time.
+    pub fn get_from_peer_within(&self, tags: Vec<String>, peer: &str, within: std::time::Duration) -> Result<Vec<crate::swarm_blob::SealedBlob>, String> {
+        let p = peer.parse().map_err(|_| format!("not a peer id: {peer}"))?;
+        let lookup = crate::event_loop::SwarmLookup { tags, uploaders: Vec::new(), from: crate::event_loop::SwarmSource::PeerViaRelays(p), wake: false };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx.blocking_send(SwarmCommand::SwarmGet { lookup, reply: tx }).map_err(|_| "swarm event loop not running".to_string())?;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(rx.blocking_recv());
+        });
+        match done_rx.recv_timeout(within) {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err("swarm dropped reply channel".into()),
+            Err(_) => Err("no answer in time".into()),
+        }
+    }
+
+    /// Whether the node is idle (on-demand, asleep) now.
+    pub fn idle(&self) -> Result<bool, String> {
+        let s: crate::types::StatusSnapshot = send_and_wait(&self.cmd_tx, |reply| SwarmCommand::Status { reply })?;
+        Ok(s.on_demand.idle)
+    }
+
+    /// Fix plan A: hold `relays` reservations (0: none) so this node's private swarms can reach it,
+    /// staying connected while it does. Set while the node runs, as its swarms change.
+    pub fn set_swarm_reach(&self, relays: usize) -> Result<(), String> {
+        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::SetSwarmReach { relays, reply })
+    }
+
+    /// The sealed blobs filed under `tags` (from `uploaders` only, when not empty) on the first
+    /// bootstrap that answers. An error when none did: never "no blobs".
+    pub fn get_from_bootstraps(&self, tags: Vec<String>, uploaders: Vec<String>) -> Result<Vec<crate::swarm_blob::SealedBlob>, String> {
+        let lookup = crate::event_loop::SwarmLookup { tags, uploaders, from: crate::event_loop::SwarmSource::Bootstraps, wake: false };
+        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::SwarmGet { lookup, reply })?
+    }
+
+    /// Fix plan G: the same, waking an idle node for it, and waiting `within` at most (a swarm model
+    /// asked for now, its list stale). An error when nobody answered in time.
+    pub fn get_now(&self, tags: Vec<String>, within: std::time::Duration) -> Result<Vec<crate::swarm_blob::SealedBlob>, String> {
+        let lookup = crate::event_loop::SwarmLookup { tags, uploaders: Vec::new(), from: crate::event_loop::SwarmSource::Bootstraps, wake: true };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx.blocking_send(SwarmCommand::SwarmGet { lookup, reply: tx }).map_err(|_| "swarm event loop not running".to_string())?;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(rx.blocking_recv());
+        });
+        match done_rx.recv_timeout(within) {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err("swarm dropped reply channel".into()),
+            Err(_) => Err("no answer in time".into()),
+        }
+    }
+
+    /// Fix plan G: read these swarm tags at each catalogue pull (an idle gateway's light touch: no
+    /// waking); [`Self::watched`] takes the newest answer.
+    pub fn watch(&self, tags: Vec<String>) -> Result<(), String> {
+        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::SwarmWatch { tags, reply })
+    }
+
+    /// The newest answer for the watched tags since last taken (when, unix ms, and the blobs).
+    pub fn watched(&self) -> Result<Option<(u64, Vec<crate::swarm_blob::SealedBlob>)>, String> {
+        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::SwarmWatched { reply })
+    }
+
+    /// The same from members (peer ids; ones that don't parse are skipped; at most
+    /// [`crate::event_loop::SWARM_FALLBACK_PEERS`], asked at once). An error when none answered.
+    pub fn get_from_peers(&self, tags: Vec<String>, uploaders: Vec<String>, peers: Vec<String>) -> Result<Vec<crate::swarm_blob::SealedBlob>, String> {
+        let peers = peers.iter().filter_map(|p| p.parse().ok()).collect();
+        let lookup = crate::event_loop::SwarmLookup { tags, uploaders, from: crate::event_loop::SwarmSource::Peers(peers), wake: false };
+        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::SwarmGet { lookup, reply })?
+    }
+}
+
+/// Inbound enrollment messages for the agent to answer (online enrollment, 2 Dec 2026): taken
+/// from the node once ([`NetworkHandle::enable_enroll`]).
+#[derive(Clone)]
+pub struct EnrollInbox {
+    shared: Arc<crate::event_loop::EnrollInboxShared>,
+    cmd_tx: mpsc::Sender<SwarmCommand>,
+}
+
+impl EnrollInbox {
+    /// The next message, waiting up to `timeout`.
+    pub fn poll(&self, timeout: Duration) -> Option<crate::swarm_enroll::InboundEnroll> {
+        let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() {
+            q = self.shared.ready.wait_timeout(q, timeout).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        q.pop_front()
+    }
+
+    /// Answer `token` (waits for room on the command channel: a dropped answer would leave the
+    /// asker without one, review 2 Dec).
+    pub fn respond(&self, token: u64, reply: crate::swarm_enroll::EnrollReply) {
+        let _ = self.cmd_tx.blocking_send(SwarmCommand::EnrollRespond { token, reply });
+    }
+}
+
+/// A cloneable handle for the two actions a local operator may trigger through the agent's status
+/// endpoint (phase 2b): re-announce now, and read the model list now. Separate from the read-only
+/// [`StatusClient`].
+#[derive(Clone)]
+pub struct ControlClient {
+    cmd_tx: mpsc::Sender<SwarmCommand>,
+    net_generation: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ControlClient {
+    /// Re-announce this node's models now: the provider's run loop re-announces when the network
+    /// generation moves.
+    pub fn announce_now(&self) {
+        self.net_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Read the model list from a bootstrap now; how many models it has.
+    pub fn refresh_models(&self) -> Result<usize, String> {
+        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::RefreshModels { reply })?
+    }
+}
+
 /// A cloneable handle that can only stop the node: it tells the network it is leaving (#19).
 #[derive(Clone)]
 pub struct DepartureHandle {
@@ -200,6 +370,23 @@ impl NetworkHandle {
         StatusClient { cmd_tx: self.cmd_tx.clone() }
     }
 
+    /// The handle the status endpoint's control actions use ([`ControlClient`]).
+    /// Take swarm enrollment messages from now on (an owner's node; others refuse them).
+    pub fn enable_enroll(&self) -> Result<EnrollInbox, String> {
+        let shared: Arc<crate::event_loop::EnrollInboxShared> = Arc::default();
+        let s = Arc::clone(&shared);
+        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::EnableEnroll { inbox: s, reply })?;
+        Ok(EnrollInbox { shared, cmd_tx: self.cmd_tx.clone() })
+    }
+
+    pub fn swarm_client(&self) -> SwarmClient {
+        SwarmClient { cmd_tx: self.cmd_tx.clone() }
+    }
+
+    pub fn control_client(&self) -> ControlClient {
+        ControlClient { cmd_tx: self.cmd_tx.clone(), net_generation: Arc::clone(&self.net_generation) }
+    }
+
     /// Publish a peer record to the Kademlia DHT.
     pub fn announce(&self, record: PeerRecord) -> Result<(), String> {
         send_and_wait(&self.cmd_tx, |reply| SwarmCommand::Announce { record, reply })?
@@ -231,7 +418,7 @@ impl NetworkHandle {
     }
 
     /// C11: drop `model_id` from the discover cache so the next [`discover`](Self::discover)
-    /// does a fresh `get_providers` lookup. The consumer calls this after every candidate from
+    /// asks the bootstrap's registry afresh. The consumer calls this after every candidate from
     /// a (possibly cached) discovery failed, then retries discover once. Best-effort: an error
     /// here (event loop gone) just means the retry falls back to whatever discover returns.
     pub fn invalidate_discover(&self, model_id: impl Into<String>) -> Result<(), String> {
@@ -241,15 +428,55 @@ impl NetworkHandle {
         })
     }
 
-    /// C7: ask a connected bootstrap's provider registry "who serves `model_id`?". A best-effort
-    /// supplementary discovery source for the cross-NAT case where DHT `get_providers` and gossip
-    /// PEX both return nothing. Returned records are already re-verified + made dialable; an empty
+    /// C7: ask a connected bootstrap's provider registry (the home first) "who serves `model_id`?".
+    /// Since phase 4 the lookup [`discover`](Self::discover) makes too. Returned records are already re-verified + made dialable; an empty
     /// `Vec` means "no connected bootstrap / registry had nothing" (not an error to escalate).
     pub fn query_registry(&self, model_id: impl Into<String>) -> Result<Vec<DiscoveredPeer>, String> {
         send_and_wait(&self.cmd_tx, |reply| SwarmCommand::QueryRegistry {
             model_id: model_id.into(),
             reply,
         })?
+    }
+
+    /// Private swarms (2 Dec 2026): leave a sealed blob on a bootstrap. Returns the verdict ("ok",
+    /// or why it wasn't kept); an error when no bootstrap could take it.
+    pub fn swarm_put(&self, blob: crate::swarm_blob::SealedBlob) -> Result<String, String> {
+        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::SwarmPut { blob, reply })?
+    }
+
+    /// The sealed blobs of `lookup` ([`crate::event_loop::SwarmLookup`]).
+    pub fn swarm_get(&self, lookup: crate::event_loop::SwarmLookup) -> Result<Vec<crate::swarm_blob::SealedBlob>, String> {
+        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::SwarmGet { lookup, reply })?
+    }
+
+    /// Phase 2b: read the model list from a bootstrap now (`openhydra-agent refresh`, the app's
+    /// Refresh button). Returns how many models it has.
+    pub fn refresh_models(&self) -> Result<usize, String> {
+        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::RefreshModels { reply })?
+    }
+
+    /// Tests only: make the node act as on a network change (an interface address came or went),
+    /// which a test on loopback can't cause. Not for production use.
+    #[doc(hidden)]
+    pub fn simulate_network_change_for_tests(&self) -> Result<(), String> {
+        self.cmd_tx.try_send(SwarmCommand::SimulateNetworkChange).map_err(|e| e.to_string())
+    }
+
+    /// Tests only: ask the peer `peer_id` at `addr` for a snapshot of the provider records it knows,
+    /// as a node does when no bootstrap gives it the model list (phase 4). Not for production use.
+    #[doc(hidden)]
+    pub fn snapshot_from_for_tests(&self, peer_id: &str, addr: &str) -> Result<(), String> {
+        let peer = peer_id.parse().map_err(|e| format!("{e}"))?;
+        let addr = addr.parse().map_err(|e| format!("{e}"))?;
+        self.cmd_tx.try_send(SwarmCommand::SnapshotFrom { peer, addr }).map_err(|e| e.to_string())
+    }
+
+    /// Tests only: connect to the peer `peer_id` at `addr`. Not for production use.
+    #[doc(hidden)]
+    pub fn dial_for_tests(&self, peer_id: &str, addr: &str) -> Result<(), String> {
+        let peer = peer_id.parse().map_err(|e| format!("{e}"))?;
+        let addr = addr.parse().map_err(|e| format!("{e}"))?;
+        self.cmd_tx.try_send(SwarmCommand::DialForTests { peer, addr }).map_err(|e| e.to_string())
     }
 
     /// The distinct model ids this node currently knows about (PEX-learned / discovered
@@ -472,6 +699,9 @@ mod tests {
             enable_connection_reversal: false,
             pcp_gateway: None,
             public_relays: crate::relay::PublicRelays::Off,
+            reserve_relays: crate::relay::ReservePolicy::AllRelays,
+            consumer_connection: crate::on_demand::ConsumerConnection::Held,
+            provides: false,
         }
     }
 

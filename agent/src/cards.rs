@@ -520,6 +520,9 @@ pub fn remove_card(path: &Path, libp2p_peer_id: &str, model_id: &str) -> Result<
 pub struct CardStore {
     path: PathBuf,
     cache: Mutex<CardCache>,
+    /// Private swarms v2 (2 Dec 2026): the models the gateway's swarms advertise, routed as private
+    /// cards are (pinned to the swarm's providers, never the public network).
+    swarms: Mutex<Option<Arc<crate::swarm_sync::SwarmDirectory>>>,
 }
 
 #[derive(Default)]
@@ -535,7 +538,23 @@ struct CardCache {
 
 impl CardStore {
     pub fn new(path: PathBuf) -> Arc<Self> {
-        Arc::new(Self { path, cache: Mutex::new(CardCache::default()) })
+        Arc::new(Self { path, cache: Mutex::new(CardCache::default()), swarms: Mutex::new(None) })
+    }
+
+    /// Route the models of this directory's swarms as private cards.
+    pub fn attach_swarm_directory(&self, directory: Arc<crate::swarm_sync::SwarmDirectory>) {
+        *self.swarms.lock().unwrap_or_else(|e| e.into_inner()) = Some(directory);
+    }
+
+    fn swarm_directory(&self) -> Option<Arc<crate::swarm_sync::SwarmDirectory>> {
+        self.swarms.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The models of this gateway's swarms now: (model, swarm, provider peer id) for each provider.
+    pub fn swarm_models(&self, now_ms: u64) -> Vec<(String, String, String)> {
+        self.swarm_directory()
+            .map(|d| d.models(now_ms).into_iter().map(|m| (m.model_id, m.swarm_public_key, m.provider_peer_id)).collect())
+            .unwrap_or_default()
     }
 
     /// Re-read + re-verify iff the file's CONTENT changed. A missing file means no cards. A file
@@ -576,12 +595,22 @@ impl CardStore {
     /// Verified, unexpired card providers for `model_id`, as discovery records to dial by peer id.
     pub fn providers_for(&self, model_id: &str, now_ms: u64) -> Vec<DiscoveredPeer> {
         self.refresh(now_ms);
-        let c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        c.cards
-            .iter()
-            .filter(|card| card.model_id == model_id && now_ms < card.expires_at)
-            .map(card_to_discovered)
-            .collect()
+        let mut out: Vec<DiscoveredPeer> = {
+            let c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            c.cards
+                .iter()
+                .filter(|card| card.model_id == model_id && now_ms < card.expires_at)
+                .map(card_to_discovered)
+                .collect()
+        };
+        if let Some(d) = self.swarm_directory() {
+            for p in d.providers_for(model_id, now_ms) {
+                if !out.iter().any(|o| o.libp2p_peer_id == p.libp2p_peer_id && o.swarm_public_key == p.swarm_public_key) {
+                    out.push(p);
+                }
+            }
+        }
+        out
     }
 
     /// All currently-valid (verified, unexpired) cards — for the desktop "imported" list.
@@ -594,6 +623,30 @@ impl CardStore {
     /// How the imported cards pin `model_id` (see [`CardPin`]). A private card wins over a public one
     /// for the same name: once a private card names a model, the request never leaves its swarm.
     pub fn pin_for(&self, model_id: &str, now_ms: u64) -> CardPin {
+        // A swarm listing the model pins it as a private card does (with the swarm's live providers).
+        if let Some(d) = self.swarm_directory() {
+            let swarms = d.pinned_swarms(model_id);
+            if !swarms.is_empty() {
+                // Fix plan G: an idle gateway's list may be minutes old: read it now (2 s at most).
+                d.refresh_if_stale(&swarms);
+                let mut pin = self.card_pin(model_id, now_ms);
+                let swarm_peers = d.providers_for(model_id, now_ms);
+                return match &mut pin {
+                    CardPin::Private { peers, swarms: s } => {
+                        peers.extend(swarm_peers);
+                        s.extend(swarms);
+                        s.sort();
+                        s.dedup();
+                        pin
+                    }
+                    _ => CardPin::Private { peers: swarm_peers, swarms },
+                };
+            }
+        }
+        self.card_pin(model_id, now_ms)
+    }
+
+    fn card_pin(&self, model_id: &str, now_ms: u64) -> CardPin {
         self.refresh(now_ms);
         let c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         // A private card pins its model even once it has expired: the model then fails (no
@@ -630,7 +683,12 @@ impl CardStore {
     /// The peer ids of the providers of every unexpired imported card: the peers a gateway's cards
     /// let in (`--allow-swarm-peers`). Importing a card is a deliberate choice of that provider.
     pub fn provider_peer_ids(&self, now_ms: u64) -> std::collections::HashSet<String> {
-        self.valid_cards(now_ms).into_iter().map(|c| c.libp2p_peer_id).filter(|p| !p.is_empty()).collect()
+        let mut peers: std::collections::HashSet<String> =
+            self.valid_cards(now_ms).into_iter().map(|c| c.libp2p_peer_id).filter(|p| !p.is_empty()).collect();
+        if let Some(d) = self.swarm_directory() {
+            peers.extend(d.provider_peer_ids(None, now_ms));
+        }
+        peers
     }
 }
 

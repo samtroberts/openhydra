@@ -40,3 +40,13 @@ fn one_stream_has_only_so_many_messages_checked_at_once() {
     // An honest stream (a few messages) is untouched.
     assert_eq!(openhydra_codec_selftest(5, 3), 15);
 }
+
+#[test]
+fn a_gossip_stream_starts_with_empty_buffers_and_grows_to_its_messages() {
+    // 30 Nov profile: `Framed::new` gave each gossip stream 8 KiB to read and 8 KiB to write
+    // (117 MB at 2,500 peers). Now none until used, then about the message's size.
+    let (fresh, after) = libp2p::gossipsub::openhydra_framed_selftest(300);
+    assert_eq!(fresh, (0, 0), "no buffers before the first message");
+    assert_eq!(after.0, 0, "nothing read, nothing allocated to read");
+    assert!(after.1 >= 300 && after.1 < 8 * 1024, "the write buffer grew to the message, not to 8 KiB: {}", after.1);
+}

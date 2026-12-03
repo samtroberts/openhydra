@@ -59,6 +59,9 @@ pub mod slash;
 /// M3: swarm membership glue — persist owner/member swarm state and drive enroll → approve → accept
 /// on top of the pure credential crypto in `openhydra_network::membership`.
 pub mod swarms;
+pub mod swarm_sync;
+pub mod swarm_backup;
+pub mod file_access;
 /// P0 introspection: the `--status-bind` endpoint (network snapshot + transfer counters).
 pub mod status;
 pub mod telemetry;
@@ -104,7 +107,7 @@ pub use openhydra_network::card::{
 // M3: swarm membership credential types — re-exported so the desktop (network-crate-free) can hold
 // the view/export shapes the swarm Tauri commands return.
 pub use openhydra_network::membership::{
-    key_fingerprint, EnrollmentRequest, MembershipCredential, MembershipError, CAP_CONTROL, CAP_SERVE,
+    key_fingerprint, EnrollmentRequest, MembershipCredential, MembershipError, CAP_CONTROL, CAP_PROVIDE, CAP_SERVE,
 };
 pub use swarms::{
     ApprovedCredential, AuthorizedServe, AuthzError, CredentialStore, EnrollmentRequestExport,

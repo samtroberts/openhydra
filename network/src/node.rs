@@ -48,6 +48,17 @@ pub struct NodeConfig {
     /// Whether to relay through the production relays as well as the bootstraps
     /// ([`crate::relay::PublicRelays`]; `Auto` by default).
     pub public_relays: crate::relay::PublicRelays,
+    /// Which relays to hold a reservation on ([`crate::relay::ReservePolicy`]; only while sharing,
+    /// on two, by default).
+    pub reserve_relays: crate::relay::ReservePolicy,
+    /// Whether this node, as a consumer, closes its connections when idle and reads the model list
+    /// now and then ([`crate::on_demand::ConsumerConnection`]; on-demand by default).
+    pub consumer_connection: crate::on_demand::ConsumerConnection,
+    /// This node runs as a provider (the agent's `provide` role): it reserves its relay slots from
+    /// start-up (as soon as its relays connect, not at its first announce) and never goes idle. A
+    /// provider sharing only private or device-scoped models never announces globally, so waiting
+    /// for an announce left it unreachable and idle (adversarial review 29 Nov).
+    pub provides: bool,
 }
 
 impl Default for NodeConfig {
@@ -70,6 +81,9 @@ impl Default for NodeConfig {
             enable_connection_reversal: false,
             pcp_gateway: None,
             public_relays: crate::relay::PublicRelays::Auto,
+            reserve_relays: crate::relay::ReservePolicy::WhenSharing,
+            consumer_connection: crate::on_demand::ConsumerConnection::OnDemand,
+            provides: false,
         }
     }
 }
@@ -188,6 +202,11 @@ pub fn start_node(
     let relays = crate::relay::relay_addrs(&bootstrap_peers, public_relays);
     info!(relays = relays.len(), mode = ?public_relays, "relay set");
     let enable_connection_reversal = config.enable_connection_reversal; // Tier-2 (captured into the thread)
+    let reserve_relays = config.reserve_relays;
+    let consumer_connection = config.consumer_connection;
+    let provides = config.provides;
+    info!(mode = ?consumer_connection, provides, "consumer connections");
+    info!(policy = ?reserve_relays, "relay reservations");
 
     // #43-W2: resolve the opt-in PCP v6-pinhole wiring (gateway + the listen
     // ports to open inbound). None disables PCP. Derived here while we still hold
@@ -276,7 +295,7 @@ pub fn start_node(
                             return;
                         }
                         let _ = startup_tx.send(Ok(push));
-                        event_loop::run_event_loop(swarm, cmd_rx, proxy_queue_clone, bootstrap_peers_for_dial, relays, keypair_for_loop, peer_relay_leech, routing_cache_path, enable_connection_reversal, net_generation_loop, peer_rtts_loop, pcp_bind, pinned, app_peers, quic_close).await;
+                        event_loop::run_event_loop(swarm, cmd_rx, proxy_queue_clone, bootstrap_peers_for_dial, relays, keypair_for_loop, peer_relay_leech, routing_cache_path, enable_connection_reversal, net_generation_loop, peer_rtts_loop, pcp_bind, pinned, app_peers, quic_close, reserve_relays, consumer_connection, provides).await;
                     }
                     Err(e) => {
                         let _ = startup_tx.send(Err(format!("build_swarm: {}", crate::transport::error_chain(e.as_ref()))));

@@ -45,6 +45,8 @@ fn record(model: &str, peer: &str) -> PeerRecord {
         peer_id: peer.into(),
         model_id: model.into(),
         libp2p_peer_id: format!("12D3KooW-{peer}"),
+        // Dated (an undated record is refused since phase 4), within an hour of the test's clock.
+        updated_unix_ms: 1,
         ..Default::default()
     }
 }
@@ -87,7 +89,7 @@ async fn live_probe_deployed_bootstrap_answers() {
             ev = consumer.select_next_some() => match ev {
                 SwarmEvent::ConnectionEstablished { peer_id, .. } if pending.is_empty() => {
                     for m in &models {
-                        let id = consumer.behaviour_mut().send_request(&peer_id, RegistryQuery { model_id: m.clone() });
+                        let id = consumer.behaviour_mut().send_request(&peer_id, RegistryQuery { model_id: m.clone(), ..Default::default() });
                         pending.insert(id, m.clone());
                     }
                 }
@@ -152,7 +154,7 @@ async fn consumer_queries_bootstrap_registry_over_the_wire() {
                     let records = registry.providers_for(&request.model_id, 2_000);
                     bootstrap
                         .behaviour_mut()
-                        .send_response(channel, RegistryReply { records })
+                        .send_response(channel, RegistryReply { records, catalogue: None, retry_after_s: None, sync: None, server_time_ms: None, ..Default::default() })
                         .expect("send_response");
                 }
             }
@@ -160,7 +162,7 @@ async fn consumer_queries_bootstrap_registry_over_the_wire() {
                 match ev {
                     SwarmEvent::ConnectionEstablished { peer_id, .. } if phase == 0 => {
                         bootstrap_pid = Some(peer_id);
-                        consumer.behaviour_mut().send_request(&peer_id, RegistryQuery { model_id: "absent".into() });
+                        consumer.behaviour_mut().send_request(&peer_id, RegistryQuery { model_id: "absent".into(), ..Default::default() });
                         phase = 1;
                     }
                     SwarmEvent::Behaviour(request_response::Event::Message {
@@ -170,7 +172,7 @@ async fn consumer_queries_bootstrap_registry_over_the_wire() {
                             1 => {
                                 assert!(response.records.is_empty(), "unknown model must return empty over the wire");
                                 let pid = bootstrap_pid.expect("connected");
-                                consumer.behaviour_mut().send_request(&pid, RegistryQuery { model_id: "m1".into() });
+                                consumer.behaviour_mut().send_request(&pid, RegistryQuery { model_id: "m1".into(), ..Default::default() });
                                 phase = 2;
                             }
                             2 => {

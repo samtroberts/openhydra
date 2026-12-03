@@ -288,6 +288,94 @@ fn reannounce_due(
     (regular || policy_changed || network_changed, regular)
 }
 
+/// What the serve loop compares against to know whether a re-announce is owed: the network
+/// generation and the count of "Announce now" requests, as of just before an announce read them.
+/// Taken before the provider's first announce (`Provider::announce_mark`) and handed to
+/// [`Provider::run_inbound_since`]: taken after it, as before, a bump or a request that arrived
+/// while the first announce ran (the status server is already up; the event loop bumps at the first
+/// relay reservation and the first gossip peer) was taken as already announced, and lost
+/// (adversarial review 29 Nov).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnnounceMark {
+    pub generation: u64,
+    pub requests: u64,
+}
+
+/// The first wait before retrying an owed re-announce that failed, doubled per failure up to
+/// [`ANNOUNCE_RETRY_MAX`].
+const ANNOUNCE_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(5);
+const ANNOUNCE_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether the network generation (#42) or an "Announce now" request (`/control/announce`) still
+/// owes a re-announce. A debt is paid only by an announce this loop actually ran and that
+/// succeeded: when the loop's announce yields to one already in flight (the policy watcher's), that
+/// one may have read the network before the bump, so the debt stays and the next poll tick tries
+/// again (adversarial review 29 Nov: "Announce now" answered "queued" for an announce that never
+/// came). A failed announce (the engine restarting) sent nothing, so the debt stays too, retried
+/// after a back-off rather than on every sub-second tick.
+#[derive(Debug)]
+struct NetworkAnnounce {
+    /// The generation last seen.
+    seen: u64,
+    /// The request count last seen.
+    seen_requests: u64,
+    /// A re-announce is due and hasn't succeeded yet.
+    owed: bool,
+    /// Failed announces in a row while owed, and when the next may be tried.
+    failures: u32,
+    retry_at: Option<std::time::Instant>,
+}
+
+/// What [`NetworkAnnounce::observe`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AnnounceDue {
+    /// A re-announce is owed and may run now (not waiting out a failure's back-off).
+    due: bool,
+    /// The network generation moved just now.
+    moved: bool,
+    /// An "Announce now" request arrived just now.
+    requested: bool,
+}
+
+impl NetworkAnnounce {
+    fn new(mark: AnnounceMark) -> Self {
+        Self { seen: mark.generation, seen_requests: mark.requests, owed: false, failures: 0, retry_at: None }
+    }
+
+    /// Note the current `generation` and request count at `now`.
+    fn observe(&mut self, generation: u64, requests: u64, now: std::time::Instant) -> AnnounceDue {
+        let moved = generation != self.seen;
+        let requested = requests != self.seen_requests;
+        if moved || requested {
+            self.seen = generation;
+            self.seen_requests = requests;
+            self.owed = true;
+        }
+        let due = self.owed && self.retry_at.is_none_or(|t| now >= t);
+        AnnounceDue { due, moved, requested }
+    }
+
+    /// An announce succeeded after the last `observe`: it read the network as of that generation
+    /// and answered every request seen. A bump while it ran shows up at the next `observe`.
+    fn ran(&mut self) {
+        self.owed = false;
+        self.failures = 0;
+        self.retry_at = None;
+    }
+
+    /// An announce failed at `now`. If one is owed it stays owed, tried again after a back-off;
+    /// returns that wait (None when nothing is owed).
+    fn failed(&mut self, now: std::time::Instant) -> Option<std::time::Duration> {
+        if !self.owed {
+            return None;
+        }
+        let wait = ANNOUNCE_RETRY_FIRST.saturating_mul(1u32 << self.failures.min(5)).min(ANNOUNCE_RETRY_MAX);
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = Some(now + wait);
+        Some(wait)
+    }
+}
+
 fn warm_up_worthwhile(engine: &str, model: &DetectedModel) -> bool {
     let name = model.engine_ref.to_ascii_lowercase();
     matches!(engine, "ollama" | "llama.cpp" | "auto")
@@ -1321,6 +1409,25 @@ fn scope_gate(
     authorizer: Option<&crate::swarms::SwarmAuthorizer>,
     now_ms: u64,
 ) -> Result<(), (String, bool)> {
+    scope_gate_named(scope, model_ref, source_peer, own_peers, allowed_swarms, credential, authorizer, now_ms, false)
+}
+
+/// [`scope_gate`], for a name that isn't one of this provider's detected models (`alias`): it could
+/// be another name for any of them, unbound Private ones included, so it reaches only through a swarm
+/// this node owns (review 2 Dec: through a swarm served by a Provide credential, an alias reached an
+/// unbound Private model).
+#[allow(clippy::too_many_arguments)]
+fn scope_gate_named(
+    scope: crate::share_policy::Scope,
+    model_ref: &str,
+    source_peer: &str,
+    own_peers: &[&str],
+    allowed_swarms: Option<&std::collections::BTreeSet<String>>,
+    credential: Option<&openhydra_network::membership::MembershipCredential>,
+    authorizer: Option<&crate::swarms::SwarmAuthorizer>,
+    now_ms: u64,
+    alias: bool,
+) -> Result<(), (String, bool)> {
     use crate::share_policy::Scope;
     let own = own_peers.contains(&source_peer);
     match scope {
@@ -1351,10 +1458,53 @@ fn scope_gate(
                     format!("model '{model_ref}' is not shared with your swarm"),
                     true,
                 )),
+                // Unbound: open to the swarms this node owns, as before; a swarm it serves only
+                // through a Provide credential reaches only what is bound to it (2 Dec 2026).
+                None if !served.owned => Err((format!("model '{model_ref}' is not shared with your swarm"), true)),
+                _ if alias && !served.owned => Err((format!("model '{model_ref}' is not shared with your swarm"), true)),
                 _ => Ok(()),
             }
         }
     }
+}
+
+/// Credentials v2 (task 1.4): a schema-3 credential's claims, after the swarm gate let it in.
+/// - `models`: the model asked for must be one it names (by any of `names`); an item
+///   `id@sha256:<hex>` also needs the weights digest to match. A name the gate doesn't recognise
+///   (`known` false: could be an alias for anything) passes only a credential without the claim.
+/// - `teams`: a model limited to teams needs a credential naming one of them; an unrecognised name
+///   is refused when any model is limited (`any_teams`).
+/// Refusal reasons name the rule, never the claims' values.
+fn claims_gate(
+    credential: Option<&openhydra_network::membership::MembershipCredential>,
+    known: bool,
+    names: &[String],
+    digest: &str,
+    teams: Option<&std::collections::BTreeSet<String>>,
+    any_teams: bool,
+) -> Result<(), &'static str> {
+    let Some(cred) = credential else { return Ok(()) };
+    if !cred.models.is_empty() {
+        if !known {
+            return Err("is not covered by your credential's models");
+        }
+        let covered = cred.models.iter().any(|item| {
+            let (id, want) = match item.split_once("@sha256:") {
+                Some((id, d)) => (id, Some(d)),
+                None => (item.as_str(), None),
+            };
+            names.iter().any(|n| n == id) && want.is_none_or(|d| !digest.is_empty() && d.eq_ignore_ascii_case(digest.trim_start_matches("sha256:")))
+        });
+        if !covered {
+            return Err("is not covered by your credential's models");
+        }
+    }
+    match teams {
+        Some(t) if !cred.teams.iter().any(|c| t.contains(c)) => return Err("is shared with other teams"),
+        None if !known && any_teams => return Err("is shared with other teams"),
+        _ => {}
+    }
+    Ok(())
 }
 
 /// A serve's engine speed (decode tokens a second) for the per-model average, or 0 (not averaged)
@@ -2560,6 +2710,41 @@ impl<A: EngineAdapter> Provider<A> {
     }
 
     /// `engine_ref` is the engine id `req.model_ref` resolves to ([`Self::engine_ref_of`]).
+    /// The scope `engine_ref` is gated at, and whether our engine serves it under that name (see
+    /// [`Self::scope_refusal`]).
+    fn gated_scope(&self, engine_ref: &str) -> (crate::share_policy::Scope, bool) {
+        let known = self.detected.lock().map(|d| d.contains_key(engine_ref)).unwrap_or(false);
+        let scope = match known.then(|| self.policy.scope_of(engine_ref)) {
+            // Global without the operator's consent to publish isn't public yet: gated as an unknown
+            // name would be (round 9 C9-6).
+            Some(crate::share_policy::Scope::Global) if !self.policy.announce_globally(engine_ref) => self.policy.strictest_scope(),
+            Some(scope) => scope,
+            None => self.policy.strictest_scope(),
+        };
+        (scope, known)
+    }
+
+    /// Fix plan J (J6): meter a finished serve to a private swarm's member under its credential's
+    /// quota class: only a model gated as private, a credential the gate checked (its swarm, its
+    /// class), and a peer not our own. Metering only; the receipt is unchanged.
+    /// Taken when the gates pass (the request moves into the engine after); `None` when the serve
+    /// isn't metered.
+    fn swarm_use_of(&self, req: &ServeRequest, engine_ref: &str, source_peer: &str) -> Option<(String, String)> {
+        let cred = req.credential.as_ref()?;
+        self.stats.as_ref()?;
+        let (scope, _) = self.gated_scope(engine_ref);
+        if !matches!(scope, crate::share_policy::Scope::Private | crate::share_policy::Scope::Unknown) || self.own_peers().contains(&source_peer) {
+            return None;
+        }
+        Some((cred.swarm_public_key.clone(), cred.quota_class.clone()))
+    }
+
+    fn meter_swarm_use(&self, swarm_use: Option<(String, String)>, tokens: u64) {
+        if let (Some(stats), Some((swarm, class))) = (&self.stats, swarm_use) {
+            stats.record_swarm_usage(&swarm, &class, tokens);
+        }
+    }
+
     fn scope_refusal(&self, req: &ServeRequest, engine_ref: &str, source_peer: &str) -> Option<Vec<u8>> {
         // Resolve the effective scope. A `model_ref` that names a model our engine serves (detected)
         // uses that model's own scope: a private model is never announced globally, so the
@@ -2572,18 +2757,11 @@ impl<A: EngineAdapter> Provider<A> {
         // all-Global node's strictest is Global, so a purely-public node sees no change.
         // Only the current detection counts: a model that vanished from the engine (still in the
         // withdrawal grace) has no public-name mapping any more, so its name is gated as unknown.
-        let known = self.detected.lock().map(|d| d.contains_key(engine_ref)).unwrap_or(false);
-        let scope = match known.then(|| self.policy.scope_of(engine_ref)) {
-            // Global without the operator's consent to publish isn't public yet: gated as an unknown
-            // name would be (round 9 C9-6).
-            Some(crate::share_policy::Scope::Global) if !self.policy.announce_globally(engine_ref) => self.policy.strictest_scope(),
-            Some(scope) => scope,
-            None => self.policy.strictest_scope(),
-        };
+        let (scope, known) = self.gated_scope(engine_ref);
         // The swarms that may reach it: the model's own binding, or, for a name the gate doesn't
         // recognise, only what every binding allows (it could be an alias for any of them).
         let allowed_swarms = if known { self.policy.swarms_of(engine_ref) } else { self.policy.strictest_swarms() };
-        match scope_gate(
+        match scope_gate_named(
             scope,
             &req.model_ref,
             source_peer,
@@ -2592,8 +2770,23 @@ impl<A: EngineAdapter> Provider<A> {
             req.credential.as_ref(),
             self.swarm_auth.as_deref(),
             now_unix_ms(),
+            !known,
         ) {
             Ok(()) => {
+                // Credentials v2: what the credential's claims allow (its models, its teams).
+                if matches!(scope, crate::share_policy::Scope::Private | crate::share_policy::Scope::Unknown)
+                    && !self.own_peers().contains(&source_peer)
+                {
+                    let (names, digest) = self.model_names(engine_ref, &req.model_ref);
+                    let teams = if known { self.policy.teams_of(engine_ref) } else { None };
+                    if let Err(reason) = claims_gate(req.credential.as_ref(), known, &names, &digest, teams.as_ref(), self.policy.any_teams()) {
+                        if let Some(stats) = &self.stats {
+                            stats.swarm_refusals.fetch_add(1, Ordering::Relaxed);
+                        }
+                        tracing::debug!(model = %req.model_ref, peer = %source_peer, reason, "refused by the credential's claims");
+                        return Some(frame_response(&[ServeChunk::Error(format!("model '{}' {reason}", req.model_ref)).encode()]));
+                    }
+                }
                 // Only a model our engine serves, under its own name: an alias let through at the
                 // strictest scope could be any string, and isn't a model a challenge names.
                 if known
@@ -2613,6 +2806,22 @@ impl<A: EngineAdapter> Provider<A> {
                 Some(frame_response(&[ServeChunk::Error(reason).encode()]))
             }
         }
+    }
+
+    /// The names a request for `engine_ref` may be matched by (as asked, the engine's, its public
+    /// name, its canonical id) and its weights digest, for a credential's `models` claim.
+    fn model_names(&self, engine_ref: &str, asked: &str) -> (Vec<String>, String) {
+        let mut names = vec![asked.to_string(), engine_ref.to_string()];
+        let detected = self.detected.lock().unwrap_or_else(|e| e.into_inner());
+        let mut digest = String::new();
+        if let Some(m) = detected.get(engine_ref) {
+            names.push(m.canonical_id.clone());
+            digest = m.weight_digest.clone();
+        }
+        drop(detected);
+        names.push(self.public_names.lock().unwrap_or_else(|e| e.into_inner()).public(engine_ref).to_string());
+        names.retain(|n| !n.is_empty());
+        (names, digest)
     }
 
     /// Remember that `peer` passed the swarm gate for private `model` with `credential`, for
@@ -3145,6 +3354,7 @@ impl<A: EngineAdapter> Provider<A> {
         }
         // M4-base reach gate: a `Private` model needs a valid swarm credential bound to this sender;
         // a `Device` model is loopback-only. Runs after `is_shared` (which-models) — orthogonal.
+        let swarm_use = self.swarm_use_of(&req, &engine_ref, &source_peer);
         if let Some(refusal) = self.scope_refusal(&req, &engine_ref, &source_peer) {
             respond_done(refusal, 1);
             return;
@@ -3250,6 +3460,7 @@ impl<A: EngineAdapter> Provider<A> {
             // A serve to our own gateway isn't a market transaction: counted apart from served.
             stats.record_serve_for(&engine_ref, summary.tokens, native_tps, summary.ok, self.is_own_consumer(&source_peer));
         }
+        self.meter_swarm_use(swarm_use, summary.tokens);
     }
 
     /// B-S1/B-S7: validate a settlement receipt against the serve we recorded under its
@@ -3658,6 +3869,27 @@ impl<A: EngineAdapter> Provider<A> {
         self.policy.reload_if_changed()
     }
 
+    /// The models this provider serves to the private swarm `swarm_public_key` (private swarms v2):
+    /// shared, Private, and bound to that swarm; an unbound Private model only when the swarm is this
+    /// node's own (`owned`), as the serve gate allows. Their network names, for the swarm's adverts.
+    pub fn swarm_models(&self, swarm_public_key: &str, owned: bool) -> Vec<String> {
+        let swarm = swarm_public_key.to_ascii_lowercase();
+        let detected = self.detected.lock().unwrap_or_else(|e| e.into_inner());
+        let names = self.public_names.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut out: Vec<String> = detected
+            .keys()
+            .filter(|e| self.policy.is_shared(e) && self.policy.scope_of(e) == crate::share_policy::Scope::Private)
+            .filter(|e| match self.policy.swarms_of(e) {
+                Some(set) => set.contains(&swarm),
+                None => owned,
+            })
+            .map(|e| names.public(e).to_string())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// How many detected models this provider shares at any reach (Global, Private or Device): what
     /// it serves, announced or not.
     pub fn shared_model_count(&self) -> usize {
@@ -3865,8 +4097,36 @@ impl<A: EngineAdapter> Provider<A> {
         }
     }
 
+    /// The network generation and "Announce now" request count now: take it just before the first
+    /// announce and hand it to [`Self::run_inbound_since`], so whatever arrives while that announce
+    /// runs is still owed one (see [`AnnounceMark`]).
+    pub fn announce_mark(&self) -> AnnounceMark {
+        AnnounceMark {
+            generation: self.net.network_generation(),
+            requests: self.stats.as_ref().map_or(0, |s| s.announce_requests.requested()),
+        }
+    }
+
+    /// [`Self::run_inbound_since`] from now, for a provider that hasn't announced yet.
     pub fn run_inbound(
         self: Arc<Self>,
+        poll_timeout: std::time::Duration,
+        reannounce_every: std::time::Duration,
+        max_concurrency: usize,
+    ) -> !
+    where
+        A: Send + Sync + 'static,
+    {
+        let mark = self.announce_mark();
+        self.run_inbound_since(mark, poll_timeout, reannounce_every, max_concurrency)
+    }
+
+    /// Serve inbound requests forever, re-announcing on schedule, on a policy or network change,
+    /// and on "Announce now". `since` is the [`AnnounceMark`] taken before the last announce made
+    /// before this (the first one): a bump or request after it is re-announced at once.
+    pub fn run_inbound_since(
+        self: Arc<Self>,
+        since: AnnounceMark,
         poll_timeout: std::time::Duration,
         reannounce_every: std::time::Duration,
         max_concurrency: usize,
@@ -3923,7 +4183,12 @@ impl<A: EngineAdapter> Provider<A> {
         // up-down); when it advances we re-announce immediately so the DHT record
         // carries the new relay addresses under the same pinned PeerId, instead
         // of waiting out the periodic `reannounce_every` interval.
-        let mut last_generation = self.net.network_generation();
+        // From the mark taken before the first announce, not from now (adversarial review 29 Nov).
+        let mut network_announce = NetworkAnnounce::new(since);
+        // The first announce (made before this loop) counts for "Announce now"'s minimum interval.
+        if let Some(stats) = &self.stats {
+            stats.announce_requests.announced(std::time::Instant::now());
+        }
         loop {
             if let Some((request_id, source_peer, data)) = self.net.poll_inbound(poll_timeout) {
                 // What a consumer writes on its push stream after the open (#4): acknowledgements
@@ -4093,23 +4358,39 @@ impl<A: EngineAdapter> Provider<A> {
             if policy_changed {
                 eprintln!("openhydra-agent: share policy changed — re-announcing");
             }
-            // #42: a network change → re-announce now (not on the slow interval).
+            // #42: a network change, or an "Announce now" request → re-announce now (not on the
+            // slow interval).
             let generation = self.net.network_generation();
-            let network_changed = generation != last_generation;
-            if network_changed {
-                last_generation = generation;
-                eprintln!(
-                    "openhydra-agent: network change (generation {generation}) — re-announcing"
-                );
+            let requests = self.stats.as_ref().map_or(0, |s| s.announce_requests.requested());
+            let now = std::time::Instant::now();
+            let owed = network_announce.observe(generation, requests, now);
+            if owed.moved {
+                eprintln!("openhydra-agent: network change (generation {generation}) — re-announcing");
             }
-            let (announce, regular) = reannounce_due(policy_changed, network_changed, last_announce.elapsed(), reannounce_every);
+            if owed.requested {
+                eprintln!("openhydra-agent: announce requested (Announce now) — re-announcing");
+            }
+            let (announce, regular) = reannounce_due(policy_changed, owed.due, last_announce.elapsed(), reannounce_every);
             if announce {
                 // Non-blocking: if the watcher thread is mid-announce, skip this tick (it's already
                 // publishing the fresh policy) rather than stall the serve loop on its blocking `detect`.
                 match self.announce_models_polled() {
-                    Some(Ok(n)) => eprintln!("openhydra-agent: re-announced {n} model(s)"),
-                    Some(Err(e)) => eprintln!("openhydra-agent: re-announce failed: {e}"),
-                    None => {} // an announce is already in flight (watcher) — nothing to add
+                    Some(Ok(n)) => {
+                        network_announce.ran();
+                        if let Some(stats) = &self.stats {
+                            stats.announce_requests.announced(std::time::Instant::now());
+                        }
+                        eprintln!("openhydra-agent: re-announced {n} model(s)");
+                    }
+                    // Nothing was sent: an owed re-announce stays owed, after a back-off.
+                    Some(Err(e)) => match network_announce.failed(std::time::Instant::now()) {
+                        Some(wait) => eprintln!("openhydra-agent: re-announce failed: {e} (retrying in {}s)", wait.as_secs()),
+                        None => eprintln!("openhydra-agent: re-announce failed: {e}"),
+                    },
+                    // An announce is already in flight (the watcher's). It publishes the fresh
+                    // policy, but it may have read the network before a bump: a re-announce stays
+                    // owed, and the next tick (under a second) tries again.
+                    None => {}
                 }
                 if regular {
                     last_announce = std::time::Instant::now();
@@ -4433,6 +4714,7 @@ impl<A: EngineAdapter> Provider<A> {
                         if let Some(refusal) = self.scope_refusal(&req, &engine_ref, source_peer) {
                             return refusal;
                         }
+                        let swarm_use = self.swarm_use_of(&req, &engine_ref, source_peer);
                         if let Some(refusal) = self.nonce_refusal(&req, source_peer) {
                             return refusal;
                         }
@@ -4495,6 +4777,7 @@ impl<A: EngineAdapter> Provider<A> {
                             self.note_speed(native_tps);
                             stats.record_serve_for(&engine_ref, summary.tokens, native_tps, summary.ok, self.is_own_consumer(&source_peer));
                         }
+                        self.meter_swarm_use(swarm_use, summary.tokens);
                         summary
                     }
                     // Undecodable serve request → emit the framed "bad serve request" error.
@@ -4562,6 +4845,206 @@ mod tests {
         assert_eq!(reannounce_due(false, false, s(119), every), (false, false));
         assert_eq!(reannounce_due(false, false, s(120), every), (true, true));
         assert_eq!(reannounce_due(false, true, s(121), every), (true, true), "due anyway: one announcement, regular");
+    }
+
+    fn due(due: bool, moved: bool, requested: bool) -> AnnounceDue {
+        AnnounceDue { due, moved, requested }
+    }
+
+    /// Adversarial review 29 Nov: a generation bump (a network change) that lands while another
+    /// announce holds the lock must still get its own announce, not be consumed by the skipped tick.
+    #[test]
+    fn network_bump_survives_a_skipped_announce() {
+        let now = std::time::Instant::now();
+        let mut na = NetworkAnnounce::new(AnnounceMark { generation: 5, requests: 0 });
+        assert_eq!(na.observe(5, 0, now), due(false, false, false), "nothing moved");
+        // Bump; the loop's announce yields to the watcher's (no `ran`).
+        assert_eq!(na.observe(6, 0, now), due(true, true, false));
+        // Next tick: still owed, though the generation didn't move again.
+        assert_eq!(na.observe(6, 0, now), due(true, false, false), "the skipped tick must not consume the bump");
+        // This time the announce runs: paid.
+        na.ran();
+        assert_eq!(na.observe(6, 0, now), due(false, false, false));
+        // A bump while that announce ran is seen at the next tick.
+        assert_eq!(na.observe(7, 0, now), due(true, true, false));
+        na.ran();
+        assert_eq!(na.observe(7, 0, now), due(false, false, false));
+    }
+
+    /// Adversarial review 29 Nov: an "Announce now" request is told apart from a network change
+    /// (it was logged as one), and is owed like one.
+    #[test]
+    fn a_request_is_owed_and_told_apart_from_a_network_change() {
+        let now = std::time::Instant::now();
+        let mut na = NetworkAnnounce::new(AnnounceMark { generation: 3, requests: 2 });
+        assert_eq!(na.observe(3, 3, now), due(true, false, true));
+        assert_eq!(na.observe(3, 3, now), due(true, false, false), "owed until an announce runs");
+        na.ran();
+        assert_eq!(na.observe(4, 4, now), due(true, true, true), "both at once");
+    }
+
+    /// Adversarial review 29 Nov: a failed announce sent nothing, so what it owed stays owed, but
+    /// is retried after a growing back-off, not on every sub-second tick.
+    #[test]
+    fn a_failed_announce_stays_owed_and_backs_off() {
+        let t0 = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        let mut na = NetworkAnnounce::new(AnnounceMark { generation: 1, requests: 0 });
+        // Nothing owed: a failed regular announce sets no back-off for a later bump.
+        assert_eq!(na.failed(t0), None);
+        assert!(na.observe(2, 0, t0).due);
+        assert_eq!(na.failed(t0), Some(s(5)));
+        assert_eq!(na.observe(2, 0, t0 + s(1)), due(false, false, false), "owed, waiting out the back-off");
+        assert!(na.observe(2, 0, t0 + s(5)).due, "owed still, tried again");
+        assert_eq!(na.failed(t0 + s(5)), Some(s(10)));
+        assert!(!na.observe(2, 0, t0 + s(14)).due);
+        assert!(na.observe(2, 0, t0 + s(15)).due);
+        let waits: Vec<_> = (0..5).map(|_| na.failed(t0).unwrap().as_secs()).collect();
+        assert_eq!(waits, [20, 40, 60, 60, 60], "capped at a minute");
+        // A success clears the debt and the back-off.
+        na.ran();
+        assert!(!na.observe(2, 0, t0).due);
+        assert!(na.observe(2, 1, t0).due, "a new request runs at once after a success");
+    }
+
+    /// Counts `detect_models` calls (one per announce) and when they came; fails the calls whose
+    /// numbers (from 1) are in `fail`.
+    struct Detects {
+        calls: Arc<Mutex<Vec<std::time::Instant>>>,
+        fail: &'static [usize],
+    }
+    impl EngineAdapter for Detects {
+        fn engine_name(&self) -> &'static str {
+            "detects"
+        }
+        fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(std::time::Instant::now());
+            if self.fail.contains(&calls.len()) {
+                return Err(AdapterError::Http("engine restarting".into()));
+            }
+            Ok(vec![])
+        }
+        fn serve_stream(&self, _req: &InferenceRequest, _on_delta: &mut dyn FnMut(&str)) -> Result<ServeOutcome, AdapterError> {
+            Ok(ServeOutcome { tokens: 0, done: true, engine: Default::default(), tool_calls: Vec::new(), hit_token_limit: false })
+        }
+    }
+
+    /// A provider with a `Detects` adapter and shared stats, its first announce made with an
+    /// "Announce now" request taken while it ran, as `provide` does it: the mark before the
+    /// announce. Its serve loop runs from that mark. Returns the node's directory and the calls.
+    fn first_announce_with_a_request(fail: &'static [usize]) -> (tempfile::TempDir, Arc<Mutex<Vec<std::time::Instant>>>) {
+        openhydra_network::node::disable_mdns();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let stats = Arc::new(TransferStats::default());
+        let (dir, provider) = test_provider(Detects { calls: Arc::clone(&calls), fail });
+        let provider = Arc::new(provider.with_stats(Arc::clone(&stats)));
+        let mark = provider.announce_mark();
+        // "Announce now" while the first announce runs: the status server is already up then.
+        assert_eq!(stats.announce_requests.request(std::time::Instant::now()), crate::status::AnnounceAnswer::Queued);
+        provider.announce_models().unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let p = Arc::clone(&provider);
+        std::thread::spawn(move || p.run_inbound_since(mark, Duration::from_millis(20), Duration::from_secs(3600), 1));
+        (dir, calls)
+    }
+
+    fn wait_for_calls(calls: &Mutex<Vec<std::time::Instant>>, n: usize, within: Duration) -> Vec<std::time::Instant> {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            let got = calls.lock().unwrap().clone();
+            if got.len() >= n || std::time::Instant::now() >= deadline {
+                return got;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Adversarial review 29 Nov: a request (or a network bump) that arrives during the provider's
+    /// first announce is announced right after it. The serve loop's baseline used to be taken after
+    /// the first announce, so it was taken as already announced, and lost.
+    #[test]
+    fn a_request_during_the_first_announce_is_announced_after_it() {
+        let (_dir, calls) = first_announce_with_a_request(&[]);
+        let got = wait_for_calls(&calls, 2, Duration::from_secs(10));
+        assert_eq!(got.len(), 2, "the serve loop re-announces for the request made during the first announce");
+        // Paid once: no further announce (the regular one is an hour away).
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(calls.lock().unwrap().len(), 2);
+    }
+
+    /// A provider with a `Detects` adapter and shared stats, its first announce made as `provide`
+    /// makes it, then its serve loop started with `reannounce_every`. Returns the node's directory,
+    /// the calls and the stats.
+    fn serving_after_first_announce(reannounce_every: Duration) -> (tempfile::TempDir, Arc<Mutex<Vec<std::time::Instant>>>, Arc<TransferStats>) {
+        openhydra_network::node::disable_mdns();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let stats = Arc::new(TransferStats::default());
+        let (dir, provider) = test_provider(Detects { calls: Arc::clone(&calls), fail: &[] });
+        let provider = Arc::new(provider.with_stats(Arc::clone(&stats)));
+        let mark = provider.announce_mark();
+        provider.announce_models().unwrap();
+        let p = Arc::clone(&provider);
+        std::thread::spawn(move || p.run_inbound_since(mark, Duration::from_millis(20), reannounce_every, 1));
+        (dir, calls, stats)
+    }
+
+    fn wait_for_announced(stats: &TransferStats, after: Option<std::time::Instant>, within: Duration) -> Option<std::time::Instant> {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            let at = stats.announce_requests.announced_at();
+            if at.is_some_and(|t| after.is_none_or(|a| t > a)) || std::time::Instant::now() >= deadline {
+                return at;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Mutation check 30 Nov: the first announce (made before the serve loop) counts for "Announce
+    /// now"'s minimum interval, so a click right after start is answered "recent", not run again.
+    #[test]
+    fn the_first_announce_makes_announce_now_answer_recent() {
+        let (_dir, calls, stats) = serving_after_first_announce(Duration::from_secs(3600));
+        let at = wait_for_announced(&stats, None, Duration::from_secs(5));
+        assert!(at.is_some(), "the serve loop never recorded the first announce");
+        assert!(matches!(
+            stats.announce_requests.request(std::time::Instant::now()),
+            crate::status::AnnounceAnswer::Recent { .. }
+        ));
+        assert_eq!(stats.announce_requests.requested(), 0, "refused, not taken");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(calls.lock().unwrap().len(), 1, "no announce beyond the first");
+    }
+
+    /// Mutation check 30 Nov: a successful re-announce in the serve loop is recorded too, so the
+    /// 15 s minimum runs from it, not from the first announce.
+    #[test]
+    fn a_re_announce_in_the_serve_loop_is_recorded() {
+        let (_dir, calls, stats) = serving_after_first_announce(Duration::from_millis(1500));
+        let first = wait_for_announced(&stats, None, Duration::from_secs(5)).expect("the first announce recorded");
+        let got = wait_for_calls(&calls, 2, Duration::from_secs(10));
+        assert_eq!(got.len(), 2, "the regular re-announce ran");
+        let again = wait_for_announced(&stats, Some(first), Duration::from_secs(5)).unwrap();
+        assert!(again > first && again >= got[1], "the re-announce wasn't recorded: still the first announce's time");
+        // 16 s after the first announce, but within 15 s of the re-announce: still recent.
+        assert!(matches!(
+            stats.announce_requests.request(first + Duration::from_secs(16)),
+            crate::status::AnnounceAnswer::Recent { .. }
+        ));
+    }
+
+    /// Adversarial review 29 Nov: a re-announce that fails (the engine restarting) stays owed and
+    /// is retried after a back-off, not dropped, and not retried on every tick.
+    #[test]
+    fn a_failed_re_announce_is_retried_after_a_back_off() {
+        // Call 1 is the first announce, call 2 the loop's (fails), call 3 the retry.
+        let (_dir, calls) = first_announce_with_a_request(&[2]);
+        let got = wait_for_calls(&calls, 3, ANNOUNCE_RETRY_FIRST + Duration::from_secs(10));
+        assert_eq!(got.len(), 3, "the failed re-announce was retried");
+        let gap = got[2] - got[1];
+        assert!(gap >= ANNOUNCE_RETRY_FIRST - Duration::from_millis(100), "retried after the back-off, not at once: {gap:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(calls.lock().unwrap().len(), 3, "paid by the retry");
     }
 
     #[test]
@@ -4824,7 +5307,7 @@ mod tests {
 
     // ── M4-base: the pure reach-gate decision ──
     mod scope_gate_tests {
-        use super::super::scope_gate;
+        use super::super::{claims_gate, scope_gate};
         use crate::share_policy::Scope;
         use crate::swarms::{approve_member, build_enrollment_request, create_swarm, SwarmAuthorizer};
         use openhydra_network::identity::Identity;
@@ -4902,6 +5385,67 @@ mod tests {
             assert!(gate(Some(&std::collections::BTreeSet::new())).is_err());
         }
 
+        /// Private swarms v2 (2 Dec 2026): a member's provider serves the swarm (it holds Provide),
+        /// but only the models its owner bound to that swarm; an unbound Private model stays as
+        /// private as it was (open to swarms this node owns, and it owns none).
+        #[test]
+        fn a_members_provider_serves_the_swarm_only_what_is_bound_to_it() {
+            let owner_dir = tempfile::tempdir().unwrap();
+            let provider_dir = tempfile::tempdir().unwrap();
+            let id = |n: &str| Identity::load_or_create(&tempfile::tempdir().unwrap().path().join(n)).unwrap();
+            let (provider, consumer) = (id("p"), id("c"));
+            let swarm = create_swarm(owner_dir.path(), "acme", 1_000).unwrap().swarm_public_key;
+            let approve = |who: &Identity| {
+                let req = build_enrollment_request(who, &swarm, "m", 2_000).unwrap();
+                approve_member(owner_dir.path(), &swarm, &req.magnet, "m", 24 * HOUR, 3_000).unwrap()
+            };
+            crate::swarms::accept_credential(provider_dir.path(), &provider, &approve(&provider).magnet, "", 3_500).unwrap();
+            let cred = approve(&consumer).credential;
+            let peer = credential_member_peer_id(&cred).unwrap().to_string();
+            let auth = SwarmAuthorizer::new(provider_dir.path().to_path_buf());
+            let bound = std::collections::BTreeSet::from([swarm.clone()]);
+            assert!(scope_gate(Scope::Private, "m", &peer, &[OWN], Some(&bound), Some(&cred), Some(&auth), 4_000).is_ok());
+            // An alias (a name not detected here) with that same binding: refused through a swarm this
+            // node only serves (review 2 Dec: it could name an unbound Private model).
+            let err = super::super::scope_gate_named(Scope::Private, "secret", &peer, &[OWN], Some(&bound), Some(&cred), Some(&auth), 4_000, true).unwrap_err();
+            assert!(err.0.contains("not shared with your swarm"), "{err:?}");
+            let err = scope_gate(Scope::Private, "m", &peer, &[OWN], None, Some(&cred), Some(&auth), 4_000).unwrap_err();
+            assert!(err.0.contains("not shared with your swarm"), "{err:?}");
+        }
+
+        /// Credentials v2 (task 1.4): the models and teams claims, and what passes without them.
+        #[test]
+        fn a_credentials_models_and_teams_claims_are_enforced() {
+            let cred = |models: &[&str], teams: &[&str]| {
+                let mut c = openhydra_network::membership::MembershipCredential::new_unsigned("ab".repeat(32), "", "x", 1, 2).schema3();
+                c.models = models.iter().map(|s| s.to_string()).collect();
+                c.teams = teams.iter().map(|s| s.to_string()).collect();
+                c
+            };
+            let names = vec!["qwen3:8b".to_string(), "qwen3/8b/q4".to_string()];
+            let digest = "deadbeef";
+            let ok = |c: &openhydra_network::membership::MembershipCredential, known: bool, t: Option<&std::collections::BTreeSet<String>>, any: bool| {
+                claims_gate(Some(c), known, &names, digest, t, any)
+            };
+            // No claims: as before.
+            assert!(ok(&cred(&[], &[]), true, None, false).is_ok());
+            // A model list: by any of its names, and the digest when given.
+            assert!(ok(&cred(&["qwen3/8b/q4"], &[]), true, None, false).is_ok());
+            assert!(ok(&cred(&["qwen3:8b@sha256:DEADBEEF"], &[]), true, None, false).is_ok());
+            assert_eq!(ok(&cred(&["qwen3:8b@sha256:00"], &[]), true, None, false), Err("is not covered by your credential's models"));
+            assert!(ok(&cred(&["llama3"], &[]), true, None, false).is_err());
+            assert!(ok(&cred(&["qwen3:8b"], &[]), false, None, false).is_err(), "an unrecognised name could be anything");
+            // Teams.
+            let research = std::collections::BTreeSet::from(["research".to_string()]);
+            assert!(ok(&cred(&[], &["research", "ops"]), true, Some(&research), true).is_ok());
+            assert_eq!(ok(&cred(&[], &["ops"]), true, Some(&research), true), Err("is shared with other teams"));
+            assert!(ok(&cred(&[], &[]), true, Some(&research), true).is_err(), "no team claim");
+            assert!(ok(&cred(&[], &["research"]), false, None, true).is_err(), "unrecognised name, teams in use");
+            // A reason never carries the claims.
+            let e = ok(&cred(&["secret-model"], &["secret-team"]), true, Some(&research), true).unwrap_err();
+            assert!(!e.contains("secret"));
+        }
+
         #[test]
         fn the_co_located_consumer_counts_as_this_machine() {
             const CONSUMER: &str = "12D3KooWDesktopConsumer";
@@ -4923,6 +5467,9 @@ mod tests {
             enable_connection_reversal: false,
             pcp_gateway: None,
             public_relays: openhydra_network::relay::PublicRelays::Off,
+            reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+            consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+            provides: false,
         })
         .unwrap();
         let provider = Provider::new(StubAdapter, net);
@@ -4979,6 +5526,9 @@ mod tests {
             enable_connection_reversal: false,
             pcp_gateway: None,
             public_relays: openhydra_network::relay::PublicRelays::Off,
+            reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+            consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+            provides: false,
         })
         .unwrap();
         let domain = Eip712Domain { chain_id: 8453, verifying_contract: [7; 20] };
@@ -5397,6 +5947,65 @@ mod tests {
         assert!(why.contains("private") && !why.contains("device-only"), "{why}");
         assert!(refusal("Rig 2", &own).is_none());
         assert!(provider.private_members.lock().unwrap().keys().any(|(p, m)| *p == own && m == "/srv/models/Rig 2"));
+    }
+
+    /// Fix plan J (J6): a serve of a private model to a member is metered under the quota class its
+    /// credential names; one to a stranger (refused), to a public model, or to our own peer isn't.
+    /// The receipt is untouched (metering only).
+    #[test]
+    fn a_members_serve_is_metered_by_its_quota_class() {
+        use crate::share_policy::Scope;
+        use crate::swarms::{approve_member, build_enrollment_request, create_swarm, set_member_claims, MemberClaims, SwarmAuthorizer};
+        use openhydra_network::identity::Identity;
+        use openhydra_network::membership::credential_member_peer_id;
+        let owner_dir = tempfile::tempdir().unwrap();
+        let member = Identity::load_or_create(&tempfile::tempdir().unwrap().path().join("id")).unwrap();
+        let now = now_unix_ms();
+        let swarm = create_swarm(owner_dir.path(), "rig", now).unwrap().swarm_public_key;
+        let enroll = |at: u64| build_enrollment_request(&member, &swarm, "m", at).unwrap().magnet;
+        let first = approve_member(owner_dir.path(), &swarm, &enroll(now), "m", 86_400, now).unwrap();
+        // The owner gives the member a quota class; approving again carries it.
+        let pk = hex::encode(member.keypair.public().try_into_ed25519().unwrap().to_bytes());
+        set_member_claims(owner_dir.path(), &swarm, &pk, MemberClaims { quota_class: "gold".into(), ..Default::default() }).unwrap();
+        let cred = approve_member(owner_dir.path(), &swarm, &enroll(now + 1), "m", 86_400, now + 1).unwrap().credential;
+        assert_eq!(cred.quota_class, "gold");
+        assert!(first.credential.quota_class.is_empty());
+        let peer = credential_member_peer_id(&cred).unwrap().to_string();
+
+        let stats = Arc::new(TransferStats::default());
+        let (_dir, provider) = test_provider(StubAdapter);
+        let mut provider = provider.with_stats(stats.clone()).with_swarm_authorizer(SwarmAuthorizer::new(owner_dir.path().to_path_buf()));
+        let mut policy = SharePolicy::share_all();
+        policy.scopes.insert("rig".into(), Scope::Private);
+        policy.default_global_consent = Some(1);
+        provider.policy = PolicyWatcher::r#static(policy);
+        let detected = |r: &str| DetectedModel {
+            engine_ref: r.into(), canonical_id: String::new(), family: String::new(), params: String::new(),
+            quant: String::new(), size_bytes: 0, weight_digest: String::new(),
+        };
+        provider.detected.lock().unwrap().extend([("rig".to_string(), detected("rig")), ("pub".to_string(), detected("pub"))]);
+        *provider.public_names.lock().unwrap() = PublicNames::from_engine_refs(["rig", "pub"]);
+        let serve = |model: &str, from: &str, credential: Option<openhydra_network::membership::MembershipCredential>, nonce: u8| {
+            let req = ServeRequest {
+                reply_to: from.into(), model_ref: model.into(), messages: vec![],
+                max_tokens: None, temperature: None, tools: Vec::new(), think: None, nonce: [nonce; 16],
+                credential, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false,
+            };
+            let mut data = vec![SERVE_REQUEST];
+            data.extend_from_slice(&req.encode());
+            parse_response(&provider.dispatch(from, &data, Some(req))).unwrap()
+        };
+        let chunks = serve("rig", &peer, Some(cred.clone()), 1);
+        assert!(matches!(chunks.last(), Some(ServeChunk::Done { .. })), "{chunks:?}");
+        let rows = stats.swarm_usage_rows();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0].swarm.as_str(), rows[0].quota_class.as_str(), rows[0].requests), (swarm.as_str(), "gold", 1));
+        // Not metered: a stranger (refused), a public model (credential or not), our own peer.
+        assert!(matches!(serve("rig", "12D3KooWStranger", None, 2)[0], ServeChunk::Error(_)));
+        let _ = serve("pub", &peer, Some(cred.clone()), 3);
+        let own = provider.net.libp2p_peer_id().to_string();
+        let _ = serve("rig", &own, Some(cred), 4);
+        assert_eq!(stats.swarm_usage_rows(), rows, "nothing else metered");
     }
 
     #[test]
@@ -6213,6 +6822,9 @@ mod tests {
             enable_connection_reversal: false,
             pcp_gateway: None,
             public_relays: openhydra_network::relay::PublicRelays::Off,
+            reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+            consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+            provides: false,
         })
         .unwrap();
         (dir, Provider::new(adapter, net))
@@ -6994,6 +7606,9 @@ mod tests {
             enable_connection_reversal: false,
             pcp_gateway: None,
             public_relays: openhydra_network::relay::PublicRelays::Off,
+            reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+            consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+            provides: false,
         })
         .unwrap();
         cnet.pin_peer_addrs(&provider_id, &[addr]).unwrap();

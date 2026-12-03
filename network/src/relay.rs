@@ -116,6 +116,31 @@ impl PublicRelays {
     }
 }
 
+/// Which relays a node holds a reservation on (bootstrap scaling plan, phase 2: "policy B").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReservePolicy {
+    /// Only once it shares models (its first announce), and on two relays: a reservation is how
+    /// others reach a node behind NAT, and a node that only uses the network never needs to be
+    /// reached (it opens every connection and stream itself). Measured with a prototype (612
+    /// users): 47–73 reservations per bootstrap instead of 612, 36% less memory, and no lost
+    /// requests when a bootstrap stopped or the network was cut.
+    #[default]
+    WhenSharing,
+    /// On every relay, from the start: 0.3.25 and before, and the probe, which checks each relay.
+    AllRelays,
+}
+
+impl ReservePolicy {
+    /// `sharing` or `all`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sharing" => Some(Self::WhenSharing),
+            "all" => Some(Self::AllRelays),
+            _ => None,
+        }
+    }
+}
+
 /// The relays a node reserves on and dials others through, each `/…/p2p/<relay id>`: its
 /// bootstraps, plus the production relays when `public` says so (see [`PublicRelays`]).
 pub fn relay_addrs(bootstraps: &[(PeerId, Multiaddr)], public: PublicRelays) -> Vec<Multiaddr> {
@@ -712,11 +737,19 @@ pub struct HoldingsLimiter {
     table: Arc<Mutex<NetHoldings>>,
     kind: Held,
     max: usize,
+    /// What one IPv4 address may hold, when not `max` (carrier-grade NAT puts many homes behind one).
+    v4_max: usize,
 }
 
 impl HoldingsLimiter {
     pub fn new(table: Arc<Mutex<NetHoldings>>, kind: Held, max: usize) -> Self {
-        Self { table, kind, max }
+        Self { table, kind, max, v4_max: max }
+    }
+
+    /// Let one IPv4 address hold `v4_max` instead (an IPv6 /64 keeps `max`).
+    pub fn with_v4_max(mut self, v4_max: usize) -> Self {
+        self.v4_max = v4_max;
+        self
     }
 }
 
@@ -725,17 +758,57 @@ impl libp2p::relay::RateLimiter for HoldingsLimiter {
         let Some(net) = holding_network(addr) else { return true };
         let Ok(mut t) = self.table.lock() else { return true }; // fail open, like the leech table
         t.note_request(peer, net);
+        let max = if std::net::Ipv6Addr::from(net).to_ipv4_mapped().is_some() { self.v4_max } else { self.max };
         match self.kind {
-            Held::Reservations => t.holders.contains(&peer) || t.reservations.get(&net).copied().unwrap_or(0) < self.max,
-            Held::Circuits => t.circuits.get(&net).copied().unwrap_or(0) < self.max,
+            Held::Reservations => t.holders.contains(&peer) || t.reservations.get(&net).copied().unwrap_or(0) < max,
+            Held::Circuits => t.circuits.get(&net).copied().unwrap_or(0) < max,
         }
     }
 }
 
-/// Reservations one network may hold on a relay at once.
+/// Fix plan O5 (2 Dec 2026): reservations held by peers that announce no models. A swarm owner that
+/// doesn't share keeps one so members can reach it; a bootstrap can't tell an owner from anyone
+/// else, so it caps them all together at a share of its reservations. A peer that holds one keeps
+/// renewing it; one that starts announcing leaves the count at once; when the share is full only
+/// new reservations from peers that announce nothing are refused, never one held.
+pub struct UnannouncedLimiter {
+    table: Arc<Mutex<NetHoldings>>,
+    announced: Arc<Mutex<std::collections::HashSet<PeerId>>>,
+    max: usize,
+}
+
+impl UnannouncedLimiter {
+    pub fn new(table: Arc<Mutex<NetHoldings>>, announced: Arc<Mutex<std::collections::HashSet<PeerId>>>, max: usize) -> Self {
+        Self { table, announced, max }
+    }
+}
+
+impl libp2p::relay::RateLimiter for UnannouncedLimiter {
+    fn try_next(&mut self, peer: PeerId, _addr: &Multiaddr, _now: web_time::Instant) -> bool {
+        // Fail open, like the other tables.
+        let Ok(announced) = self.announced.lock() else { return true };
+        if announced.contains(&peer) {
+            return true;
+        }
+        let Ok(t) = self.table.lock() else { return true };
+        t.holders.contains(&peer) || t.holders.iter().filter(|p| !announced.contains(p)).count() < self.max
+    }
+}
+
+/// Reservations one network may hold on a relay at once: an IPv6 /64 (one home or host).
 pub const MAX_RESERVATIONS_PER_NETWORK: usize = 32;
-/// Circuits one network may have open through a relay at once (as source).
+/// Reservations one IPv4 address may hold at once. Carrier-grade NAT puts many homes behind one: of
+/// 300 normal users behind one address, 32 let 11% reserve (load test L3, 31 Oct). A starting value
+/// (bootstrap scaling plan #6), to set from the carrier-NAT rerun; 9 addresses could still fill a
+/// bootstrap's 1,100 where 35 could before.
+pub const MAX_RESERVATIONS_PER_V4: usize = 128;
+/// Circuits one network may have open through a relay at once (as source): an IPv6 /64.
 pub const MAX_CIRCUITS_PER_NETWORK: usize = 64;
+/// Circuits one IPv4 address may have open at once (as source). Carrier-grade NAT puts many homes
+/// behind one: 64 refused 430 circuits of 300 users behind one address (load test L3, 27 Nov) and
+/// 160 at 69 users an address. A starting value with [`MAX_RESERVATIONS_PER_V4`] (bootstrap scaling
+/// plan #6).
+pub const MAX_CIRCUITS_PER_V4: usize = 256;
 
 /// What a [`PrefixRateLimiter`] counts by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -918,6 +991,27 @@ impl CircuitMonitor {
 
 #[cfg(test)]
 mod tests {
+
+    /// Fix plan O5: peers that announce nothing hold at most `max` reservations together; a holder
+    /// renews; a peer that announces is never counted.
+    #[test]
+    fn reservations_from_peers_that_announce_nothing_are_capped_together() {
+        use libp2p::relay::RateLimiter;
+        let table = Arc::new(Mutex::new(NetHoldings::default()));
+        let announced = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let mut lim = UnannouncedLimiter::new(table.clone(), announced.clone(), 2);
+        let a: Multiaddr = "/ip4/203.0.113.1/tcp/1".parse().unwrap();
+        let now = web_time::Instant::now();
+        let (h1, h2, new, provider) = (PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random());
+        table.lock().unwrap().recompute([(h1, 1), (h2, 1)].into_iter(), std::iter::empty());
+        assert!(!lim.try_next(new, &a, now), "the share is full");
+        assert!(lim.try_next(h1, &a, now), "a holder renews");
+        announced.lock().unwrap().insert(provider);
+        assert!(lim.try_next(provider, &a, now), "a provider isn't counted");
+        // A holder starts announcing: it leaves the count, and there is room again.
+        announced.lock().unwrap().insert(h2);
+        assert!(lim.try_next(new, &a, now));
+    }
     #[test]
     fn a_node_given_no_bootstrap_starts_from_openhydras_unless_private() {
         use super::{default_bootstraps, PublicRelays};
@@ -1228,6 +1322,28 @@ mod tests {
         assert!(!circ.try_next(b, &vps, t0));
         table.lock().unwrap().recompute(std::iter::empty(), std::iter::empty());
         assert!(circ.try_next(b, &vps, t0));
+    }
+
+    /// Bootstrap scaling plan #6: an IPv4 address (carrier-grade NAT) may hold more than a /64.
+    #[test]
+    fn an_ipv4_address_may_hold_more_reservations_than_an_ipv6_network() {
+        use libp2p::relay::RateLimiter;
+        let t0 = web_time::Instant::now();
+        let table = Arc::new(Mutex::new(NetHoldings::default()));
+        let mut res = HoldingsLimiter::new(table.clone(), Held::Reservations, 1).with_v4_max(3);
+        let cgnat: Multiaddr = "/ip4/100.64.0.1/tcp/4001".parse().unwrap();
+        let mapped: Multiaddr = "/ip6/::ffff:100.64.0.1/tcp/4001".parse().unwrap();
+        let home: Multiaddr = "/ip6/2001:db8:5:5::9/tcp/4001".parse().unwrap();
+        let peers: Vec<PeerId> = (0..5).map(|_| PeerId::random()).collect();
+        for p in &peers[..3] {
+            assert!(res.try_next(*p, &cgnat, t0));
+        }
+        table.lock().unwrap().recompute(peers[..3].iter().map(|p| (*p, 1)), std::iter::empty());
+        assert!(!res.try_next(peers[3], &cgnat, t0), "the address holds its 3");
+        assert!(!res.try_next(peers[3], &mapped, t0), "the same address, IPv4-mapped");
+        assert!(res.try_next(peers[3], &home, t0));
+        table.lock().unwrap().recompute(peers[..4].iter().map(|p| (*p, 1)), std::iter::empty());
+        assert!(!res.try_next(peers[4], &home, t0), "a /64 holds 1");
     }
 
     #[test]

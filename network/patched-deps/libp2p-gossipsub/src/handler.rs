@@ -134,6 +134,14 @@ pub struct EnabledHandler {
     /// handler doesn't know them, so "handler disabled" couldn't be traced to a connection).
     peer: Option<PeerId>,
     connection: Option<ConnectionId>,
+
+    /// OpenHydra patch (30 Nov 2026): this connection runs through a relay circuit. Gossip then
+    /// keeps it open neither through its streams nor for mesh membership: an idle relayed
+    /// connection closes after the swarm's idle timeout and frees its circuit at the relay.
+    /// Upstream held every connection open for as long as its two gossip streams were (always),
+    /// so relayed connections never closed and the relays filled up (load test 30 Nov: no circuit
+    /// older than a minute closed in 15 min; 4,096 circuits held at 3,000 users).
+    relayed: bool,
 }
 
 pub enum DisabledHandler {
@@ -191,7 +199,16 @@ impl Handler {
             in_mesh: false,
             peer: None,
             connection: None,
+            relayed: false,
         })
+    }
+
+    /// OpenHydra patch: the connection runs through a relay circuit (see `EnabledHandler::relayed`).
+    pub(crate) fn relayed(mut self, relayed: bool) -> Self {
+        if let Handler::Enabled(h) = &mut self {
+            h.relayed = relayed;
+        }
+        self
     }
 
     /// OpenHydra patch: name the peer and connection this handler serves (see `EnabledHandler::peer`).
@@ -226,6 +243,23 @@ impl EnabledHandler {
         let size = rpc.get_size();
         let cap = max_queued_bytes();
         let room = if rpc.publish.is_empty() { 2 * cap } else { cap };
+        // OpenHydra patch (30 Nov 2026): and within the process-wide budget (see
+        // `openhydra_counters::QUEUE_BUDGET_BYTES`), with the same twice-the-room for control.
+        // Subscription changes are outside it (adversarial review 30 Nov): each is sent once per
+        // connection and never again, so one dropped in an overload left the peer thinking we
+        // weren't subscribed until it reconnected. They are a few bytes, and still within this
+        // connection's own cap.
+        use std::sync::atomic::Ordering::Relaxed;
+        let subscriptions_only = rpc.publish.is_empty() && rpc.control.is_none() && !rpc.subscriptions.is_empty();
+        let budget = crate::openhydra_counters::QUEUE_BUDGET_BYTES.load(Relaxed);
+        let budget = if rpc.publish.is_empty() { budget.saturating_mul(2) } else { budget };
+        if !subscriptions_only && crate::openhydra_counters::QUEUED_BYTES.load(Relaxed).saturating_add(size as u64) > budget {
+            let n = crate::openhydra_counters::DROPPED_OVER_BUDGET.fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(dropped = n, budget, "Gossip send queues at their process-wide budget, dropping messages");
+            }
+            return;
+        }
         if self.queued_bytes.saturating_add(size) > room || self.send_queue.len() >= MAX_QUEUED_MESSAGES {
             self.dropped += 1;
             if self.dropped.is_power_of_two() {
@@ -240,8 +274,12 @@ impl EnabledHandler {
 
     fn on_fully_negotiated_inbound(
         &mut self,
-        (substream, peer_kind): (Framed<Stream, GossipsubCodec>, PeerKind),
+        (mut substream, peer_kind): (Framed<Stream, GossipsubCodec>, PeerKind),
     ) {
+        // OpenHydra patch: a gossip stream doesn't keep a relayed connection open.
+        if self.relayed {
+            substream.ignore_for_keep_alive();
+        }
         // update the known kind of peer
         if self.peer_kind.is_none() {
             self.peer_kind = Some(peer_kind);
@@ -263,7 +301,11 @@ impl EnabledHandler {
             <Handler as ConnectionHandler>::OutboundOpenInfo,
         >,
     ) {
-        let (substream, peer_kind) = protocol;
+        let (mut substream, peer_kind) = protocol;
+        // OpenHydra patch: a gossip stream doesn't keep a relayed connection open.
+        if self.relayed {
+            substream.ignore_for_keep_alive();
+        }
 
         // update the known kind of peer
         if self.peer_kind.is_none() {
@@ -494,7 +536,8 @@ impl ConnectionHandler for Handler {
     }
 
     fn connection_keep_alive(&self) -> bool {
-        matches!(self, Handler::Enabled(h) if h.in_mesh)
+        // OpenHydra patch: mesh membership keeps a direct connection, never a relayed one.
+        matches!(self, Handler::Enabled(h) if h.in_mesh && !h.relayed)
     }
 
     #[tracing::instrument(level = "trace", name = "ConnectionHandler::poll", skip(self, cx))]
@@ -638,6 +681,86 @@ pub fn openhydra_queue_selftest(n: usize, len: usize) -> (usize, usize, u64, usi
         }
         Handler::Disabled(_) => (0, 0, 0, MAX_QUEUED_BYTES),
     }
+}
+
+/// What the last [`openhydra_budget_selftest`] saw once control's own budget was spent too: GRAFTs
+/// queued (should be none) and subscriptions queued (one per handler).
+#[doc(hidden)]
+pub static OPENHYDRA_OVER_CONTROL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[doc(hidden)]
+pub static OPENHYDRA_OVER_SUBSCRIBE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// OpenHydra patch (30 Nov 2026): exercises the process-wide budget from outside the crate:
+/// `handlers` fresh handlers whose peers never read each get `n` forwards of `len` bytes under a
+/// budget of `budget` bytes; then, with the budget set to exactly what is queued, one control
+/// message each (a GRAFT, which control's twice-the-budget lets in); then, with control's room spent
+/// too, a GRAFT and a SUBSCRIBE each (only the SUBSCRIBE goes: `OPENHYDRA_OVER_CONTROL`/`_SUBSCRIBE`). Returns (bytes queued in all,
+/// forwards dropped over the budget, control messages queued). The handlers are dropped at the end,
+/// so the queued-bytes gauge goes back to where it was. Changes the budget for the process while it
+/// runs: call it from a test binary of its own.
+#[doc(hidden)]
+pub fn openhydra_budget_selftest(handlers: usize, n: usize, len: usize, budget: u64) -> (u64, u64, usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let before = crate::openhydra_counters::DROPPED_OVER_BUDGET.load(Relaxed);
+    let old = crate::openhydra_counters::QUEUE_BUDGET_BYTES.swap(budget, Relaxed);
+    let mut hs: Vec<Handler> = (0..handlers).map(|_| Handler::new(ProtocolConfig::default())).collect();
+    for h in hs.iter_mut() {
+        for _ in 0..n {
+            h.on_behaviour_event(HandlerIn::Message(RpcOut::Forward(RawMessage {
+                source: None,
+                data: vec![7; len],
+                sequence_number: Some(1),
+                topic: crate::TopicHash::from_raw("t"),
+                signature: None,
+                key: None,
+                validated: true,
+            })));
+        }
+    }
+    // Spend the forwards' budget exactly (the forwards stop up to one message short of it), so a
+    // control message only goes in with the twice-the-budget room control gets.
+    crate::openhydra_counters::QUEUE_BUDGET_BYTES.store(crate::openhydra_counters::QUEUED_BYTES.load(Relaxed), Relaxed);
+    let mut control = 0;
+    for h in hs.iter_mut() {
+        let had = match &*h { Handler::Enabled(e) => e.send_queue.len(), Handler::Disabled(_) => 0 };
+        h.on_behaviour_event(HandlerIn::Message(RpcOut::Control(crate::types::ControlAction::Graft { topic_hash: crate::TopicHash::from_raw("t") })));
+        if let Handler::Enabled(e) = &*h {
+            control += e.send_queue.len() - had;
+        }
+    }
+    let dropped = crate::openhydra_counters::DROPPED_OVER_BUDGET.load(Relaxed) - before;
+    // Then control's twice-the-budget spent too: other control is dropped, a subscription isn't.
+    let queued_now = crate::openhydra_counters::QUEUED_BYTES.load(Relaxed);
+    crate::openhydra_counters::QUEUE_BUDGET_BYTES.store(queued_now / 2, Relaxed);
+    let mut over = (0usize, 0usize);
+    for h in hs.iter_mut() {
+        let had = match &*h { Handler::Enabled(e) => e.send_queue.len(), Handler::Disabled(_) => 0 };
+        h.on_behaviour_event(HandlerIn::Message(RpcOut::Control(crate::types::ControlAction::Graft { topic_hash: crate::TopicHash::from_raw("t") })));
+        let mid = match &*h { Handler::Enabled(e) => e.send_queue.len(), Handler::Disabled(_) => 0 };
+        h.on_behaviour_event(HandlerIn::Message(RpcOut::Subscribe(crate::TopicHash::from_raw("t"))));
+        if let Handler::Enabled(e) = &*h {
+            over.0 += mid - had;
+            over.1 += e.send_queue.len() - mid;
+        }
+    }
+    OPENHYDRA_OVER_CONTROL.store(over.0, Relaxed);
+    OPENHYDRA_OVER_SUBSCRIBE.store(over.1, Relaxed);
+    let queued: u64 = hs.iter().map(|h| match h { Handler::Enabled(e) => e.queued_bytes as u64, Handler::Disabled(_) => 0 }).sum();
+    drop(hs);
+    crate::openhydra_counters::QUEUE_BUDGET_BYTES.store(old, Relaxed);
+    (queued, dropped, control)
+}
+
+/// OpenHydra patch (30 Nov 2026): whether a handler keeps its connection alive while its peer is in
+/// the mesh, on a direct connection and on a relayed one (tests: network/tests/gossip_relayed_idle.rs).
+#[doc(hidden)]
+pub fn openhydra_relayed_keep_alive_selftest() -> (bool, bool) {
+    let in_mesh = |relayed: bool| {
+        let mut h = Handler::new(ProtocolConfig::default()).relayed(relayed);
+        h.on_behaviour_event(HandlerIn::JoinedMesh);
+        h.connection_keep_alive()
+    };
+    (in_mesh(false), in_mesh(true))
 }
 
 /// OpenHydra patch: keep the process-wide gauges (`openhydra_counters`) right when a connection's

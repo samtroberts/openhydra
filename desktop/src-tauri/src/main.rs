@@ -53,6 +53,15 @@ mod winjob;
 static PROVIDER_PID: AtomicU32 = AtomicU32::new(0);
 static GATEWAY_PID: AtomicU32 = AtomicU32::new(0);
 
+/// Fix plan G: the gateway should be running (started, and not stopped by the user or the app
+/// quitting): if it exits, [`gateway_watchdog`] starts it again.
+static GATEWAY_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Held while the gateway is started, stopped or restarted, and while the app quits: the watchdog
+/// checks [`GATEWAY_WANTED`] and starts a gateway under it, so a quit can't fall between its check
+/// and its start (an orphan gateway started during shutdown).
+static GATEWAY_LIFECYCLE: Mutex<()> = Mutex::new(());
+
 fn pidfile() -> PathBuf {
     openhydra_dir().join("desktop-agents.pid")
 }
@@ -110,6 +119,8 @@ fn sweep_stale_agents() {
 /// and one that somehow doesn't is reaped by the next launch's sweep.
 #[cfg(unix)]
 extern "C" fn on_signal(sig: libc::c_int) {
+    // The watchdog starts no gateway from here on (an atomic store is async-signal-safe).
+    GATEWAY_WANTED.store(false, Ordering::SeqCst);
     for slot in [&PROVIDER_PID, &GATEWAY_PID] {
         let pid = slot.load(Ordering::SeqCst);
         if pid != 0 {
@@ -1995,8 +2006,182 @@ fn swarm_control_identity_path() -> PathBuf {
 /// revoke both mutate an owner record). The atomic temp+rename in the agent prevents torn reads.
 static SWARMS_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// M3: every swarm on this node, as redacted views (no group secret). Owner + member.
+/// Online enrollment (2 Dec 2026): an invite to the owner's swarm, naming this app's gateway (it
+/// always runs, and answers enrollments) and where it can be reached now.
+#[tauri::command(async)]
+fn swarm_create_invite(swarm_public_key: String, auto_approve: bool, grant: Option<String>, ttl_hours: Option<u64>, include_lan: Option<bool>) -> Result<String, String> {
+    use openhydra_agent::swarms::DEFAULT_MEMBER_CAPS;
+    let caps = match grant.as_deref().unwrap_or("member") {
+        "consume" => openhydra_agent::CAP_SERVE,
+        "provide" => openhydra_agent::CAP_PROVIDE,
+        _ => DEFAULT_MEMBER_CAPS,
+    };
+    let status = fetch_status(GATEWAY_STATUS_PORT, "/status").ok_or("start chatting first: the app's gateway takes the requests")?;
+    // Fix plan A: once a relay circuit is held (reachable from any network), or, with LAN addresses
+    // asked for, for someone on the same network.
+    let addrs = openhydra_agent::swarms::invite_addrs_checked(&status["network"], include_lan.unwrap_or(false))?;
+    let _guard = SWARMS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    openhydra_agent::swarms::create_invite_at(
+        &swarms_dir(),
+        swarm_public_key.trim(),
+        &swarm_identity_path(),
+        &addrs,
+        ttl_hours.unwrap_or(168).saturating_mul(3_600_000),
+        auto_approve,
+        caps,
+        now_unix_ms(),
+    )
+}
+
+/// Fix plan A: the invite dialog is open for `swarm_public_key`: the gateway makes itself reachable
+/// (a relay circuit) for a while; whether it is now.
+#[tauri::command(async)]
+fn swarm_invite_ready(swarm_public_key: String) -> Result<bool, String> {
+    {
+        let _guard = SWARMS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        openhydra_agent::swarms::want_reach(&swarms_dir(), swarm_public_key.trim(), now_unix_ms())?;
+    }
+    Ok(swarm_reachable())
+}
+
+/// Fix plan A (Sam, 2 Dec 2026): a new locator key for a swarm this app owns. The gateway publishes
+/// it to members, and its locator under it, within seconds.
+#[tauri::command(async)]
+fn swarm_rotate_locator(swarm_public_key: String) -> Result<(), String> {
+    let _guard = SWARMS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    openhydra_agent::swarms::rotate_locator_key(&swarms_dir(), swarm_public_key.trim())
+}
+
+/// Fix plan I (D5): back an owned swarm up to a file the user picks, sealed with `passphrase`. The
+/// file is readable only by this user. `None` when the user cancels.
+#[tauri::command(async)]
+fn swarm_backup_export(app: tauri::AppHandle, swarm_public_key: String, passphrase: String) -> Result<Option<String>, String> {
+    openhydra_agent::swarm_backup::check_passphrase(&passphrase)?;
+    let mut d = app.dialog().file().set_title("Save swarm backup").set_file_name("openhydra-swarm-backup.json");
+    if let Some(w) = app.get_webview_window("main") {
+        d = d.set_parent(&w);
+    }
+    let Some(picked) = d.blocking_save_file() else { return Ok(None) };
+    let path = picked.into_path().map_err(|e| format!("save backup: {e}"))?;
+    let text = {
+        let _guard = SWARMS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        openhydra_agent::swarms::export_backup(&swarms_dir(), swarm_public_key.trim(), &passphrase, now_unix_ms())?
+    };
+    openhydra_agent::swarms::write_backup_file(&path, &text)?;
+    Ok(Some(path.display().to_string()))
+}
+
+/// Fix plan I (D5): restore a swarm from a backup file the user picks. `lost_machine`: the machine it
+/// came from is gone (its keys are revoked and the root rotated once caught up). `None` when the user
+/// cancels.
+#[tauri::command(async)]
+fn swarm_backup_import(app: tauri::AppHandle, passphrase: String, lost_machine: bool) -> Result<Option<openhydra_agent::SwarmView>, String> {
+    let mut d = app.dialog().file().set_title("Restore a swarm from a backup");
+    if let Some(w) = app.get_webview_window("main") {
+        d = d.set_parent(&w);
+    }
+    let Some(picked) = d.blocking_pick_file() else { return Ok(None) };
+    let path = picked.into_path().map_err(|e| format!("open backup: {e}"))?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let _guard = SWARMS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    openhydra_agent::swarms::import_backup(&swarms_dir(), &text, &passphrase, lost_machine).map(Some)
+}
+
+/// Fix plan D: the owner adds names to its swarm's catalogue (each `NAME`, `NAME=CANONICAL`,
+/// `NAME@DIGEST`), removes some, or ignores proposed ones. Returns the catalogue's version.
+#[tauri::command(async)]
+fn swarm_catalogue_change(swarm_public_key: String, add: Vec<String>, remove: Vec<String>, ignore: Vec<String>) -> Result<u64, String> {
+    let _guard = SWARMS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = swarms_dir();
+    for n in &ignore {
+        openhydra_agent::swarms::ignore_proposed(&dir, swarm_public_key.trim(), n)?;
+    }
+    let add = add.iter().map(|s| openhydra_agent::swarms::parse_catalogue_entry(s)).collect::<Result<Vec<_>, _>>()?;
+    openhydra_agent::swarms::catalogue_change(&dir, swarm_public_key.trim(), add, &remove, now_unix_ms())
+}
+
+/// Fix plan G (Sam, 2 Dec 2026): the gateway's on-demand swarm reads: the swarms it is reconnecting
+/// to now and the last read (what "Reconnecting to your swarm…" would show). Not shown yet.
+#[tauri::command(async)]
+fn swarm_reconnect_state() -> serde_json::Value {
+    fetch_status(GATEWAY_STATUS_PORT, "/status").map(|s| s["swarms"].clone()).unwrap_or(serde_json::Value::Null)
+}
+
+/// Fix plan J (F29): how far this machine's clock is off its bootstrap's, as the gateway measured it
+/// (display only: every validity decision uses the local clock). `{state, skew_ms}`; null before
+/// the gateway has compared.
+#[tauri::command(async)]
+fn clock_skew() -> serde_json::Value {
+    fetch_status(GATEWAY_STATUS_PORT, "/status")
+        .map(|s| serde_json::json!({"state": s["network"]["clock_skew_state"], "skew_ms": s["network"]["clock_skew_ms"]}))
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// Fix plan A: whether this app's gateway holds a relay circuit (reachable from outside).
+#[tauri::command(async)]
+fn swarm_reachable() -> bool {
+    fetch_status(GATEWAY_STATUS_PORT, "/status").is_some_and(|s| openhydra_agent::swarms::holds_relay_circuit(&s["network"]))
+}
+
+/// An invite, checked, for the join dialog (who it's from, which swarm, until when).
 #[tauri::command]
+fn preview_swarm_invite(invite: String) -> Result<serde_json::Value, String> {
+    let i = openhydra_agent::swarms::preview_invite(invite.trim(), now_unix_ms())?;
+    Ok(serde_json::json!({
+        "swarm_public_key": i.swarm_public_key,
+        "swarm_label": i.swarm_label,
+        "expires_at": i.expires_at,
+        "approves_by_itself": !i.code.is_empty(),
+    }))
+}
+
+/// Join a swarm with an invite: requests from the consumer key and the provider key (so this
+/// machine can serve the swarm too), sent by the running gateway until the owner answers.
+#[tauri::command(async)]
+fn swarm_join(invite: String, label: String) -> Result<openhydra_agent::SwarmView, String> {
+    let _guard = SWARMS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let provider = openhydra_dir().join("desktop-provider.key");
+    openhydra_agent::swarms::request_join_at(&swarms_dir(), invite.trim(), &swarm_identity_path(), Some(&provider), Some(&swarm_control_identity_path()), label.trim(), now_unix_ms())
+}
+
+/// The owner approves a request that came in online (grant: member, consume or provide; none =
+/// what was asked).
+#[tauri::command(async)]
+fn swarm_approve_pending(swarm_public_key: String, member_public_key: String, grant: Option<String>) -> Result<(), String> {
+    let caps = match grant.as_deref() {
+        Some("consume") => Some(openhydra_agent::CAP_SERVE),
+        Some("provide") => Some(openhydra_agent::CAP_PROVIDE),
+        Some("member") => Some(openhydra_agent::swarms::DEFAULT_MEMBER_CAPS),
+        _ => None,
+    };
+    let _guard = SWARMS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    openhydra_agent::swarms::approve_pending(
+        &swarms_dir(),
+        swarm_public_key.trim(),
+        member_public_key.trim(),
+        caps,
+        openhydra_agent::swarms::DEFAULT_CREDENTIAL_TTL_SECS,
+        now_unix_ms(),
+    )
+    .map(|_| ())
+}
+
+/// Fix plan G: try the owners now (the swarm page opened, or "Try now"): the running node's
+/// enrollment back-off starts over for `swarm_public_key`, or for every member swarm when none.
+#[tauri::command(async)]
+fn swarm_retry_now(swarm_public_key: Option<String>) -> Result<usize, String> {
+    let _guard = SWARMS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    openhydra_agent::swarms::request_retry_now(&swarms_dir(), swarm_public_key.as_deref().map(str::trim), now_unix_ms())
+}
+
+#[tauri::command(async)]
+fn swarm_deny_pending(swarm_public_key: String, member_public_key: String) -> Result<(), String> {
+    let _guard = SWARMS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    openhydra_agent::swarms::deny_pending(&swarms_dir(), swarm_public_key.trim(), member_public_key.trim())
+}
+
+/// M3: every swarm on this node, as redacted views (no group secret). Owner + member.
+#[tauri::command(async)]
 fn list_swarms() -> Result<Vec<openhydra_agent::SwarmView>, String> {
     openhydra_agent::swarms::list_swarms(&swarms_dir())
 }
@@ -2011,7 +2196,7 @@ fn swarm_label_of(swarm_public_key: &str) -> (String, bool) {
 }
 
 /// M3: create a swarm (generate the group keypair, persist an owner record). Returns its view.
-#[tauri::command]
+#[tauri::command(async)]
 fn create_swarm(label: String) -> Result<openhydra_agent::SwarmView, String> {
     let _guard = SWARMS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     openhydra_agent::swarms::create_swarm(&swarms_dir(), label.trim(), now_unix_ms())
@@ -2031,7 +2216,7 @@ struct EnrollRequests {
 /// identities to request from: `consume` (consumer key, default), `control` (control key — grants no
 /// serve access), or `both` (a request from each key; "both" is inherently two credentials because
 /// control and consume bind to different keys).
-#[tauri::command]
+#[tauri::command(async)]
 fn swarm_enroll_request(
     swarm: Option<String>,
     label: String,
@@ -2246,7 +2431,7 @@ fn swarm_remote_scope(
 }
 
 /// M3 (owner): revoke a member by its public key (drops it from the list + adds to the revocation set).
-#[tauri::command]
+#[tauri::command(async)]
 fn swarm_revoke_member(swarm_public_key: String, member_public_key: String) -> Result<(), String> {
     let _guard = SWARMS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     openhydra_agent::swarms::revoke_member(&swarms_dir(), &swarm_public_key, &member_public_key)
@@ -2254,7 +2439,7 @@ fn swarm_revoke_member(swarm_public_key: String, member_public_key: String) -> R
 
 /// M3 (member): preview a credential before accepting — verifies its signature + expiry and returns
 /// the swarm it grants, without persisting.
-#[tauri::command]
+#[tauri::command(async)]
 fn preview_swarm_credential(
     credential: String,
 ) -> Result<openhydra_agent::MembershipCredential, String> {
@@ -2276,7 +2461,7 @@ fn accept_one_credential(credential: &str, label: &str) -> Result<openhydra_agen
 /// right local identity (control creds → control key, serve creds → consumer key), and unexpired, then
 /// persists them. `control_credential` carries the second credential of a "both" grant. Returns the
 /// final stored view (both slots populated for "both").
-#[tauri::command]
+#[tauri::command(async)]
 fn swarm_accept_credential(
     credential: String,
     control_credential: Option<String>,
@@ -2346,6 +2531,13 @@ fn gateway_error(status: u16, body: &str) -> String {
 
 #[tauri::command]
 fn start_gateway(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let _lifecycle = GATEWAY_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    spawn_gateway(&state)?;
+    GATEWAY_WANTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+fn spawn_gateway(state: &AppState) -> Result<(), String> {
     let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
     let sub = gateway_subcommand(&settings, provider_peer_id());
     spawn_role(
@@ -2356,6 +2548,59 @@ fn start_gateway(state: tauri::State<'_, AppState>) -> Result<(), String> {
         &settings,
         &sub,
     )
+}
+
+/// Fix plan G: the wait before starting a gateway that exited again, after `attempts` starts in a
+/// row that didn't last: 2 s, doubling, a minute at most.
+fn gateway_restart_delay(attempts: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(2).saturating_mul(1u32 << attempts.saturating_sub(1).min(5)).min(std::time::Duration::from_secs(60))
+}
+
+/// A gateway up this long counts as having lasted: the next exit starts the back-off over.
+const GATEWAY_LASTED: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Fix plan G: the app's gateway takes swarm enrollments, keeps an owner reachable and routes the
+/// user's requests: one that exits (a crash, killed) is started again, with back-off, unless the
+/// user stopped it or the app is quitting.
+fn gateway_watchdog(handle: tauri::AppHandle) {
+    let mut attempts: u32 = 0;
+    let mut started: Option<std::time::Instant> = None;
+    let mut next_try = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let state = handle.state::<AppState>();
+        let running = {
+            let mut g = state.gateway.lock().unwrap_or_else(|e| e.into_inner());
+            g.reap();
+            g.child.is_some()
+        };
+        let now = std::time::Instant::now();
+        if running {
+            if started.is_some_and(|t| now.saturating_duration_since(t) >= GATEWAY_LASTED) {
+                attempts = 0;
+            }
+            continue;
+        }
+        if now < next_try {
+            continue;
+        }
+        // Checked and started under the lifecycle lock: a stop or a quit is either before (nothing
+        // starts) or after (it stops what started).
+        let _lifecycle = GATEWAY_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        let still_down = state.gateway.lock().unwrap_or_else(|e| e.into_inner()).child.is_none();
+        if !GATEWAY_WANTED.load(std::sync::atomic::Ordering::SeqCst) || !still_down {
+            continue;
+        }
+        attempts = attempts.saturating_add(1);
+        next_try = now + gateway_restart_delay(attempts);
+        match spawn_gateway(&state) {
+            Ok(()) => {
+                started = Some(now);
+                eprintln!("openhydra: the gateway exited; started it again (attempt {attempts})");
+            }
+            Err(e) => eprintln!("openhydra: the gateway exited and couldn't be started again: {e}"),
+        }
+    }
 }
 
 /// The gateway's `serve` subcommand and flags, for the app's provider `provider_id` (its peer id,
@@ -2410,7 +2655,11 @@ fn stop_provider(state: tauri::State<'_, AppState>) {
 
 #[tauri::command(async)]
 fn stop_gateway(state: tauri::State<'_, AppState>) {
-    let child = state.gateway.lock().expect("role lock").take_child();
+    let child = {
+        let _lifecycle = GATEWAY_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        GATEWAY_WANTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        state.gateway.lock().expect("role lock").take_child()
+    };
     stop_agents(child);
 }
 
@@ -2667,6 +2916,67 @@ fn fetch_status(port: u16, path: &str) -> Option<serde_json::Value> {
     stream.read_to_string(&mut raw).ok()?;
     let body = raw.split("\r\n\r\n").nth(1)?;
     serde_json::from_str(body).ok()
+}
+
+/// POST `/control/<action>` to a role's status endpoint (bearer-gated loopback), returning the
+/// JSON it answers, or its error.
+fn post_control(port: u16, action: &str) -> Result<serde_json::Value, String> {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("not running ({e})"))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).map_err(|e| e.to_string())?;
+    write!(
+        stream,
+        "POST /control/{action} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        status_token(),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).map_err(|e| control_read_error(&e))?;
+    let ok = raw.starts_with("HTTP/1.1 200");
+    let body: serde_json::Value = raw.split("\r\n\r\n").nth(1).and_then(|b| serde_json::from_str(b).ok()).unwrap_or_default();
+    if ok {
+        Ok(body)
+    } else {
+        Err(body.get("error").and_then(|e| e.as_str()).unwrap_or("the node didn't answer").to_string())
+    }
+}
+
+/// What to show when reading a control answer failed: a timeout (the node busy, or stuck) in words,
+/// not the OS's "Resource temporarily unavailable (os error 35)" (adversarial review 29 Nov).
+fn control_read_error(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+            "the node didn't answer within 30 s; it may be busy, try again in a moment".into()
+        }
+        _ => format!("the node's answer couldn't be read ({e})"),
+    }
+}
+
+/// Phase 2b: "Announce now" (Share): the provider re-announces its models at once, instead of at
+/// its next re-announce (up to 2 minutes away). Returns the provider's answer: `{"announce":
+/// "queued"}`, or `{"announce":"recent","seconds_ago":N,"retry_in":M}` when it announced less
+/// than 15 s ago (the provider's minimum interval, adversarial review 29 Nov).
+#[tauri::command]
+async fn announce_now(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    if !state.provider.lock().map(|r| r.status.running).unwrap_or(false) {
+        return Err("Start sharing first".into());
+    }
+    tauri::async_runtime::spawn_blocking(|| post_control(PROVIDER_STATUS_PORT, "announce"))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Phase 2b: "Refresh" (Models): read the network's model list from a bootstrap now, instead of
+/// at the next pull (up to 5 minutes away while the node is idle). Returns how many models it has.
+#[tauri::command]
+async fn refresh_models(state: tauri::State<'_, AppState>) -> Result<u64, String> {
+    let gw = state.gateway.lock().map(|r| r.status.running).unwrap_or(false);
+    let prov = state.provider.lock().map(|r| r.status.running).unwrap_or(false);
+    let port = if gw { GATEWAY_STATUS_PORT } else if prov { PROVIDER_STATUS_PORT } else { return Err("Start the gateway or sharing first".into()) };
+    tauri::async_runtime::spawn_blocking(move || post_control(port, "refresh"))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|v| v.get("models").and_then(|m| m.as_u64()).unwrap_or(0))
 }
 
 /// Probe the host's CPU / RAM / GPU(s) for the system panel (like LM Studio's). Runs stock
@@ -3653,8 +3963,13 @@ fn refresh_tray_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 // ── App wiring: tray, hide-on-close, kill children on exit ──
 
 fn kill_all(state: &AppState) {
+    // Under the lifecycle lock, and for good: the watchdog starts nothing after this.
+    let gateway = {
+        let _lifecycle = GATEWAY_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        GATEWAY_WANTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        state.gateway.lock().expect("role lock").take_child()
+    };
     let provider = state.provider.lock().expect("role lock").take_child();
-    let gateway = state.gateway.lock().expect("role lock").take_child();
     stop_agents(provider.into_iter().chain(gateway));
 }
 
@@ -3724,6 +4039,8 @@ fn main() {
         })
         .manage(PendingCard(std::sync::Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
+            announce_now,
+            refresh_models,
             get_state,
             identity_info,
             reveal_path,
@@ -3755,6 +4072,20 @@ fn main() {
             preview_swarm_credential,
             swarm_accept_credential,
             forget_swarm,
+            swarm_create_invite,
+            preview_swarm_invite,
+            swarm_join,
+            swarm_approve_pending,
+            swarm_deny_pending,
+            swarm_retry_now,
+            swarm_invite_ready,
+            swarm_rotate_locator,
+            swarm_reconnect_state,
+            clock_skew,
+            swarm_catalogue_change,
+            swarm_backup_export,
+            swarm_backup_import,
+            swarm_reachable,
             reset_share_policy,
             detect_engines_now,
             system_info,
@@ -3797,6 +4128,11 @@ fn main() {
             sweep_stale_agents();
             #[cfg(unix)]
             make_private(&openhydra_dir());
+            // Fix plan G: a gateway that exits is started again.
+            {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || gateway_watchdog(handle));
+            }
             #[cfg(target_os = "linux")]
             std::thread::spawn(refresh_appimage_launcher);
             // The local gateway key, before anything connects a tool or starts the gateway; then
@@ -4001,6 +4337,34 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    /// Fix plan G: a gateway that exits is started again after 2 s, then 4, 8… a minute at most.
+    /// Fix plan G (Sam, 2 Dec 2026): once the app quits (or the gateway is stopped), the watchdog
+    /// starts nothing: the flag is cleared under the lifecycle lock the watchdog checks it under.
+    #[test]
+    fn a_quit_leaves_the_watchdog_nothing_to_start() {
+        super::GATEWAY_WANTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let held = super::GATEWAY_LIFECYCLE.lock().unwrap();
+        // A quit waits for a start under way (the lock), then clears the flag.
+        let quit = std::thread::spawn(|| {
+            let _l = super::GATEWAY_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+            super::GATEWAY_WANTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(super::GATEWAY_WANTED.load(std::sync::atomic::Ordering::SeqCst), "not before the start under way ends");
+        drop(held);
+        quit.join().unwrap();
+        let _l = super::GATEWAY_LIFECYCLE.lock().unwrap();
+        assert!(!super::GATEWAY_WANTED.load(std::sync::atomic::Ordering::SeqCst), "after it, nothing is wanted");
+    }
+
+    #[test]
+    fn a_gateway_that_exits_is_started_again_with_back_off() {
+        let secs: Vec<u64> = (1..=8).map(|n| super::gateway_restart_delay(n).as_secs()).collect();
+        assert_eq!(secs, vec![2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(super::gateway_restart_delay(0).as_secs(), 2);
+        assert_eq!(super::gateway_restart_delay(u32::MAX).as_secs(), 60);
+    }
+
     #[test]
     fn the_test_button_says_which_model_answered_and_where() {
         let reply = serde_json::json!({ "model": "qwen2.5-coder:1.5b", "openhydra": { "served_on": "this_machine", "served_on_text": "on your machine" } });

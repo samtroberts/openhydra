@@ -111,6 +111,17 @@ pub mod openhydra_counters {
     /// gossipsub, or after too many substream attempts, no longer counts). Process-wide: in the
     /// load simulator it sums every simulated node in the process.
     pub static HANDLERS_ALIVE: AtomicU64 = AtomicU64::new(0);
+    /// OpenHydra patch (30 Nov 2026): the most all gossip send queues hold together, in encoded
+    /// bytes. Each connection's queue has its own cap (256 KB), but nothing bounded their sum: a
+    /// bootstrap with 2,500 peers and its CPU saturated queued 185 MB (profile, 30 Nov). Past this
+    /// budget a forward or publish is dropped (gossip tolerates that: the provider re-announces);
+    /// control and subscription messages get twice it, so meshes and subscriptions keep working.
+    /// A safety net: the fix for the overload itself is elsewhere (the swarm's connection index).
+    pub static QUEUE_BUDGET_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_QUEUE_BUDGET_BYTES);
+    /// The budget's default: 64 MB.
+    pub const DEFAULT_QUEUE_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+    /// Messages dropped because the process-wide budget was spent (a counter).
+    pub static DROPPED_OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
 }
 mod backoff;
 mod behaviour;
@@ -132,6 +143,12 @@ mod types;
 pub use self::behaviour::{Behaviour, Event, MessageAuthenticity};
 #[doc(hidden)]
 pub use self::handler::openhydra_queue_selftest;
+#[doc(hidden)]
+pub use self::handler::{openhydra_budget_selftest, OPENHYDRA_OVER_CONTROL, OPENHYDRA_OVER_SUBSCRIBE};
+#[doc(hidden)]
+pub use self::protocol::openhydra_framed_selftest;
+#[doc(hidden)]
+pub use self::handler::openhydra_relayed_keep_alive_selftest;
 #[doc(hidden)]
 pub use self::protocol::{openhydra_codec_selftest, OPENHYDRA_CHECKED_BURST, OPENHYDRA_CHECKED_PER_SEC};
 #[doc(hidden)]

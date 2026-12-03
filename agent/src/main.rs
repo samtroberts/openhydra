@@ -85,6 +85,19 @@ struct NodeArgs {
     #[arg(long = "public-relays", default_value = "auto", value_parser = ["auto", "on", "off"])]
     public_relays: String,
 
+    /// Which relays to hold a slot on, so peers behind NAT can reach this node. `sharing`
+    /// (default): only while it shares models, on the two nearest relays. `all`: on every relay from
+    /// the start, as 0.3.25 and before did. The probe always uses `all`.
+    #[arg(long = "reserve-relays", default_value = "sharing", value_parser = ["sharing", "all"])]
+    reserve_relays: String,
+
+    /// Whether this node, when it only uses the network and has been idle for 3 minutes, closes
+    /// its connections and reads the model list every few minutes instead. `on-demand` (default):
+    /// yes; its next request reconnects it. `held`: it stays connected, as 0.3.25 and before did.
+    /// A node that shares models always stays connected.
+    #[arg(long = "consumer-connection", default_value = "on-demand", value_parser = ["on-demand", "held"])]
+    consumer_connection: String,
+
     /// Experimental: Tier-2 connection reversal — when this node holds only a relayed
     /// connection to a peer that advertises globally-routable direct addresses, dial
     /// those directly to escape the relay (off by default). The one NAT escape that
@@ -121,12 +134,18 @@ struct NodeArgs {
     #[arg(long = "allow-peers-file")]
     allow_peers_file: Option<std::path::PathBuf>,
 
-    /// Allow connections with the peers this node's swarm credentials name, kept current while it
-    /// runs: on a provider, the members of every swarm it owns (`--swarms-dir`; a member approved
-    /// now gets in, one revoked or expired is cut off within seconds) and its `--self-consumer`; on a
-    /// gateway, the providers of its imported cards (`--cards-file`) and its `--self-provider`. Any
-    /// other peer is refused, as with `--allow-peers-file` (the two add up). The `--bootstrap` peers
-    /// are always allowed.
+    /// Allow connections with the peers this node's swarms and cards name, kept current while it
+    /// runs: the members of every swarm it owns (`--swarms-dir`; a member approved now gets in, one
+    /// revoked or expired is cut off within seconds) and, while an invite is open, the nodes whose
+    /// joins wait; the owner nodes of the swarms it belongs to; the providers their verified adverts
+    /// name; on a provider its `--self-consumer`, on a gateway the providers of its imported cards
+    /// (`--cards-file`) and its `--self-provider`. Any other peer is refused, as with
+    /// `--allow-peers-file` (the two add up). The `--bootstrap` peers are always allowed.
+    ///
+    /// It is checked when a connection is made, before any credential is presented. Members are
+    /// listed to no one but the owner, so on a provider that only belongs to a swarm the other
+    /// members can't connect under it: there, leave it off and rely on the membership check every
+    /// request gets (the provider warns at start-up).
     #[arg(long = "allow-swarm-peers")]
     allow_swarm_peers: bool,
 
@@ -163,6 +182,14 @@ const FIRST_ANNOUNCE_RETRY_WAIT: Duration = Duration::from_secs(5);
 /// `--allow-swarm-peers` was given: the provider or gateway keeps the peers its credentials name
 /// allowed ([`keep_credential_peers`]).
 static ALLOW_SWARM_PEERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The node's identity file, for the private-swarm loop (it signs adverts and opens sealed swarm
+/// secrets with the node's key).
+static IDENTITY_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The node's identity, as loaded from [`IDENTITY_PATH`].
+fn node_identity() -> Option<openhydra_network::identity::Identity> {
+    openhydra_network::identity::Identity::load_or_create(IDENTITY_PATH.get()?).ok()
+}
 
 /// How often the peers the credentials name are worked out again (a few small files are read).
 const CREDENTIAL_PEERS_EVERY: Duration = Duration::from_secs(5);
@@ -295,6 +322,8 @@ impl NodeArgs {
         let mut config = NodeConfig {
             enable_peer_relay: self.peer_relay,
             public_relays: openhydra_network::relay::PublicRelays::parse(&self.public_relays).unwrap_or_default(),
+            reserve_relays: openhydra_network::relay::ReservePolicy::parse(&self.reserve_relays).unwrap_or_default(),
+            consumer_connection: openhydra_network::on_demand::ConsumerConnection::parse(&self.consumer_connection).unwrap_or_default(),
             enable_connection_reversal: self.connection_reversal,
             bootstrap_peers: self.bootstrap,
             pcp_gateway: self.pcp_gateway,
@@ -320,6 +349,20 @@ enum Role {
     /// no swarm. Used to wire `serve --self-provider <id>` when one machine both provides and
     /// consumes (#7 self-serve credit skip).
     PeerId,
+    /// Re-announce a running provider's models now, instead of at its next re-announce (up to 2
+    /// minutes away; at most once every 15 s). For a provider you started yourself with
+    /// `--status-bind` and OPENHYDRA_STATUS_TOKEN set to a secret of your choosing, e.g.
+    /// `OPENHYDRA_STATUS_TOKEN=<secret> openhydra-agent --status-bind 127.0.0.1:9464 provide …`;
+    /// run this with the same OPENHYDRA_STATUS_TOKEN, and `--status-url` set to that address if it
+    /// isn't 127.0.0.1:9464. The desktop app's agents use a random token it never writes down: use
+    /// its Announce now button instead. No swarm.
+    Announce(ControlArgs),
+    /// Read a running gateway's model list from a bootstrap now, instead of at its next pull (up to
+    /// 5 minutes away while it is idle). For a gateway you started yourself with `--status-bind`
+    /// and OPENHYDRA_STATUS_TOKEN set, as for `announce`; run this with the same token, and
+    /// `--status-url` set to that address if it isn't 127.0.0.1:9465. In the desktop app, use the
+    /// Refresh button on the Models view. No swarm.
+    Refresh(ControlArgs),
     /// Launch a coding tool (Claude Code, OpenCode, …) wired to the local OpenHydra gateway:
     /// sets its endpoint env, defaults the model to `openhydra/auto`, then execs it. No swarm.
     /// See `openhydra launch --list`.
@@ -443,6 +486,190 @@ enum SwarmAction {
     /// (Control member, M5) Send a signed `REMOTE_SCOPE_SET` to a rig: flip one of its models'
     /// share scope (Private/Global/Device) from this device. Needs a stored control credential.
     RemoteScope(SwarmRemoteScopeArgs),
+    /// (Owner) Make an online invite (`openhydra:invite:`) to share with someone joining: they join
+    /// with `swarm join`, and their running node sends the request to this node.
+    Invite(SwarmInviteArgs),
+    /// (Member) Join with an invite: the request is saved here and sent by this node's running agent
+    /// (`serve` or `provide` with the same `--swarms-dir`) until the owner answers.
+    Join(SwarmJoinArgs),
+    /// (Owner) The requests that came in online and wait for your approval (JSON).
+    Pending(SwarmPendingArgs),
+    /// (Owner) Approve a request that came in online; the member's node collects the credential.
+    ApprovePending(SwarmDecideArgs),
+    /// (Owner) Turn a request that came in online down.
+    Deny(SwarmDecideArgs),
+    /// (Owner, credentials v2) Change the swarm's key set: add, retire or revoke an issuing key, or
+    /// accept only credentials v2 (`--min-schema 3`). Members and providers get it with the swarm's
+    /// blobs.
+    Keyset(SwarmKeysetArgs),
+    /// (Owner) Rotate the swarm's root key: a new root takes over (members renew on their own); the
+    /// old one is retired. For a root key that may have leaked.
+    RotateRoot(SwarmRotateRootArgs),
+    /// (Owner) Change the swarm's locator key: where its nodes say they are is sealed under a new
+    /// one. Members get it with the swarm's blobs; old invites no longer locate the owner (their
+    /// addresses still work). Revocations don't need this: a revoked member knew the addresses.
+    RotateLocator(SwarmRotateRootArgs),
+    /// (Owner) The swarm's catalogue: the model names it routes (fix plan D). `--add NAME`, with an
+    /// optional canonical id (`NAME=CANONICAL`) and weights digest (`...@sha256:HEX`); `--remove NAME`;
+    /// `--ignore NAME` (a name members proposed). With none, prints the catalogue and what members
+    /// propose.
+    Catalogue(SwarmCatalogueArgs),
+    /// (Owner) Move the swarm's secret on now (fix plan I): members renew for the new one, on their
+    /// own; one who leaked the old secret learns nothing from the swarm's blobs from then on.
+    RotateSecret(SwarmRotateRootArgs),
+    /// (Owner) Back the swarm up to `--out`, sealed with a passphrase (fix plan I) read from the
+    /// environment variable `--passphrase-env` names (never the command line). A lost passphrase
+    /// can't be recovered. Invite codes aren't kept.
+    Backup(SwarmBackupArgs),
+    /// Restore a swarm this machine is to own from a backup (`--file`). `--lost-machine`: the machine
+    /// it came from is gone; its keys are revoked and the root rotated once the restore has caught
+    /// up (the running node does that online; it signs nothing before).
+    Restore(SwarmRestoreArgs),
+}
+
+#[derive(Args)]
+struct SwarmBackupArgs {
+    #[arg(long)]
+    swarm: String,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long = "passphrase-env", default_value = "OPENHYDRA_BACKUP_PASSPHRASE")]
+    passphrase_env: String,
+    #[command(flatten)]
+    dir: SwarmDirArg,
+}
+
+#[derive(Args)]
+struct SwarmRestoreArgs {
+    #[arg(long)]
+    file: PathBuf,
+    #[arg(long = "lost-machine")]
+    lost_machine: bool,
+    #[arg(long = "passphrase-env", default_value = "OPENHYDRA_BACKUP_PASSPHRASE")]
+    passphrase_env: String,
+    #[command(flatten)]
+    dir: SwarmDirArg,
+}
+
+#[derive(Args)]
+struct SwarmCatalogueArgs {
+    #[arg(long)]
+    swarm: String,
+    #[arg(long = "add")]
+    add: Vec<String>,
+    #[arg(long = "remove")]
+    remove: Vec<String>,
+    #[arg(long = "ignore")]
+    ignore: Vec<String>,
+    #[command(flatten)]
+    dir: SwarmDirArg,
+}
+
+#[derive(Args)]
+struct SwarmRotateRootArgs {
+    #[arg(long)]
+    swarm: String,
+    #[command(flatten)]
+    dir: SwarmDirArg,
+}
+
+#[derive(Args)]
+struct SwarmInviteArgs {
+    #[arg(long)]
+    swarm: String,
+    /// This node's peer id (default: the `--identity` key's), and the addresses members dial it at
+    /// (repeatable; include a relay circuit address when it is behind NAT).
+    #[arg(long)]
+    owner_peer: Option<String>,
+    #[arg(long = "addr")]
+    addrs: Vec<String>,
+    /// How long the invite is good for (hours).
+    #[arg(long, default_value_t = 168)]
+    ttl_hours: u64,
+    /// Approve a request carrying this invite's code without asking.
+    #[arg(long)]
+    auto_approve: bool,
+    /// How many joins an `--auto-approve` invite lets in (default 1; 0: no limit).
+    #[arg(long, default_value_t = 1)]
+    max_uses: u32,
+    /// What an approval grants at most: member (consume + provide), consume, provide.
+    #[arg(long, default_value = "member")]
+    grant: String,
+    #[command(flatten)]
+    dir: SwarmDirArg,
+}
+
+#[derive(Args)]
+struct SwarmJoinArgs {
+    /// The `openhydra:invite:` string.
+    #[arg(long)]
+    invite: String,
+    /// A label for this device (the owner sees it).
+    #[arg(long, default_value = "")]
+    label: String,
+    /// The provider's identity, when it isn't `--identity` (the desktop's two keys): it is enrolled
+    /// to serve the swarm.
+    #[arg(long)]
+    provider_identity: Option<std::path::PathBuf>,
+    #[command(flatten)]
+    dir: SwarmDirArg,
+}
+
+#[derive(Args)]
+struct SwarmPendingArgs {
+    #[arg(long)]
+    swarm: String,
+    #[command(flatten)]
+    dir: SwarmDirArg,
+}
+
+#[derive(Args)]
+struct SwarmDecideArgs {
+    #[arg(long)]
+    swarm: String,
+    /// The requester's member public key (from `swarm pending`).
+    #[arg(long)]
+    member: String,
+    /// What to grant (default: what they asked for): member, consume, provide.
+    #[arg(long)]
+    grant: Option<String>,
+    #[arg(long, default_value_t = 90 * 24 * 3600)]
+    ttl_secs: u64,
+    #[command(flatten)]
+    dir: SwarmDirArg,
+}
+
+#[derive(Args)]
+struct SwarmKeysetArgs {
+    #[arg(long)]
+    swarm: String,
+    /// Add an issuing key valid this many days (new credentials are signed with it).
+    #[arg(long)]
+    add_issuer_days: Option<u64>,
+    /// Accept only credentials of this schema or newer (3: credentials v2 only; 1: all).
+    #[arg(long)]
+    min_schema: Option<u32>,
+    /// Retire an issuing key now (its public key): it signs nothing more; what it signed stays valid
+    /// until it expires.
+    #[arg(long)]
+    retire_issuer: Option<String>,
+    /// Revoke an issuing key now (its public key, for a key that leaked): everything it signed is
+    /// refused from the next key set on.
+    #[arg(long)]
+    revoke_issuer: Option<String>,
+    #[command(flatten)]
+    dir: SwarmDirArg,
+}
+
+/// `member` (consume + provide, the default grant), `consume` (or the older `serve`), `provide`.
+fn grant_caps(grant: &str) -> Result<u32, String> {
+    use openhydra_network::membership::{CAP_PROVIDE, CAP_SERVE};
+    match grant.trim().to_lowercase().as_str() {
+        "member" | "" => Ok(CAP_SERVE | CAP_PROVIDE),
+        "consume" | "serve" => Ok(CAP_SERVE),
+        "provide" => Ok(CAP_PROVIDE),
+        other => Err(format!("invalid grant '{other}' (expected member|consume|provide)")),
+    }
 }
 
 /// The swarms directory, shared by every action. Defaults to `~/.openhydra/swarms`.
@@ -487,13 +714,14 @@ struct SwarmApproveArgs {
     /// Credential validity in seconds (default 90 days).
     #[arg(long, default_value_t = 90 * 24 * 3600)]
     ttl_secs: u64,
-    /// What this credential grants (M5 dedicated control identity):
-    /// `serve` (default) → a consume/serve credential; `control` → a **remote-control**-only
+    /// What this credential grants: `member` (default, decision D1 of 11 Nov) → use the swarm's
+    /// models and serve one's own to it; `consume` (or `serve`) → use only; `provide` → serve only
+    /// (a provider key's credential); `control` → a **remote-control**-only
     /// credential (`CAP_CONTROL`) that can send `swarm remote-scope` commands to flip this owner's rig
     /// models' scope. A control credential is minted against the member's *control* key and carries no
     /// serve access. Granting "both" is two approvals — run this once per request (the member sends a
     /// consume request from their consumer key and a control request from their control key).
-    #[arg(long, default_value = "serve")]
+    #[arg(long, default_value = "member")]
     grant: String,
     #[command(flatten)]
     dir: SwarmDirArg,
@@ -1197,6 +1425,230 @@ fn seed_list(url: &str) -> Result<Option<std::sync::Arc<openhydra_agent::seed_li
     Ok(Some(store))
 }
 
+/// `announce` / `refresh`: where the running agent's status endpoint is.
+#[derive(clap::Args, Debug)]
+struct ControlArgs {
+    /// The agent's `--status-bind` address: host:port or an http:// URL, on loopback only
+    /// (127.0.0.1, [::1] or localhost). Default 127.0.0.1:9464 for `announce`, 127.0.0.1:9465 for
+    /// `refresh`.
+    #[arg(long = "status-url")]
+    status_url: Option<String>,
+}
+
+/// The bearer token for `announce` / `refresh`, from OPENHYDRA_STATUS_TOKEN. An empty one is
+/// refused here: the agent can't have been started with it for control (it refuses control
+/// without a token), so sending it would only fail later with a less helpful 401 or 403.
+fn control_token(action: &str, var: Option<String>) -> Result<String, String> {
+    match var {
+        Some(t) if !t.trim().is_empty() => Ok(t),
+        Some(_) => Err(format!("{action}: OPENHYDRA_STATUS_TOKEN is empty; set it to the token the agent was started with")),
+        None => Err(format!("{action}: set OPENHYDRA_STATUS_TOKEN to the token the agent was started with")),
+    }
+}
+
+/// The `/control/<action>` URL on the agent at `base`, if `base` is plain http on loopback.
+///
+/// Parsed as a URL, not split on `/` and `:` as before: `127.0.0.1:9464@evil.example` passed the
+/// old check (its text before the first `:` is 127.0.0.1) while the HTTP client read it as user
+/// `127.0.0.1` at host `evil.example`, and sent the bearer token there; `[::1]:9464` was refused
+/// (adversarial review 29 Nov). The token is the agent's secret, so it goes only over loopback,
+/// in a URL with no user name or password to confuse a reader.
+fn control_url(base: &str, action: &str) -> Result<reqwest::Url, String> {
+    let refuse = || format!("{action}: --status-url must be http:// on loopback (127.0.0.1, [::1] or localhost), got {base}");
+    let text = if base.contains("://") { base.to_string() } else { format!("http://{base}") };
+    let mut url = reqwest::Url::parse(&text).map_err(|e| format!("{}: {e}", refuse()))?;
+    if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
+        return Err(refuse());
+    }
+    let loopback = match url.domain() {
+        Some(name) => name.eq_ignore_ascii_case("localhost"),
+        // An IP literal (`domain()` is None for one); IPv6 comes bracketed.
+        None => url
+            .host_str()
+            .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
+            .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback()),
+    };
+    if !loopback {
+        return Err(refuse());
+    }
+    // The status server routes on exact paths, so whatever path the caller gave is replaced.
+    url.set_path(&format!("/control/{action}"));
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
+}
+
+/// Where to send a control request for `url` (from [`control_url`]): `localhost` becomes
+/// 127.0.0.1, then [::1], here, never a name lookup. Resolved by the system resolver, a host whose
+/// /etc/hosts lacks `localhost` would ask DNS, and could send the bearer token off the machine
+/// (adversarial review 29 Nov). An IP literal is used as it is.
+fn control_targets(url: &reqwest::Url) -> Vec<reqwest::Url> {
+    if !url.domain().is_some_and(|d| d.eq_ignore_ascii_case("localhost")) {
+        return vec![url.clone()];
+    }
+    ["127.0.0.1", "[::1]"]
+        .into_iter()
+        .filter_map(|ip| {
+            let mut u = url.clone();
+            u.set_host(Some(ip)).ok().map(|()| u)
+        })
+        .collect()
+}
+
+/// POST `/control/<action>` with `token` to the agent at `base`; its answer, or why there is none.
+fn send_control(base: &str, action: &str, token: &str) -> Result<String, String> {
+    let url = control_url(base, action)?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        // No proxy: this reqwest doesn't exempt loopback from HTTP_PROXY / ALL_PROXY, so a proxy
+        // set in the environment would receive the bearer token in clear (adversarial review 29 Nov).
+        .no_proxy()
+        // No redirects: the agent never sends one, and following one would carry the request
+        // (and, to the same host, the token) wherever the answer pointed (adversarial review 29 Nov).
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut last = None;
+    for target in control_targets(&url) {
+        match client.post(target).bearer_auth(token).send() {
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().unwrap_or_default();
+                if !status.is_success() {
+                    return Err(format!("{action}: the agent said {status}: {body}"));
+                }
+                return Ok(body);
+            }
+            // Nothing listening there (`localhost` tried on 127.0.0.1, the agent on [::1]): the next.
+            Err(e) if e.is_connect() => last = Some(e),
+            Err(e) => return Err(format!("{action}: the agent at {base} didn't answer ({e})")),
+        }
+    }
+    Err(format!(
+        "{action}: no agent answered at {base} ({}); is it running with --status-bind?",
+        last.map_or_else(String::new, |e| e.to_string())
+    ))
+}
+
+/// `announce` / `refresh`: POST `/control/<action>` to the running agent at `args.status_url` (or
+/// `default`) with OPENHYDRA_STATUS_TOKEN, and print what it says.
+fn control(args: ControlArgs, action: &str, default: &str) -> Result<(), String> {
+    let token = control_token(action, std::env::var("OPENHYDRA_STATUS_TOKEN").ok())?;
+    let base = args.status_url.unwrap_or_else(|| default.to_string());
+    println!("{}", send_control(&base, action, &token)?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::{control_targets, control_token, control_url, send_control};
+    use std::io::{Read, Write};
+
+    /// Adversarial review 29 Nov: `localhost` is never looked up (DNS could send the token off the
+    /// machine): it is tried as 127.0.0.1, then [::1].
+    #[test]
+    fn localhost_is_mapped_to_loopback_not_resolved() {
+        let targets = |s: &str| control_targets(&control_url(s, "announce").unwrap()).iter().map(|u| u.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            targets("localhost:9465"),
+            ["http://127.0.0.1:9465/control/announce", "http://[::1]:9465/control/announce"]
+        );
+        assert_eq!(targets("http://LocalHost:1/"), ["http://127.0.0.1:1/control/announce", "http://[::1]:1/control/announce"]);
+        assert_eq!(targets("127.0.0.1:9464"), ["http://127.0.0.1:9464/control/announce"]);
+        assert_eq!(targets("[::1]:9464"), ["http://[::1]:9464/control/announce"]);
+    }
+
+    /// One HTTP exchange on `listener`: reads the request head, answers `reply`; the head read.
+    fn answer_once(listener: std::net::TcpListener, reply: String) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && s.read(&mut byte).unwrap() == 1 {
+                head.push(byte[0]);
+            }
+            s.write_all(reply.as_bytes()).unwrap();
+            String::from_utf8_lossy(&head).into_owned()
+        })
+    }
+
+    /// Adversarial review 29 Nov: a redirect from whatever answers on the status port is not
+    /// followed, so the request and its token go nowhere else.
+    #[test]
+    fn a_redirect_is_not_followed() {
+        let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let elsewhere_port = elsewhere.local_addr().unwrap().port();
+        elsewhere.set_nonblocking(true).unwrap();
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("localhost:{}", first.local_addr().unwrap().port());
+        let served = answer_once(
+            first,
+            format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{elsewhere_port}/control/announce\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        );
+        let err = send_control(&base, "announce", "s3cret").unwrap_err();
+        assert!(err.contains("307"), "{err}");
+        // `localhost` reached the 127.0.0.1 listener, with the token.
+        let head = served.join().unwrap();
+        assert!(head.starts_with("POST /control/announce HTTP/1.1\r\n"), "{head}");
+        assert!(head.to_ascii_lowercase().contains("authorization: bearer s3cret"), "{head}");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(elsewhere.accept().is_err(), "the redirect was followed");
+    }
+
+    #[test]
+    fn control_url_takes_loopback_only() {
+        let ok = |s: &str| control_url(s, "announce").map(|u| u.to_string());
+        assert_eq!(ok("127.0.0.1:9464").unwrap(), "http://127.0.0.1:9464/control/announce");
+        assert_eq!(ok("http://127.0.0.1:9464/").unwrap(), "http://127.0.0.1:9464/control/announce");
+        assert_eq!(ok("[::1]:9464").unwrap(), "http://[::1]:9464/control/announce", "IPv6 loopback was refused before");
+        assert_eq!(ok("localhost:9465").unwrap(), "http://localhost:9465/control/announce");
+        assert_eq!(ok("LOCALHOST:9465").unwrap(), "http://localhost:9465/control/announce");
+        assert_eq!(ok("127.8.9.10:1").unwrap(), "http://127.8.9.10:1/control/announce");
+        // Whatever path or query was given, the request goes to the control path.
+        assert_eq!(ok("http://127.0.0.1:9464/status?x=1#f").unwrap(), "http://127.0.0.1:9464/control/announce");
+    }
+
+    #[test]
+    fn control_url_refuses_bypasses_and_other_hosts() {
+        for bad in [
+            // The review's bypass: user `127.0.0.1`, password `9464`, host evil.example.
+            "127.0.0.1:9464@evil.example",
+            "http://127.0.0.1:9464@evil.example/",
+            "http://127.0.0.1@evil.example:9464",
+            // User info on a loopback host: refused too, so no reader can mistake the host.
+            "http://user:pw@127.0.0.1:9464",
+            "http://user@localhost:9464",
+            // Not loopback.
+            "evil.example:9464",
+            "10.0.0.5:9464",
+            "0.0.0.0:9464",
+            "[::]:9464",
+            "[2001:db8::1]:9464",
+            "localhost.evil.example:9464",
+            "127.0.0.1.evil.example:9464",
+            // Other schemes: the token is meant for this plain-HTTP loopback endpoint only.
+            "https://127.0.0.1:9464",
+            "ftp://127.0.0.1:9464",
+            "file:///etc/passwd",
+            // Unparseable.
+            "",
+            "http://",
+        ] {
+            assert!(control_url(bad, "announce").is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn control_token_must_be_set_and_non_empty() {
+        assert_eq!(control_token("announce", Some("s3cret".into())).unwrap(), "s3cret");
+        let empty = control_token("announce", Some(String::new())).unwrap_err();
+        assert!(empty.contains("empty"), "{empty}");
+        assert!(control_token("announce", Some("  ".into())).unwrap_err().contains("empty"));
+        assert!(control_token("refresh", None).unwrap_err().contains("set OPENHYDRA_STATUS_TOKEN"));
+    }
+}
+
 /// `probe`: run [`openhydra_agent::probe`] on the started node, print its JSON report, and exit 1
 /// when it found problems.
 fn probe(net: NetworkHandle, args: ProbeArgs) -> Result<(), String> {
@@ -1325,6 +1777,8 @@ fn run() -> Result<(), String> {
     //  • `launch` just execs a coding tool wired to the local gateway.
     //  • `connect` writes an OpenHydra block into a coding tool's config file and exits.
     let role = match cli.role {
+        Role::Announce(args) => return control(args, "announce", "127.0.0.1:9464"),
+        Role::Refresh(args) => return control(args, "refresh", "127.0.0.1:9465"),
         Role::PeerId => {
             let config = cli.node.into_config();
             let id = openhydra_network::identity::Identity::load_or_create(&config.identity_path)
@@ -1494,7 +1948,9 @@ fn run() -> Result<(), String> {
                     // to the member's control key), serve credentials are SERVE-only. "Both" is two
                     // approvals, one per key (see --grant help), so it is not a single grant here.
                     let (caps, kind) = match a.grant.trim().to_lowercase().as_str() {
-                        "serve" | "" => (CAP_SERVE, "serve"),
+                        "serve" | "consume" => (CAP_SERVE, "consume"),
+                        "member" | "" => (CAP_SERVE | openhydra_network::membership::CAP_PROVIDE, "member (consume + provide)"),
+                        "provide" => (openhydra_network::membership::CAP_PROVIDE, "provide"),
                         "control" => (CAP_CONTROL, "control"),
                         "both" => {
                             return Err("--grant both is two approvals: run `swarm approve --grant \
@@ -1503,7 +1959,7 @@ fn run() -> Result<(), String> {
                                 .to_string())
                         }
                         other => {
-                            return Err(format!("invalid --grant '{other}' (expected serve|control)"))
+                            return Err(format!("invalid --grant '{other}' (expected member|consume|provide|control)"))
                         }
                     };
                     let out = openhydra_agent::swarms::approve_member_with_caps(
@@ -1603,6 +2059,97 @@ fn run() -> Result<(), String> {
                         }
                     }
                 }
+                SwarmAction::Invite(a) => {
+                    let owner = match a.owner_peer {
+                        Some(p) => p,
+                        None => openhydra_network::identity::Identity::load_or_create(&identity_path).map_err(|e| format!("load identity: {e}"))?.libp2p_peer_id.to_string(),
+                    };
+                    let magnet = openhydra_agent::swarms::create_invite(
+                        &resolve_dir(a.dir.swarms_dir),
+                        a.swarm.trim(),
+                        &owner,
+                        &a.addrs,
+                        a.ttl_hours.saturating_mul(3_600_000),
+                        a.auto_approve,
+                        grant_caps(&a.grant)?,
+                        0,
+                        if a.auto_approve { a.max_uses } else { 0 },
+                        now_ms,
+                    )?;
+                    println!("{magnet}");
+                }
+                SwarmAction::Join(a) => {
+                    let consumer = openhydra_network::identity::Identity::load_or_create(&identity_path).map_err(|e| format!("load identity: {e}"))?;
+                    let provider = match a.provider_identity {
+                        Some(p) => Some(openhydra_network::identity::Identity::load_or_create(&p).map_err(|e| format!("load provider identity: {e}"))?),
+                        None => None,
+                    };
+                    let v = openhydra_agent::swarms::request_join(&resolve_dir(a.dir.swarms_dir), a.invite.trim(), &consumer, provider.as_ref(), None, a.label.trim(), now_ms)?;
+                    eprintln!("openhydra-agent: join saved; this node's running agent sends it to the owner until they answer");
+                    println!("{}", serde_json::to_string(&v).map_err(|e| format!("serialize: {e}"))?);
+                }
+                SwarmAction::Pending(a) => {
+                    let rec = openhydra_agent::swarms::read_swarm(&resolve_dir(a.dir.swarms_dir), a.swarm.trim())?.ok_or("no such swarm here")?;
+                    println!("{}", serde_json::to_string(&rec.to_view().pending).map_err(|e| format!("serialize: {e}"))?);
+                }
+                SwarmAction::ApprovePending(a) => {
+                    let caps = a.grant.as_deref().map(grant_caps).transpose()?;
+                    openhydra_agent::swarms::approve_pending(&resolve_dir(a.dir.swarms_dir), a.swarm.trim(), a.member.trim(), caps, a.ttl_secs, now_ms)?;
+                    eprintln!("openhydra-agent: approved; the member's node collects it on its next ask");
+                }
+                SwarmAction::Deny(a) => {
+                    openhydra_agent::swarms::deny_pending(&resolve_dir(a.dir.swarms_dir), a.swarm.trim(), a.member.trim())?;
+                }
+                SwarmAction::Keyset(a) => {
+                    let v = openhydra_agent::swarms::change_keyset(
+                        &resolve_dir(a.dir.swarms_dir),
+                        a.swarm.trim(),
+                        a.add_issuer_days,
+                        a.retire_issuer.as_deref(),
+                        a.revoke_issuer.as_deref(),
+                        a.min_schema,
+                        now_ms,
+                    )?;
+                    eprintln!("openhydra-agent: key set version {v} signed; members get it with the swarm's blobs");
+                }
+                SwarmAction::RotateRoot(a) => {
+                    let root = openhydra_agent::swarms::rotate_root(&resolve_dir(a.dir.swarms_dir), a.swarm.trim(), now_ms)?;
+                    eprintln!("openhydra-agent: the swarm's root is now {root}; members get the hand-over with the swarm's blobs and renew");
+                }
+                SwarmAction::Backup(a) => {
+                    let pass = std::env::var(&a.passphrase_env).map_err(|_| format!("set the passphrase in the environment variable {}", a.passphrase_env))?;
+                    let text = openhydra_agent::swarms::export_backup(&resolve_dir(a.dir.swarms_dir), a.swarm.trim(), &pass, now_ms)?;
+                    openhydra_agent::swarms::write_backup_file(&a.out, &text)?;
+                    eprintln!("openhydra-agent: backed up to {} (keep the passphrase: it can't be recovered)", a.out.display());
+                }
+                SwarmAction::Restore(a) => {
+                    let pass = std::env::var(&a.passphrase_env).map_err(|_| format!("set the passphrase in the environment variable {}", a.passphrase_env))?;
+                    let text = std::fs::read_to_string(&a.file).map_err(|e| format!("read {}: {e}", a.file.display()))?;
+                    let v = openhydra_agent::swarms::import_backup(&resolve_dir(a.dir.swarms_dir), &text, &pass, a.lost_machine)?;
+                    eprintln!("openhydra-agent: restored; this node's running agent catches it up with the swarm before it signs anything");
+                    println!("{}", serde_json::to_string(&v).map_err(|e| format!("serialize: {e}"))?);
+                }
+                SwarmAction::RotateSecret(a) => {
+                    let epoch = openhydra_agent::swarms::rotate_secret_now(&resolve_dir(a.dir.swarms_dir), a.swarm.trim(), now_ms)?;
+                    eprintln!("openhydra-agent: the swarm's secret is now at epoch {epoch}; members renew for it on their own");
+                }
+                SwarmAction::Catalogue(a) => {
+                    let dir = resolve_dir(a.dir.swarms_dir);
+                    for n in &a.ignore {
+                        openhydra_agent::swarms::ignore_proposed(&dir, a.swarm.trim(), n)?;
+                    }
+                    if !a.add.is_empty() || !a.remove.is_empty() {
+                        let add = a.add.iter().map(|s| openhydra_agent::swarms::parse_catalogue_entry(s)).collect::<Result<Vec<_>, _>>()?;
+                        let v = openhydra_agent::swarms::catalogue_change(&dir, a.swarm.trim(), add, &a.remove, now_ms)?;
+                        eprintln!("openhydra-agent: catalogue version {v}; members get it with the swarm's blobs");
+                    }
+                    let v = openhydra_agent::swarms::read_swarm(&dir, a.swarm.trim())?.ok_or("no such swarm here")?.to_view();
+                    println!("{}", serde_json::json!({"catalogue": v.catalogue, "version": v.catalogue_version, "proposed": v.proposed_models}));
+                }
+                SwarmAction::RotateLocator(a) => {
+                    openhydra_agent::swarms::rotate_locator_key(&resolve_dir(a.dir.swarms_dir), a.swarm.trim())?;
+                    eprintln!("openhydra-agent: new locator key; this node's running agent publishes it, and its nodes' locators under it, within seconds");
+                }
                 SwarmAction::RemoteScope(a) => {
                     use openhydra_network::identity::Identity;
                     use openhydra_network::membership::CAP_CONTROL;
@@ -1675,10 +2222,28 @@ fn run() -> Result<(), String> {
         other => other, // Provide | Serve | Probe — need the swarm
     };
     let status_bind = cli.node.status_bind.clone();
-    let config = cli.node.into_config();
+    let mut config = cli.node.into_config();
+    // The probe checks that every relay grants a reservation.
+    if matches!(role, Role::Probe(_)) {
+        config.reserve_relays = openhydra_network::relay::ReservePolicy::AllRelays;
+        config.consumer_connection = openhydra_network::on_demand::ConsumerConnection::Held;
+    }
+    // A provider must be reachable whatever it shares: it reserves from start-up rather than at its
+    // first global announce (a provider sharing only private or device-scoped models never makes
+    // one), and it holds its connections (adversarial review 29 Nov).
+    if matches!(role, Role::Provide(_)) {
+        config.provides = true;
+        config.consumer_connection = openhydra_network::on_demand::ConsumerConnection::Held;
+    }
     let private_deployment = !openhydra_network::node::joins_public_network(&config);
     // Start the swarm first; both roles need the live node.
+    let _ = IDENTITY_PATH.set(config.identity_path.clone());
+    let identity_file = config.identity_path.clone();
     let net = NetworkHandle::start(config)?;
+    // Fix plan I (D10): the node's key, readable by this user only (on Windows, its access list).
+    if let Err(e) = openhydra_agent::file_access::restrict_to_user(&identity_file) {
+        eprintln!("openhydra-agent: WARNING: {e}");
+    }
     eprintln!(
         "openhydra-agent: node up — libp2p={} openhydra={}",
         net.libp2p_peer_id(),
@@ -1715,6 +2280,7 @@ fn run() -> Result<(), String> {
             economy: std::sync::Arc::clone(&economy),
             started_at_ms,
             token: std::env::var("OPENHYDRA_STATUS_TOKEN").ok(),
+            control: (!matches!(role, Role::Probe(_))).then(|| net.control_client()),
         }
         .spawn(&bind)?;
         eprintln!("openhydra-agent: status endpoint at http://{local}/status");
@@ -2129,6 +2695,10 @@ fn run_provider<A: EngineAdapter + Send + Sync + 'static>(
     economy: std::sync::Arc<EconomyStats>,
 ) -> Result<(), String> {
     let mut args = args;
+    let swarm_client = net.swarm_client();
+    // Online enrollment: this node answers members joining or renewing in the swarms it owns.
+    // Only with an identity to answer them (review 2 Dec: taken without a handler, they waited for ever).
+    let mut enroll_inbox = if args.swarms_dir.is_some() && node_identity().is_some() { net.enable_enroll().ok() } else { None };
     let most = openhydra_network::swarm::ANNOUNCE_REFRESH_MAX.as_secs();
     if args.reannounce_secs > most {
         eprintln!("openhydra-agent: --reannounce-secs {} lowered to {most} (records last 300 s, and nothing else refreshes them)", args.reannounce_secs);
@@ -2212,18 +2782,49 @@ fn run_provider<A: EngineAdapter + Send + Sync + 'static>(
         provider = provider
             .with_swarm_authorizer(openhydra_agent::swarms::SwarmAuthorizer::new(dir));
     }
-    // --allow-swarm-peers: the members of the swarms this provider owns, and its own gateway.
+    // The swarm loop's view of its swarms' providers (verified adverts): the allowlist takes them too.
+    let swarm_directory = openhydra_agent::swarm_sync::SwarmDirectory::new();
+    // --allow-swarm-peers: a fixed set of peer ids, checked when a connection is made, before any
+    // credential is presented (fix plan A, Sam 2 Dec 2026): the members of the swarms this provider
+    // owns, the owner nodes of the swarms it belongs to, the providers their verified adverts name,
+    // and its own gateway. Members are never listed to anyone but the owner, so other members of a
+    // swarm this provider only belongs to can't connect under it: there, membership is checked at
+    // the inference layer (each request's credential), and this switch is better left off.
     if ALLOW_SWARM_PEERS.load(std::sync::atomic::Ordering::SeqCst) {
         let dir = args.swarms_dir.clone().ok_or("--allow-swarm-peers on a provider needs --swarms-dir (the swarms whose members may connect)")?;
+        let member_of = openhydra_agent::swarms::read_all_swarms(&dir).iter().filter(|r| r.role == openhydra_agent::swarms::SwarmRole::Member).count();
+        if member_of > 0 {
+            eprintln!(
+                "openhydra-agent: WARNING: --allow-swarm-peers on a provider that is a member (not the owner) of {member_of} swarm(s): \
+                 their other members aren't listed to anyone but the owner, so they can't connect to serve requests. \
+                 Membership is checked on every request regardless (the credential); drop --allow-swarm-peers to serve those swarms."
+            );
+        }
         let own_gateway = args.self_consumer.clone();
-        keep_credential_peers("the members of the swarms this provider owns", move |now| {
-            let mut peers = openhydra_agent::swarms::owned_member_peer_ids(&dir, now);
+        let directory = std::sync::Arc::clone(&swarm_directory);
+        keep_credential_peers("the members of the swarms this provider owns, its swarms' owner nodes and providers", move |now| {
+            let mut peers = openhydra_agent::swarms::swarm_peer_ids(&dir, now);
+            peers.extend(directory.provider_peer_ids(None, now));
             peers.extend(own_gateway.clone());
             peers
         });
     }
 
     let provider = std::sync::Arc::new(provider);
+    // Private swarms v2: this provider's adverts to its swarms, their lists, its own credentials.
+    if let (Some(dir), Some(id)) = (args.swarms_dir.clone(), node_identity()) {
+        let p = std::sync::Arc::clone(&provider);
+        let models: std::sync::Arc<dyn Fn(&str, bool) -> Vec<String> + Send + Sync> = std::sync::Arc::new(move |s, owned| p.swarm_models(s, owned));
+        if let Some(inbox) = enroll_inbox.take() {
+            openhydra_agent::swarm_sync::spawn_enroll_handler(dir.clone(), id.libp2p_peer_id.to_string(), inbox);
+        }
+        openhydra_agent::swarm_sync::spawn(
+            dir,
+            swarm_client,
+            swarm_directory,
+            openhydra_agent::swarm_sync::SyncRole { consumer: None, provider: Some((id, models)) },
+        );
+    }
     if args.warm_up_secs > 0 {
         // On its own thread so the wait is bounded: a cold engine can't be interrupted mid-request.
         let warm = std::sync::Arc::clone(&provider);
@@ -2249,6 +2850,10 @@ fn run_provider<A: EngineAdapter + Send + Sync + 'static>(
     // just finished warming up) can fail a request or two, which used to stop the provider at once
     // (live, 10 Nov: llama.cpp's /props, answered fine seconds later). Retry for ~30 s; a wrong
     // engine URL still stops it, just a little later.
+    // Taken before the first announce, not after: a network bump (first relay reservation, first
+    // gossip peer) or an "Announce now" while it runs is still owed a re-announce by the serve loop
+    // (adversarial review 29 Nov).
+    let announce_mark = provider.announce_mark();
     let mut tries = 0;
     let announced = loop {
         match provider.announce_models() {
@@ -2293,7 +2898,8 @@ fn run_provider<A: EngineAdapter + Send + Sync + 'static>(
     // endpoint every 2s.
     let pub_provider = std::sync::Arc::clone(&provider);
     spawn_economy_publisher("provider", economy, move || pub_provider.economy_snapshot());
-    provider.run_inbound(
+    provider.run_inbound_since(
+        announce_mark,
         Duration::from_millis(500),
         Duration::from_secs(args.reannounce_secs),
         args.max_concurrency,
@@ -2440,10 +3046,26 @@ fn serve(
     let embeddings = args.byok.embedding_config();
     let byok = args.byok.clone().into_config();
     // M2: imported-card routing (verified providers dialable by peer id without discovery).
-    let cards = args.cards_file.clone().map(|p| {
+    let mut cards = args.cards_file.clone().map(|p| {
         eprintln!("openhydra-agent: card imports at {}", p.display());
         openhydra_agent::cards::CardStore::new(p)
     });
+    // Private swarms v2: the models this gateway's swarms advertise, routed as private cards; and
+    // the gateway's own credentials when it owns a swarm.
+    if let (Some(dir), Some(id)) = (args.swarms_dir.clone(), node_identity()) {
+        let directory = openhydra_agent::swarm_sync::SwarmDirectory::new();
+        let store = cards.get_or_insert_with(|| openhydra_agent::cards::CardStore::new(dir.join("no-imported-cards.json")));
+        store.attach_swarm_directory(std::sync::Arc::clone(&directory));
+        if let Ok(inbox) = net.enable_enroll() {
+            openhydra_agent::swarm_sync::spawn_enroll_handler(dir.clone(), id.libp2p_peer_id.to_string(), inbox);
+        }
+        openhydra_agent::swarm_sync::spawn(
+            dir,
+            net.swarm_client(),
+            directory,
+            openhydra_agent::swarm_sync::SyncRole { consumer: Some(id), provider: None },
+        );
+    }
     // M4-base: present a held swarm credential so a private provider serves us.
     let creds = args.swarms_dir.clone().map(|p| {
         eprintln!("openhydra-agent: swarm credentials from {}", p.display());
@@ -2451,13 +3073,17 @@ fn serve(
     });
     // --allow-swarm-peers: the providers of this gateway's imported cards, and its own provider.
     if ALLOW_SWARM_PEERS.load(std::sync::atomic::Ordering::SeqCst) {
-        if cards.is_none() && args.self_provider.is_none() {
-            return Err("--allow-swarm-peers on a gateway needs --cards-file or --self-provider (the providers it may reach)".into());
+        if cards.is_none() && args.self_provider.is_none() && args.swarms_dir.is_none() {
+            return Err("--allow-swarm-peers on a gateway needs --cards-file, --self-provider or --swarms-dir (the peers it may reach)".into());
         }
-        let (cards, own) = (cards.clone(), args.self_provider.clone());
-        keep_credential_peers("this gateway's imported cards", move |now| {
+        let (cards, own, swarms) = (cards.clone(), args.self_provider.clone(), args.swarms_dir.clone());
+        keep_credential_peers("this gateway's imported cards and swarms", move |now| {
             let mut peers = cards.as_ref().map(|c| c.provider_peer_ids(now)).unwrap_or_default();
             peers.extend(own.clone());
+            // Fix plan A: its swarms' owner nodes, members (of swarms it owns) and waiting joiners.
+            if let Some(dir) = swarms.as_ref() {
+                peers.extend(openhydra_agent::swarms::swarm_peer_ids(dir, now));
+            }
             peers
         });
     }

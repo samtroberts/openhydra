@@ -28,6 +28,8 @@
 #                                                    #  peers.conf drop-ins, then
 #                                                    #  daemon-reload + restart
 #   SSH_KEY=~/.ssh/other_key ./ops/bootstrap/deploy_libp2p.sh
+#   ALLOW_OLD_UNIT=1 ./ops/bootstrap/deploy_libp2p.sh  # roll the binary out onto a unit without
+#                                                    #  StateDirectory= (refused otherwise)
 #
 # Out of scope (one-time provisioning, done by hand for the existing fleet):
 # identity-key generation, firewall (ufw/iptables) setup, swap, disk prep.
@@ -103,8 +105,13 @@ build_binary() {
     command -v python3 >/dev/null || { echo "ERROR: python3 is needed to read cargo's build report" >&2; exit 1; }
     local report
     report="$(mktemp)"
-    cargo zigbuild --release --target x86_64-unknown-linux-gnu \
-        -p openhydra-network --bin openhydra-bootstrap --no-default-features \
+    # jemalloc is the bootstrap's allocator on Linux (feature `bootstrap-jemalloc`, 30 Nov 2026): named
+    # here because `--no-default-features` would otherwise leave it out without a word (adversarial
+    # review 30 Nov), and the binary is checked for it below. jemalloc's own configure script takes
+    # its archiver from AR, and the Mac's `ar` leaves the Linux library empty (the link then fails
+    # with undefined `_rjem_*` symbols; tried 30 Nov), so zig's archiver is named here.
+    AR="zig ar" RANLIB="zig ranlib" cargo zigbuild --release --target x86_64-unknown-linux-gnu \
+        -p openhydra-network --bin openhydra-bootstrap --no-default-features --features bootstrap-jemalloc \
         --message-format=json-render-diagnostics > "$report"
     # The `compiler-artifact` message for the openhydra-bootstrap binary: its path, and whether it
     # was reused (fresh) or built now.
@@ -124,6 +131,17 @@ for line in open(sys.argv[1]):
     [[ -n "$found" ]] || { echo "ERROR: cargo reported no openhydra-bootstrap binary" >&2; exit 1; }
     BINARY="${found% *}"
     echo "  cargo ${found##* }: $BINARY"
+}
+
+# The bootstrap must carry jemalloc (its memory figures assume it: glibc kept 880 MB after a 2,500-user
+# surge where jemalloc went back to 466 MB, 30 Nov). jemalloc's own messages start with "<jemalloc>",
+# and they survive stripping.
+check_jemalloc() {
+    LC_ALL=C grep -aq '<jemalloc>' "$BINARY" || {
+        echo "ERROR: $BINARY has no jemalloc in it (built without the bootstrap-jemalloc feature?)" >&2
+        exit 1
+    }
+    echo "  jemalloc: present"
 }
 
 if [[ "$RECONFIGURE_PEERS" == false ]]; then
@@ -157,6 +175,7 @@ if [[ "$RECONFIGURE_PEERS" == false ]]; then
         echo "ERROR: $BINARY doesn't look like openhydra-bootstrap" >&2
         exit 1
     fi
+    check_jemalloc
     BIN_SHA="$(shasum -a 256 "$BINARY" | cut -d' ' -f1)"
     if [[ "${1:-}" == "" ]]; then
         SOURCE_DESC="$(git rev-parse --short HEAD)"
@@ -279,8 +298,21 @@ on_interrupt() {
 # a failed backup made the rollback a no-op).
 deploy_node() {
     local label="$1" target="$2" service="$3" use_sudo="$4"
-    local tmp got old
+    local tmp got old sd
     echo "── ${label} (${target}, ${service}) ──"
+
+    # The binary keeps the ingress caps' first-seen memory in the unit's StateDirectory=. On a unit
+    # from before it, the binary runs without one: every restart forgets who was seen and opens a
+    # fresh grace hour (second adversarial review, 29 Nov). Install the current unit first.
+    sd="$(unit_prop "$target" "$use_sudo" "$service" StateDirectory)" || sd=""
+    if [[ -z "$sd" ]]; then
+        if [[ "${ALLOW_OLD_UNIT:-}" == 1 ]]; then
+            echo "  ! ${service} has no StateDirectory= (an old unit); deploying anyway (ALLOW_OLD_UNIT=1)" >&2
+        else
+            echo "  ✗ ${service} on ${label} has no StateDirectory= (an old unit): run --apply-unit first, or set ALLOW_OLD_UNIT=1. Nothing changed. ABORTING." >&2
+            return 1
+        fi
+    fi
 
     echo "  uploading binary…"
     # A fresh temporary file (not a fixed /tmp path someone else could have put a file at).
@@ -425,9 +457,10 @@ apply_unit_node() {
         && remote "$target" "$use_sudo" "systemctl daemon-reload" \
         && remote "$target" "$use_sudo" "systemctl restart ${service}" \
         && health_check "$label" "$target" "$use_sudo" "$service" "$cur" \
-        && [[ "$(unit_prop "$target" "$use_sudo" "$service" MemoryMax)" =~ ^[1-9][0-9]*$ ]]; then
+        && [[ "$(unit_prop "$target" "$use_sudo" "$service" MemoryMax)" =~ ^[1-9][0-9]*$ ]] \
+        && [[ -n "$(unit_prop "$target" "$use_sudo" "$service" StateDirectory)" ]]; then
         CHANGING=""
-        echo "  ✓ unit applied (MemoryMax $(unit_prop "$target" "$use_sudo" "$service" MemoryMax), hardening on)"
+        echo "  ✓ unit applied (MemoryMax $(unit_prop "$target" "$use_sudo" "$service" MemoryMax), StateDirectory $(unit_prop "$target" "$use_sudo" "$service" StateDirectory), hardening on)"
         return 0
     fi
     echo "  ✗ the new unit didn't come up healthy; restoring the old one…" >&2

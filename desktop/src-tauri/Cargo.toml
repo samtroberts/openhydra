@@ -38,6 +38,11 @@ libp2p-stream = { path = "../../network/patched-deps/libp2p-stream" }
 # An expired address is tested again, with fast probes after start (see its CHANGELOG.md); same
 # reason.
 libp2p-autonat = { path = "../../network/patched-deps/libp2p-autonat" }
+# A session's buffers over 16 KiB are released once empty again (see its CHANGELOG.md); same
+# reason.
+libp2p-noise = { path = "../../network/patched-deps/libp2p-noise" }
+# A relay can end circuits that carry next to nothing (see its CHANGELOG.md); same reason.
+libp2p-relay = { path = "../../network/patched-deps/libp2p-relay" }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -9,7 +9,7 @@
 [workspace]
 resolver = "2"
 members = ["network", "protocol", "agent"]
-# The patched libp2p-quic, libp2p-mdns, libp2p-kad, libp2p-dcutr, libp2p-gossipsub, libp2p-request-response, libp2p-swarm and libp2p-stream live inside the `network` tree and are consumed via
+# The patched libp2p-quic, libp2p-mdns, libp2p-kad, libp2p-dcutr, libp2p-gossipsub, libp2p-request-response, libp2p-swarm, libp2p-stream, libp2p-autonat, libp2p-noise and libp2p-relay live inside the `network` tree and are consumed via
 # the [patch] below, not as workspace members. `engine-mlx/rust` (the built-in Mac engine's linking crate) is its own workspace.
 exclude = [
     "network/patched-deps/libp2p-quic",
@@ -21,6 +21,8 @@ exclude = [
     "network/patched-deps/libp2p-swarm",
     "network/patched-deps/libp2p-stream",
     "network/patched-deps/libp2p-autonat",
+    "network/patched-deps/libp2p-noise",
+    "network/patched-deps/libp2p-relay",
     "engine-mlx/rust",
 ]
 
@@ -61,3 +63,8 @@ libp2p-swarm = { path = "network/patched-deps/libp2p-swarm" }
 # A reply's tokens are pushed to its consumer on a stream of their own (#4): opens only on an
 # existing connection, prefers a direct one, negotiates opens concurrently (see its CHANGELOG.md).
 libp2p-stream = { path = "network/patched-deps/libp2p-stream" }
+# A session's buffers over 16 KiB are released once empty again, instead of being kept at the
+# largest frame carried (see its CHANGELOG.md).
+libp2p-noise = { path = "network/patched-deps/libp2p-noise" }
+# A relay can end circuits that carry next to nothing (see its CHANGELOG.md).
+libp2p-relay = { path = "network/patched-deps/libp2p-relay" }

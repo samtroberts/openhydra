@@ -25,15 +25,30 @@ Environment=RUST_LOG=info
 Restart=always
 RestartSec=5
 LimitNOFILE=65536
+# glibc keeps freed memory for reuse; these hand big blocks straight back and trim the heap sooner:
+# 85 MB less at 577 users (load run 2, 31 Oct; bootstrap scaling plan, phase 0). Since 30 Nov the
+# bootstrap's allocator on Linux is jemalloc (feature `bootstrap-jemalloc`), so these only touch
+# what C code allocates; jemalloc's own settings would be `_RJEM_MALLOC_CONF`.
+Environment=GLIBC_TUNABLES=glibc.malloc.mmap_threshold=262144:glibc.malloc.trim_threshold=1048576
 # The servers have 1 GB: past this the process restarts, rather than the box running out of memory
-# and taking SSH down with it (review 2026-10-29: no cap at all).
-MemoryHigh=384M
-MemoryMax=512M
+# and taking SSH down with it (review 2026-10-29: no cap at all). 512 MB held under 600 users; 850 MB
+# held about 1,100 at 647 MB (load run 2), leaving the rest for the system and SSH.
+MemoryMax=850M
+# No MemoryHigh: above it the kernel throttles the process and reclaims its pages, and with swap off
+# (below) there is little to reclaim but its own code and file pages, so it froze for minutes before
+# MemoryMax restarted it (adversarial review 29 Nov), a bootstrap answering nothing all that time.
+# A restart at MemoryMax is quicker, and the agents fail over meanwhile.
 # No swapping instead of the restart (the Linodes have 2.5 GB of swap).
 MemorySwapMax=0
 
-# Systemd hardening. The service only reads its key and binary (both root-owned except the key,
-# which the service user owns, 0600); it writes nothing on disk.
+# Its one writable place: /var/lib/openhydra-bootstrap (systemd makes it, owned by the service user,
+# and passes it as $STATE_DIRECTORY), for the ingress caps' first-seen memory, a few MB, saved every
+# minute and on stop, so a restart doesn't put every provider back on an hour's probation.
+StateDirectory=openhydra-bootstrap
+StateDirectoryMode=0700
+
+# Systemd hardening. Besides its state directory the service only reads its key and binary (both
+# root-owned except the key, which the service user owns, 0600).
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

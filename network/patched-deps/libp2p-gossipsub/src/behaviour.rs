@@ -3068,21 +3068,25 @@ where
         &mut self,
         connection_id: ConnectionId,
         peer: PeerId,
-        _: &Multiaddr,
-        _: &Multiaddr,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        Ok(Handler::new(self.config.protocol_config()).for_connection(peer, connection_id))
+        Ok(Handler::new(self.config.protocol_config())
+            .for_connection(peer, connection_id)
+            .relayed(is_relayed(local_addr) || is_relayed(remote_addr)))
     }
 
     fn handle_established_outbound_connection(
         &mut self,
         connection_id: ConnectionId,
         peer: PeerId,
-        _: &Multiaddr,
+        addr: &Multiaddr,
         _: Endpoint,
         _: PortUse,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        Ok(Handler::new(self.config.protocol_config()).for_connection(peer, connection_id))
+        Ok(Handler::new(self.config.protocol_config())
+            .for_connection(peer, connection_id)
+            .relayed(is_relayed(addr)))
     }
 
     fn on_connection_handler_event(
@@ -3535,4 +3539,9 @@ pub fn openhydra_rate_allow(buckets: &mut HashMap<PeerId, (f64, Instant)>, peer:
     } else {
         false
     }
+}
+
+/// OpenHydra patch (30 Nov 2026): whether a connection address runs through a relay circuit.
+fn is_relayed(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| matches!(p, libp2p_core::multiaddr::Protocol::P2pCircuit))
 }

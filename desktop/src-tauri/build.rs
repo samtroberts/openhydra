@@ -68,6 +68,8 @@ const COMMANDS: &[&str] = &[
     "cli_status",
     "install_cli",
     "uninstall_cli",
+    "announce_now",
+    "refresh_models",
 ];
 
 fn main() {

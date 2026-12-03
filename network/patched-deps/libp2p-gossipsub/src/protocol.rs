@@ -107,7 +107,7 @@ where
 
     fn upgrade_inbound(self, socket: TSocket, protocol_id: Self::Info) -> Self::Future {
         Box::pin(future::ok((
-            Framed::new(
+            small_framed(
                 socket,
                 GossipsubCodec::new(self.max_transmit_size, self.validation_mode),
             ),
@@ -126,13 +126,40 @@ where
 
     fn upgrade_outbound(self, socket: TSocket, protocol_id: Self::Info) -> Self::Future {
         Box::pin(future::ok((
-            Framed::new(
+            small_framed(
                 socket,
                 GossipsubCodec::new(self.max_transmit_size, self.validation_mode),
             ),
             protocol_id.kind,
         )))
     }
+}
+
+/// OpenHydra patch (30 Nov 2026): a gossip stream's framing, starting with empty buffers that grow
+/// to the messages it carries. `Framed::new` gives each 8 KiB to read and 8 KiB to write, and every
+/// connection has two gossip streams: at 2,500 peers (about 3,400 connections) that was 117 MB of a
+/// bootstrap's heap for messages of a few hundred bytes (profile, 30 Nov).
+fn small_framed<TSocket: AsyncRead + AsyncWrite>(socket: TSocket, codec: GossipsubCodec) -> Framed<TSocket, GossipsubCodec> {
+    let mut parts = Framed::new(socket, codec).into_parts();
+    parts.read_buffer = asynchronous_codec::BytesMut::new();
+    parts.write_buffer = asynchronous_codec::BytesMut::new();
+    Framed::from_parts(parts)
+}
+
+/// OpenHydra patch: the read and write buffer capacities of a new gossip stream's framing, and of
+/// one after a message of `len` bytes went out on it (tests: network/tests/gossipsub_queue_cap.rs).
+#[doc(hidden)]
+pub fn openhydra_framed_selftest(len: usize) -> ((usize, usize), (usize, usize)) {
+    use futures::executor::block_on;
+    let socket = futures::io::Cursor::new(Vec::new());
+    let (framed, _) = block_on(InboundUpgrade::upgrade_inbound(ProtocolConfig::default(), socket, GOSSIPSUB_1_1_0_PROTOCOL)).expect("infallible");
+    let parts = framed.into_parts();
+    let fresh = (parts.read_buffer.capacity(), parts.write_buffer.capacity());
+    let mut framed = Framed::from_parts(parts);
+    let rpc = proto::RPC { publish: vec![proto::Message { data: Some(vec![7; len]), topic: "t".into(), ..Default::default() }], ..Default::default() };
+    block_on(futures::SinkExt::send(&mut framed, rpc)).expect("sent to memory");
+    let parts = framed.into_parts();
+    (fresh, (parts.read_buffer.capacity(), parts.write_buffer.capacity()))
 }
 
 /* Gossip codec for the framing */

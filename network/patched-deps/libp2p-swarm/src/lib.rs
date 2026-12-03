@@ -115,6 +115,10 @@ pub use behaviour::{
 };
 pub use connection::pool::ConnectionCounters;
 pub use connection::{ConnectionError, ConnectionId, SupportedProtocols};
+/// OpenHydra patch (30 Nov 2026): the pool's table of established connections, indexed by
+/// connection id; exported for the tests in `network/tests/pool_connection_index.rs` only.
+#[doc(hidden)]
+pub use connection::pool::established::Established as OpenHydraEstablished;
 pub use executor::Executor;
 pub use handler::{
     ConnectionHandler, ConnectionHandlerEvent, ConnectionHandlerSelect, OneShotHandler,
@@ -581,6 +585,14 @@ where
     /// Returns an iterator that produces the list of addresses we're listening on.
     pub fn listeners(&self) -> impl Iterator<Item = &Multiaddr> {
         self.listened_addrs.values().flatten()
+    }
+
+    /// OpenHydra patch (30 Nov 2026): whether the pool's established connections and their index
+    /// by connection id agree, with each other and with the connection counters; `Err` says what is
+    /// out of step (tests).
+    #[doc(hidden)]
+    pub fn openhydra_check_pool_index(&self) -> Result<(), String> {
+        self.pool.check_established_index()
     }
 
     /// Returns the peer ID of the swarm passed as parameter.

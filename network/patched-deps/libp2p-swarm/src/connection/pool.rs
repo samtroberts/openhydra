@@ -28,7 +28,6 @@ use crate::{
     ConnectedPoint, ConnectionHandler, Executor, Multiaddr, PeerId,
 };
 use concurrent_dial::ConcurrentDial;
-use fnv::FnvHashMap;
 use futures::prelude::*;
 use futures::stream::SelectAll;
 use futures::{
@@ -54,6 +53,8 @@ use void::Void;
 use web_time::{Duration, Instant};
 
 mod concurrent_dial;
+// OpenHydra patch (30 Nov 2026): established connections with an index by connection id.
+pub(crate) mod established;
 mod task;
 
 enum ExecSwitch {
@@ -93,10 +94,10 @@ where
     counters: ConnectionCounters,
 
     /// The managed connections of each peer that are currently considered established.
-    established: FnvHashMap<
-        PeerId,
-        FnvHashMap<ConnectionId, EstablishedConnection<THandler::FromBehaviour>>,
-    >,
+    ///
+    /// OpenHydra patch (30 Nov 2026): with an index by connection id (see [`established`]), so
+    /// [`Pool::get_established`] doesn't scan every peer.
+    established: established::Established<EstablishedConnection<THandler::FromBehaviour>>,
 
     /// The pending connections that are currently being negotiated.
     pending: HashMap<ConnectionId, PendingConnection>,
@@ -342,27 +343,39 @@ where
         &self.counters
     }
 
+    /// OpenHydra patch (30 Nov 2026): whether the established connections and their index by id
+    /// agree (tests: `Swarm::openhydra_check_pool_index`).
+    pub(crate) fn check_established_index(&self) -> Result<(), String> {
+        self.established.check()?;
+        // A connection both maps failed to drop would leave them agreeing with each other; the
+        // counters, kept apart, catch it (adversarial review 30 Nov).
+        let counted = self.counters.num_established() as usize;
+        if self.established.num_connections() != counted {
+            return Err(format!("{} connections listed, {} counted", self.established.num_connections(), counted));
+        }
+        Ok(())
+    }
+
     /// Gets an established connection from the pool by ID.
     pub(crate) fn get_established(
         &mut self,
         id: ConnectionId,
     ) -> Option<&mut EstablishedConnection<THandler::FromBehaviour>> {
-        self.established
-            .values_mut()
-            .find_map(|connections| connections.get_mut(&id))
+        // OpenHydra patch (30 Nov 2026): one indexed lookup; upstream scanned every peer's map.
+        self.established.get_mut(id)
     }
 
     /// Returns true if we are connected to the given peer.
     ///
     /// This will return true only after a `NodeReached` event has been produced by `poll()`.
     pub(crate) fn is_connected(&self, id: PeerId) -> bool {
-        self.established.contains_key(&id)
+        self.established.contains_peer(&id)
     }
 
     /// Returns the number of connected peers, i.e. those with at least one
     /// established connection in the pool.
     pub(crate) fn num_peers(&self) -> usize {
-        self.established.len()
+        self.established.num_peers()
     }
 
     /// (Forcefully) close all connections to the given peer.
@@ -371,10 +384,8 @@ where
     /// closed asap and no more events from these connections are emitted
     /// by the pool effective immediately.
     pub(crate) fn disconnect(&mut self, peer: PeerId) {
-        if let Some(conns) = self.established.get_mut(&peer) {
-            for (_, conn) in conns.iter_mut() {
-                conn.start_close();
-            }
+        for conn in self.established.values_of_peer_mut(&peer) {
+            conn.start_close();
         }
 
         for connection in self
@@ -391,10 +402,7 @@ where
         &mut self,
         peer: &PeerId,
     ) -> impl Iterator<Item = ConnectionId> + '_ {
-        match self.established.get(peer) {
-            Some(conns) => either::Either::Left(conns.iter().map(|(id, _)| *id)),
-            None => either::Either::Right(std::iter::empty()),
-        }
+        self.established.ids_of_peer(peer)
     }
 
     /// Checks whether we are currently dialing the given peer.
@@ -407,7 +415,7 @@ where
     /// Returns an iterator over all connected peers, i.e. those that have
     /// at least one established connection in the pool.
     pub(crate) fn iter_connected(&self) -> impl Iterator<Item = &PeerId> {
-        self.established.keys()
+        self.established.peers()
     }
 
     /// Adds a pending outgoing connection to the pool in the form of a `Future`
@@ -519,13 +527,13 @@ where
         handler: THandler,
     ) {
         let connection = connection.extract();
-        let conns = self.established.entry(obtained_peer_id).or_default();
         self.counters.inc_established(endpoint);
 
         let (command_sender, command_receiver) = mpsc::channel(self.task_command_buffer_size);
         let (event_sender, event_receiver) = mpsc::channel(self.per_connection_event_buffer_size);
 
-        conns.insert(
+        self.established.insert(
+            obtained_peer_id,
             id,
             EstablishedConnection {
                 endpoint: endpoint.clone(),
@@ -587,9 +595,7 @@ where
             })) => {
                 let connection = self
                     .established
-                    .get_mut(&peer_id)
-                    .expect("Receive `AddressChange` event for established peer.")
-                    .get_mut(&id)
+                    .get_of_peer_mut(&peer_id, id)
                     .expect("Receive `AddressChange` event from established connection");
                 let mut new_endpoint = connection.endpoint.clone();
                 new_endpoint.set_remote_address(new_address);
@@ -604,18 +610,13 @@ where
                 });
             }
             Poll::Ready(Some(task::EstablishedConnectionEvent::Closed { id, peer_id, error })) => {
-                let connections = self
-                    .established
-                    .get_mut(&peer_id)
-                    .expect("`Closed` event for established connection");
-                let EstablishedConnection { endpoint, .. } =
-                    connections.remove(&id).expect("Connection to be present");
+                // OpenHydra patch: the map and its index go together (and the peer with its last
+                // connection), as before.
+                let (EstablishedConnection { endpoint, .. }, remaining_established_connection_ids) =
+                    self.established
+                        .remove(&peer_id, id)
+                        .expect("`Closed` event for an established connection");
                 self.counters.dec_established(&endpoint);
-                let remaining_established_connection_ids: Vec<ConnectionId> =
-                    connections.keys().cloned().collect();
-                if remaining_established_connection_ids.is_empty() {
-                    self.established.remove(&peer_id);
-                }
                 return Poll::Ready(PoolEvent::ConnectionClosed {
                     id,
                     connected: Connected { endpoint, peer_id },

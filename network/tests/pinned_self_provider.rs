@@ -30,6 +30,9 @@ fn node(dir: &std::path::Path, name: &str, port: u16, bootstrap: Option<String>)
         enable_connection_reversal: false,
         pcp_gateway: None,
         public_relays: openhydra_network::relay::PublicRelays::Off,
+        reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+        consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+        provides: false,
     })
     .unwrap()
 }

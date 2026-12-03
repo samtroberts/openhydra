@@ -2,7 +2,7 @@
 name = "openhydra-network"
 version = "0.3.3"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "OpenHydra P2P networking layer — rust-libp2p"
 license = "Apache-2.0"
 
@@ -64,6 +64,14 @@ sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
 rand = "0.8"
+# Private swarms v2 (2 Dec 2026): the swarm secret sealed to a member's key (X25519 from its
+# Ed25519 identity, HKDF, ChaCha20-Poly1305) and the sealed swarm blobs. All already in the tree
+# (libp2p's identity and noise use them).
+chacha20poly1305 = "0.10"
+# Packing the swarm's lists before sealing (already in the tree).
+miniz_oxide = { version = "0.8", features = ["with-alloc"] }
+hkdf = "0.12"
+curve25519-dalek = "4"
 futures = "0.3"
 async-trait = "0.1"
 # Matches the version libp2p-relay's RateLimiter trait uses for `now: Instant`
@@ -86,10 +94,25 @@ hickory-proto = { version = "0.26.2", default-features = false, features = ["mdn
 socket2 = { version = "0.5.10", features = ["all"] }
 # tests/quic_peer_certificate.rs makes a libp2p TLS certificate (already in the tree through libp2p-quic).
 libp2p-tls = "=0.5.0"
+# Property tests of the private-swarm credentials (credentials v2, 2 Dec 2026): any claim changed
+# breaks the signature, downgrades are refused, magnets round-trip.
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 # NOTE: `[profile.*]` and `[patch.crates-io]` moved to the workspace root manifest
 # (../Cargo.toml) — Cargo honors them only there. The libp2p-quic patch path is now
 # `network/patched-deps/libp2p-quic`, relative to that root manifest.
+
+# The bootstrap's allocator on Linux (30 Nov 2026): at 2,500 peers glibc held 880 MB after a join
+# surge had passed, where jemalloc went back to 466 MB, and kept the CPU off its ceiling (profile,
+# 30 Nov). Only `openhydra-bootstrap` installs it (`#[global_allocator]` in src/bootstrap_bin.rs);
+# the agent depends on this crate with `default-features = false`, so its builds don't compile it.
+# No heap-profiling feature here: profiling builds are throwaway.
+[features]
+default = ["bootstrap-jemalloc"]
+bootstrap-jemalloc = ["dep:tikv-jemallocator"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { version = "0.6", optional = true }
 
 [[bin]]
 name = "openhydra-bootstrap"

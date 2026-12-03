@@ -20,7 +20,6 @@
 
 //! [`ConnectionHandler`] handling relayed connection potentially upgraded to a direct connection.
 
-use crate::behaviour::MAX_NUMBER_OF_UPGRADE_ATTEMPTS;
 use crate::{protocol, PROTOCOL_NAME};
 use either::Either;
 use futures::future;
@@ -75,7 +74,6 @@ pub struct Handler {
     /// The addresses we will send to the other party for hole-punching attempts.
     holepunch_candidates: Vec<Multiaddr>,
 
-    attempts: u8,
 }
 
 impl Handler {
@@ -86,7 +84,6 @@ impl Handler {
             inbound_stream: futures_bounded::FuturesSet::new(Duration::from_secs(10), 1),
             outbound_stream: futures_bounded::FuturesSet::new(Duration::from_secs(10), 1),
             holepunch_candidates,
-            attempts: 0,
         }
     }
 
@@ -113,7 +110,6 @@ impl Handler {
                         "New inbound connect stream while still upgrading previous one. Replacing previous with new.",
                     );
                 }
-                self.attempts += 1;
             }
             // A connection listener denies all incoming substreams, thus none can ever be fully negotiated.
             future::Either::Right(output) => void::unreachable(output),
@@ -209,17 +205,19 @@ impl ConnectionHandler for Handler {
                     .push_back(ConnectionHandlerEvent::OutboundSubstreamRequest {
                         protocol: SubstreamProtocol::new(ReadyUpgrade::new(PROTOCOL_NAME), ()),
                     });
-                self.attempts += 1;
             }
         }
     }
 
     fn connection_keep_alive(&self) -> bool {
-        if self.attempts < MAX_NUMBER_OF_UPGRADE_ATTEMPTS {
-            return true;
-        }
-
-        false
+        // OpenHydra patch (30 Nov 2026): only while a hole-punch handshake is queued or under way.
+        // Upstream kept the relayed connection alive until 3 attempts were made, but only a failed
+        // direct dial starts another: after a handshake that failed (no candidate addresses, a
+        // timeout, a peer without DCUtR) or a punch whose direct connection later dropped, the
+        // count stayed below 3 and the relayed connection, and its relay circuit, were held open
+        // for good (adversarial review 30 Nov). The direct dial that follows a handshake takes
+        // seconds, well inside the swarm's idle timeout.
+        !self.queued_events.is_empty() || !self.inbound_stream.is_empty() || !self.outbound_stream.is_empty()
     }
 
     #[tracing::instrument(level = "trace", name = "ConnectionHandler::poll", skip(self, cx))]
@@ -308,5 +306,55 @@ impl ConnectionHandler for Handler {
             }
             _ => {}
         }
+    }
+}
+
+
+#[cfg(test)]
+mod openhydra_keep_alive_tests {
+    use super::*;
+    use libp2p_core::Endpoint;
+    use libp2p_core::transport::PortUse;
+    use libp2p_swarm::handler::DialUpgradeError;
+
+    fn poll_once(h: &mut Handler) -> bool {
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        h.poll(&mut cx).is_ready()
+    }
+
+    #[test]
+    fn a_relayed_connection_is_kept_alive_only_while_a_handshake_is_pending() {
+        let listener = ConnectedPoint::Listener {
+            local_addr: "/ip4/127.0.0.1/tcp/1/p2p-circuit".parse().unwrap(),
+            send_back_addr: "/ip4/127.0.0.1/tcp/2".parse().unwrap(),
+        };
+        let mut h = Handler::new(listener, Vec::new());
+        assert!(!h.connection_keep_alive(), "nothing pending: not kept alive");
+
+        h.on_behaviour_event(Command::Connect);
+        assert!(h.connection_keep_alive(), "a handshake requested: kept alive");
+        assert!(poll_once(&mut h), "the substream request goes out");
+
+        // The handshake failed (here: the stream couldn't be negotiated). Upstream kept the
+        // connection alive from here on, with 1 attempt of 3 made and no retry coming.
+        h.on_connection_event(ConnectionEvent::DialUpgradeError(DialUpgradeError {
+            info: (),
+            error: StreamUpgradeError::NegotiationFailed,
+        }));
+        assert!(h.connection_keep_alive(), "the failure not yet reported: kept alive");
+        assert!(poll_once(&mut h), "the failure is reported");
+        assert!(!h.connection_keep_alive(), "a failed handshake with no retry coming: the connection may idle out");
+    }
+
+    #[test]
+    fn the_dialing_side_is_not_held_while_waiting_for_the_other_side() {
+        let dialer = ConnectedPoint::Dialer {
+            address: "/ip4/127.0.0.1/tcp/1/p2p-circuit".parse().unwrap(),
+            role_override: Endpoint::Dialer,
+            port_use: PortUse::Reuse,
+        };
+        let h = Handler::new(dialer, Vec::new());
+        assert!(!h.connection_keep_alive());
     }
 }

@@ -443,4 +443,43 @@ pub struct StatusSnapshot {
     /// instead of keeping them on its sticky timer.
     #[serde(default)]
     pub recently_withdrawn: Vec<String>,
+    /// Phase 2b: whether this consumer is idle (connections closed) and the model list it pulled.
+    #[serde(default)]
+    pub on_demand: OnDemandStatus,
+    /// Fix plan I: every bootstrap this node is configured with (peer ids), so a restore can ask each
+    /// on its own.
+    #[serde(default)]
+    pub bootstrap_ids: Vec<String>,
+    /// Phase 3: the bootstrap this node holds (the nearest), when it has two or more.
+    #[serde(default)]
+    pub home_bootstrap: Option<String>,
+    /// Phase 3: bootstraps passed over for now (full, or not dialled).
+    #[serde(default)]
+    pub avoided_bootstraps: Vec<String>,
+    /// This machine's clock minus its bootstrap's, at the last registry reply (none: not compared).
+    #[serde(default)]
+    pub clock_skew_ms: Option<i64>,
+    /// `unknown`, `ok`, `warn` (over 2 min off) or `error` (over 5 min off: provider records this
+    /// node and others exchange are refused). For the app's banner.
+    #[serde(default)]
+    pub clock_skew_state: String,
+    /// Phase 4: models only unconfirmed provider records name (learnt from a peer's snapshot when
+    /// no bootstrap answered; confirmed once this node reaches the provider).
+    #[serde(default)]
+    pub unconfirmed_models: Vec<String>,
+}
+
+/// Phase 2b's part of the status snapshot (`on_demand`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OnDemandStatus {
+    /// `ondemand` or `held`.
+    pub mode: String,
+    /// Connections closed until the node is used again.
+    pub idle: bool,
+    /// Models in the pulled catalogue (0 when none is current).
+    pub catalogue_models: usize,
+    /// Seconds since the catalogue was last pulled, if ever.
+    pub catalogue_age_s: Option<u64>,
+    /// A bootstrap has served the catalogue (so the node may go idle).
+    pub catalogue_supported: bool,
 }

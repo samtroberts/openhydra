@@ -1,3 +1,10 @@
+## OpenHydra patch (2026-11-30)
+
+- A relayed connection is kept alive for hole punching only while a handshake is queued or under
+  way. Upstream held it until 3 attempts were made, but only a failed direct dial starts another, so
+  after a failed handshake (no candidate addresses, a timeout, a peer without DCUtR) or a punch whose
+  direct connection later dropped, the relayed connection and its relay circuit stayed open for good.
+
 ## OpenHydra patch (2026-11-25)
 
 - When our hole-punch dial fails but a direct connection to the peer already exists (the other

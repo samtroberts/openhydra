@@ -30,12 +30,18 @@ use openhydra_protocol::crypto_agility::SigAlg;
 
 /// Schema version new artifacts are written at. A verifier rejects a *newer* schema it can't fully
 /// validate rather than trusting fields it doesn't understand (parity with [`crate::card`]).
-pub const MEMBERSHIP_SCHEMA_VERSION: u32 = 2;
+pub const MEMBERSHIP_SCHEMA_VERSION: u32 = 3;
 
 /// Schema at which a credential's signed preimage includes the `capabilities` field. A schema-1
 /// (serve-only) credential omits it entirely, so every credential issued before M5 — and every
 /// enrollment request — verifies byte-for-byte unchanged.
 const CRED_SCHEMA_CAPABILITIES: u32 = 2;
+
+/// Schema 3 (credentials v2, 2 Dec 2026): signed claims (who the subject is, teams, models, data
+/// classes, pool, region, quota class), the issuing key that signed it, and the swarm secret sealed
+/// to the member's key. A credential below schema 3 carrying any of these is refused: the field
+/// would not be signed.
+pub const CRED_SCHEMA_CLAIMS: u32 = 3;
 
 /// Capability bits a membership credential grants (M5). `CAP_SERVE` = consume this swarm's private
 /// models (the M4 serve gate); `CAP_CONTROL` = issue owner-authorised remote-control commands to a
@@ -43,15 +49,29 @@ const CRED_SCHEMA_CAPABILITIES: u32 = 2;
 /// field) grants exactly `CAP_SERVE` — remote control is a strict opt-in the owner must issue.
 pub const CAP_SERVE: u32 = 1;
 pub const CAP_CONTROL: u32 = 2;
+/// Serve this swarm's private models to its members (2 Dec 2026): a member's provider holds a
+/// credential with it, bound to the provider's key, and is trusted by other members as one of the
+/// swarm's providers (the "mutual check").
+pub const CAP_PROVIDE: u32 = 4;
+/// Administer the swarm (approve, revoke) where the owner delegates it (credentials v2).
+pub const CAP_ADMIN: u32 = 8;
 /// All bits this build understands — a credential carrying any other bit is rejected wellformed
 /// (fail-closed: an unknown capability grants nothing rather than something unintended).
-const CAP_KNOWN: u32 = CAP_SERVE | CAP_CONTROL;
+const CAP_KNOWN: u32 = CAP_SERVE | CAP_CONTROL | CAP_PROVIDE | CAP_ADMIN;
 fn default_capabilities() -> u32 {
     CAP_SERVE
 }
 
 /// Domain-separation header for the credential preimage (bumped with any layout change).
 const CRED_DOMAIN: &str = "openhydra-swarm-credential-v1";
+/// The preimage of a schema-3 credential (a new layout: every claim, lists counted).
+const CRED_DOMAIN_V3: &str = "openhydra-swarm-credential-v3";
+/// Subject kinds a schema-3 credential may name ("" = not stated).
+pub const SUBJECT_KINDS: [&str; 5] = ["", "consumer", "provider", "control", "service"];
+/// Items in a claim list at most (teams, models, data classes).
+pub const MAX_CLAIM_ITEMS: usize = 64;
+/// A sealed swarm secret's encoded length at most.
+const MAX_SEALED_LEN: usize = 512;
 /// Domain-separation header for the enrollment-request preimage.
 const ENROLL_DOMAIN: &str = "openhydra-swarm-enroll-request-v1";
 
@@ -106,6 +126,11 @@ pub enum MembershipError {
     Revoked(String),
     /// `now_ms >= expires_at`.
     Expired { expires_at: u64, now_ms: u64 },
+    /// Signed by an issuing key this node can't trust: none of its key sets lists it, it isn't
+    /// valid at the credential's issue time or now, or it is revoked.
+    UntrustedIssuer(String),
+    /// The swarm's key set requires a newer credential schema than this one.
+    SchemaTooOld { min: u32, found: u32 },
     /// Encoding/decoding or key-parse failure.
     Crypto(String),
 }
@@ -125,6 +150,10 @@ impl std::fmt::Display for MembershipError {
                 write!(f, "credential expired (expires_at={expires_at} now={now_ms})")
             }
             MembershipError::Crypto(s) => write!(f, "crypto error: {s}"),
+            MembershipError::UntrustedIssuer(k) => write!(f, "credential signed by an issuing key not trusted for this swarm: {k}"),
+            MembershipError::SchemaTooOld { min, found } => {
+                write!(f, "needs update: this swarm requires credential schema {min} or newer (this one is {found}); update OpenHydra and join again with a new invite")
+            }
         }
     }
 }
@@ -183,11 +212,51 @@ pub struct MembershipCredential {
     /// and can never be silently upgraded to `CAP_CONTROL`.
     #[serde(default = "default_capabilities")]
     pub capabilities: u32,
+    // ── Schema 3 claims (absent from older credentials, and from their JSON and magnets) ──
+    /// Who the subject is: one of [`SUBJECT_KINDS`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subject_kind: String,
+    /// The person or service the key belongs to (an organisation's id for it).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subject_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub teams: Vec<String>,
+    /// Models the credential covers (canonical id, optionally `id@sha256:<digest>`); empty = every
+    /// model the swarm offers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_classes: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pool: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quota_class: String,
+    /// The issuing key that signed it (hex); empty = the swarm's own key (the root).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub issuer_key: String,
+    /// Which swarm secret [`Self::sealed_secret`] holds (secrets are rotated by epoch).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub secret_epoch: u32,
+    /// The swarm secret sealed to `member_public_key` ([`crate::swarm_blob::seal_secret_to_member`]):
+    /// only the member's key opens it, so a leaked credential leaks nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sealed_secret: String,
+    /// On a Provide credential (fix plan B): the lowest credential schema its provider serves. The
+    /// provider enforces it from its own credential, so the swarm's switch to credentials v2 holds
+    /// there even before its key set arrives. 0: no minimum.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub min_peer_schema: u32,
     #[serde(default = "default_sig_alg")]
     pub sig_alg: u8,
     /// base64url signature over [`cred_canonical_bytes`], by the swarm's group key.
     #[serde(default)]
     pub signature: String,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
 }
 
 /// A credential whose signature (against the swarm group key), schema, revocation status, and expiry
@@ -342,6 +411,9 @@ pub fn verify_enrollment_request(
 /// Deterministic signing preimage for a membership credential. Domain-separated, binds `sig_alg`,
 /// excludes only `signature`.
 pub fn cred_canonical_bytes(c: &MembershipCredential) -> Vec<u8> {
+    if c.schema_version >= CRED_SCHEMA_CLAIMS {
+        return cred_canonical_bytes_v3(c);
+    }
     let mut s = format!(
         "{CRED_DOMAIN}\nsig_alg={}\nschema_version={}\n\
          swarm_public_key={}\nmember_public_key={}\nmember_openhydra_peer_id={}\n\
@@ -364,6 +436,100 @@ pub fn cred_canonical_bytes(c: &MembershipCredential) -> Vec<u8> {
     s.into_bytes()
 }
 
+/// The schema-3 preimage: every field but the signature, a list as its length then one item a line
+/// (items hold no newline), so the encoding is injective.
+fn cred_canonical_bytes_v3(c: &MembershipCredential) -> Vec<u8> {
+    let list = |name: &str, items: &[String]| {
+        let mut out = format!("\n{name}={}", items.len());
+        for i in items {
+            out.push('\n');
+            out.push_str(i);
+        }
+        out
+    };
+    let mut s = format!(
+        "{CRED_DOMAIN_V3}\nsig_alg={}\nschema_version={}\n\
+         swarm_public_key={}\nmember_public_key={}\nmember_openhydra_peer_id={}\n\
+         swarm_label={}\nissued_at={}\nexpires_at={}\ncapabilities={}\n\
+         subject_kind={}\nsubject_id={}",
+        c.sig_alg,
+        c.schema_version,
+        c.swarm_public_key,
+        c.member_public_key,
+        c.member_openhydra_peer_id,
+        c.swarm_label,
+        c.issued_at,
+        c.expires_at,
+        c.capabilities,
+        c.subject_kind,
+        c.subject_id,
+    );
+    s.push_str(&list("teams", &c.teams));
+    s.push_str(&list("models", &c.models));
+    s.push_str(&list("data_classes", &c.data_classes));
+    s.push_str(&format!(
+        "\npool={}\nregion={}\nquota_class={}\nissuer_key={}\nsecret_epoch={}\nsealed_secret={}\nmin_peer_schema={}",
+        c.pool, c.region, c.quota_class, c.issuer_key, c.secret_epoch, c.sealed_secret, c.min_peer_schema
+    ));
+    s.into_bytes()
+}
+
+/// The schema-3 fields of `c` are well formed (bounded, no newline, a known subject kind), and a
+/// credential below schema 3 carries none of them (they would be unsigned).
+fn check_claims(c: &MembershipCredential) -> Result<(), MembershipError> {
+    let any = !c.subject_kind.is_empty()
+        || !c.subject_id.is_empty()
+        || !c.teams.is_empty()
+        || !c.models.is_empty()
+        || !c.data_classes.is_empty()
+        || !c.pool.is_empty()
+        || !c.region.is_empty()
+        || !c.quota_class.is_empty()
+        || !c.issuer_key.is_empty()
+        || c.secret_epoch != 0
+        || !c.sealed_secret.is_empty()
+        || c.min_peer_schema != 0;
+    if c.schema_version < CRED_SCHEMA_CLAIMS {
+        if any {
+            return Err(MembershipError::Malformed(format!(
+                "a schema-{} credential carries schema-3 claims (unsigned at that schema)",
+                c.schema_version
+            )));
+        }
+        return Ok(());
+    }
+    if !SUBJECT_KINDS.contains(&c.subject_kind.as_str()) {
+        return Err(MembershipError::Malformed(format!("unknown subject kind {:?}", c.subject_kind)));
+    }
+    for (what, v) in [
+        ("subject_id", &c.subject_id),
+        ("pool", &c.pool),
+        ("region", &c.region),
+        ("quota_class", &c.quota_class),
+        ("issuer_key", &c.issuer_key),
+    ] {
+        check_no_newline(v, what)?;
+    }
+    for (what, items) in [("teams", &c.teams), ("models", &c.models), ("data_classes", &c.data_classes)] {
+        if items.len() > MAX_CLAIM_ITEMS {
+            return Err(MembershipError::Malformed(format!("{what}: more than {MAX_CLAIM_ITEMS} items")));
+        }
+        for i in items {
+            if i.is_empty() {
+                return Err(MembershipError::Malformed(format!("{what}: an empty item")));
+            }
+            check_no_newline(i, what)?;
+        }
+    }
+    if c.sealed_secret.contains('\n') || c.sealed_secret.len() > MAX_SEALED_LEN {
+        return Err(MembershipError::Malformed("sealed_secret malformed".into()));
+    }
+    if !c.issuer_key.is_empty() {
+        ed_pubkey_from_hex(&c.issuer_key)?;
+    }
+    Ok(())
+}
+
 /// Sign a membership credential with the **swarm's group keypair**, populating `swarm_public_key`,
 /// `sig_alg`, and `signature`. The member fields (`member_public_key`, etc.) are caller-supplied
 /// (from a verified [`EnrollmentRequest`]) and part of the signed preimage.
@@ -377,14 +543,52 @@ pub fn sign_credential(
         .map_err(|e| MembershipError::Crypto(format!("not ed25519: {e}")))?;
     cred.swarm_public_key = hex::encode(ed.to_bytes());
     cred.sig_alg = SigAlg::Ed25519.to_u8();
+    // Signed by the root itself: no issuing key named.
+    cred.issuer_key.clear();
+    sign_credential_inner(cred, group_keypair)
+}
+
+/// Sign a schema-3 credential for the swarm `swarm_public_key` with one of its **issuing keys**
+/// ([`crate::keyset`]): the credential names the key, and verifies only where a key set signed by
+/// the swarm's root lists it.
+pub fn sign_credential_as_issuer(
+    mut cred: MembershipCredential,
+    swarm_public_key: &str,
+    issuer_keypair: &libp2p::identity::Keypair,
+) -> Result<MembershipCredential, MembershipError> {
+    if cred.schema_version < CRED_SCHEMA_CLAIMS {
+        return Err(MembershipError::Malformed("only a schema-3 credential names an issuing key".into()));
+    }
+    ed_pubkey_from_hex(swarm_public_key)?;
+    cred.swarm_public_key = swarm_public_key.to_ascii_lowercase();
+    cred.issuer_key = keypair_public_hex(issuer_keypair)?;
+    cred.sig_alg = SigAlg::Ed25519.to_u8();
+    sign_credential_inner(cred, issuer_keypair)
+}
+
+/// [`sign_credential_as_issuer`] with the issuing key's secret (hex), as the owner's record holds it.
+pub fn sign_credential_as_issuer_with_secret_hex(
+    cred: MembershipCredential,
+    swarm_public_key: &str,
+    issuer_secret_hex: &str,
+) -> Result<MembershipCredential, MembershipError> {
+    let kp = keypair_from_secret_hex(issuer_secret_hex)?;
+    sign_credential_as_issuer(cred, swarm_public_key, &kp)
+}
+
+fn sign_credential_inner(
+    mut cred: MembershipCredential,
+    signer: &libp2p::identity::Keypair,
+) -> Result<MembershipCredential, MembershipError> {
     check_label(&cred.swarm_label, "swarm_label")?;
+    check_claims(&cred)?;
     check_no_newline(&cred.member_public_key, "member_public_key")?;
     check_no_newline(&cred.member_openhydra_peer_id, "member_openhydra_peer_id")?;
     // A credential must actually bind a member; refuse an empty member key at sign time.
     if cred.member_public_key.is_empty() {
         return Err(MembershipError::MissingSignature);
     }
-    let sig = group_keypair
+    let sig = signer
         .sign(&cred_canonical_bytes(&cred))
         .map_err(|e| MembershipError::Crypto(format!("sign failed: {e}")))?;
     cred.signature = b64_encode(&sig);
@@ -401,10 +605,58 @@ pub fn verify_credential(
     now_ms: u64,
     revoked: &BTreeSet<String>,
 ) -> Result<VerifiedCredential, MembershipError> {
+    verify_credential_with(cred, now_ms, &Trust { revoked, keys: None })
+}
+
+/// What a credential is checked against besides its own signature: the revoked member keys (the
+/// owner's own set, or the newest signed list), and the swarm's key set when this node has one
+/// (needed to trust an issuing key; it can also require a minimum schema, or have retired the root).
+#[derive(Clone, Copy)]
+pub struct Trust<'a> {
+    pub revoked: &'a BTreeSet<String>,
+    pub keys: Option<&'a crate::keyset::KeySetView>,
+}
+
+/// A credential as it stood when issued (fix plan C, for a renewal): its signature, by a key that
+/// could sign it then ([`crate::keyset::KeySetView::could_have_signed`]: the swarm key, a root that
+/// handed over since, an issuing key whose window covered its issue time, retired or expired since);
+/// never by a key revoked for cause. Says nothing about revocation of the member or expiry: the
+/// caller checks those, and its own record of the member.
+pub fn verify_credential_as_issued(cred: &MembershipCredential, keys: Option<&crate::keyset::KeySetView>) -> Result<(), MembershipError> {
+    if cred.schema_version > MEMBERSHIP_SCHEMA_VERSION {
+        return Err(MembershipError::UnsupportedSchema(cred.schema_version));
+    }
+    if cred.signature.is_empty() || cred.swarm_public_key.is_empty() || cred.member_public_key.is_empty() {
+        return Err(MembershipError::MissingSignature);
+    }
+    let alg = SigAlg::from_u8(cred.sig_alg).map_err(|e| MembershipError::Crypto(e.to_string()))?;
+    if !alg.is_implemented() {
+        return Err(MembershipError::Crypto(format!("unsupported signature algorithm: {alg:?}")));
+    }
+    let swarm = cred.swarm_public_key.to_ascii_lowercase();
+    let signer_hex = if cred.issuer_key.is_empty() { swarm.clone() } else { cred.issuer_key.to_ascii_lowercase() };
+    let ok = match keys {
+        Some(k) => k.swarm_public_key == swarm && k.could_have_signed(&signer_hex, cred.issued_at),
+        None => signer_hex == swarm,
+    };
+    if !ok {
+        return Err(MembershipError::UntrustedIssuer(signer_hex));
+    }
+    let signer_pk = ed_pubkey_from_hex(&signer_hex)?;
+    verify_with_alg(alg, &signer_pk, &cred_canonical_bytes(cred), &b64_decode(&cred.signature)?)
+}
+
+/// [`verify_credential`] against a [`Trust`]: the full check every gate uses.
+pub fn verify_credential_with(
+    cred: &MembershipCredential,
+    now_ms: u64,
+    trust: &Trust<'_>,
+) -> Result<VerifiedCredential, MembershipError> {
     if cred.schema_version > MEMBERSHIP_SCHEMA_VERSION {
         return Err(MembershipError::UnsupportedSchema(cred.schema_version));
     }
     check_label(&cred.swarm_label, "swarm_label")?;
+    check_claims(cred)?;
     check_no_newline(&cred.member_public_key, "member_public_key")?;
     check_no_newline(&cred.member_openhydra_peer_id, "member_openhydra_peer_id")?;
     if cred.signature.is_empty() || cred.swarm_public_key.is_empty() || cred.member_public_key.is_empty()
@@ -415,10 +667,34 @@ pub fn verify_credential(
     if !alg.is_implemented() {
         return Err(MembershipError::Crypto(format!("unsupported signature algorithm: {alg:?}")));
     }
-    // Verify the group-key signature.
-    let group_pk = ed_pubkey_from_hex(&cred.swarm_public_key)?;
+    // The signer: the swarm's own key (the root), or an issuing key the swarm's key set vouches for
+    // at the credential's issue time and now.
+    let swarm = cred.swarm_public_key.to_ascii_lowercase();
+    if let Some(keys) = trust.keys {
+        if keys.swarm_public_key != swarm {
+            return Err(MembershipError::Malformed("key set is for another swarm".into()));
+        }
+    }
+    let signer_hex = if cred.issuer_key.is_empty() { swarm.clone() } else { cred.issuer_key.to_ascii_lowercase() };
+    if signer_hex != swarm || trust.keys.is_some_and(|k| k.is_revoked(&swarm)) {
+        let Some(keys) = trust.keys else {
+            return Err(MembershipError::UntrustedIssuer(signer_hex));
+        };
+        // Signed while it could sign (an issuing key in its window, not yet retired), and still
+        // trusted now (in its window; a retired key's credentials run to their own expiry).
+        if !keys.may_sign(&signer_hex, cred.issued_at) || !keys.trusted_now(&signer_hex, now_ms) {
+            return Err(MembershipError::UntrustedIssuer(signer_hex));
+        }
+    }
+    let signer_pk = ed_pubkey_from_hex(&signer_hex)?;
     let sig = b64_decode(&cred.signature)?;
-    verify_with_alg(alg, &group_pk, &cred_canonical_bytes(cred), &sig)?;
+    verify_with_alg(alg, &signer_pk, &cred_canonical_bytes(cred), &sig)?;
+    if let Some(keys) = trust.keys {
+        if cred.schema_version < keys.min_credential_schema {
+            return Err(MembershipError::SchemaTooOld { min: keys.min_credential_schema, found: cred.schema_version });
+        }
+    }
+    let revoked = trust.revoked;
     // Fail-closed on capability bits this build doesn't understand: even with a valid owner signature,
     // a credential granting a future/unknown capability is rejected rather than honoured partially, so
     // an old binary can't be handed a capability it can't reason about. (Schema-1 creds default to the
@@ -490,7 +766,12 @@ pub fn verify_credential_for_member(
 pub fn credential_member_peer_id(
     cred: &MembershipCredential,
 ) -> Result<libp2p::PeerId, MembershipError> {
-    let ed = ed_pubkey_from_hex(&cred.member_public_key)?;
+    member_key_peer_id(&cred.member_public_key)
+}
+
+/// The libp2p peer id of a member's key (its Ed25519 public key, hex).
+pub fn member_key_peer_id(member_public_key: &str) -> Result<libp2p::PeerId, MembershipError> {
+    let ed = ed_pubkey_from_hex(member_public_key)?;
     Ok(libp2p::PeerId::from_public_key(&libp2p::identity::PublicKey::from(ed)))
 }
 
@@ -520,7 +801,7 @@ pub fn sign_credential_with_secret_hex(
 }
 
 /// Reconstruct an Ed25519 keypair from a 32-byte secret (hex). Scrubs the decoded bytes.
-fn keypair_from_secret_hex(secret_hex: &str) -> Result<libp2p::identity::Keypair, MembershipError> {
+pub fn keypair_from_secret_hex(secret_hex: &str) -> Result<libp2p::identity::Keypair, MembershipError> {
     use zeroize::Zeroize;
     let mut bytes = hex::decode(secret_hex)
         .map_err(|e| MembershipError::Crypto(format!("bad secret hex: {e}")))?;
@@ -655,6 +936,18 @@ impl MembershipCredential {
             issued_at,
             expires_at,
             capabilities: CAP_SERVE,
+            subject_kind: String::new(),
+            subject_id: String::new(),
+            teams: Vec::new(),
+            models: Vec::new(),
+            data_classes: Vec::new(),
+            pool: String::new(),
+            region: String::new(),
+            quota_class: String::new(),
+            issuer_key: String::new(),
+            secret_epoch: 0,
+            sealed_secret: String::new(),
+            min_peer_schema: 0,
             sig_alg: default_sig_alg(),
             signature: String::new(),
         }
@@ -665,9 +958,15 @@ impl MembershipCredential {
     /// before signing. E.g. `.granting(CAP_SERVE | CAP_CONTROL)` for a rig-control device.
     pub fn granting(mut self, capabilities: u32) -> MembershipCredential {
         self.capabilities = capabilities;
-        if capabilities & !CAP_SERVE != 0 {
+        if capabilities & !CAP_SERVE != 0 && self.schema_version < CRED_SCHEMA_CAPABILITIES {
             self.schema_version = CRED_SCHEMA_CAPABILITIES;
         }
+        self
+    }
+
+    /// Make it a schema-3 credential (claims, issuing keys, the sealed secret). Call before signing.
+    pub fn schema3(mut self) -> MembershipCredential {
+        self.schema_version = CRED_SCHEMA_CLAIMS;
         self
     }
 
@@ -709,6 +1008,40 @@ impl MembershipCredential {
             .ok_or_else(|| MembershipError::Crypto("not an openhydra:cred: string".into()))?;
         let buf = b64_decode(b64)?;
         ciborium::from_reader(&buf[..]).map_err(|e| MembershipError::Crypto(format!("cbor: {e}")))
+    }
+}
+
+/// A credential with the swarm's key sets beside it (fix plan C, F34): pasted, a credential an
+/// issuing key signed can be checked at once (the sets are verified link by link from the swarm key;
+/// they vouch for nothing they don't sign).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialBundle {
+    pub credential: MembershipCredential,
+    #[serde(default)]
+    pub keysets: Vec<crate::keyset::KeySet>,
+}
+
+const BUNDLE_MAGNET_PREFIX: &str = "openhydra:cred2:";
+
+impl CredentialBundle {
+    /// The magnet: `openhydra:cred2:` with the bundle; with no key sets, the plain credential's
+    /// `openhydra:cred:` (as before).
+    pub fn to_magnet(&self) -> Result<String, MembershipError> {
+        if self.keysets.is_empty() {
+            return self.credential.to_magnet();
+        }
+        let mut buf = Vec::new();
+        ciborium::into_writer(self, &mut buf).map_err(|e| MembershipError::Crypto(format!("cbor: {e}")))?;
+        Ok(format!("{BUNDLE_MAGNET_PREFIX}{}", b64_encode(&buf)))
+    }
+
+    /// Read either magnet (a plain credential has no key sets).
+    pub fn from_magnet(s: &str) -> Result<CredentialBundle, MembershipError> {
+        let t = s.trim();
+        match t.strip_prefix(BUNDLE_MAGNET_PREFIX) {
+            Some(b64) => ciborium::from_reader(&b64_decode(b64)?[..]).map_err(|e| MembershipError::Crypto(format!("cbor: {e}"))),
+            None => Ok(CredentialBundle { credential: MembershipCredential::from_magnet(t)?, keysets: Vec::new() }),
+        }
     }
 }
 
@@ -1192,5 +1525,191 @@ mod tests {
             verify_credential(&cred, now_before_expiry(), &no_revocations()),
             Err(MembershipError::Crypto(_))
         ));
+    }
+}
+
+/// Credentials v2 (task 1.1): property tests over schema-3 credentials.
+#[cfg(test)]
+mod v3_props {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn item() -> impl Strategy<Value = String> {
+        "[a-z0-9:@._-]{1,24}"
+    }
+    fn word() -> impl Strategy<Value = String> {
+        "[a-zA-Z0-9 ._-]{0,24}"
+    }
+
+    #[derive(Debug, Clone)]
+    struct Claims {
+        kind: usize,
+        subject: String,
+        teams: Vec<String>,
+        models: Vec<String>,
+        classes: Vec<String>,
+        pool: String,
+        region: String,
+        quota: String,
+        caps: u32,
+        epoch: u32,
+    }
+
+    fn claims() -> impl Strategy<Value = Claims> {
+        (
+            0..SUBJECT_KINDS.len(),
+            word(),
+            proptest::collection::vec(item(), 0..4),
+            proptest::collection::vec(item(), 0..4),
+            proptest::collection::vec(item(), 0..3),
+            word(),
+            word(),
+            word(),
+            1u32..16,
+            0u32..4,
+        )
+            .prop_map(|(kind, subject, teams, models, classes, pool, region, quota, caps, epoch)| Claims {
+                kind,
+                subject: subject.replace('\n', ""),
+                teams,
+                models,
+                classes,
+                pool,
+                region,
+                quota,
+                caps,
+                epoch,
+            })
+    }
+
+    fn signed(group: &libp2p::identity::Keypair, member_hex: &str, c: &Claims) -> MembershipCredential {
+        let mut cred = MembershipCredential::new_unsigned(member_hex, "", "Acme", 1_000, 9_000_000_000_000).granting(c.caps).schema3();
+        cred.subject_kind = SUBJECT_KINDS[c.kind].to_string();
+        cred.subject_id = c.subject.clone();
+        cred.teams = c.teams.clone();
+        cred.models = c.models.clone();
+        cred.data_classes = c.classes.clone();
+        cred.pool = c.pool.clone();
+        cred.region = c.region.clone();
+        cred.quota_class = c.quota.clone();
+        cred.secret_epoch = c.epoch;
+        sign_credential(cred, group).unwrap()
+    }
+
+    /// One change to one signed field (index picks which); never a no-op.
+    fn mutate(c: &mut MembershipCredential, which: usize) {
+        match which % 14 {
+            0 => c.subject_kind = if c.subject_kind == "service" { "consumer".into() } else { "service".into() },
+            1 => c.subject_id.push('x'),
+            2 => c.teams.push("extra".into()),
+            3 => c.models.push("extra-model".into()),
+            4 => c.data_classes.push("secret".into()),
+            5 => c.pool.push('x'),
+            6 => c.region.push('x'),
+            7 => c.quota_class.push('x'),
+            8 => c.capabilities ^= CAP_ADMIN,
+            9 => c.secret_epoch += 1,
+            10 => c.expires_at += 1,
+            11 => c.swarm_label.push('x'),
+            12 => {
+                // Move an item between two lists (the same text, signed elsewhere).
+                c.teams.push("moved".into());
+                c.models.retain(|m| m != "moved");
+                c.models.insert(0, "zz".into());
+            }
+            _ => c.sealed_secret.push('A'),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+
+        #[test]
+        fn any_claim_changed_breaks_the_signature(c in claims(), which in 0usize..14) {
+            let group = libp2p::identity::Keypair::generate_ed25519();
+            let member = libp2p::identity::Keypair::generate_ed25519();
+            let member_hex = keypair_public_hex(&member).unwrap();
+            let cred = signed(&group, &member_hex, &c);
+            let none = BTreeSet::new();
+            prop_assert!(verify_credential(&cred, 2_000, &none).is_ok());
+            let mut bad = cred.clone();
+            mutate(&mut bad, which);
+            prop_assert!(verify_credential(&bad, 2_000, &none).is_err(), "{which}: {bad:?}");
+        }
+
+        #[test]
+        fn a_v3_credential_downgraded_is_refused(c in claims(), to in 1u32..3) {
+            let group = libp2p::identity::Keypair::generate_ed25519();
+            let member = libp2p::identity::Keypair::generate_ed25519();
+            let cred = signed(&group, &keypair_public_hex(&member).unwrap(), &c);
+            let mut down = cred.clone();
+            down.schema_version = to;
+            // Either the claims are refused as unsigned at that schema, or the signature fails.
+            prop_assert!(verify_credential(&down, 2_000, &BTreeSet::new()).is_err());
+        }
+
+        #[test]
+        fn json_and_magnets_round_trip(c in claims()) {
+            let group = libp2p::identity::Keypair::generate_ed25519();
+            let member = libp2p::identity::Keypair::generate_ed25519();
+            let cred = signed(&group, &keypair_public_hex(&member).unwrap(), &c);
+            let m = MembershipCredential::from_magnet(&cred.to_magnet().unwrap()).unwrap();
+            prop_assert_eq!(&m, &cred);
+            let j = MembershipCredential::from_json(&cred.to_json().unwrap()).unwrap();
+            prop_assert_eq!(&j, &cred);
+            prop_assert!(verify_credential(&m, 2_000, &BTreeSet::new()).is_ok());
+        }
+    }
+
+    /// An older credential's magnet and JSON are byte-for-byte as before (the new fields are left out
+    /// when empty), so every credential issued before v2 still reads and verifies.
+    #[test]
+    fn older_credentials_serialize_as_before() {
+        let group = libp2p::identity::Keypair::generate_ed25519();
+        let member = libp2p::identity::Keypair::generate_ed25519();
+        let cred = sign_credential(
+            MembershipCredential::new_unsigned(keypair_public_hex(&member).unwrap(), "", "Home", 1, 9_000_000_000_000),
+            &group,
+        )
+        .unwrap();
+        let json = cred.to_json().unwrap();
+        for field in ["subject_kind", "teams", "models", "issuer_key", "sealed_secret", "secret_epoch"] {
+            assert!(!json.contains(field), "{field} in {json}");
+        }
+        assert_eq!(cred.schema_version, 1);
+        verify_credential(&MembershipCredential::from_magnet(&cred.to_magnet().unwrap()).unwrap(), 2, &BTreeSet::new()).unwrap();
+    }
+
+    #[test]
+    fn a_claim_list_item_cannot_smuggle_a_line() {
+        let group = libp2p::identity::Keypair::generate_ed25519();
+        let member = libp2p::identity::Keypair::generate_ed25519();
+        let mut cred = MembershipCredential::new_unsigned(keypair_public_hex(&member).unwrap(), "", "Acme", 1, 9).schema3();
+        cred.teams = vec!["a\nmodels=1".into()];
+        assert!(matches!(sign_credential(cred.clone(), &group), Err(MembershipError::Malformed(_))));
+        cred.teams = vec![String::new()];
+        assert!(sign_credential(cred.clone(), &group).is_err(), "an empty item");
+        cred.teams = (0..=MAX_CLAIM_ITEMS).map(|i| format!("t{i}")).collect();
+        assert!(sign_credential(cred.clone(), &group).is_err(), "too many");
+        cred.teams.clear();
+        cred.subject_kind = "root".into();
+        assert!(sign_credential(cred, &group).is_err(), "an unknown subject kind");
+    }
+
+    /// Fix plan B: a Provide credential's minimum peer schema is signed; raising or lowering it
+    /// breaks the signature.
+    #[test]
+    fn the_minimum_peer_schema_is_signed() {
+        let group = libp2p::identity::Keypair::generate_ed25519();
+        let member = libp2p::identity::Keypair::generate_ed25519();
+        let mut cred = MembershipCredential::new_unsigned(keypair_public_hex(&member).unwrap(), "", "Acme", 1_700_000_000_000, 1_800_000_000_000).schema3();
+        cred.min_peer_schema = 3;
+        let signed = sign_credential(cred, &group).unwrap();
+        verify_credential(&signed, 1_750_000_000_000, &BTreeSet::new()).unwrap();
+        for to in [0u32, 2, 4] {
+            let mut c = signed.clone();
+            c.min_peer_schema = to;
+            assert!(verify_credential(&c, 1_750_000_000_000, &BTreeSet::new()).is_err(), "min_peer_schema {to}");
+        }
     }
 }

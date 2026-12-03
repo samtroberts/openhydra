@@ -74,6 +74,8 @@
     "allow-open-gui",
     "allow-connector-test",
     "allow-cli-status",
-    "allow-install-cli"
+    "allow-install-cli",
+    "allow-announce-now",
+    "allow-refresh-models"
   ]
 }

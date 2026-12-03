@@ -2703,7 +2703,7 @@ fn run_passes(
             // First pass may discover from the C11 cache. On a "no usable provider" outcome — empty
             // discovery, or every candidate failed with nothing streamed — the cached set may be
             // stale (a provider moved/died and its replacement isn't cached yet), so look again with
-            // a cold get_providers lookup. Only reached when nothing was streamed, so it can never
+            // a fresh registry lookup. Only reached when nothing was streamed, so it can never
             // duplicate delivered output.
             AttemptOutcome::Retryable(_) | AttemptOutcome::NotReachableYet(_) => {
                 tracing::info!(model, "C11 bypass: all candidates failed — invalidating discover cache and retrying with a fresh lookup");
@@ -3988,11 +3988,22 @@ impl ConsumerNode {
             .filter(|card| !card.swarm_public_key.is_empty() && self.card_recently_missed(&card.model_id, now))
             .map(|card| card.model_id.clone())
             .collect();
-        let card_models = cards.iter().map(|card| card.model_id.clone()).collect();
-        let swarm_card_models = cards.iter().filter(|card| !card.swarm_public_key.is_empty()).map(|card| card.model_id.clone()).collect();
+        let mut card_models: Vec<String> = cards.iter().map(|card| card.model_id.clone()).collect();
+        let mut swarm_card_models: Vec<String> = cards.iter().filter(|card| !card.swarm_public_key.is_empty()).map(|card| card.model_id.clone()).collect();
         let mut card_providers: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
         for card in cards {
             card_providers.entry(card.model_id).or_default().insert(card.libp2p_peer_id);
+        }
+        // Private swarms v2: the models the swarms advertise count as the swarm's private cards.
+        let swarm_models = self.cards.as_ref().map(|c| c.swarm_models(now)).unwrap_or_default();
+        for (model, _, provider) in swarm_models.into_iter().filter(|(_, swarm, _)| member(swarm)) {
+            if !card_models.contains(&model) {
+                card_models.push(model.clone());
+            }
+            if !swarm_card_models.contains(&model) {
+                swarm_card_models.push(model.clone());
+            }
+            card_providers.entry(model).or_default().insert(provider);
         }
         // Standing is per (provider, model), keyed by the provider's key-derived state id: the same
         // lookup the router ranks with.
@@ -4089,6 +4100,8 @@ impl ConsumerNode {
             .filter(|c| c.swarm_public_key.is_empty() || member(&c.swarm_public_key))
             .map(|c| c.model_id)
             .collect();
+        // Private swarms v2: the models the gateway's swarms advertise.
+        models.extend(cards.swarm_models(now).into_iter().filter(|(_, swarm, _)| member(swarm)).map(|(m, _, _)| m));
         models.sort();
         models.dedup();
         models
@@ -4583,10 +4596,9 @@ impl ConsumerNode {
             seen.borrow_mut().extend(peers.iter().cloned());
         }
         peers.retain(allowed);
-        // C7: passive discovery (DHT get_providers + gossip PEX) can come up empty across NATs —
-        // the D-sized gossip mesh doesn't forward a provider's advert to this specific consumer
-        // and a NAT'd provider's DHT put_record times out. Fall back to asking a connected
-        // bootstrap's provider registry, which has retained the verified adverts it saw. This is
+        // C7: discovery can come up empty (a registry that didn't answer, a model only just
+        // announced). Ask a connected bootstrap's provider registry again directly, which has
+        // retained the verified adverts it saw. This is
         // a best-effort supplement: only when passive discovery found nothing, and a failed query
         // (no bootstrap, transport error) just leaves `peers` empty for the normal Retryable path.
         if peers.is_empty() && !no_discovery && !own_only {
@@ -9009,6 +9021,9 @@ mod tests {
             enable_connection_reversal: false,
             pcp_gateway: None,
             public_relays: openhydra_network::relay::PublicRelays::Off,
+            reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+            consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+            provides: false,
         })
         .unwrap();
         let node = ConsumerNode::new(net);
@@ -9553,6 +9568,9 @@ mod tests {
             enable_connection_reversal: false,
             pcp_gateway: None,
             public_relays: openhydra_network::relay::PublicRelays::Off,
+            reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+            consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+            provides: false,
         })
         .unwrap();
         (dir, ConsumerNode::new(net))

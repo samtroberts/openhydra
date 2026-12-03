@@ -7,6 +7,9 @@
 
 pub mod address_book;
 pub mod behaviour;
+pub mod bootstrap_hold;
+pub mod clock_skew;
+pub mod incoming_cap;
 pub mod card;
 pub mod kad_idle;
 pub mod proxy;
@@ -19,12 +22,21 @@ pub mod proto {
 pub mod dht;
 pub mod event_loop;
 pub mod fence;
+pub mod gossip_check;
 pub mod identity;
+pub mod ingress_caps;
+pub mod on_demand;
+pub mod peer_snapshot;
 pub mod ip_limits;
 pub mod mdns;
 /// Swarm membership credentials (M3): a group keypair whose owner signs credentials over member
 /// public keys — the "private key for private sharing" crypto core. Sibling of [`card`].
 pub mod membership;
+pub mod keyset;
+pub mod swarm_blob;
+pub mod swarm_enroll;
+pub mod swarm_proto;
+pub mod swarm_store;
 pub mod nat;
 pub mod pinned;
 pub mod node;

@@ -38,11 +38,21 @@ pub struct IpLimitsConfig {
 }
 
 impl IpLimitsConfig {
-    /// A peer node.
-    pub const PEER: Self = Self { max_pending_per_ip: 8, max_established_per_ip: 32, max_established_per_v6: 32, exempt_loopback: true };
-    /// A bootstrap: carrier-grade NAT puts many users behind one IPv4 address.
+    /// A peer node. Per IPv4 address 128: users behind one carrier-NAT or office address share it,
+    /// and a popular provider turned the 33rd away (load test 28 Nov: past 32 from one address its
+    /// QUIC connections were refused just after the handshake, 1–3% of requests failed; none with
+    /// the limit lifted). A /64 is one home or host, so it keeps 32.
+    pub const PEER: Self = Self { max_pending_per_ip: 8, max_established_per_ip: 128, max_established_per_v6: 32, exempt_loopback: true };
+    /// A bootstrap: carrier-grade NAT puts many users behind one IPv4 address, but one address must
+    /// not take the whole bootstrap: 512 is a quarter of its 2,048 incoming connections
+    /// (`behaviour::BOOTSTRAP_MAX_ESTABLISHED_INCOMING`, measured 30 Nov). With current clients a
+    /// connected user holds about one connection, and an idle one none (on-demand), so 512 covers
+    /// several hundred to about 1,700 users behind one carrier-NAT address. At 1,800 one address
+    /// could exhaust the bootstrap's memory (adversarial review 29 Nov). The firewall's per-IPv4
+    /// limit (`ops/network_limits.sh`) sits just above, so this one refuses first and cleanly. A /64
+    /// stays at 32 (L2 passed).
     pub const BOOTSTRAP: Self =
-        Self { max_pending_per_ip: 32, max_established_per_ip: 256, max_established_per_v6: 32, exempt_loopback: true };
+        Self { max_pending_per_ip: 32, max_established_per_ip: 512, max_established_per_v6: 32, exempt_loopback: true };
 }
 
 /// The network an IP counts under when what one source may hold is capped (registry entries, DHT
@@ -114,6 +124,168 @@ fn is_quic(remote: &Multiaddr) -> bool {
     remote.iter().any(|p| matches!(p, Protocol::QuicV1 | Protocol::Quic))
 }
 
+/// The QUIC application error code a connection refused here goes out with (28 Nov 2026): this
+/// node holds as many connections from the dialler's address as it may. A dialler that knows it
+/// reaches the node through a relay for a while instead of redialling, which the limit would only
+/// refuse again (load test 28 Nov: refused within milliseconds). TCP has no close code; there the
+/// dialler goes by how soon the connection closed (`event_loop`).
+pub const REFUSED_CLOSE_CODE: u32 = 0x4f48_f011;
+
+/// Peers that refused a direct connection of ours because they hold as many from our address as
+/// they may, and when (work item 2, 28 Nov), per address family. The event loop notes them;
+/// [`Behaviour`] holds back direct dials to them for [`RefusedPeers::BACKOFF`], from whatever wants
+/// one (Kademlia, hole punching, a request): each would only be refused again (load test 28 Nov: a
+/// full peer was redialled about every 3 s by each node behind the address). Dials through a relay
+/// circuit go. Per family because the limit is per address: a refusal of our carrier-NAT IPv4
+/// address says nothing about our own IPv6 one, and holding back IPv6 dials with it blocked the
+/// direct IPv6 connection and hole punch that get past the carrier NAT (adversarial review 29 Nov).
+#[derive(Clone, Default)]
+pub struct RefusedPeers(std::sync::Arc<std::sync::Mutex<HashMap<(PeerId, bool), std::time::Instant>>>);
+
+impl RefusedPeers {
+    /// How long a peer that refused us is reached through relays only.
+    pub const BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<(PeerId, bool), std::time::Instant>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `peer` refused a direct connection of ours over IPv6 (`v6`) or IPv4 at `at`.
+    pub fn note(&self, peer: PeerId, v6: bool, at: std::time::Instant) {
+        self.map().insert((peer, v6), at);
+    }
+
+    /// When `peer` last refused us, over either family, if it did.
+    pub fn refused_at(&self, peer: &PeerId) -> Option<std::time::Instant> {
+        let m = self.map();
+        [false, true].iter().filter_map(|v6| m.get(&(*peer, *v6)).copied()).max()
+    }
+
+    /// Whether `peer` refused us over either family within [`Self::BACKOFF`] of `now`.
+    pub fn active(&self, peer: &PeerId, now: std::time::Instant) -> bool {
+        self.active_over(peer, false, now) || self.active_over(peer, true, now)
+    }
+
+    /// Whether `peer` refused us over IPv6 (`v6`) or IPv4 within [`Self::BACKOFF`] of `now`.
+    pub fn active_over(&self, peer: &PeerId, v6: bool, now: std::time::Instant) -> bool {
+        self.map().get(&(*peer, v6)).is_some_and(|at| now.saturating_duration_since(*at) < Self::BACKOFF)
+    }
+
+    /// Forget refusals older than [`Self::BACKOFF`].
+    pub fn prune(&self, now: std::time::Instant) {
+        self.map().retain(|_, at| now.saturating_duration_since(*at) < Self::BACKOFF);
+    }
+
+    /// How many refusals are held.
+    pub fn len(&self) -> usize {
+        self.map().len()
+    }
+
+    /// Whether a direct dial to `peer` at `addresses` waits at `now`: with no address of its own
+    /// (the behaviours supply them: Kademlia) while either family is backed off, as the family it
+    /// will use isn't known; else when every direct address it names is in a family backed off
+    /// (one IPv6 address among them, with only IPv4 refused, goes: that's the way past the limit).
+    fn holds_back(&self, peer: &PeerId, addresses: &[Multiaddr], now: std::time::Instant) -> bool {
+        let families: Vec<bool> = addresses.iter().filter_map(addr_is_v6).collect();
+        if families.is_empty() {
+            return self.active(peer, now);
+        }
+        families.iter().all(|v6| self.active_over(peer, *v6, now))
+    }
+}
+
+/// Whether a direct address is IPv6 (`Some(true)`), IPv4 (`Some(false)`), or of no family yet (a
+/// DNS name: `None`, which [`RefusedPeers::holds_back`] passes over).
+fn addr_is_v6(addr: &Multiaddr) -> Option<bool> {
+    match addr.iter().next()? {
+        Protocol::Ip4(_) | Protocol::Dns4(_) => Some(false),
+        Protocol::Ip6(_) | Protocol::Dns6(_) => Some(true),
+        _ => None,
+    }
+}
+
+/// Phase 2b: a node that only uses the network and has been idle for a while closes its
+/// connections and keeps none, reading the model list from a bootstrap now and then. While it is
+/// idle, only the dials it asks for go out ([`IdleGate::allow`]: the list's pull); the rest
+/// (Kademlia's refresh, redials of what it dropped) would only reconnect it. Whatever the address:
+/// a bootstrap on a private address (a private deployment, or the load test's cloud network) is
+/// still a bootstrap (load test 29 Nov: letting LAN addresses through let every idle node redial its
+/// bootstrap at once). Connections it keeps when going idle (its own provider, LAN peers) stay up.
+#[derive(Clone, Default)]
+pub struct IdleGate(std::sync::Arc<IdleGateInner>);
+
+#[derive(Default)]
+struct IdleGateInner {
+    idle: std::sync::atomic::AtomicBool,
+    allowed: std::sync::Mutex<std::collections::HashSet<ConnectionId>>,
+}
+
+impl IdleGate {
+    /// Whether the node is idle now.
+    pub fn is_idle(&self) -> bool {
+        self.0.idle.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Go idle (`true`) or wake (`false`); waking forgets the dials allowed meanwhile.
+    pub fn set_idle(&self, idle: bool) {
+        self.0.idle.store(idle, std::sync::atomic::Ordering::Relaxed);
+        if !idle {
+            self.0.allowed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    /// Let the dial with this connection id go out while idle.
+    pub fn allow(&self, id: ConnectionId) {
+        let mut a = self.0.allowed.lock().unwrap_or_else(|e| e.into_inner());
+        if a.len() < 1024 {
+            a.insert(id);
+        }
+    }
+
+    /// Take back an allowance a dial didn't use (it was refused before it reached the gate, by its
+    /// peer condition, say), so none is left for a dial that never comes.
+    pub fn revoke(&self, id: ConnectionId) {
+        self.0.allowed.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    }
+
+    /// How many allowances are held (for tests).
+    pub fn allowances(&self) -> usize {
+        self.0.allowed.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Whether the dial `id` may go out now; takes its allowance either way, so one given to a dial
+    /// that went out while the node was awake doesn't stay behind (adversarial review 29 Nov: such
+    /// allowances piled up to the cap).
+    fn permits(&self, id: ConnectionId) -> bool {
+        let allowed = self.0.allowed.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        !self.is_idle() || allowed
+    }
+}
+
+/// A dial held back because the node is idle ([`IdleGate`]).
+#[derive(Debug)]
+pub struct HeldWhileIdle;
+
+impl std::fmt::Display for HeldWhileIdle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the node is idle (not connected); this dial waits until it is in use again")
+    }
+}
+
+impl std::error::Error for HeldWhileIdle {}
+
+/// A direct dial held back: the peer refused us lately ([`RefusedPeers`]).
+#[derive(Debug)]
+pub struct RefusedUsLately;
+
+impl std::fmt::Display for RefusedUsLately {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the peer refused us lately (full for our address); reached through a relay for now")
+    }
+}
+
+impl std::error::Error for RefusedUsLately {}
+
 /// An address that has as many connections as it may.
 #[derive(Debug)]
 pub struct TooManyFromThisAddress {
@@ -137,6 +309,12 @@ pub struct Behaviour {
     established: HashMap<ConnectionId, Vec<Net>>,
     pending_per_net: HashMap<Net, u32>,
     established_per_net: HashMap<Net, u32>,
+    /// Where a refused QUIC connection's close code is set ([`REFUSED_CLOSE_CODE`]), if anywhere.
+    close_codes: Option<crate::kad_idle::QuicCloseCodes>,
+    /// Peers that refused us lately; no direct dial to them goes out.
+    refused: RefusedPeers,
+    /// Phase 2b: while the node is idle, only the dials it allows go out.
+    idle: IdleGate,
 }
 
 fn bump(counts: &mut HashMap<Net, u32>, net: Net) {
@@ -160,7 +338,27 @@ impl Behaviour {
             established: HashMap::new(),
             pending_per_net: HashMap::new(),
             established_per_net: HashMap::new(),
+            close_codes: None,
+            refused: RefusedPeers::default(),
+            idle: IdleGate::default(),
         }
+    }
+
+    /// The idle gate, shared with the event loop.
+    pub fn idle_gate(&self) -> IdleGate {
+        self.idle.clone()
+    }
+
+    /// The peers that refused us lately, shared with whoever notes them.
+    pub fn refused_peers(&self) -> RefusedPeers {
+        self.refused.clone()
+    }
+
+    /// Refused QUIC connections close with [`REFUSED_CLOSE_CODE`], set through `codes` (the
+    /// registry the QUIC transport registers each connection in).
+    pub fn with_close_codes(mut self, codes: crate::kad_idle::QuicCloseCodes) -> Self {
+        self.close_codes = Some(codes);
+        self
     }
 
     fn forget_pending(&mut self, connection_id: ConnectionId) {
@@ -202,7 +400,7 @@ impl NetworkBehaviour for Behaviour {
     fn handle_established_inbound_connection(
         &mut self,
         connection_id: ConnectionId,
-        _peer: PeerId,
+        peer: PeerId,
         _local: &Multiaddr,
         remote: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
@@ -214,9 +412,29 @@ impl NetworkBehaviour for Behaviour {
             _ => n.limit(per_v6),
         };
         if let Some(full) = nets.iter().find(|n| self.established_per_net.get(n).copied().unwrap_or(0) >= limit(n)) {
+            if let Some(codes) = self.close_codes.as_ref().filter(|_| is_quic(remote)) {
+                codes.close_newest_with(&peer, remote, REFUSED_CLOSE_CODE);
+            }
             return Err(ConnectionDenied::new(TooManyFromThisAddress { pending: false, limit: limit(full) }));
         }
         Ok(dummy::ConnectionHandler)
+    }
+
+    fn handle_pending_outbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: Option<PeerId>,
+        addresses: &[Multiaddr],
+        _role: Endpoint,
+    ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
+        if !self.idle.permits(connection_id) {
+            return Err(ConnectionDenied::new(HeldWhileIdle));
+        }
+        let through_relay = addresses.iter().any(|a| a.iter().any(|p| matches!(p, Protocol::P2pCircuit)));
+        if !through_relay && peer.is_some_and(|p| self.refused.holds_back(&p, addresses, std::time::Instant::now())) {
+            return Err(ConnectionDenied::new(RefusedUsLately));
+        }
+        Ok(Vec::new())
     }
 
     fn handle_established_outbound_connection(
@@ -235,6 +453,11 @@ impl NetworkBehaviour for Behaviour {
             // Counted once every behaviour accepted it.
             FromSwarm::ConnectionEstablished(e) => {
                 if let libp2p::core::ConnectedPoint::Listener { send_back_addr, .. } = e.endpoint {
+                    // Accepted: a refusal code set on it (a refusal of another connection from the
+                    // same socket, `close_newest_with`) goes back to 0.
+                    if let Some(codes) = self.close_codes.as_ref().filter(|_| is_quic(send_back_addr)) {
+                        codes.accepted(&e.peer_id, send_back_addr, REFUSED_CLOSE_CODE);
+                    }
                     let nets = nets_of(send_back_addr, self.config.exempt_loopback);
                     if !nets.is_empty() {
                         for &net in &nets {
@@ -293,7 +516,7 @@ mod tests {
             ok
         };
         assert_eq!(held("/ip6/2001:db8:1:1::1/tcp/5", 100), c.max_established_per_v6);
-        assert_eq!(held("/ip4/203.0.113.9/tcp/5", 300), c.max_established_per_ip);
+        assert_eq!(held("/ip4/203.0.113.9/tcp/5", c.max_established_per_ip + 50), c.max_established_per_ip);
     }
     use futures::StreamExt;
     use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
@@ -453,5 +676,90 @@ mod tests {
         let local: Multiaddr = "/ip4/127.0.0.1/tcp/1".parse().unwrap();
         let elsewhere: Multiaddr = "/ip4/127.0.0.2/tcp/1".parse().unwrap();
         assert!(a.behaviour_mut().ip.handle_pending_inbound_connection(other, &local, &elsewhere).is_ok());
+    }
+
+    /// A peer that refused us gets no direct dial for a while, from anything; a dial through a relay
+    /// circuit still goes, and other peers are dialled as ever.
+    #[test]
+    fn a_peer_that_refused_us_is_dialled_only_through_relays_for_a_while() {
+        let m = |s: &str| -> Multiaddr { s.parse().unwrap() };
+        let mut b = Behaviour::new(IpLimitsConfig::PEER);
+        let full = PeerId::random();
+        let direct = m("/ip4/203.0.113.7/udp/4001/quic-v1");
+        let circuit = m("/ip4/198.51.100.1/tcp/4001/p2p/12D3KooWEL5wEL3foSWUk1E1rXHLbveqTahoHKhAsEYhDsLUkyWb/p2p-circuit");
+        let dial = |b: &mut Behaviour, p: PeerId, a: &[Multiaddr]| b.handle_pending_outbound_connection(ConnectionId::new_unchecked(1), Some(p), a, Endpoint::Dialer).is_ok();
+        assert!(dial(&mut b, full, &[direct.clone()]));
+        let now = std::time::Instant::now();
+        b.refused_peers().note(full, false, now);
+        assert!(!dial(&mut b, full, &[direct.clone()]), "direct: held back");
+        assert!(!dial(&mut b, full, &[]), "addresses from the behaviours (Kademlia): held back");
+        assert!(dial(&mut b, full, &[circuit.clone()]), "through a relay: goes");
+        assert!(dial(&mut b, PeerId::random(), &[direct.clone()]), "another peer: goes");
+        b.refused_peers().note(full, false, now - RefusedPeers::BACKOFF);
+        assert!(dial(&mut b, full, &[direct]), "after the back-off: direct again");
+        b.refused_peers().prune(now);
+        assert_eq!(b.refused_peers().len(), 0);
+    }
+
+    /// A refusal over IPv4 (a carrier-NAT address full at the peer) holds back IPv4 dials only: an
+    /// IPv6 dial or hole punch to the same peer goes (adversarial review 29 Nov).
+    #[test]
+    fn a_refusal_holds_back_only_its_own_address_family() {
+        let m = |s: &str| -> Multiaddr { s.parse().unwrap() };
+        let mut b = Behaviour::new(IpLimitsConfig::PEER);
+        let full = PeerId::random();
+        let v4 = m("/ip4/203.0.113.7/udp/4001/quic-v1");
+        let v6 = m("/ip6/2001:db8::7/udp/4001/quic-v1");
+        let dial = |b: &mut Behaviour, a: &[Multiaddr]| b.handle_pending_outbound_connection(ConnectionId::new_unchecked(1), Some(full), a, Endpoint::Dialer).is_ok();
+        let now = std::time::Instant::now();
+        b.refused_peers().note(full, false, now);
+        assert!(!dial(&mut b, &[v4.clone()]), "IPv4: held back");
+        assert!(dial(&mut b, &[v6.clone()]), "IPv6: goes");
+        assert!(dial(&mut b, &[v4.clone(), v6.clone()]), "both: goes, for the IPv6 one");
+        assert!(!dial(&mut b, &[]), "no address of its own: the family isn't known, held back");
+        assert!(b.refused_peers().active(&full, now) && !b.refused_peers().active_over(&full, true, now));
+        b.refused_peers().note(full, true, now);
+        assert!(!dial(&mut b, &[v4, v6]), "both families refused");
+        assert_eq!(b.refused_peers().refused_at(&full), Some(now));
+    }
+
+    /// While idle, only the dials allowed go out, whatever the address; awake, all do.
+    #[test]
+    fn an_idle_node_dials_only_what_it_asked_for() {
+        let m = |s: &str| -> Multiaddr { s.parse().unwrap() };
+        let mut b = Behaviour::new(IpLimitsConfig::PEER);
+        let gate = b.idle_gate();
+        let public = vec![m("/ip4/45.79.190.172/tcp/4001")];
+        let dial = |b: &mut Behaviour, id: u64, a: &[Multiaddr]| b.handle_pending_outbound_connection(ConnectionId::new_unchecked(id as usize), Some(PeerId::random()), a, Endpoint::Dialer).is_ok();
+        assert!(dial(&mut b, 1, &public), "awake: everything");
+        gate.set_idle(true);
+        assert!(!dial(&mut b, 2, &public), "idle: an internet dial nobody asked for waits");
+        assert!(!dial(&mut b, 3, &[]), "idle: Kademlia's own addresses too");
+        assert!(!dial(&mut b, 4, &[m("/ip4/172.31.21.29/tcp/4001")]), "a bootstrap on a private address waits too");
+        assert!(!dial(&mut b, 5, &[m("/ip4/127.0.0.1/tcp/4001")]), "so does a loopback one: the connection it kept is the way");
+        gate.allow(ConnectionId::new_unchecked(6));
+        assert!(dial(&mut b, 6, &public), "the pull it asked for");
+        assert!(!dial(&mut b, 6, &public), "an allowance is used once");
+        gate.allow(ConnectionId::new_unchecked(7));
+        gate.set_idle(false);
+        assert!(dial(&mut b, 8, &public), "awake again: everything");
+        gate.set_idle(true);
+        assert!(!dial(&mut b, 7, &public), "waking forgot the old allowance");
+        gate.allow(ConnectionId::new_unchecked(9));
+        gate.revoke(ConnectionId::new_unchecked(9));
+        assert_eq!(gate.allowances(), 0, "an allowance a dial didn't use is taken back");
+        assert!(!dial(&mut b, 9, &public));
+    }
+
+    /// An allowance given to a dial that went out while the node was awake is used up by it, so
+    /// allowances don't pile up while awake (adversarial review 29 Nov).
+    #[test]
+    fn an_awake_dial_uses_up_its_allowance() {
+        let mut b = Behaviour::new(IpLimitsConfig::PEER);
+        let gate = b.idle_gate();
+        let public: Vec<Multiaddr> = vec!["/ip4/45.79.190.172/tcp/4001".parse().unwrap()];
+        gate.allow(ConnectionId::new_unchecked(11));
+        assert!(b.handle_pending_outbound_connection(ConnectionId::new_unchecked(11), Some(PeerId::random()), &public, Endpoint::Dialer).is_ok());
+        assert_eq!(gate.allowances(), 0, "used by the dial it was for");
     }
 }

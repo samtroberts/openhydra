@@ -1,0 +1,132 @@
+name: Rust Agent
+
+# The agent's and the desktop app's tests on Linux, macOS and Windows, and the network crate's
+# process-level end-to-end tests on macOS and Windows (private-swarm fix plan, phase 0, 2 Dec 2026).
+# The network job (rust-network.yml) tests only the network crate, on Linux; the agent, which holds
+# most of the swarm, connector and gateway code, had no CI, the desktop crate had no test run at
+# all, and nothing ran on macOS or Windows.
+
+on:
+  push:
+    paths:
+      - 'agent/**'
+      # The agent depends on these; the desktop app depends on the agent.
+      - 'network/**'
+      - 'protocol/**'
+      - 'desktop/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/rust-agent.yml'
+  pull_request:
+    paths:
+      - 'agent/**'
+      - 'network/**'
+      - 'protocol/**'
+      - 'desktop/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/rust-agent.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Agent tests (${{ matrix.os }})
+    strategy:
+      # One platform's failure doesn't hide the others'.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable branch
+        with:
+          toolchain: stable
+      - name: Install protoc (Linux)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Install protoc (macOS)
+        if: startsWith(matrix.os, 'macos')
+        run: brew install protobuf
+      - name: Install protoc (Windows)
+        if: startsWith(matrix.os, 'windows')
+        run: choco install -y protoc
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: agent-${{ matrix.os }}
+      # Library, binary and integration tests. The swarm e2e test starts a real bootstrap and nodes
+      # on loopback.
+      - name: cargo test -p openhydra-agent
+        run: cargo test --locked -p openhydra-agent
+        env:
+          CARGO_INCREMENTAL: '0'
+      # The network crate's tests that run real bootstrap processes, on the platforms rust-network.yml
+      # doesn't cover (it runs all of them on Linux). They were Unix-only until phase 0.
+      - name: Network end-to-end tests (macOS, Windows)
+        if: ${{ !startsWith(matrix.os, 'ubuntu') }}
+        run: >-
+          cargo test --locked -p openhydra-network
+          --test swarm_wire_e2e --test swarm_blobs_e2e --test registry_concurrent_streams
+          --test bootstrap_state_and_catalogue --test phase3_one_bootstrap --test phase3_idle
+          --test phase3_keepalive --test phase4_gossip_only --test reservation_timeout
+          --test swarm_watch_idle
+        env:
+          CARGO_INCREMENTAL: '0'
+
+  desktop:
+    name: Desktop tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable branch
+        with:
+          toolchain: stable
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '20'
+      - name: Linux webkit deps and protoc
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libssl-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Install protoc (macOS)
+        if: startsWith(matrix.os, 'macos')
+        run: brew install protobuf
+      - name: Install protoc (Windows)
+        if: startsWith(matrix.os, 'windows')
+        run: choco install -y protoc
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: desktop-${{ matrix.os }}
+          workspaces: desktop/src-tauri
+      # Exactly the lockfile, with no install scripts (as release.yml).
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci --ignore-scripts
+      # The app's build checks its page (ui/dist), its sidecars and its notices file exist. Tests don't
+      # run them, so empty stand-ins do; release.yml builds and ships the real ones.
+      - name: Page and stand-in sidecars
+        shell: bash
+        run: |
+          (cd desktop && npm run build)
+          T="$(rustc -vV | awk '/host:/{print $2}')"
+          EXT=""; [ "$RUNNER_OS" = "Windows" ] && EXT=".exe"
+          mkdir -p desktop/src-tauri/binaries desktop/src-tauri/resources
+          for b in openhydra-agent openhydra-scorer openhydra-mlx-scorer; do
+            [ -f "desktop/src-tauri/binaries/$b-$T$EXT" ] || : > "desktop/src-tauri/binaries/$b-$T$EXT"
+          done
+          [ -f desktop/src-tauri/resources/THIRD_PARTY_NOTICES.txt ] || echo "CI stand-in" > desktop/src-tauri/resources/THIRD_PARTY_NOTICES.txt
+      - name: cargo test (desktop)
+        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+        env:
+          CARGO_INCREMENTAL: '0'

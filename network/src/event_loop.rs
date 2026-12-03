@@ -7,14 +7,18 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 
 use futures::StreamExt;
-use libp2p::kad::store::RecordStore;
 use libp2p::request_response;
 use libp2p::swarm::SwarmEvent;
 use libp2p::{kad, Multiaddr, PeerId};
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::behaviour::{OpenHydraBehaviour, OpenHydraBehaviourEvent};
+
+/// Private swarms' protocol, the node's side ([`crate::swarm_proto`]).
+#[path = "event_loop_swarm.rs"]
+mod swarm_ops;
+pub use swarm_ops::{SwarmLookup, SwarmSource, SWARM_FALLBACK_PEERS};
 use crate::dht;
 use crate::proxy::{self, ProxyRequest, ProxyResponse};
 use crate::registry_proto::{RegistryQuery, RegistryReply};
@@ -266,6 +270,23 @@ fn dial_ended_unreachable(
     none_left && !connected
 }
 
+/// A dial to a bootstrap whose connection is closed if it turns out to be a second one to that
+/// bootstrap (`LoopState::bootstrap_dial_ids`): noted only once the dial went out. One refused
+/// before it started (`Err`: its peer condition, the idle gate) never brings a connection, so its id
+/// stayed in the set for good (adversarial review 29 Nov); one that went out leaves the set when its
+/// connection comes up or the dial fails.
+fn dial_bootstrap<B: libp2p::swarm::NetworkBehaviour>(
+    swarm: &mut libp2p::Swarm<B>,
+    dials: &mut DialsInFlight,
+    ids: &mut std::collections::HashSet<libp2p::swarm::ConnectionId>,
+    opts: libp2p::swarm::dial_opts::DialOpts,
+) -> Result<(), libp2p::swarm::DialError> {
+    let id = opts.connection_id();
+    swarm.dial_tracked(dials, opts)?;
+    ids.insert(id);
+    Ok(())
+}
+
 /// Fail the forwards queued for `peer` (its dial failed and nothing else can reach it); keep the rest.
 fn fail_relay_forwards_for(forwards: Vec<PendingRelayForward>, peer: PeerId, why: &str) -> (Vec<PendingRelayForward>, usize) {
     let mut kept = Vec::with_capacity(forwards.len());
@@ -398,24 +419,68 @@ pub enum SwarmCommand {
         model_id: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
-    /// C11: drop this model's discover-cache entry so the next `Discover` does a fresh
-    /// `get_providers` lookup. The consumer sends this when every candidate from a
+    /// C11: drop this model's discover-cache entry so the next `Discover` asks the bootstrap's
+    /// registry afresh. The consumer sends this when every candidate from a
     /// (possibly cached) discovery failed, so a stale cache hit can't strand the request.
     InvalidateDiscover {
         model_id: String,
         reply: oneshot::Sender<()>,
     },
-    /// C7: ask a connected bootstrap's provider registry "who serves this model?". A best-effort
-    /// supplementary discovery source for the cross-NAT case where DHT `get_providers` and gossip
-    /// PEX both come up empty. Records are re-verified before use; a `Vec` (possibly empty) is
+    /// C7: ask a connected bootstrap's provider registry (the home first) "who serves this model?".
+    /// Since phase 4 the lookup `Discover` makes; also asked directly. Records are re-verified before use; a `Vec` (possibly empty) is
     /// returned, never an error for "no connected bootstrap" — the caller treats it as a fallback.
     QueryRegistry {
         model_id: String,
         reply: oneshot::Sender<Result<Vec<DiscoveredPeer>, String>>,
     },
+    /// Private swarms (2 Dec 2026): leave a sealed blob on a bootstrap (the first in hold order that
+    /// keeps it), and keep it here, to hand to the swarm's members who ask. Replies with the
+    /// verdict ("ok", or why not); an error when no bootstrap could take it.
+    SwarmPut {
+        blob: crate::swarm_blob::SealedBlob,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    /// The sealed blobs of a lookup ([`SwarmLookup`]): from the bootstraps, or from given members.
+    SwarmGet {
+        lookup: SwarmLookup,
+        reply: oneshot::Sender<Result<Vec<crate::swarm_blob::SealedBlob>, String>>,
+    },
+    /// Online enrollment (2 Dec 2026): take enrollment messages from now on into `inbox`, for the
+    /// agent to answer ([`SwarmCommand::EnrollRespond`]).
+    EnableEnroll {
+        inbox: Arc<EnrollInboxShared>,
+        reply: oneshot::Sender<()>,
+    },
+    /// The agent's answer to an inbound enrollment message.
+    EnrollRespond {
+        token: u64,
+        reply: crate::swarm_enroll::EnrollReply,
+    },
+    /// Send an enrollment message to a swarm owner's node at `addrs` (its invite's).
+    EnrollSend {
+        peer: PeerId,
+        addrs: Vec<Multiaddr>,
+        wire: crate::swarm_enroll::EnrollWire,
+        reply: oneshot::Sender<Result<crate::swarm_enroll::EnrollReply, String>>,
+    },
     /// Get current NAT status.
     NatStatus {
         reply: oneshot::Sender<NatInfo>,
+    },
+    /// Fix plan G: the swarm tags to read at each catalogue pull (an idle gateway's light touch).
+    SwarmWatch {
+        tags: Vec<String>,
+        reply: oneshot::Sender<()>,
+    },
+    /// Fix plan G: the newest answer for the watched tags (when, unix ms, and the blobs), taken.
+    SwarmWatched {
+        reply: oneshot::Sender<Option<(u64, Vec<crate::swarm_blob::SealedBlob>)>>,
+    },
+    /// Fix plan A: hold `relays` reservations (0: none) so this node's private swarms can reach it,
+    /// and stay connected (not idle) while it does.
+    SetSwarmReach {
+        relays: usize,
+        reply: oneshot::Sender<()>,
     },
     /// P0 introspection: one read-only snapshot of the node's live network state
     /// (NAT, Kademlia, peers, reservations, counters) for the agent's status endpoint.
@@ -592,6 +657,22 @@ pub enum SwarmCommand {
     ServeAccepted {
         peer_id: PeerId,
     },
+    /// Phase 2b: read the model list from a bootstrap now (the `refresh` command and the app's
+    /// Refresh button); answers with how many models the list has.
+    RefreshModels {
+        reply: oneshot::Sender<Result<usize, String>>,
+    },
+    /// Tests only: act as on a network change (an interface address came or went), which a
+    /// loopback test can't cause ([`crate::handle::NetworkHandle::simulate_network_change_for_tests`]).
+    #[doc(hidden)]
+    SimulateNetworkChange,
+    /// Tests only: ask `peer` (at `addr`) for a snapshot of the provider records it knows, as a node
+    /// does when no bootstrap answers ([`crate::handle::NetworkHandle::snapshot_from_for_tests`]).
+    #[doc(hidden)]
+    SnapshotFrom { peer: PeerId, addr: Multiaddr },
+    /// Tests only: connect to `peer` at `addr`.
+    #[doc(hidden)]
+    DialForTests { peer: PeerId, addr: Multiaddr },
     /// Graceful shutdown.
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -696,16 +777,27 @@ struct LoopState {
     /// This node's libp2p id: its own records are never evicted from `known_peers`.
     local_libp2p: String,
     /// C11: model_id → (unix_ms of our last *completed* discover, net_generation then). A
-    /// fresh entry lets `handle_discover` answer from `known_peers` without a fresh
-    /// `get_providers` round-trip. Invalidated by `DISCOVER_CACHE_TTL_MS` and by a
+    /// fresh entry lets `handle_discover` answer from `known_peers` without asking the bootstrap's
+    /// registry again. Invalidated by `DISCOVER_CACHE_TTL_MS` and by a
     /// net-generation change (roam/wake) — so we never serve a stale relay path after moving.
     discover_cache: HashMap<String, (u64, u64)>,
-    /// Models whose discovers wait for `get_providers` instead of answering from `known_peers`,
-    /// with the `discover_seq` of the `InvalidateDiscover` that set it (sent when every known
-    /// candidate just failed and the consumer retries to find one only the DHT knows). Cleared
-    /// when a lookup started after it completes, not by the next discover, which might be someone
-    /// else's (an audit, another request) and use it up.
+    /// Models whose next discover asks the bootstrap's registry instead of answering from
+    /// `known_peers` (`InvalidateDiscover`: every known candidate just failed for the caller), with
+    /// the `discover_seq` of that invalidate: only a lookup started after it clears it (review 1 Dec:
+    /// another caller's discover used it up, and the caller that had found every provider failing got
+    /// the same dead set back).
     discover_wait_for_lookup: HashMap<String, u64>,
+    /// Counter ordering invalidates and lookups.
+    discover_seq: u64,
+    /// The registry lookup running for each model (one per model: callers that need one while it
+    /// runs join it; review 1 Dec), and which model each request is for.
+    discover_lookups: HashMap<String, DiscoverLookup>,
+    discover_by_request: HashMap<request_response::OutboundRequestId, String>,
+    /// Discovers that woke the node and wait for a bootstrap connection (as `registry_waiting`).
+    discover_waiting: Vec<(String, oneshot::Sender<Result<Vec<DiscoveredPeer>, String>>, std::time::Instant)>,
+    /// Fix plan G: swarm lookups that woke the node, waiting (as discovers do) for its bootstrap
+    /// connection: asked at once, their dial lost to the wake's own and the bootstrap backed off.
+    swarm_get_waiting: Vec<(SwarmLookup, oneshot::Sender<Result<Vec<crate::swarm_blob::SealedBlob>, String>>, std::time::Instant)>,
     /// Each open direct connection's peer and remote address (relayed ones are left out):
     /// identify's claims are only trusted for the IP a connection really comes from, and a
     /// rebootstrap skips bootstraps already connected on that transport ([`bootstrap_redials`]).
@@ -713,14 +805,6 @@ struct LoopState {
     /// When one of our interface addresses last went away (a roam, an interface down): connections
     /// made before it may run over a network we've left ([`bootstrap_redials`]).
     last_addr_loss: Option<std::time::Instant>,
-    /// Counter shared by lookups and `InvalidateDiscover`s, ordering one against the other.
-    discover_seq: u64,
-    /// Pending Kademlia GET queries: query_id → reply channel.
-    pending_discovers: HashMap<kad::QueryId, PendingDiscover>,
-    /// Chained `get_record` fetches spawned by a `get_providers` discover, mapping the
-    /// record query_id → the originating discover's query_id. Lets the GetRecord handler
-    /// route a fetched provider record back into the right pending discover.
-    pending_record_fetches: HashMap<kad::QueryId, kad::QueryId>,
     /// External addresses discovered by AutoNAT / Identify.
     external_addrs: Vec<Multiaddr>,
     /// R-DHT-4: external addresses currently mapped by UPnP/NAT-PMP (the IGD
@@ -752,6 +836,49 @@ struct LoopState {
     /// C7: pending registry queries: outbound request_id → reply channel. The reply is completed
     /// when the bootstrap's `RegistryReply` (or an outbound failure) arrives.
     pending_registry: HashMap<request_response::OutboundRequestId, oneshot::Sender<Result<Vec<DiscoveredPeer>, String>>>,
+    /// Private swarms (2 Dec 2026): blob uploads under way, blob lookups under way (by their requests),
+    /// the blobs this node put or fetched (answered to members who ask), and the rate for those answers.
+    /// Private swarms' protocol: uploads and lookups under way, what this node holds to answer
+    /// members, online enrollment ([`swarm_ops::SwarmNet`]).
+    swarm_net: swarm_ops::SwarmNet,
+    /// Phase 2b (`on_demand`): whether this consumer closes its connections when idle; the gate
+    /// that holds back dials while it is; when it was last used; the catalogue it pulled; and the
+    /// pull under way.
+    consumer_mode: crate::on_demand::ConsumerConnection,
+    idle_gate: crate::ip_limits::IdleGate,
+    last_use: std::time::Instant,
+    catalogue: crate::on_demand::Catalogue,
+    catalogue_supported: bool,
+    pull: Option<crate::on_demand::Pull>,
+    next_pull_at: std::time::Instant,
+    pull_turn: usize,
+    /// Failed pulls in a row, for the back-off ([`crate::on_demand::pull_retry_delay`]).
+    pull_failures: u32,
+    /// Bootstraps that answered without a catalogue lately ([`crate::on_demand::NoCatalogue`]).
+    no_catalogue: crate::on_demand::NoCatalogue,
+    /// Bootstraps that answered "busy, try later" lately ([`crate::on_demand::Busy`]).
+    catalogue_busy: crate::on_demand::Busy,
+    /// Whether this node runs as a provider (`NodeConfig::provides`): it reserves from start-up
+    /// and never goes idle.
+    provides: bool,
+    /// When the node went idle (unix ms): the provider records it holds are kept while it is idle
+    /// and their age resumes from waking ([`wake`]).
+    idle_since_ms: Option<u64>,
+    /// The network changed while the node was idle: waking runs a full [`rebootstrap`].
+    net_changed_while_idle: bool,
+    pending_catalogue: HashMap<request_response::OutboundRequestId, PeerId>,
+    refresh_waiters: Vec<oneshot::Sender<Result<usize, String>>>,
+    /// Registry queries waiting for a bootstrap connection after the node woke, until when.
+    registry_waiting: Vec<(String, oneshot::Sender<Result<Vec<DiscoveredPeer>, String>>, std::time::Instant)>,
+    woke_at: Option<std::time::Instant>,
+    /// Peers dialled through the relays their records name only, and those relays: if that fails,
+    /// once more through every relay before their queued requests fail.
+    record_relay_dials: HashMap<PeerId, Vec<PeerId>>,
+    /// (peer, relay) pairs where a dial through the relay the peer's record named failed lately: the
+    /// next dial to that peer goes through every relay at once ([`NAMED_RELAY_FAILED_FOR`]).
+    named_relay_failed: HashMap<(PeerId, PeerId), std::time::Instant>,
+    /// Peers whose requests wait for a relay connection after the node woke ([`release_wake_dials`]).
+    wake_dials: std::collections::HashSet<PeerId>,
     /// Local gRPC port for inbound proxy requests.
     local_grpc_port: u16,
     /// Pending inbound proxy responses: request_id → (libp2p ResponseChannel, proxy_respond_tx sender)
@@ -885,10 +1012,11 @@ struct LoopState {
     announced: bool,
     reservation_seen: bool,
     gossip_peer_seen: bool,
-    /// What peers' PUT_RECORDs hold of our record store (see `dht::PutQuota`).
-    put_quota: dht::PutQuota,
-    /// The same for ADD_PROVIDER.
-    provider_quota: dht::PutQuota,
+    /// When a reservation last made us re-announce (at most every [`REANNOUNCE_FOR_RESERVATION_EVERY`]).
+    reannounced_for_reservation_at: Option<std::time::Instant>,
+    /// A re-announce for a reservation that came back, waiting for its moment
+    /// ([`reannounce_for_reservation_when`]).
+    reannounce_for_reservation_due_at: Option<std::time::Instant>,
     /// Our relayed connections, to whom (see [`relayed_connection_dead`]).
     relayed_conns: HashMap<libp2p::swarm::ConnectionId, PeerId>,
     /// Consecutive failed pings per relayed connection.
@@ -898,8 +1026,77 @@ struct LoopState {
     responses_writing: HashMap<request_response::InboundRequestId, (PeerId, std::time::Instant)>,
     /// P1: our direct IPv6 QUIC connections to our relays, and the relay each goes to.
     relay_v6_quic_conns: HashMap<libp2p::swarm::ConnectionId, PeerId>,
-    /// P1: when we last dialled each relay over IPv6 QUIC (see [`relay_v6_quic_dial`]).
-    relay_v6_quic_dialled: HashMap<PeerId, std::time::Instant>,
+    /// P1: the relays we have dialled over IPv6 QUIC since the last rebootstrap (see
+    /// [`relay_v6_quic_dial`]).
+    relay_v6_quic_dialled: std::collections::HashSet<PeerId>,
+    /// P1: the connections our P1 dials opened (only these are closed after identify; a relay's own
+    /// IPv6 QUIC connection to us, such as a dial-back, is left alone).
+    relay_v6_quic_p1: std::collections::HashSet<libp2p::swarm::ConnectionId>,
+    /// P1: when each of those connections is closed, set once identify has run on it.
+    relay_v6_quic_close_at: HashMap<libp2p::swarm::ConnectionId, std::time::Instant>,
+    /// Work item 2 (28 Nov): peers that refused a direct connection of ours (full for our address,
+    /// [`refused_by_peer`]), and when; shared with the `ip_limits` behaviour, which holds back
+    /// direct dials to them. For [`DIRECT_REFUSED_BACKOFF`] they are reached through a relay only.
+    direct_refused: crate::ip_limits::RefusedPeers,
+    /// Phase 2: which relays this node reserves on ([`crate::relay::ReservePolicy`]), and whether
+    /// it reserves now (from the start for `AllRelays`; from the first announce for `WhenSharing`).
+    reserve_policy: crate::relay::ReservePolicy,
+    reserving: bool,
+    /// Fix plan A: how many relays to hold a reservation on so this node's private swarms can reach
+    /// it (an owner with members, open invites or requests waiting), set while it runs; 0: none.
+    /// Such a node reserves, so counts as sharing (it never idles), but, not otherwise sharing,
+    /// holds this many reservations (one) rather than [`RESERVE_ON`].
+    swarm_reach: usize,
+    /// Phase 2: when we first connected directly to each relay we're connected to; the first
+    /// [`RESERVE_ON`] to connect (we dial them all at once, so the nearest) are the ones reserved on.
+    relay_connected_at: HashMap<PeerId, std::time::Instant>,
+    /// Phase 3: which bootstrap this node holds (`bootstrap_hold`), where it is remembered, when each
+    /// bootstrap's current direct connection came up, the relay each relayed connection of ours runs
+    /// through, and when the last sweep of extra bootstrap connections ran.
+    hold: crate::bootstrap_hold::BootstrapHold,
+    home_file: Option<std::path::PathBuf>,
+    bootstrap_up_since: HashMap<PeerId, std::time::Instant>,
+    relayed_via: HashMap<libp2p::swarm::ConnectionId, PeerId>,
+    hold_swept_at: Option<std::time::Instant>,
+    hold_relay_dial_at: Option<std::time::Instant>,
+    hold_home_missing: Option<std::time::Instant>,
+    /// When a bootstrap joining our topic last made us re-announce ([`reannounce_for_bootstrap`]).
+    reannounced_for_bootstrap_at: Option<std::time::Instant>,
+    /// How far this machine's clock is from its bootstrap's, and when to check next (`clock_skew`).
+    clock_skew: crate::clock_skew::ClockSkew,
+    /// Phase 4 note 1: provider records peers sent when no bootstrap answered, until a connection
+    /// to their provider confirms them; how often each peer may ask us for a page; our questions
+    /// out (request → the peer, pages read so far); and whether to ask (no bootstrap answered).
+    unconfirmed: crate::peer_snapshot::Unconfirmed,
+    snapshot_rate: crate::peer_snapshot::AnswerRate,
+    snapshot_hourly: crate::peer_snapshot::HourlyPages,
+    snapshot_source: crate::peer_snapshot::PageSource,
+    pending_snapshots: HashMap<request_response::OutboundRequestId, (PeerId, usize, Option<crate::registry_proto::SyncCursor>)>,
+    snapshot_due: bool,
+    /// Phase 2: relays that dropped or refused our reservation while we stayed connected, and when;
+    /// passed over for [`RELAY_AVOID`] while another relay can be had.
+    relay_avoid: HashMap<PeerId, std::time::Instant>,
+    /// When each direct connection we dialled to a peer (not one of our relays) came up, to tell a
+    /// refusal ([`refused_by_peer`]).
+    dialled_direct_since: HashMap<libp2p::swarm::ConnectionId, std::time::Instant>,
+    /// A copy of each proxy request for [`RESENDABLE_FOR`] after it went out, and the connection it
+    /// went out on (once known), so one that a refused connection took down can be sent again
+    /// through a relay (the peer never saw it).
+    resendable: HashMap<request_response::OutboundRequestId, (Vec<u8>, std::time::Instant, Option<libp2p::swarm::ConnectionId>)>,
+    /// Our direct connections the peer refused lately ([`refused_by_peer`]), and when.
+    refused_conns: HashMap<libp2p::swarm::ConnectionId, std::time::Instant>,
+    /// Requests a refused connection took down, waiting to be sent again ([`drive_resends`]).
+    resend_queue: Vec<Resend>,
+    /// Requests whose stream failed with their young direct connection before that connection's
+    /// close said whether it was a refusal (TCP has no close code): held until it does
+    /// ([`release_held_failures`]).
+    held_failures: Vec<HeldFailure>,
+    /// Circuit listeners this node closed itself to hold no more than its target of reservations
+    /// ([`reservation_to_release`]): their close is no lost reservation.
+    released_listeners: std::collections::HashSet<libp2p::core::transport::ListenerId>,
+    /// The relay our last announced record names ([`record_relay_circuit`]): losing its
+    /// reservation makes the record name a dead circuit, so it re-announces soon.
+    record_named_relay: Option<PeerId>,
     /// Node-wide budget for IPv6 hole-punch rounds: (window start, rounds in it). See
     /// [`MAX_PUNCH_ROUNDS_PER_MINUTE`].
     punch_window: (std::time::Instant, u32),
@@ -910,6 +1107,19 @@ struct LoopState {
     /// them on a network change (the startup list is otherwise consumed by the
     /// run-loop locals). Identity is stable across a roam; only addresses churn.
     bootstrap_peers: Vec<(PeerId, Multiaddr)>,
+    /// #4 (bootstrap scaling plan): each bootstrap's addresses of the other family, held back while
+    /// the first choice is dialled ([`bootstrap_dial_plan`]); dialled when that dial fails, or when
+    /// no connection is up [`BOOTSTRAP_FALLBACK_AFTER`] after it started (`bootstrap_fallback_at`).
+    bootstrap_fallback: HashMap<PeerId, Vec<Multiaddr>>,
+    bootstrap_fallback_at: HashMap<PeerId, std::time::Instant>,
+    /// Bootstraps whose first choice failed on this network: dialled over the other family until
+    /// the next rebootstrap.
+    bootstrap_first_failed: std::collections::HashSet<PeerId>,
+    /// Start-up dials to bootstraps: when two of them connect to one bootstrap (first choice and
+    /// fallback both), the later connection is closed.
+    bootstrap_dial_ids: std::collections::HashSet<libp2p::swarm::ConnectionId>,
+    /// #8: how many models each gossip author lists ([`crate::ingress_caps`]).
+    ingress_caps: crate::ingress_caps::IngressCaps,
     /// Closing idle Kademlia connections (`kad_idle`): the peers this node really uses, ...
     app_peers: crate::kad_idle::AppPeers,
     /// ... the peers whose identify says they know such closes ([`crate::kad_idle::AGENT_TOKEN`]),
@@ -923,8 +1133,6 @@ struct LoopState {
     idle_closed: std::collections::HashSet<libp2p::swarm::ConnectionId>,
     /// ... when it last looked for some, and how many it has closed.
     last_idle_sweep: std::time::Instant,
-    /// Simulator only (`--kad-slow`): each model's last Kademlia announce (record fingerprint, when).
-    kad_announced: HashMap<String, (u64, std::time::Instant)>,
     idle_closes: u64,
     /// Peers with a reservation on our relay server (opt-in peer relay): never closed as idle, a
     /// close would end their reservation (review 23 Nov). Forgotten when it times out or the peer's
@@ -1117,6 +1325,21 @@ fn keep_known_peer(connected: bool, received_at_ms: Option<u64>, lost_at_ms: Opt
     received_at_ms.is_some_and(|at| now_ms.saturating_sub(at) < KNOWN_PEER_TTL_MS)
 }
 
+/// [`keep_known_peer`] for a node that may be `idle`. While idle no gossip renews records, so their
+/// plain age says nothing and they are kept (they age on from waking, [`resume_ages`]); but a
+/// provider whose connection was lost before the node went idle, and not heard from within
+/// [`LOST_PEER_GRACE_MS`], is gone as when awake. Keeping every record while idle kept those for as
+/// long as the node stayed idle (adversarial review 29 Nov).
+fn keep_known_peer_when(idle: bool, connected: bool, received_at_ms: Option<u64>, lost_at_ms: Option<u64>, now_ms: u64) -> bool {
+    if !idle {
+        return keep_known_peer(connected, received_at_ms, lost_at_ms, now_ms);
+    }
+    if connected {
+        return true;
+    }
+    !lost_at_ms.is_some_and(|lost| !received_at_ms.is_some_and(|at| at > lost) && now_ms.saturating_sub(lost) >= LOST_PEER_GRACE_MS)
+}
+
 /// How far in the future a provider record's signed time may be (clock skew) before it is refused,
 /// so a far-future one can't stay "newest" (round 8 N8-2); the same limit as the DHT's
 /// [`dht::MAX_RECORD_FUTURE_MS`]. The reaper ages records by when we received them.
@@ -1146,14 +1369,6 @@ fn install_known_peer(state: &mut LoopState, record: &PeerRecord, now_ms: u64) -
             }
         }
         note_model_seen(&mut state.model_seen, &record.model_id, &record.libp2p_peer_id, std::time::Instant::now());
-        // A lookup for this model running now learns it too (gossip often brings a just-joined
-        // provider's new address before the DHT does); its waiters are answered on the next
-        // discover tick.
-        if record.libp2p_peer_id != state.local_libp2p {
-            for pending in state.pending_discovers.values_mut().filter(|p| p.model_id == record.model_id) {
-                pending.merge(record.clone(), now_ms);
-            }
-        }
     }
     installed.map(|i| i == Install::New)
 }
@@ -1231,10 +1446,9 @@ fn install_known_peer_in(
 }
 
 /// C11: how long a *completed* `discover` for a model stays fresh enough to answer from the
-/// `known_peers` cache without a new `get_providers` round-trip. Coalesces a request burst (a
-/// chat session / an agent loop) so only ~1 request per window pays the DHT lookup — which
-/// cross-NAT is the ~1.2 s `discover` hop (gossip PEX can't populate the cache across separate
-/// networks). A miss no longer waits on the lookup when providers are already known (see
+/// `known_peers` cache without asking the registry again. Coalesces a request burst (a chat
+/// session / an agent loop) so only ~1 request per window pays the lookup (the DHT lookup it was
+/// written for went with phase 4). A miss no longer waits on the lookup when providers are already known (see
 /// `handle_discover`), so this sets how often a model in use is re-resolved in the background:
 /// kept short so a provider only the DHT knows (cross-NAT) shows up promptly. Failover + the
 /// reaper cover a stale hit, and a net-generation change invalidates it outright.
@@ -1247,104 +1461,6 @@ fn now_unix_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-/// One `get_providers` lookup for a model, and the callers waiting on it. There is at most one per
-/// model at a time: a caller that needs a lookup while one is running joins it (review 2026-10-29:
-/// the consumer invalidates before every retry, so each retry used to start its own).
-struct PendingDiscover {
-    model_id: String,
-    /// The model's providers: the known ones it started with, plus what the lookup finds, newest
-    /// signed record per provider ([`merge_record`]).
-    records: Vec<PeerRecord>,
-    /// Set once the `get_providers` query terminates (found-all or timed-out). Until then,
-    /// more providers — and thus more chained record fetches — may still arrive.
-    providers_done: bool,
-    /// In-flight `get_record` fetches for providers whose full `PeerRecord` wasn't held
-    /// locally (cross-relay, the record lives on the bootstrap nodes, not on us).
-    outstanding: usize,
-    /// Bumped whenever `records` gains a provider or a provider's address changes: what a retry
-    /// waits for ([`waiter_settled`]).
-    info_gen: u64,
-    /// The callers still waiting for an answer. None: the lookup runs on as a background refresh.
-    waiters: Vec<DiscoverWaiter>,
-    /// Its place in `LoopState::discover_seq`: only a lookup started after a model's
-    /// `InvalidateDiscover` may clear that model's wait flag or mark it fresh.
-    seq: u64,
-}
-
-impl PendingDiscover {
-    /// Merge `record` into the lookup's providers, noting new reachability information.
-    fn merge(&mut self, record: PeerRecord, now_ms: u64) {
-        match merge_record(&mut self.records, record, now_ms) {
-            Merge::Added | Merge::Replaced { address_changed: true } => self.info_gen += 1,
-            Merge::Replaced { address_changed: false } | Merge::Kept => {}
-        }
-    }
-}
-
-/// A caller waiting on a [`PendingDiscover`].
-struct DiscoverWaiter {
-    reply: oneshot::Sender<Result<Vec<DiscoveredPeer>, String>>,
-    kind: DiscoverKind,
-    /// The lookup's `info_gen` when this caller joined: a retry is answered once there's newer.
-    info_at_join: u64,
-    /// A retry is answered with what's in hand by then, whatever the DHT is doing.
-    deadline: Option<std::time::Instant>,
-}
-
-/// What a caller of a discover lookup is waiting for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DiscoverKind {
-    /// Nothing was known: answer with the first providers found.
-    Reply,
-    /// The caller's known providers all just failed: answer once a provider is new or reachable
-    /// at a different address, or at [`RETRY_SETTLE`].
-    Retry,
-}
-
-/// How long a retry's lookup may hold it before it gets what's in hand (review 2026-10-29: it waited
-/// for the whole lookup, up to its 10 s timeout, so the 30 s retry budget had room for 2–3 tries).
-/// The lookup itself runs on and refreshes the cache.
-const RETRY_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
-
-/// How [`merge_record`] treated a record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Merge {
-    /// A provider not in the list.
-    Added,
-    /// A newer record for one already there; `address_changed` says whether it's reachable
-    /// somewhere else now (a republish that only renews the time isn't).
-    Replaced { address_changed: bool },
-    /// Older, as old, or dated too far ahead: the one there stays.
-    Kept,
-}
-
-/// Merge a verified provider record into a lookup's list: one record per provider, the newest
-/// signed one winning (review 2026-10-29: the first one seen won, so a retry kept answering with a
-/// provider's stale address after a fresher record arrived). A record dated more than
-/// [`MAX_RECORD_SKEW_MS`] ahead is never preferred, the same limit `known_peers` applies.
-fn merge_record(records: &mut Vec<PeerRecord>, record: PeerRecord, now_ms: u64) -> Merge {
-    if record.updated_unix_ms > now_ms.saturating_add(MAX_RECORD_SKEW_MS) {
-        return Merge::Kept;
-    }
-    match records.iter_mut().find(|r| r.libp2p_peer_id == record.libp2p_peer_id) {
-        None => {
-            records.push(record);
-            Merge::Added
-        }
-        Some(r) if record.updated_unix_ms > r.updated_unix_ms => {
-            let address_changed = reachability(r) != reachability(&record);
-            *r = record;
-            Merge::Replaced { address_changed }
-        }
-        Some(_) => Merge::Kept,
-    }
-}
-
-/// Where a provider record says it can be reached.
-fn reachability(r: &PeerRecord) -> (&str, &str, u16, &str, bool) {
-    (&r.relay_address, &r.host, r.port, &r.host_ipv6, r.requires_relay)
 }
 
 impl LoopState {
@@ -1369,11 +1485,13 @@ impl LoopState {
             local_libp2p: String::new(),
             discover_cache: HashMap::new(),
             discover_wait_for_lookup: HashMap::new(),
+            discover_seq: 0,
+            discover_lookups: HashMap::new(),
+            discover_by_request: HashMap::new(),
+            discover_waiting: Vec::new(),
+            swarm_get_waiting: Vec::new(),
             conn_remote_addrs: HashMap::new(),
             last_addr_loss: None,
-            discover_seq: 0,
-            pending_discovers: HashMap::new(),
-            pending_record_fetches: HashMap::new(),
             external_addrs: Vec::new(),
             upnp_external_addrs: std::collections::HashSet::new(),
             autonat_private: false,
@@ -1384,6 +1502,29 @@ impl LoopState {
             proxy_request_peer: HashMap::new(),
             proxy_waiting: HashMap::new(),
             pending_registry: HashMap::new(),
+            swarm_net: Default::default(),
+            // Tests build their state here: held, as before phase 2b.
+            consumer_mode: crate::on_demand::ConsumerConnection::Held,
+            idle_gate: Default::default(),
+            last_use: std::time::Instant::now(),
+            catalogue: Default::default(),
+            catalogue_supported: false,
+            pull: None,
+            next_pull_at: std::time::Instant::now() + crate::on_demand::PULL_MIN,
+            pull_turn: 0,
+            pull_failures: 0,
+            no_catalogue: Default::default(),
+            catalogue_busy: Default::default(),
+            provides: false,
+            idle_since_ms: None,
+            net_changed_while_idle: false,
+            pending_catalogue: HashMap::new(),
+            refresh_waiters: Vec::new(),
+            registry_waiting: Vec::new(),
+            woke_at: None,
+            record_relay_dials: Default::default(),
+            named_relay_failed: HashMap::new(),
+            wake_dials: Default::default(),
             local_grpc_port: 50051,
             inbound_proxy_channels: HashMap::new(),
             pending_sent: HashMap::new(),
@@ -1424,21 +1565,58 @@ impl LoopState {
             relay_conns: HashMap::new(),
             announced: false,
             reservation_seen: false,
+            reannounced_for_reservation_at: None,
+            reannounce_for_reservation_due_at: None,
             gossip_peer_seen: false,
-            put_quota: dht::PutQuota::default(),
-            provider_quota: dht::PutQuota::default(),
             relayed_conns: HashMap::new(),
             relayed_ping_failures: HashMap::new(),
             responses_writing: HashMap::new(),
             startup_dials: Vec::new(),
             startup_dials_until: None,
             relay_v6_quic_conns: HashMap::new(),
-            relay_v6_quic_dialled: HashMap::new(),
+            relay_v6_quic_dialled: Default::default(),
+            relay_v6_quic_p1: Default::default(),
+            relay_v6_quic_close_at: HashMap::new(),
+            direct_refused: Default::default(),
+            // Tests build their state here: every relay, as before phase 2. A node gets its own
+            // policy from its config (`run_event_loop`).
+            reserve_policy: crate::relay::ReservePolicy::AllRelays,
+            reserving: true,
+            swarm_reach: 0,
+            relay_connected_at: HashMap::new(),
+            hold: crate::bootstrap_hold::BootstrapHold::default(),
+            home_file: None,
+            bootstrap_up_since: HashMap::new(),
+            relayed_via: HashMap::new(),
+            hold_swept_at: None,
+            hold_relay_dial_at: None,
+            hold_home_missing: None,
+            reannounced_for_bootstrap_at: None,
+            clock_skew: Default::default(),
+            unconfirmed: Default::default(),
+            snapshot_rate: Default::default(),
+            snapshot_hourly: Default::default(),
+            snapshot_source: Default::default(),
+            pending_snapshots: HashMap::new(),
+            snapshot_due: false,
+            relay_avoid: HashMap::new(),
+            dialled_direct_since: HashMap::new(),
+            resendable: HashMap::new(),
+            refused_conns: HashMap::new(),
+            resend_queue: Vec::new(),
+            held_failures: Vec::new(),
+            released_listeners: Default::default(),
+            record_named_relay: None,
             punch_window: (std::time::Instant::now(), 0),
             relay_hints_given: std::collections::HashSet::new(),
             // #42: set to the shared handle in run_event_loop; a real interface
             // change or watchdog rebuild bumps it.
             bootstrap_peers: Vec::new(),
+            bootstrap_fallback: HashMap::new(),
+            bootstrap_fallback_at: HashMap::new(),
+            bootstrap_first_failed: Default::default(),
+            bootstrap_dial_ids: Default::default(),
+            ingress_caps: Default::default(),
             app_peers: Default::default(),
             kad_idle_peers: Default::default(),
             kad_idle_code_peers: Default::default(),
@@ -1447,7 +1625,6 @@ impl LoopState {
             relay_reserved: Default::default(),
             relay_circuits: Default::default(),
             last_idle_sweep: std::time::Instant::now(),
-            kad_announced: HashMap::new(),
             idle_closes: 0,
             relays: Vec::new(),
             net_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1497,8 +1674,23 @@ pub async fn run_event_loop(
     app_peers: crate::kad_idle::AppPeers,
     // The code each QUIC connection will be closed with, shared with the transport.
     quic_close: crate::kad_idle::QuicCloseCodes,
+    // Which relays to reserve on (phase 2).
+    reserve_policy: crate::relay::ReservePolicy,
+    // Whether an idle consumer closes its connections (phase 2b).
+    consumer_mode: crate::on_demand::ConsumerConnection,
+    // Whether this node runs as a provider (`NodeConfig::provides`).
+    provides: bool,
 ) {
     let mut state = LoopState::new();
+    state.reserve_policy = reserve_policy;
+    state.provides = provides;
+    state.direct_refused = swarm.behaviour().ip_limits.refused_peers();
+    state.consumer_mode = consumer_mode;
+    state.idle_gate = swarm.behaviour().ip_limits.idle_gate();
+    // A provider reserves from start-up (as its relays connect), not from its first announce: one
+    // sharing only private or device-scoped models never announces globally (adversarial review
+    // 29 Nov: it never reserved, so nobody behind NAT could reach it).
+    state.reserving = reserve_policy == crate::relay::ReservePolicy::AllRelays || provides;
     state.pinned = pinned;
     state.app_peers = app_peers;
     state.quic_close = quic_close;
@@ -1510,6 +1702,15 @@ pub async fn run_event_loop(
     state.bootstrap_peers = bootstrap_peers.clone();
     state.relays = relays;
     state.net_generation = net_generation;
+    // Phase 3: with two or more bootstraps, hold the nearest (remembered beside the routing cache).
+    state.home_file = routing_cache_path.as_ref().map(|p| p.with_extension("home"));
+    let remembered = state.home_file.as_deref().and_then(|p| crate::bootstrap_hold::load_home(p, now_unix_ms() / 1000));
+    let hold_on = crate::on_demand::distinct_bootstraps(&bootstrap_peers).len() >= 2;
+    state.hold = crate::bootstrap_hold::BootstrapHold::new(hold_on, remembered);
+    state.hold.start_epoch(std::time::Instant::now(), &[]);
+    if hold_on {
+        info!(?remembered, "phase 3: holding the nearest bootstrap");
+    }
     state.peer_rtts = peer_rtts;
     // Cover the startup window with the rebootstrap cooldown: the inline startup
     // sequence below IS a bootstrap, so a reactive trigger from the initial
@@ -1542,7 +1743,10 @@ pub async fn run_event_loop(
     // NOT guarantee a connection.  Without an explicit dial the swarm
     // may never establish a direct QUIC link and will fall back to relay.
     // P2: TCP dials wait for a TCP listen address to dial from (see `startup_dials_ready`).
-    for (peer_id, addr) in &bootstrap_peers {
+    // #4: one address family per bootstrap (IPv4, else IPv6; see `bootstrap_dial_plan`).
+    let (startup_plan, fallback) = bootstrap_dial_plan(&bootstrap_peers, &state.bootstrap_first_failed, BOOTSTRAP_PREFER_V6);
+    state.bootstrap_fallback = fallback;
+    for (peer_id, addr) in &startup_plan {
         // (Not a v6 one on a host without working IPv6: it fails at once anyway, and waiting for a v6
         // listen address that never comes would hold up the Kademlia bootstrap.)
         if matches!(dial_transport(addr), Some((v6, _, false)) if state.ipv6_capable || v6 != Some(true)) {
@@ -1551,7 +1755,9 @@ pub async fn run_event_loop(
         }
         let dial_addr = addr.clone().with(libp2p::multiaddr::Protocol::P2p(*peer_id));
         info!(%peer_id, %dial_addr, "bootstrap_dial: explicitly dialing bootstrap peer");
-        if let Err(e) = swarm.dial_tracked(&mut state.dials_in_flight, dial_addr.clone()) {
+        let opts = bootstrap_dial_opts(*peer_id, addr);
+        arm_bootstrap_fallback(&mut state, *peer_id);
+        if let Err(e) = dial_bootstrap(&mut swarm, &mut state.dials_in_flight, &mut state.bootstrap_dial_ids, opts) {
             warn!(%peer_id, %dial_addr, %e, "bootstrap_dial: failed");
         }
     }
@@ -1656,8 +1862,7 @@ pub async fn run_event_loop(
     let mut relay_retry_ticker = tokio::time::interval(std::time::Duration::from_millis(250));
     relay_retry_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // Discover waiters: retry deadlines (RETRY_SETTLE) and records gossip brought to a running
-    // lookup. Does nothing when no caller is waiting.
+    // The LAN announcer's tick.
     let mut discover_ticker = tokio::time::interval(std::time::Duration::from_millis(250));
     discover_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1671,16 +1876,19 @@ pub async fn run_event_loop(
     loop {
         // Retry dialing non-relay bootstrap peers every 15s until connected or retry cap hit.
         if !non_relay_bootstrap.is_empty()
+            && !state.idle_gate.is_idle()
             && bootstrap_retry_count < MAX_BOOTSTRAP_RETRIES
             && tokio::time::Instant::now() >= bootstrap_retry_deadline
         {
             bootstrap_retry_count += 1;
             bootstrap_retry_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
             let mut all_connected = true;
+            let held = state.hold.held(hold_count(&state), std::time::Instant::now());
             for (peer_id, addr) in &non_relay_bootstrap {
                 let already_direct = state.peer_connections.get(peer_id)
                     .map_or(false, |info| info.has_direct());
-                if already_direct {
+                // Phase 3: once a home is held, only the held bootstraps are retried.
+                if already_direct || (state.hold.home().is_some() && !held.contains(peer_id)) {
                     continue;
                 }
                 all_connected = false;
@@ -1712,13 +1920,16 @@ pub async fn run_event_loop(
             state.startup_dials_until = None;
             for (peer_id, addr) in std::mem::take(&mut state.startup_dials) {
                 info!(%peer_id, %addr, "bootstrap_dial: no TCP listen address yet, dialing from a new port");
+                // Not when it's connected (or being dialled) already: Kademlia may have reached it
+                // meanwhile, and a second connection costs the bootstrap ~100–300 KB (27 Nov).
                 let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
                     .addresses(vec![addr.clone()])
-                    .condition(libp2p::swarm::dial_opts::PeerCondition::Always)
+                    .condition(libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing)
                     .allocate_new_port()
                     .build();
-                if let Err(e) = swarm.dial_tracked(&mut state.dials_in_flight, opts) {
-                    warn!(%peer_id, %addr, %e, "bootstrap_dial: failed");
+                arm_bootstrap_fallback(&mut state, peer_id);
+                if let Err(e) = dial_bootstrap(&mut swarm, &mut state.dials_in_flight, &mut state.bootstrap_dial_ids, opts) {
+                    debug!(%peer_id, %addr, %e, "bootstrap_dial: not dialled");
                 }
             }
             start_kad_bootstrap(&mut swarm);
@@ -1744,6 +1955,10 @@ pub async fn run_event_loop(
         tokio::select! {
             // Process commands from Python.
             cmd = cmd_rx.recv() => {
+                // Phase 2b: a command that uses the network counts as use, and wakes an idle node.
+                if cmd.as_ref().is_some_and(uses_network) {
+                    note_use(&mut swarm, &mut state);
+                }
                 match cmd {
                     Some(SwarmCommand::Announce { record, reply }) => {
                         handle_announce(&mut swarm, &record, reply, &mut state, &keypair);
@@ -1756,12 +1971,12 @@ pub async fn run_event_loop(
                     }
                     Some(SwarmCommand::InvalidateDiscover { model_id, reply }) => {
                         // C11 bypass: forget this model's cached discovery, and make the next
-                        // Discover wait for get_providers instead of answering from the providers
-                        // already known (every one of them just failed for the caller).
+                        // Discover ask the bootstrap's registry instead of answering from the
+                        // providers already known (every one of them just failed for the caller).
                         state.discover_cache.remove(&model_id);
-                        state.discover_seq += 1;
                         // Bounded against junk model ids: when full, a new model just isn't flagged
                         // (its retry answers from known providers) rather than evicting others' flags.
+                        state.discover_seq += 1;
                         if state.discover_wait_for_lookup.len() < 4096 || state.discover_wait_for_lookup.contains_key(&model_id) {
                             state.discover_wait_for_lookup.insert(model_id, state.discover_seq);
                         }
@@ -1769,6 +1984,39 @@ pub async fn run_event_loop(
                     }
                     Some(SwarmCommand::QueryRegistry { model_id, reply }) => {
                         handle_query_registry(&mut swarm, &model_id, reply, &mut state);
+                    }
+                    Some(SwarmCommand::SwarmPut { blob, reply }) => {
+                        swarm_ops::put(&mut swarm, &mut state, blob, reply);
+                    }
+                    Some(SwarmCommand::SwarmGet { lookup, reply }) => {
+                        let no_bootstrap = matches!(lookup.from, SwarmSource::Bootstraps) && !hold_order(&state).iter().any(|b| live_connected(&swarm, &state, b));
+                        if lookup.wake && no_bootstrap && state.woke_at.is_some_and(|t| t.elapsed() < crate::on_demand::WAKE_WAIT) && state.swarm_get_waiting.len() < 64 {
+                            state.swarm_get_waiting.push((lookup, reply, std::time::Instant::now() + crate::on_demand::WAKE_WAIT));
+                        } else {
+                            swarm_ops::get(&mut swarm, &mut state, lookup, reply);
+                        }
+                    }
+                    Some(SwarmCommand::SwarmWatch { mut tags, reply }) => {
+                        tags.truncate(crate::swarm_store::MAX_TAGS_PER_QUERY);
+                        state.swarm_net.watch_tags = tags;
+                        let _ = reply.send(());
+                    }
+                    Some(SwarmCommand::SwarmWatched { reply }) => {
+                        let _ = reply.send(state.swarm_net.watched.take());
+                    }
+                    Some(SwarmCommand::SetSwarmReach { relays, reply }) => {
+                        set_swarm_reach(&mut swarm, &mut state, relays);
+                        let _ = reply.send(());
+                    }
+                    Some(SwarmCommand::EnableEnroll { inbox, reply }) => {
+                        state.swarm_net.enroll_inbox = Some(inbox);
+                        let _ = reply.send(());
+                    }
+                    Some(SwarmCommand::EnrollRespond { token, reply }) => {
+                        swarm_ops::enroll_respond(&mut swarm, &mut state, token, reply);
+                    }
+                    Some(SwarmCommand::EnrollSend { peer, addrs, wire, reply }) => {
+                        swarm_ops::enroll_send(&mut swarm, &mut state, peer, addrs, wire, reply);
                     }
                     Some(SwarmCommand::NatStatus { reply }) => {
                         let _ = reply.send(state.nat_info.clone());
@@ -1809,14 +2057,7 @@ pub async fn run_event_loop(
                                 }
                             })
                             .collect();
-                        let mut known_models: Vec<String> = state
-                            .known_peers
-                            .values()
-                            .map(|r| r.model_id.clone())
-                            .filter(|m| openhydra_protocol::model_id::is_valid_model_id(m))
-                            .collect();
-                        known_models.sort();
-                        known_models.dedup();
+                        let known_models = known_model_ids(&state);
                         let known_providers = state
                             .known_peers
                             .values()
@@ -1844,9 +2085,22 @@ pub async fn run_event_loop(
                         let gossip_mesh_peers: Vec<String> = gossip.mesh_peers(&topic).map(|p| p.to_base58()).collect();
                         let recently_withdrawn = recently_withdrawn(&mut state.withdrawn_models, &state.known_peers, std::time::Instant::now());
                         let snapshot = StatusSnapshot {
+                            on_demand: crate::types::OnDemandStatus {
+                                mode: format!("{:?}", state.consumer_mode).to_lowercase(),
+                                idle: state.idle_gate.is_idle(),
+                                catalogue_models: state.catalogue.current(std::time::Instant::now()).len(),
+                                catalogue_age_s: state.catalogue.at.map(|t| t.elapsed().as_secs()),
+                                catalogue_supported: state.catalogue_supported,
+                            },
                             gossip_topic_peers,
                             gossip_mesh_peers,
                             recently_withdrawn,
+                            home_bootstrap: state.hold.home().map(|p| p.to_base58()),
+                            bootstrap_ids: crate::on_demand::distinct_bootstraps(&state.bootstrap_peers).iter().map(|p| p.to_base58()).collect(),
+                            clock_skew_ms: state.clock_skew.skew_ms,
+                            clock_skew_state: state.clock_skew.state.as_str().to_string(),
+                            unconfirmed_models: state.unconfirmed.models(now_unix_ms()),
+                            avoided_bootstraps: state.hold.avoided_now(std::time::Instant::now()).iter().map(|p| p.to_base58()).collect(),
                             nat: state.nat_info.clone(),
                             autonat_private: state.autonat_private,
                             ipv6_capable: state.ipv6_capable,
@@ -1895,17 +2149,7 @@ pub async fn run_event_loop(
                         ));
                     }
                     Some(SwarmCommand::KnownModels { reply }) => {
-                        // Records are checked on the way in (verify_peer_record); filtering
-                        // again here keeps an odd name out of /v1/models if any path missed it.
-                        let mut models: Vec<String> = state
-                            .known_peers
-                            .values()
-                            .map(|r| r.model_id.clone())
-                            .filter(|m| openhydra_protocol::model_id::is_valid_model_id(m))
-                            .collect();
-                        models.sort();
-                        models.dedup();
-                        let _ = reply.send(models);
+                        let _ = reply.send(known_model_ids(&state));
                     }
                     Some(SwarmCommand::ModelsOf { libp2p_peer_id, reply }) => {
                         let mut models: Vec<String> = state
@@ -2162,6 +2406,23 @@ pub async fn run_event_loop(
                     Some(SwarmCommand::TriggerRepunch { peer_id }) => {
                         handle_trigger_repunch(&mut swarm, peer_id, &mut state);
                     }
+                    Some(SwarmCommand::RefreshModels { reply }) => {
+                        state.refresh_waiters.push(reply);
+                        start_pull(&mut swarm, &mut state, std::time::Instant::now());
+                    }
+                    Some(SwarmCommand::SimulateNetworkChange) => {
+                        arm_reactive_rebootstrap(&mut state, "test: simulated network change");
+                    }
+                    Some(SwarmCommand::SnapshotFrom { peer, addr }) => {
+                        swarm.add_peer_address(peer, addr);
+                        ask_for_snapshot(&mut swarm, &mut state, peer, None, 1);
+                    }
+                    Some(SwarmCommand::DialForTests { peer, addr }) => {
+                        let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer).addresses(vec![addr]).build();
+                        if let Err(e) = swarm.dial(opts) {
+                            debug!(%peer, %e, "test dial not started");
+                        }
+                    }
                     // Phase 4.1: Graceful shutdown — publish PEER_DEPARTED
                     // gossip and remove self from Kademlia before exiting.
                     Some(SwarmCommand::Shutdown { reply }) => {
@@ -2218,8 +2479,14 @@ pub async fn run_event_loop(
             _ = reaper_interval.tick() => {
                 let before = state.known_peers.len();
                 let now_ms = now_unix_ms();
+                state.unconfirmed.reap(now_ms);
                 let received = &state.known_received;
                 let lost = &state.lost_at_ms;
+                // Phase 2b: an idle node hears no gossip, so its records would all age out while it
+                // waits, and `openhydra/auto` then found no provider on the first request after
+                // (adversarial review 29 Nov). They are kept while idle and age on from waking
+                // ([`resume_ages`]); waking reconnects and gossip renews them.
+                let idle = state.idle_gate.is_idle();
                 state.known_peers.retain(|key, record| {
                     if record.libp2p_peer_id.is_empty() {
                         return true; // keep records without libp2p binding
@@ -2236,7 +2503,8 @@ pub async fn run_event_loop(
                         // consumer with no connection to a provider lost it a minute after
                         // hearing of it (GPU test 2026-10-29), and a clock that's off mustn't
                         // decide it either.
-                        Ok(pid) => keep_known_peer(
+                        Ok(pid) => keep_known_peer_when(
+                            idle,
                             swarm.is_connected(&pid),
                             received.get(key).copied(),
                             lost.get(&pid).copied(),
@@ -2300,6 +2568,7 @@ pub async fn run_event_loop(
                 let drained = std::mem::take(&mut state.pending_relay_forwards);
                 state.pending_relay_forwards =
                     sweep_relay_forwards(drained, RELAY_FORWARD_TTL, std::time::Instant::now());
+                sweep_resends(&mut state, RELAY_FORWARD_TTL, std::time::Instant::now());
                 let rf_swept = rf_before - state.pending_relay_forwards.len();
                 if rf_swept > 0 {
                     warn!(swept = rf_swept, remaining = state.pending_relay_forwards.len(),
@@ -2454,15 +2723,31 @@ pub async fn run_event_loop(
             // circuits whose reservation was lost).
             _ = relay_retry_ticker.tick() => {
                 drive_reservation_retries(&mut swarm, &mut state);
+                drive_reservation_reannounce(&mut state, std::time::Instant::now());
+                drive_bootstrap_fallbacks(&mut swarm, &mut state);
+                drive_bootstrap_hold(&mut swarm, &mut state);
+                drive_clock_check(&mut swarm, &mut state);
+                drive_snapshot(&mut swarm, &mut state);
+                drive_relay_v6_quic_closes(&mut swarm, &mut state);
+                prune_refusals(&mut state, std::time::Instant::now());
+                sweep_held_failures(&mut state, std::time::Instant::now());
+                // Resends waiting for a connection they can go on (`resend_path_ready`): a new
+                // direct connection that wasn't refused becomes one once it outlives the window.
+                let waiting: std::collections::HashSet<PeerId> = state.resend_queue.iter().map(|r| r.peer).collect();
+                for peer in waiting {
+                    drive_resends(&mut swarm, &mut state, peer);
+                }
             }
             _ = discover_ticker.tick() => {
-                drive_discover_waiters(&mut state);
                 drive_lan_announce(&mut swarm, &mut state);
             }
             // #42: connectivity watchdog + debounced reactive rebootstrap.
             _ = heal_ticker.tick() => {
+                drive_on_demand(&mut swarm, &mut state, std::time::Instant::now());
                 drive_heal(&mut swarm, &mut state);
                 drive_lan_dials(&mut swarm, &mut state);
+                // Private swarms: uploads waiting out a bootstrap's "come back later".
+                swarm_ops::tick(&mut swarm, &mut state);
                 if state.last_idle_sweep.elapsed() >= crate::kad_idle::SWEEP_EVERY {
                     state.last_idle_sweep = std::time::Instant::now();
                     drive_kad_idle_close(&mut swarm, &mut state);
@@ -2486,6 +2771,33 @@ pub async fn run_event_loop(
     }
 }
 
+/// The least time between two re-announces made because a reservation came back.
+const REANNOUNCE_FOR_RESERVATION_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The most a re-announce for a reservation that came back waits beyond its window
+/// ([`reannounce_for_reservation_when`]).
+const REANNOUNCE_FOR_RESERVATION_JITTER: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// When a reservation that came back at `now` makes us re-announce, the last such at `last`: at
+/// the end of the [`REANNOUNCE_FOR_RESERVATION_EVERY`] window (now, if it is over), plus up to
+/// [`REANNOUNCE_FOR_RESERVATION_JITTER`] (`unit` in [0, 1)).
+fn reannounce_for_reservation_when(last: Option<std::time::Instant>, now: std::time::Instant, unit: f64) -> std::time::Instant {
+    let window_end = last.map_or(now, |t| t + REANNOUNCE_FOR_RESERVATION_EVERY).max(now);
+    window_end + REANNOUNCE_FOR_RESERVATION_JITTER.mul_f64(unit.clamp(0.0, 1.0))
+}
+
+/// Make a scheduled re-announce for a reservation that came back, once due.
+fn drive_reservation_reannounce(state: &mut LoopState, now: std::time::Instant) {
+    if state.reannounce_for_reservation_due_at.is_some_and(|at| now >= at) {
+        state.reannounce_for_reservation_due_at = None;
+        if state.announced {
+            info!("relay reservation back: re-announcing");
+            bump_net_generation(state);
+            state.reannounced_for_reservation_at = Some(now);
+        }
+    }
+}
+
 /// Whether a one-time readiness step (`seen`) happens now for the first time with an announce
 /// already made before it; marks it seen either way.
 fn first_time(seen: &mut bool, announced: bool) -> bool {
@@ -2495,6 +2807,30 @@ fn first_time(seen: &mut bool, announced: bool) -> bool {
 /// A gossip load counter's value (see `openhydra_counters` in the patched gossip library).
 fn gossip_count(c: &std::sync::atomic::AtomicU64) -> u64 {
     c.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How often a bootstrap joining our topic may make us re-announce.
+const REANNOUNCE_FOR_BOOTSTRAP_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Phase 3 (review 1 Dec): whether `peer` subscribing to our topic should make this node, if it
+/// announces, announce again now: `peer` is one of its bootstraps (a new home after a move, a
+/// provider's new second relay), whose registry lists only what it hears from nodes connected to it.
+/// Without this, it listed us only at our next announcement, up to 2 minutes later. At most once per
+/// [`REANNOUNCE_FOR_BOOTSTRAP_EVERY`] (bootstraps coming back together after an outage).
+fn reannounce_for_bootstrap(state: &mut LoopState, peer: &PeerId, now: std::time::Instant) -> bool {
+    if !state.announced || !state.bootstrap_peers.iter().any(|(b, _)| b == peer) {
+        return false;
+    }
+    // Only one this node holds (with the rule on): a short-lived extra (a Kademlia dial, closed again
+    // 20 s later) would make it announce network-wide every few seconds (review 1 Dec).
+    if state.hold.enabled && !state.hold.held(hold_count(state), now).contains(peer) {
+        return false;
+    }
+    if state.reannounced_for_bootstrap_at.is_some_and(|t| now.saturating_duration_since(t) < REANNOUNCE_FOR_BOOTSTRAP_EVERY) {
+        return false;
+    }
+    state.reannounced_for_bootstrap_at = Some(now);
+    true
 }
 
 /// Tell the provider to re-announce (it re-announces when the generation advances).
@@ -2512,11 +2848,21 @@ fn handle_announce(
     keypair: &libp2p::identity::Keypair,
 ) {
     state.announced = true;
+    start_reserving(swarm, state);
     // Signed with the time it was made, so a newer announce replaces an older one everywhere and a
     // replayed old one is refused (GPU test 2026-10-29: nothing set this, so every record was dated
     // 1970 and the hour-old limit refused them all).
     let mut record = record.clone();
     record.updated_unix_ms = now_unix_ms();
+    // Name one of our relays in the record (signed with it), so a consumer dials its circuit
+    // through that relay instead of through every relay, most of which hold no reservation of
+    // ours under policy B (load test 28 Nov: 300–700 refused circuit requests per bootstrap a run).
+    if record.relay_address.is_empty() {
+        if let Some(circuit) = record_relay_circuit(&state.reserved_circuits, &state.relay_connected_at) {
+            record.relay_address = circuit;
+        }
+    }
+    state.record_named_relay = record.relay_address.parse::<Multiaddr>().ok().as_ref().and_then(circuit_relay);
     let record = &record;
     // Task 6.2: sign the record with our Ed25519 keypair.
     let signed_record = match dht::sign_peer_record(record, keypair) {
@@ -2527,95 +2873,13 @@ fn handle_announce(
             record.clone()
         }
     };
-    // Simulator only (`oh_sim --announce-gossip-only`): no Kademlia announcement, only gossip.
-    if SIM_ANNOUNCE_GOSSIP_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
-        install_known_peer(state, &signed_record, now_unix_ms());
-        info!(model_id = %signed_record.model_id, peer_id = %signed_record.peer_id, "announced by gossip only (simulator)");
-        publish_provider_pex(swarm, &signed_record);
-        let _ = reply.send(Ok(()));
-        return;
-    }
-    // Simulator only (`oh_sim --kad-slow SECS`): Kademlia as a slow index. The same record (apart
-    // from its time and load) announced to Kademlia within the interval goes by gossip only.
-    if let Some(every) = crate::swarm::kad_slow_interval() {
-        let fingerprint = {
-            use std::hash::{Hash, Hasher};
-            let mut what = record.clone();
-            what.updated_unix_ms = 0;
-            what.signature = String::new();
-            what.load_pct = 0.0;
-            what.queue_depth = 0;
-            what.throughput_tok_s = 0.0;
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            serde_json::to_string(&what).unwrap_or_default().hash(&mut h);
-            h.finish()
-        };
-        let fresh = state
-            .kad_announced
-            .get(&signed_record.model_id)
-            .is_some_and(|(fp, at)| *fp == fingerprint && at.elapsed() < every);
-        if fresh {
-            install_known_peer(state, &signed_record, now_unix_ms());
-            info!(model_id = %signed_record.model_id, peer_id = %signed_record.peer_id, "announced by gossip only (Kademlia record still current)");
-            publish_provider_pex(swarm, &signed_record);
-            let _ = reply.send(Ok(()));
-            return;
-        }
-        state.kad_announced.insert(signed_record.model_id.clone(), (fingerprint, std::time::Instant::now()));
-    }
-    let local_libp2p_id = swarm.local_peer_id().to_base58();
-    let key = dht::peer_record_key(&signed_record.model_id, &local_libp2p_id);
-    match dht::encode_record(&signed_record) {
-        Ok(value) => {
-            let kad_record = kad::Record {
-                key,
-                value,
-                publisher: Some(*swarm.local_peer_id()),
-                expires: Some(std::time::Instant::now() + crate::swarm::kad_record_ttl()),
-            };
-            match swarm
-                .behaviour_mut()
-                .kademlia
-                .put_record(kad_record, kad::Quorum::One)
-            {
-                Ok(_) => {
-                    // Register as provider for this model (Option C: provider API)
-                    let model_key = dht::model_provider_key(&signed_record.model_id);
-                    if let Err(e) = swarm.behaviour_mut().kademlia.start_providing(model_key) {
-                        warn!(model_id = %signed_record.model_id, "start_providing failed: {e:?}");
-                    }
-                    // Cache locally for fast resolve + discover cache hits
-                    install_known_peer(state, &signed_record, now_unix_ms());
-                    info!(
-                        model_id = %signed_record.model_id,
-                        peer_id = %signed_record.peer_id,
-                        "announced to kademlia (provider + record)"
-                    );
-                    // R-DHT-1: also advertise this signed record over gossipsub so
-                    // peers learn us without the DHT (PEX). Best-effort — a publish
-                    // failure (e.g. no gossip mesh peers yet) must never fail the
-                    // announce; the next periodic re-announce will retry.
-                    publish_provider_pex(swarm, &signed_record);
-                    let _ = reply.send(Ok(()));
-                }
-                Err(e) => {
-                    let _ = reply.send(Err(format!("kademlia put_record: {e}")));
-                }
-            }
-        }
-        Err(e) => {
-            let _ = reply.send(Err(e));
-        }
-    }
-}
-
-static SIM_ANNOUNCE_GOSSIP_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Simulator only (`oh_sim --announce-gossip-only`): providers announce over gossip only, with no
-/// Kademlia record or provider record, to measure what Kademlia announcements cost. A process-wide
-/// setting like [`sim_treat_172_16_as_public`]; not reachable from the agent's command line.
-pub fn sim_announce_gossip_only() {
-    SIM_ANNOUNCE_GOSSIP_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Phase 4 (1 Dec 2026): announcements go by gossip only. Kademlia keeps finding peers, but holds
+    // no model records: no `put_record`, no `start_providing`. The bootstraps keep what they hear in
+    // their registries (shared between them), which is where consumers look a model up.
+    install_known_peer(state, &signed_record, now_unix_ms());
+    info!(model_id = %signed_record.model_id, peer_id = %signed_record.peer_id, "announced (gossip)");
+    publish_provider_pex(swarm, &signed_record);
+    let _ = reply.send(Ok(()));
 }
 
 /// R-DHT-1: publish a signed `PeerRecord` as a `PROVIDER_ANNOUNCE` gossipsub
@@ -2983,13 +3247,35 @@ fn handle_discover(
     reply: oneshot::Sender<Result<Vec<DiscoveredPeer>, String>>,
     state: &mut LoopState,
 ) {
-    // R-DHT-1: pre-seed the result from the local cache (`known_peers`), which is
-    // populated by DHT reads AND by gossip PEX (`PROVIDER_ANNOUNCE`). This makes
-    // discovery DHT-independent: if `get_providers` returns nothing — or the DHT is
-    // entirely unreachable — the early-reply / convergence path still returns any
-    // provider we learned over gossip. Exclude our own record. The get_providers
-    // FoundProviders handler dedups by `libp2p_peer_id`, so a provider present in
-    // both the cache and the DHT is not double-counted.
+    // C11: a recent lookup for this model (on this network) is answered from the providers known.
+    let now_ms = now_unix_ms();
+    let cur_gen = state.net_generation.load(std::sync::atomic::Ordering::Relaxed);
+    let known = known_for_discover(swarm, state, model_id);
+    let mode = discover_mode(
+        !known.is_empty(),
+        discover_cache_fresh(&state.discover_cache, model_id, now_ms, cur_gen, DISCOVER_CACHE_TTL_MS),
+        state.discover_wait_for_lookup.contains_key(model_id),
+    );
+    match mode {
+        DiscoverMode::CacheHit => {
+            debug!(model_id, n = known.len(), "discover: C11 cache hit");
+            let _ = reply.send(Ok(known));
+        }
+        // Phase 4 (1 Dec 2026): Kademlia holds no model records; the lookup is the home bootstrap's
+        // registry (shared between the bootstraps). Known providers: answered now, refreshed behind.
+        DiscoverMode::AnswerThenRefresh => {
+            debug!(model_id, n = known.len(), "discover: answered from known providers, refreshing from the registry");
+            let _ = reply.send(Ok(known));
+            start_discover_lookup(swarm, state, model_id, None);
+        }
+        // Nothing known, or every known one just failed: the registry's answer (with them).
+        DiscoverMode::WaitForLookup => start_discover_lookup(swarm, state, model_id, Some(reply)),
+    }
+}
+
+/// What a discover answers with: the providers known for `model_id` (not this node), or, when none
+/// is, those only a peer's snapshot named (phase 4 note 1).
+fn known_for_discover(swarm: &libp2p::Swarm<OpenHydraBehaviour>, state: &LoopState, model_id: &str) -> Vec<DiscoveredPeer> {
     let local_id = swarm.local_peer_id().to_base58();
     let seed: Vec<PeerRecord> = state
         .known_peers
@@ -2997,75 +3283,97 @@ fn handle_discover(
         .filter(|r| r.model_id == model_id && r.libp2p_peer_id != local_id)
         .cloned()
         .collect();
+    discovered_from_records(state, &seed)
+}
 
-    // C11: if we completed a discover for this model recently (and haven't changed networks
-    // since), answer straight from the cache seed — skipping the ~1.2 s get_providers
-    // round-trip. The cold path below still runs (and refreshes the cache) once the entry
-    // ages past DISCOVER_CACHE_TTL_MS or a net-generation change invalidates it. A stale hit
-    // is bounded by the TTL and covered by the consumer's failover + the known_peers reaper.
-    let now_ms = now_unix_ms();
-    let cur_gen = state.net_generation.load(std::sync::atomic::Ordering::Relaxed);
-    let mode = discover_mode(
-        !seed.is_empty(),
-        discover_cache_fresh(&state.discover_cache, model_id, now_ms, cur_gen, DISCOVER_CACHE_TTL_MS),
-        state.discover_wait_for_lookup.contains_key(model_id),
-    );
-    if mode == DiscoverMode::CacheHit {
-        let peers = discovered_from_records(state, &seed);
-        debug!(model_id, n = peers.len(), "discover: C11 cache hit — skipped get_providers");
-        let _ = reply.send(Ok(peers));
-        return;
-    }
-    // Providers already known (gossip, an earlier lookup): answer with them now and refresh in the
-    // background. Waiting for get_providers here held the request until the query's first result,
-    // up to its 10 s timeout when the DHT held no provider record, though the answer was in hand
-    // (2026-10-27). A stale entry is covered by the consumer's failover, as for a cache hit.
-    let running = state.pending_discovers.iter().find(|(_, p)| p.model_id == model_id).map(|(id, _)| *id);
-    let waiter = if mode == DiscoverMode::AnswerThenRefresh {
-        let peers = discovered_from_records(state, &seed);
-        debug!(model_id, n = peers.len(), "discover: answered from known providers, refreshing in the background");
-        let _ = reply.send(Ok(peers));
-        if running.is_some() {
-            return; // a lookup for this model is already running
-        }
-        None
-    } else {
-        let kind = if seed.is_empty() { DiscoverKind::Reply } else { DiscoverKind::Retry };
-        let deadline = (kind == DiscoverKind::Retry).then(|| std::time::Instant::now() + RETRY_SETTLE);
-        Some(DiscoverWaiter { reply, kind, info_at_join: 0, deadline })
-    };
+/// A registry lookup for a discover of `model_id`.
+struct DiscoverLookup {
+    id: request_response::OutboundRequestId,
+    /// `discover_seq` when it started: it clears an invalidate made before it, never one after.
+    seq: u64,
+    waiters: Vec<oneshot::Sender<Result<Vec<DiscoveredPeer>, String>>>,
+}
 
-    // One lookup per model: join the one running (review 2026-10-29).
-    let waiter = match (running, waiter) {
-        (Some(id), Some(mut waiter)) => {
-            let pending = state.pending_discovers.get_mut(&id).expect("present");
-            for record in seed {
-                pending.merge(record, now_ms);
-            }
-            waiter.info_at_join = pending.info_gen;
-            debug!(model_id, "discover: joined the lookup already running");
-            pending.waiters.push(waiter);
-            maybe_reply_discover(state, id);
+/// Whether a lookup started at `lookup_seq` clears the wait flag an invalidate set at `flag_seq`:
+/// only one that started after it (one already running when every candidate failed predates the
+/// failure).
+fn lookup_clears_wait(flag_seq: Option<u64>, lookup_seq: u64) -> bool {
+    flag_seq.is_none_or(|f| lookup_seq >= f)
+}
+
+/// Run a registry lookup for `model_id`, or join the one running (unless it started before the
+/// model's latest invalidate: then a new one replaces it, the old one's answer still installing its
+/// records). `waiter` (none: a background refresh) is answered when it ends. With no bootstrap to
+/// ask: just after waking, it waits for one (`discover_waiting`); otherwise it is answered with what
+/// is known.
+fn start_discover_lookup(
+    swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
+    state: &mut LoopState,
+    model_id: &str,
+    waiter: Option<oneshot::Sender<Result<Vec<DiscoveredPeer>, String>>>,
+) {
+    let flag = state.discover_wait_for_lookup.get(model_id).copied();
+    if let Some(running) = state.discover_lookups.get_mut(model_id) {
+        if lookup_clears_wait(flag, running.seq) {
+            running.waiters.extend(waiter);
+            debug!(model_id, "discover: joined the lookup running");
             return;
         }
-        (_, waiter) => waiter,
+    }
+    let Some(pid) = hold_order(state).into_iter().find(|b| live_connected(swarm, state, b)) else {
+        if let Some(w) = waiter {
+            if state.woke_at.is_some_and(|t| t.elapsed() < crate::on_demand::WAKE_WAIT) && state.discover_waiting.len() < 256 {
+                state.discover_waiting.push((model_id.to_string(), w, std::time::Instant::now() + crate::on_demand::WAKE_WAIT));
+            } else {
+                let _ = w.send(Ok(known_or_unconfirmed(swarm, state, model_id)));
+            }
+        }
+        return;
     };
+    let id = swarm
+        .behaviour_mut()
+        .registry_query
+        .send_request(&pid, RegistryQuery { model_id: model_id.to_string(), ..Default::default() });
+    let mut waiters: Vec<_> = waiter.into_iter().collect();
+    // One it replaces (started before the invalidate): its callers wait for this one instead.
+    if let Some(old) = state.discover_lookups.remove(model_id) {
+        waiters.extend(old.waiters);
+    }
+    state.discover_lookups.insert(model_id.to_string(), DiscoverLookup { id, seq: state.discover_seq, waiters });
+    state.discover_by_request.insert(id, model_id.to_string());
+    debug!(%pid, model_id, "discover: asking the registry");
+}
 
-    let key = dht::model_provider_key(model_id);
-    let query_id = swarm.behaviour_mut().kademlia.get_providers(key);
-    state.discover_seq += 1;
-    state.pending_discovers.insert(
-        query_id,
-        PendingDiscover {
-            model_id: model_id.to_string(),
-            records: seed,
-            providers_done: false,
-            outstanding: 0,
-            info_gen: 0,
-            waiters: waiter.into_iter().collect(),
-            seq: state.discover_seq,
-        },
-    );
+/// The providers known for `model_id`, else the unconfirmed ones.
+fn known_or_unconfirmed(swarm: &libp2p::Swarm<OpenHydraBehaviour>, state: &LoopState, model_id: &str) -> Vec<DiscoveredPeer> {
+    let known = known_for_discover(swarm, state, model_id);
+    if !known.is_empty() {
+        return known;
+    }
+    discovered_from_records(state, &state.unconfirmed.for_model(model_id, now_unix_ms()))
+}
+
+/// A discover lookup's request `id` ended (`answered`: the registry replied; its records are
+/// installed already). The lookup it was, if still the model's, ends: its waiters get the providers
+/// known now (newest records), the cache is marked fresh, and an invalidate made before it started is
+/// cleared.
+fn finish_discover_lookup(swarm: &libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, id: request_response::OutboundRequestId, answered: bool) {
+    let Some(model) = state.discover_by_request.remove(&id) else { return };
+    if state.discover_lookups.get(&model).is_none_or(|l| l.id != id) {
+        return; // replaced: its records are in, the lookup that replaced it answers
+    }
+    let lookup = state.discover_lookups.remove(&model).expect("present");
+    if answered {
+        let cur_gen = state.net_generation.load(std::sync::atomic::Ordering::Relaxed);
+        state.discover_cache.insert(model.clone(), (now_unix_ms(), cur_gen));
+        if lookup_clears_wait(state.discover_wait_for_lookup.get(&model).copied(), lookup.seq) {
+            state.discover_wait_for_lookup.remove(&model);
+        }
+    }
+    let peers = known_or_unconfirmed(swarm, state, &model);
+    for w in lookup.waiters {
+        let _ = w.send(Ok(peers.clone()));
+    }
 }
 
 /// Handle a resolve_address command.
@@ -3213,6 +3521,30 @@ fn reservation_circuit(relays: &[Multiaddr], relay: PeerId, seen: Option<&Multia
         })
 }
 
+/// #4: a reservation goes over the address family we are connected to that relay by (our newest
+/// direct connection to it), or the relay list's first address would be used: IPv4, even when only
+/// IPv6 connected (local test 27 Nov: the reservation kept failing over a dead IPv4 address).
+fn reservation_family(state: &LoopState, relay: PeerId, circuit: Multiaddr) -> Multiaddr {
+    let is_v6 = |a: &Multiaddr| matches!(dial_transport(a), Some((Some(true), _, _)));
+    let connected_v6 = state
+        .conn_remote_addrs
+        .values()
+        .filter(|(p, a, _)| *p == relay && !a.iter().any(|x| matches!(x, libp2p::multiaddr::Protocol::P2pCircuit)))
+        .max_by_key(|(_, _, since)| *since)
+        .and_then(|(_, a, _)| dial_transport(a).and_then(|(v6, _, _)| v6));
+    let Some(want_v6) = connected_v6 else { return circuit };
+    if is_v6(&circuit) == want_v6 {
+        return circuit;
+    }
+    let id = libp2p::multiaddr::Protocol::P2p(relay);
+    state
+        .relays
+        .iter()
+        .find(|a| is_v6(a) == want_v6 && a.iter().any(|p| p == id))
+        .map(|a| a.clone().with(libp2p::multiaddr::Protocol::P2pCircuit))
+        .unwrap_or(circuit)
+}
+
 fn relay_has_listener(state: &LoopState, relay: PeerId) -> bool {
     state.relay_listeners.values().any(|r| *r == relay)
 }
@@ -3230,6 +3562,7 @@ fn request_reservation(
     if relay_has_listener(state, relay) {
         return false;
     }
+    let circuit = reservation_family(state, relay, circuit);
     match swarm.listen_on(circuit.clone()) {
         Ok(id) => {
             state.relay_listeners.insert(id, relay);
@@ -3244,9 +3577,174 @@ fn request_reservation(
     }
 }
 
-/// The relays to reserve on now and the circuit for each: every relay in `state.relays` with no
-/// listener of ours on it, once, at its first listed address.
+/// Phase 2: how many relays a sharing node reserves on. One left a provider unreachable for about
+/// a quarter of requests while its relay was down (prototype, N3); two lost none.
+const RESERVE_ON: usize = 2;
+/// Phase 2: how long a relay that dropped or refused our reservation is passed over.
+const RELAY_AVOID: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The relays to reserve on now and the circuit for each. `AllRelays`: every relay in
+/// `state.relays` with no listener of ours on it, once, at its first listed address. `WhenSharing`:
+/// none until the node shares; then this node's own bootstraps that aren't OpenHydra's
+/// ([`own_bootstrap_relays`], always), and enough of the others to hold [`RESERVE_ON`] in all, from
+/// the relays we're connected to directly, first connected first (the nearest: they're all dialled
+/// at once), passing over ones that refused us lately ([`RELAY_AVOID`]).
 fn relays_to_reserve(state: &LoopState) -> Vec<(PeerId, Multiaddr)> {
+    let every = every_relay_to_reserve(state);
+    if state.reserve_policy == crate::relay::ReservePolicy::AllRelays {
+        return every;
+    }
+    if !state.reserving {
+        return Vec::new();
+    }
+    let now = std::time::Instant::now();
+    let own = own_bootstrap_relays(state);
+    let mut candidates: Vec<(std::time::Instant, PeerId, Multiaddr)> = every
+        .into_iter()
+        .filter(|(relay, _)| !state.relay_avoid.get(relay).is_some_and(|at| now.duration_since(*at) < RELAY_AVOID))
+        .filter_map(|(relay, circuit)| Some((*state.relay_connected_at.get(&relay)?, relay, circuit)))
+        .collect();
+    candidates.sort_by_key(|(at, ..)| *at);
+    let (required, others): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|(_, relay, _)| own.contains(relay));
+    // Own bootstraps without a listener count as wanted whether or not they can be had now: a lost
+    // one is retried, not replaced by another relay. Not one refusing us (`relay_avoid`): counted,
+    // it left the node on one reservation for as long as it refused (adversarial review 29 Nov).
+    let avoided = |r: &PeerId| state.relay_avoid.get(r).is_some_and(|at| now.duration_since(*at) < RELAY_AVOID);
+    let own_unheld = own.iter().filter(|r| !relay_has_listener(state, **r) && !avoided(r)).count();
+    let need = reserve_on_count(state).saturating_sub(relays_reserved_on(state) + own_unheld);
+    required
+        .into_iter()
+        .chain(others.into_iter().take(need))
+        .map(|(_, relay, circuit)| (relay, circuit))
+        .collect()
+}
+
+/// Phase 2: this node's own bootstraps that aren't OpenHydra's (a private deployment's, or one the
+/// operator added), among its relays: always reserved on under policy B, since a consumer that knows
+/// only those reaches us only through them (adversarial review 29 Nov: the two nearest relays could
+/// both be OpenHydra's).
+///
+/// Only on the public network, where OpenHydra's relays are among this node's (`relay::relay_addrs`
+/// adds them exactly then): on a private deployment or a load rig every bootstrap is "own", and the
+/// rule reserved on all of them, which is policy B off (adversarial review 29 Nov). There the plain
+/// rule holds: the nearest [`RESERVE_ON`].
+fn own_bootstrap_relays(state: &LoopState) -> Vec<PeerId> {
+    let production = crate::relay::bootstrap_relay_peer_ids();
+    let relays = crate::relay::relay_peer_ids(&state.relays);
+    if !relays.iter().any(|r| production.contains(r)) {
+        return Vec::new();
+    }
+    crate::on_demand::distinct_bootstraps(&state.bootstrap_peers)
+        .into_iter()
+        .filter(|b| !production.contains(b) && relays.contains(b))
+        .collect()
+}
+
+/// Phase 2: how many relays a sharing node holds a reservation on: [`RESERVE_ON`], or more when it
+/// has more of its own bootstraps ([`own_bootstrap_relays`]).
+fn reserve_target(state: &LoopState) -> usize {
+    reserve_on_count(state).max(own_bootstrap_relays(state).len())
+}
+
+/// How many relays to reserve on, own bootstraps aside: [`RESERVE_ON`] for a sharing node; for one
+/// reachable only for its private swarms (fix plan A), the count it was given (one), at most that.
+fn reserve_on_count(state: &LoopState) -> usize {
+    if state.swarm_reach > 0 && !state.announced && !state.provides {
+        state.swarm_reach.min(RESERVE_ON)
+    } else {
+        RESERVE_ON
+    }
+}
+
+/// Fix plan A: hold `relays` reservations for this node's private swarms, or (0) stop. Turned on,
+/// the node reserves now and stays connected (woken if idle); turned off, a node that doesn't
+/// otherwise share lets its reservations go and may idle again.
+fn set_swarm_reach(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, relays: usize) {
+    if state.swarm_reach == relays {
+        return;
+    }
+    let was = state.swarm_reach;
+    state.swarm_reach = relays;
+    if relays > 0 {
+        info!(relays, "private swarm owner: reserving so members can reach this node");
+        if state.idle_gate.is_idle() {
+            wake(swarm, state);
+        }
+        state.last_use = std::time::Instant::now();
+        state.reserving = true;
+        reserve_on_relays(swarm, state, "private swarm");
+        release_extra_reservation(swarm, state);
+        return;
+    }
+    info!(was, "private swarm owner: nothing to keep reachable for");
+    let otherwise = state.announced || state.provides || state.reserve_policy == crate::relay::ReservePolicy::AllRelays;
+    if otherwise {
+        return;
+    }
+    state.reserving = false;
+    for (id, _) in std::mem::take(&mut state.relay_listeners) {
+        state.released_listeners.insert(id);
+        swarm.remove_listener(id);
+    }
+    state.relay_reservation_retries.clear();
+}
+
+/// How many relays we hold or are requesting a reservation on.
+fn relays_reserved_on(state: &LoopState) -> usize {
+    state.relay_listeners.values().collect::<std::collections::HashSet<_>>().len()
+}
+
+/// Phase 2: the circuit listener to close now that more relays are reserved on than the target
+/// ([`reserve_target`]), if any: an own bootstrap counts within the target, so when its reservation
+/// lands after two OpenHydra relays were reserved (they connect first), one of those goes: the one
+/// we connected to last (the farthest). Without this a node held three (adversarial review 29 Nov).
+/// Never an own bootstrap's, and never under `AllRelays`.
+fn reservation_to_release(state: &LoopState) -> Option<libp2p::core::transport::ListenerId> {
+    if state.reserve_policy != crate::relay::ReservePolicy::WhenSharing || relays_reserved_on(state) <= reserve_target(state) {
+        return None;
+    }
+    let own = own_bootstrap_relays(state);
+    // Only once the own bootstraps asked are held: one still being requested may be refused.
+    let landed = |r: &PeerId| state.reserved_circuits.iter().any(|c| c.parse::<Multiaddr>().ok().as_ref().and_then(circuit_relay) == Some(*r));
+    if own.iter().any(|r| relay_has_listener(state, *r) && !landed(r)) {
+        return None;
+    }
+    state
+        .relay_listeners
+        .iter()
+        .filter(|(_, relay)| !own.contains(relay))
+        .max_by_key(|(_, relay)| state.relay_connected_at.get(relay).copied())
+        .map(|(id, _)| *id)
+}
+
+/// Close the reservation past the target, if any ([`reservation_to_release`]). Its close is ours,
+/// not a lost reservation: no retry and no replacement follow (`released_listeners`).
+fn release_extra_reservation(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    let Some(id) = reservation_to_release(state) else { return };
+    if let Some(relay) = state.relay_listeners.remove(&id) {
+        info!(%relay, "holding one reservation more than the target; releasing the farthest");
+        state.relay_reservation_retries.remove(&relay);
+    }
+    state.released_listeners.insert(id);
+    swarm.remove_listener(id);
+}
+
+/// The relay `relay`'s reservation was lost: if our last announced record names it, that record
+/// now names a dead circuit, so re-announce soon (jittered, as for a reservation coming back), naming
+/// another relay. Only a reservation coming back scheduled one, and a node whose named relay went
+/// kept naming it until its next periodic re-announce (adversarial review 29 Nov).
+fn named_relay_lost(state: &mut LoopState, relay: PeerId, now: std::time::Instant, unit: f64) {
+    if !state.announced || state.record_named_relay != Some(relay) {
+        return;
+    }
+    let at = reannounce_for_reservation_when(state.reannounced_for_reservation_at, now, unit);
+    let at = state.reannounce_for_reservation_due_at.map_or(at, |t| t.min(at));
+    state.reannounce_for_reservation_due_at = Some(at);
+    debug!(%relay, "the relay our record names lost our reservation: re-announce scheduled");
+}
+
+/// Every relay in `state.relays` with no listener of ours on it, once, at its first listed address.
+fn every_relay_to_reserve(state: &LoopState) -> Vec<(PeerId, Multiaddr)> {
     let mut out: Vec<(PeerId, Multiaddr)> = Vec::new();
     for relay_multiaddr in &state.relays {
         let Some(relay) = relay_multiaddr.iter().find_map(|p| match p {
@@ -3272,6 +3770,71 @@ fn reserve_on_relays(
     for (relay, circuit) in relays_to_reserve(state) {
         request_reservation(swarm, state, relay, circuit, why);
     }
+}
+
+/// A reservation on `relay` was lost or `refused`. `AllRelays`: retry that relay, backed off (F-5).
+/// `WhenSharing`: reserve on another relay instead when one can be had, passing this one over for
+/// [`RELAY_AVOID`] only if it refused the reservation (a lost connection, as on a network change,
+/// says nothing against the relay, even while another connection to it stays: adversarial review
+/// 29 Nov); retry it, backed off, when no other can. Never at once on the same relay: a listener
+/// that keeps closing would make that a tight loop.
+fn reservation_lost(
+    swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
+    state: &mut LoopState,
+    relay: PeerId,
+    circuit: Multiaddr,
+    refused: bool,
+) {
+    if state.reserve_policy == crate::relay::ReservePolicy::WhenSharing {
+        if !state.reserving {
+            return;
+        }
+        if refused {
+            state.relay_avoid.insert(relay, std::time::Instant::now());
+        }
+        let picks: Vec<(PeerId, Multiaddr)> = relays_to_reserve(state).into_iter().filter(|(r, _)| *r != relay).collect();
+        let replaced = !picks.is_empty() && !own_bootstrap_relays(state).contains(&relay);
+        for (other, circuit) in picks {
+            request_reservation(swarm, state, other, circuit, "replacing a lost reservation");
+        }
+        if replaced {
+            // Its backed-off retry isn't wanted any more: it would make a third reservation.
+            state.relay_reservation_retries.remove(&relay);
+            info!(%relay, refused, "reservation lost; reserving on another relay");
+            return;
+        }
+    }
+    schedule_reservation_retry(state, relay, circuit);
+}
+
+/// Whether a closed reservation listener's error is the relay refusing the reservation (it denied
+/// it, is at its limit, or runs no relay), not the connection it went over failing.
+fn reservation_refused(e: &std::io::Error) -> bool {
+    use libp2p::relay::outbound::hop::ReserveError;
+    let mut refused = false;
+    crate::transport::walk_errors(e, &mut |err| {
+        if matches!(
+            err.downcast_ref::<ReserveError>(),
+            Some(ReserveError::Refused | ReserveError::ResourceLimitExceeded | ReserveError::Unsupported)
+        ) {
+            refused = true;
+        }
+    });
+    refused
+}
+
+/// Phase 2: the node shares now (its first announce): reserve, as `WhenSharing` holds off until then.
+fn start_reserving(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    if state.reserving {
+        // Reserving for private swarms only (fix plan A): sharing now wants the usual count.
+        if state.swarm_reach > 0 {
+            reserve_on_relays(swarm, state, "sharing");
+        }
+        return;
+    }
+    state.reserving = true;
+    info!(relays = RESERVE_ON, "sharing: reserving relay slots so peers can reach us");
+    reserve_on_relays(swarm, state, "sharing");
 }
 
 fn schedule_reservation_retry(state: &mut LoopState, relay: PeerId, circuit: Multiaddr) {
@@ -3331,11 +3894,20 @@ fn drive_reservation_retries(
     swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
     state: &mut LoopState,
 ) {
-    if state.relay_reservation_retries.is_empty() {
+    // Phase 2b: an idle node's dials are held back, so a retry would only be refused (a warning
+    // each); they stay due and go once it wakes. (A node that reserves never goes idle, `sharing`;
+    // this covers a reservation lost just as the node went idle.)
+    if state.relay_reservation_retries.is_empty() || state.idle_gate.is_idle() {
         return;
     }
     let now = tokio::time::Instant::now();
+    prune_unwanted_retries(state);
     for (relay, circuit) in due_reservation_retries(state, now) {
+        // Checked again before each: one made earlier in this pass may have reached the target.
+        if !retry_still_wanted(state, relay) {
+            state.relay_reservation_retries.remove(&relay);
+            continue;
+        }
         if request_reservation(swarm, state, relay, circuit, "F-5 retry") {
             // Wait for the outcome: success clears the entry, a failure closes the listener,
             // which schedules the next (longer) wait. Until then nothing is due.
@@ -3344,6 +3916,27 @@ fn drive_reservation_retries(
             }
         }
     }
+}
+
+/// Phase 2: whether a backed-off retry on `relay` is still wanted: always with every relay, and
+/// for one of our own bootstraps ([`own_bootstrap_relays`]); else while fewer than the target are
+/// held. A retry of a relay replaced meanwhile would add a reservation past the target
+/// (adversarial review 29 Nov: a node could end with four).
+fn retry_still_wanted(state: &LoopState, relay: PeerId) -> bool {
+    state.reserve_policy == crate::relay::ReservePolicy::AllRelays
+        || own_bootstrap_relays(state).contains(&relay)
+        || relays_reserved_on(state) < reserve_target(state)
+}
+
+/// Phase 2: drop the retries no longer wanted ([`retry_still_wanted`]) once the target is held,
+/// and any for a relay we hold a reservation on again.
+fn prune_unwanted_retries(state: &mut LoopState) {
+    if state.reserve_policy == crate::relay::ReservePolicy::AllRelays || relays_reserved_on(state) < reserve_target(state) {
+        return;
+    }
+    let own = own_bootstrap_relays(state);
+    let held: std::collections::HashSet<PeerId> = state.relay_listeners.values().copied().collect();
+    state.relay_reservation_retries.retain(|r, _| own.contains(r) && !held.contains(r));
 }
 
 /// Failed pings, as libp2p reports them, after which a connection to one of our relays counts as
@@ -3432,6 +4025,7 @@ fn peer_busy(state: &LoopState, peer: PeerId, pending_outbound: impl Fn(&request
     state.inbound_proxy_channels.values().any(|(_, _, p, _)| *p == peer)
         || state.responses_writing.values().any(|(p, _)| *p == peer)
         || state.pending_relay_forwards.iter().any(|(p, ..)| *p == peer)
+        || state.resend_queue.iter().any(|r| r.peer == peer)
         || state.pending_proxy.keys().any(|id| pending_outbound(id))
         || state.proxy_inflight.contains_key(&peer)
         || state.proxy_waiting.contains_key(&peer)
@@ -3471,6 +4065,8 @@ fn due_reservation_retries(state: &LoopState, now: tokio::time::Instant) -> Vec<
         .relay_reservation_retries
         .iter()
         .filter(|(relay, (_, next, _))| now >= *next && !relay_has_listener(state, **relay))
+        // Phase 2: a lost relay was replaced meanwhile; its retry isn't wanted.
+        .filter(|(relay, _)| retry_still_wanted(state, **relay))
         .map(|(relay, (_, _, circuit))| (*relay, circuit.clone()))
         .collect()
 }
@@ -3483,9 +4079,1079 @@ fn clear_reservation_retry(state: &mut LoopState, addr: &Multiaddr) {
     }
 }
 
-/// P1: how long after dialling a relay over IPv6 QUIC we wait before trying again (a network that
-/// blocks UDP fails every time; a new reservation after a network change is the usual next try).
-const RELAY_V6_QUIC_REDIAL: std::time::Duration = std::time::Duration::from_secs(300);
+/// The relay circuit to name in our record ([`handle_announce`]), from the circuit listen addresses
+/// we hold: through the relay we connected to first (`connected_at`; all are dialled at once, so the
+/// nearest), an IPv4 TCP one of its first (every peer can dial it), then any; the same one each time.
+/// The alphabetically first address named whichever relay sorted first, however far (adversarial
+/// review 29 Nov).
+fn record_relay_circuit(
+    held: &std::collections::HashSet<String>,
+    connected_at: &HashMap<PeerId, std::time::Instant>,
+) -> Option<String> {
+    let mut circuits: Vec<&String> = held.iter().filter(|a| a.contains("/p2p-circuit")).collect();
+    circuits.sort();
+    let since = |a: &str| a.parse::<Multiaddr>().ok().as_ref().and_then(circuit_relay).and_then(|r| connected_at.get(&r).copied());
+    let v4_tcp = |a: &str| a.starts_with("/ip4/") && a.contains("/tcp/");
+    circuits
+        .into_iter()
+        .min_by_key(|a| (since(a).is_none(), since(a), !v4_tcp(a)))
+        .map(|a| a.to_string())
+}
+
+/// How long a relay that a peer's record named, and that didn't reach it, is passed over for that
+/// peer: its next dial goes through every relay at once instead of failing through the named one
+/// first (adversarial review 29 Nov: a record naming a dead relay cost every request a failed dial).
+const NAMED_RELAY_FAILED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+/// (peer, relay) pairs remembered so at most.
+const MAX_NAMED_RELAY_FAILED: usize = 4096;
+
+/// A dial to `peer` through the relays its record names (`relays`) failed at `now`.
+fn note_named_relays_failed(state: &mut LoopState, peer: PeerId, relays: &[PeerId], now: std::time::Instant) {
+    state.named_relay_failed.retain(|_, at| now.saturating_duration_since(*at) < NAMED_RELAY_FAILED_FOR);
+    for relay in relays {
+        if state.named_relay_failed.len() < MAX_NAMED_RELAY_FAILED || state.named_relay_failed.contains_key(&(peer, *relay)) {
+            state.named_relay_failed.insert((peer, *relay), now);
+        }
+    }
+}
+
+/// A connection to `peer` came up at `remote`: if it runs through a relay, that relay reached the
+/// peer, so it is no longer passed over for it. Only that relay: the others that failed lately
+/// still did (adversarial review 29 Nov: any connection wiped the peer's whole entry, so the
+/// fallback through every relay succeeding brought the dead named relay straight back). A direct
+/// connection says nothing about the relays; their entries expire on their own.
+fn clear_named_relay_failed(state: &mut LoopState, peer: PeerId, remote: &Multiaddr) {
+    if let Some(relay) = circuit_relay(remote) {
+        state.named_relay_failed.remove(&(peer, relay));
+    }
+}
+
+/// The relay circuits a provider's own records name for it (checked as on the way in), to dial it
+/// through those relays only, and those relays. A named relay we know ourselves (one of our relays)
+/// is dialled at the addresses we know it by, IPv6 ones only where IPv6 works: the record's own
+/// circuit could be an `/ip6` one that fails first on an IPv4-only consumer, or a `/dns4` one, which
+/// the check on the way in drops (adversarial review 29 Nov). One that didn't reach this peer lately
+/// ([`NAMED_RELAY_FAILED_FOR`]) is left out.
+fn record_circuits(state: &LoopState, peer: &PeerId) -> (Vec<Multiaddr>, Vec<PeerId>) {
+    let trusted = trusted_relay_pids(state);
+    let me = peer.to_string();
+    let now = std::time::Instant::now();
+    let mut out: Vec<Multiaddr> = Vec::new();
+    let mut named: Vec<PeerId> = Vec::new();
+    for r in state.known_peers.values().filter(|r| r.libp2p_peer_id == me && !r.relay_address.is_empty()) {
+        let Some(relay) = r.relay_address.parse::<Multiaddr>().ok().as_ref().and_then(circuit_relay) else { continue };
+        if state.named_relay_failed.get(&(*peer, relay)).is_some_and(|at| now.saturating_duration_since(*at) < NAMED_RELAY_FAILED_FOR) {
+            continue;
+        }
+        let id = libp2p::multiaddr::Protocol::P2p(relay);
+        let known: Vec<Multiaddr> = state.relays.iter().filter(|a| a.iter().any(|p| p == id)).cloned().collect();
+        let mut circuits = relay_circuit_addrs(&known, *peer, state.ipv6_capable);
+        if known.is_empty() {
+            if let Some(ma) = crate::relay::safe_injectable_circuit_addr(&r.relay_address, peer, &trusted) {
+                let ma = if ma.iter().any(|p| p == libp2p::multiaddr::Protocol::P2p(*peer)) { ma } else { ma.with(libp2p::multiaddr::Protocol::P2p(*peer)) };
+                circuits.push(ma);
+            }
+        }
+        if circuits.is_empty() {
+            continue;
+        }
+        for c in circuits {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        if !named.contains(&relay) {
+            named.push(relay);
+        }
+    }
+    (out, named)
+}
+
+// ── Phase 2b: on-demand consumers (`on_demand`) ────────────────────────────
+
+/// Whether a command uses the network for the caller (so counts as use, and wakes an idle node).
+/// Introspection (status, known models, connection info) doesn't. Serving does: an accepted serve
+/// request and its response are the node in use, and the idle gate must never hold back the
+/// dial-back a serve makes (adversarial review 29 Nov).
+fn uses_network(cmd: &SwarmCommand) -> bool {
+    matches!(
+        cmd,
+        SwarmCommand::Announce { .. }
+            | SwarmCommand::Discover { .. }
+            | SwarmCommand::QueryRegistry { .. }
+            | SwarmCommand::EnrollSend { .. }
+            | SwarmCommand::ResolveAddress { .. }
+            | SwarmCommand::ProxyForward { .. }
+            | SwarmCommand::ProxyForwardNoWait { .. }
+            | SwarmCommand::OpenProxy { .. }
+            | SwarmCommand::DialPeer { .. }
+            | SwarmCommand::DialAddress { .. }
+            | SwarmCommand::OpenTunnel { .. }
+            | SwarmCommand::TriggerRepunch { .. }
+            | SwarmCommand::ServeAccepted { .. }
+            | SwarmCommand::RespondProxy { .. }
+    ) || matches!(cmd, SwarmCommand::SwarmGet { lookup, .. } if lookup.wake)
+}
+
+/// The node is used now: note it, and wake it if idle.
+fn note_use(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    state.last_use = std::time::Instant::now();
+    if state.idle_gate.is_idle() {
+        wake(swarm, state);
+    }
+}
+
+/// Wake an idle node: let dials out again and reconnect to the bootstraps, as at start-up; after a
+/// network change while it was idle, the full [`rebootstrap`] (adversarial review 29 Nov: the heal
+/// tick dropped the change while idle, and waking alone redialled the bootstraps but left the
+/// reservations, P1 and the provider's re-announce as they were on the old network).
+fn wake(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    state.idle_gate.set_idle(false);
+    state.woke_at = Some(std::time::Instant::now());
+    if let Some(since) = state.idle_since_ms.take() {
+        resume_ages(&mut state.known_received, since, now_unix_ms());
+    }
+    if std::mem::take(&mut state.net_changed_while_idle) {
+        info!("on-demand: used again after a network change; rebuilding connectivity");
+        rebootstrap(swarm, state, "woke after a network change while idle");
+        return;
+    }
+    info!("on-demand: used again; reconnecting");
+    if let Err(e) = swarm.behaviour_mut().kademlia.bootstrap() {
+        debug!(%e, "on-demand: kademlia bootstrap deferred");
+    }
+    let (mut redials, mut fallback) = bootstrap_redials(state);
+    // Phase 3: back to the home (and a sharing node's relays), not to every bootstrap.
+    if let Some(keep) = hold_wake_set(state) {
+        redials.retain(|(p, _)| keep.contains(p));
+        fallback.retain(|p, _| keep.contains(p));
+    }
+    state.bootstrap_fallback_at.clear();
+    state.bootstrap_fallback = fallback;
+    for (peer_id, _) in &redials {
+        arm_bootstrap_fallback(state, *peer_id);
+    }
+    for (peer_id, addr) in redials {
+        let opts = bootstrap_redial_opts(state, peer_id, &addr);
+        if let Err(e) = dial_bootstrap(swarm, &mut state.dials_in_flight, &mut state.bootstrap_dial_ids, opts) {
+            debug!(%peer_id, %e, "on-demand: bootstrap dial not started");
+        }
+    }
+}
+
+/// The provider records an idle node held (`received`, unix ms) age from waking, not from when they
+/// came: while idle no gossip renews them, and the reaper (which skips them while idle) would drop
+/// them all at the first tick after a long idle, before the providers' next announces arrive
+/// (adversarial review 29 Nov: `openhydra/auto` had no providers left on an idle consumer).
+/// Their age goes on from where it was when the node went idle, at `idle_since_ms`.
+fn resume_ages(received: &mut HashMap<String, u64>, idle_since_ms: u64, now_ms: u64) {
+    let idle = now_ms.saturating_sub(idle_since_ms);
+    for at in received.values_mut() {
+        *at = at.saturating_add(idle).min(now_ms);
+    }
+}
+
+/// Whether a request, stream or lookup of this node's is in flight: requests and forwards, ones
+/// waiting to be sent again, an open push stream (opened straight on the connection, past the
+/// commands, so only its hold shows it: adversarial review 29 Nov, a long pushed response was cut
+/// when the node went idle under it), and a pull someone waits on.
+fn busy(state: &LoopState) -> bool {
+    !state.proxy_inflight.is_empty()
+        || !state.pending_proxy.is_empty()
+        || !state.pending_relay_forwards.is_empty()
+        || !state.resend_queue.is_empty()
+        || !state.held_failures.is_empty()
+        || !state.inbound_proxy_channels.is_empty()
+        || !state.pending_registry.is_empty()
+        || state.swarm_net.busy()
+        || !state.registry_waiting.is_empty()
+        || !state.discover_waiting.is_empty()
+        || !state.swarm_get_waiting.is_empty()
+        || state.discover_lookups.values().any(|l| !l.waiters.is_empty())
+        || state.app_peers.any_open()
+        || (state.pull.is_some() && !state.refresh_waiters.is_empty())
+}
+
+/// Whether this node shares, for [`crate::on_demand::Activity`]: it announced, it runs as a
+/// provider, it reserves relay slots, or it runs a relay for others (`--peer-relay`).
+///
+/// Reserving under either policy: with `--reserve-relays all` a node reserves on every relay from
+/// the start so that it can be reached, and going idle would close the very connections its
+/// reservations ride; its retries were then refused by the idle gate, a warning each (adversarial
+/// review 29 Nov). Such a node chose to be reachable, so it stays connected, as before phase 2b.
+/// A peer relay's clients hold reservations on it and circuits through it: closing their
+/// connections when idle ended those (adversarial review 29 Nov), and a client connecting to an idle
+/// relay would be turned away ([`close_new_conn_while_idle`]).
+fn sharing(state: &LoopState) -> bool {
+    state.announced || state.provides || state.reserving || state.peer_relay_leech.is_some()
+}
+
+/// Whether every connection we hold to `peer` is one this node is closing (`idle_closed`: going
+/// idle, after a pull, an idle Kademlia one): such a connection still counts as connected until its
+/// close arrives, but nothing new may go on it, and a redial must not be skipped for it
+/// (adversarial review 29 Nov: right after going idle, waking found its bootstraps and relays
+/// "connected" and redialled none). False with no connection at all.
+fn only_closing(state: &LoopState, peer: &PeerId) -> bool {
+    let mut ids = state
+        .conn_remote_addrs
+        .iter()
+        .filter(|(_, (p, ..))| p == peer)
+        .map(|(id, _)| *id)
+        .chain(state.relayed_conns.iter().filter(|(_, p)| *p == peer).map(|(id, _)| *id))
+        .peekable();
+    ids.peek().is_some() && ids.all(|id| state.idle_closed.contains(&id))
+}
+
+/// Whether `peer` is connected by a connection that isn't being closed ([`only_closing`]).
+fn live_connected(swarm: &libp2p::Swarm<OpenHydraBehaviour>, state: &LoopState, peer: &PeerId) -> bool {
+    swarm.is_connected(peer) && !only_closing(state, peer)
+}
+
+/// The dial condition for `peer` given its connections: a peer connected only by connections being
+/// closed is dialled anyway (but not twice), else only when it isn't connected or being dialled.
+fn redial_condition(state: &LoopState, peer: &PeerId) -> libp2p::swarm::dial_opts::PeerCondition {
+    if only_closing(state, peer) {
+        libp2p::swarm::dial_opts::PeerCondition::NotDialing
+    } else {
+        libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing
+    }
+}
+
+/// A bootstrap dial on waking: [`bootstrap_dial_opts`], but made even while its last connection is
+/// still closing from going idle ([`redial_condition`]).
+fn bootstrap_redial_opts(state: &LoopState, peer: PeerId, addr: &Multiaddr) -> libp2p::swarm::dial_opts::DialOpts {
+    libp2p::swarm::dial_opts::DialOpts::peer_id(peer)
+        .addresses(vec![addr.clone()])
+        .condition(redial_condition(state, &peer))
+        .build()
+}
+
+/// Whether a connection to `peer` that came up while the node is idle is closed at once: anything
+/// but what going idle keeps ([`kept_while_idle`]) and the bootstrap the pull under way asks. A dial
+/// in flight when the node went idle, or a peer dialling in (Kademlia), would otherwise keep a
+/// connection open for as long as the node stays idle (adversarial review 29 Nov).
+fn close_new_conn_while_idle(state: &LoopState, peer: &PeerId) -> bool {
+    state.idle_gate.is_idle()
+        && !kept_while_idle(state, peer)
+        && !state.pull.as_ref().is_some_and(|p| p.bootstrap == *peer)
+}
+
+/// Whether dial `conn` to `peer` failing fails the pull under way: the pull waits for a connection
+/// to that bootstrap, none is up, and no other dial to it is still in flight. A pull can wait on a
+/// dial it didn't make (start-up's or waking's, one per address family), and the first of those to
+/// fail used to fail it while another was still connecting (adversarial review 29 Nov).
+fn pull_dial_failed(state: &LoopState, peer: PeerId, conn: libp2p::swarm::ConnectionId, connected: bool) -> bool {
+    state.pull.as_ref().is_some_and(|pull| pull.dialled && pull.bootstrap == peer)
+        && !connected
+        && !state.dials_in_flight.get(&peer).is_some_and(|d| d.iter().any(|c| *c != conn))
+}
+
+/// Whether an idle node keeps its connection to `peer`: its own provider (pinned), a peer it has a
+/// push stream open with, and a peer on its LAN that isn't one of its bootstraps or relays. A
+/// bootstrap on a private address (a private deployment, a cloud network) is still a bootstrap:
+/// keeping it as a LAN peer kept every idle node connected (adversarial review 29 Nov).
+fn kept_while_idle(state: &LoopState, peer: &PeerId) -> bool {
+    if !pinned_addrs(state, peer).is_empty() || state.app_peers.is_open(peer) {
+        return true;
+    }
+    let infrastructure = state.bootstrap_peers.iter().any(|(b, _)| b == peer)
+        || crate::relay::relay_peer_ids(&state.relays).contains(peer);
+    state.local_link_peers.contains_key(peer) && !infrastructure
+}
+
+/// Go idle: hold back dials, close every connection but those [`kept_while_idle`]. The routing
+/// table and the provider records stay (the closes are idle ones), so waking needs no new lookup.
+fn go_idle(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    state.idle_gate.set_idle(true);
+    state.idle_since_ms = Some(now_unix_ms());
+    let peers: Vec<PeerId> = swarm.connected_peers().copied().filter(|p| !kept_while_idle(state, p)).collect();
+    let ids: Vec<libp2p::swarm::ConnectionId> = state
+        .conn_remote_addrs
+        .iter()
+        .filter(|(_, (p, ..))| peers.contains(p))
+        .map(|(id, _)| *id)
+        .chain(state.relayed_conns.iter().filter(|(_, p)| peers.contains(p)).map(|(id, _)| *id))
+        .collect();
+    state.idle_closed.extend(ids);
+    for p in &peers {
+        let _ = swarm.disconnect_peer_id(*p);
+    }
+    info!(closed = peers.len(), "on-demand: idle; closing connections until used again");
+}
+
+/// Phase 2b's timer (every heal tick): go idle when due, and pull the list when due.
+fn drive_on_demand(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, now: std::time::Instant) {
+    // Registry queries that waited for a connection after waking, and found none.
+    let (expired, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut state.registry_waiting).into_iter().partition(|(_, _, until)| now >= *until);
+    state.registry_waiting = waiting;
+    for (_, reply, _) in expired {
+        let _ = reply.send(Ok(Vec::new()));
+    }
+    // Discovers that waited for one: answered with what is known.
+    let (expired, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut state.discover_waiting).into_iter().partition(|(_, _, until)| now >= *until);
+    state.discover_waiting = waiting;
+    for (model, reply, _) in expired {
+        let _ = reply.send(Ok(known_or_unconfirmed(swarm, state, &model)));
+    }
+    // Swarm lookups that waited for one: asked now, whatever is connected.
+    let (expired, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut state.swarm_get_waiting).into_iter().partition(|(_, _, until)| now >= *until);
+    state.swarm_get_waiting = waiting;
+    for (lookup, reply, _) in expired {
+        swarm_ops::get(swarm, state, lookup, reply);
+    }
+    // Requests that waited for a relay after waking, and the wait is over.
+    if !state.wake_dials.is_empty() && state.woke_at.map_or(true, |t| t.elapsed() >= crate::on_demand::WAKE_WAIT) {
+        release_wake_dials(swarm, state);
+    }
+    // A pull that took too long.
+    if state.pull.as_ref().is_some_and(|p| now.saturating_duration_since(p.started) >= crate::on_demand::PULL_TIMEOUT) {
+        debug!("catalogue: pull timed out");
+        pull_failed(swarm, state, now);
+    }
+    if state.consumer_mode == crate::on_demand::ConsumerConnection::Held && state.refresh_waiters.is_empty() {
+        return;
+    }
+    let activity = crate::on_demand::Activity {
+        sharing: sharing(state),
+        busy: busy(state),
+        catalogue_supported: state.catalogue_supported,
+    };
+    // Something under way is use: the idle clock starts when it ends, not at the command that began
+    // it (a long request, a long push stream).
+    if activity.busy {
+        state.last_use = now;
+    }
+    if !state.idle_gate.is_idle() && crate::on_demand::should_go_idle(state.consumer_mode, activity, state.last_use, now) {
+        go_idle(swarm, state);
+    }
+    if state.consumer_mode == crate::on_demand::ConsumerConnection::OnDemand && !activity.sharing && now >= state.next_pull_at {
+        start_pull(swarm, state, now);
+    }
+}
+
+/// Start a pull of the catalogue now, unless one is under way ([`pull_from_next`]).
+fn start_pull(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, now: std::time::Instant) {
+    if state.pull.is_some() {
+        return;
+    }
+    state.next_pull_at = now + crate::on_demand::pull_delay(rand::random::<f64>());
+    if state.bootstrap_peers.is_empty() {
+        finish_refresh(state, Err("no bootstraps configured".into()));
+        return;
+    }
+    pull_from_next(swarm, state, now, Vec::new());
+}
+
+/// Ask the next bootstrap in turn for the catalogue ([`crate::on_demand::next_bootstrap`]: one not
+/// asked in this pull and not passed over, a connected one first): over the connection we have, or
+/// dialled on every address it is configured with (one may be unreachable from here: IPv6 on a
+/// network without it), let through the idle gate. `tried`: the bootstraps this pull asked before;
+/// `started` stays the pull's own start, so [`crate::on_demand::PULL_TIMEOUT`] bounds the whole pass.
+fn pull_from_next(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, started: std::time::Instant, tried: Vec<PeerId>) {
+    let now = std::time::Instant::now();
+    let order = hold_order(state);
+    // Phase 3: the home first, then the nearest others; without it, in turn.
+    let turn = if state.hold.enabled { 0 } else { state.pull_turn };
+    let next = crate::on_demand::next_bootstrap(
+        &order,
+        turn,
+        &tried,
+        |b| state.no_catalogue.backed_off(b, now) || state.catalogue_busy.backed_off(b, now),
+        |b| live_connected(swarm, state, b),
+    );
+    let Some((b, connected)) = next else {
+        pull_gave_up(state, now);
+        return;
+    };
+    state.pull_turn = state.pull_turn.wrapping_add(1);
+    if connected {
+        state.pull = Some(crate::on_demand::Pull::new(b, started, false, tried));
+        send_catalogue_query(swarm, state, b, None);
+        return;
+    }
+    let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(b)
+        .addresses(crate::on_demand::bootstrap_addrs(&state.bootstrap_peers, &b))
+        .condition(redial_condition(state, &b))
+        .build();
+    let id = opts.connection_id();
+    // Only an idle node needs the allowance: an awake one's dial goes anyway, and the allowance it
+    // didn't use stayed, up to the gate's cap (adversarial review 29 Nov).
+    if state.idle_gate.is_idle() {
+        state.idle_gate.allow(id);
+    }
+    state.pull = Some(crate::on_demand::Pull::new(b, started, true, tried));
+    match swarm.dial_tracked(&mut state.dials_in_flight, opts) {
+        Ok(()) => {}
+        // Being dialled already (start-up or waking): the pull waits for that connection, whose
+        // arrival sends the query (and whose failure ends this try), within the pull's time
+        // (adversarial review 29 Nov: the refresh used to fail at once here).
+        Err(libp2p::swarm::DialError::DialPeerConditionFalse(_)) => {
+            state.idle_gate.revoke(id);
+            debug!(%b, "catalogue: that bootstrap is being dialled already; waiting for its connection");
+        }
+        Err(e) => {
+            state.idle_gate.revoke(id);
+            debug!(%b, %e, "catalogue: bootstrap dial not started");
+            pull_failed(swarm, state, now);
+        }
+    }
+}
+
+/// Ask bootstrap `b` for the catalogue page after `after` (none: the first).
+fn send_catalogue_query(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, b: PeerId, after: Option<String>) {
+    let q = RegistryQuery {
+        model_id: String::new(),
+        catalogue: Some(crate::registry_proto::CatalogueQuery {
+            if_none_match: if after.is_none() { state.catalogue.tag.clone() } else { None },
+            after,
+        }),
+        ..Default::default()
+    };
+    let id = swarm.behaviour_mut().registry_query.send_request(&b, q);
+    state.pending_catalogue.insert(id, b);
+}
+
+/// A catalogue page came from `peer`: the next page, or the pull is done.
+fn catalogue_page_arrived(
+    swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
+    state: &mut LoopState,
+    peer: PeerId,
+    page: Option<crate::registry_proto::CataloguePage>,
+    retry_after_s: Option<u32>,
+    now: std::time::Instant,
+) {
+    // Only for the pull under way, from the bootstrap it asks: an answer from one it moved on from
+    // would mix into it (adversarial review 29 Nov).
+    if !state.pull.as_ref().is_some_and(|p| p.bootstrap == peer) {
+        debug!(%peer, "catalogue: an answer no pull waits for; ignored");
+        return;
+    }
+    let Some(page) = page else {
+        // "Busy, try later" (rate limited, or just started): a passing failure. The bootstrap
+        // serves the list, so it isn't marked as one without it, the node keeps counting on the
+        // catalogue and doesn't wake; it asks another, and this one again when it said to
+        // (adversarial review 29 Nov: a restarted bootstrap's warm-up answers woke every idle node).
+        if let Some(secs) = retry_after_s {
+            debug!(%peer, retry_after_s = secs, "catalogue: that bootstrap is busy; asking again later");
+            state.catalogue_busy.note(peer, secs, now);
+            pull_failed(swarm, state, now);
+            return;
+        }
+        // A bootstrap that doesn't serve the catalogue (0.3.25 and before): passed over for a while,
+        // and once every bootstrap has answered so in a row, the node no longer counts on it.
+        debug!(%peer, "catalogue: this bootstrap doesn't serve it");
+        let all = crate::on_demand::distinct_bootstraps(&state.bootstrap_peers);
+        let none_serve = state.no_catalogue.note(peer, now, &all);
+        // Before the pull ends: a refresh waiting on it then gets the list gossip keeps, not an
+        // error (adversarial review 29 Nov: the last "no catalogue" answer ended the pull while the
+        // node still counted on the catalogue).
+        if none_serve && state.catalogue_supported {
+            info!("catalogue: no bootstrap serves it now; staying connected for gossip");
+            state.catalogue_supported = false;
+            if state.idle_gate.is_idle() {
+                wake(swarm, state);
+            }
+        }
+        pull_failed(swarm, state, now);
+        return;
+    };
+    state.catalogue_supported = true;
+    state.no_catalogue.served(&peer);
+    let first_page = state.pull.as_ref().is_some_and(|p| p.tag.is_none());
+    if page.unchanged {
+        if first_page {
+            state.catalogue.confirm(now);
+            pull_done(swarm, state);
+        } else {
+            pull_failed(swarm, state, now);
+        }
+        return;
+    }
+    let tag = page.tag.clone();
+    let Some(step) = state.pull.as_mut().map(|pull| pull.take_page(page.entries, &page.tag, page.next)) else { return };
+    match step {
+        crate::on_demand::PageStep::Next(after) => send_catalogue_query(swarm, state, peer, Some(after)),
+        crate::on_demand::PageStep::Restart => {
+            debug!(%peer, "catalogue: it changed between pages; from the first page again");
+            send_catalogue_query(swarm, state, peer, None);
+        }
+        crate::on_demand::PageStep::Done => {
+            let (entries, truncated) = state.pull.as_mut().map(|p| (std::mem::take(&mut p.entries), p.truncated)).unwrap_or_default();
+            if truncated {
+                debug!(%peer, "catalogue: cut short at the limits; kept untagged so the next pull reads it whole");
+            }
+            state.catalogue.replace(entries, (!truncated).then_some(tag), now);
+            pull_done(swarm, state);
+        }
+        crate::on_demand::PageStep::Fail => {
+            debug!(%peer, "catalogue: its pages don't fit together");
+            pull_failed(swarm, state, now);
+        }
+    }
+}
+
+/// Close the bootstrap connection a pull used, if the node is idle.
+fn close_after_pull(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, bootstrap: PeerId) {
+    if state.idle_gate.is_idle() && swarm.is_connected(&bootstrap) {
+        let ids: Vec<_> = state.conn_remote_addrs.iter().filter(|(_, (p, ..))| *p == bootstrap).map(|(id, _)| *id).collect();
+        state.idle_closed.extend(ids);
+        let _ = swarm.disconnect_peer_id(bootstrap);
+    }
+}
+
+/// The pull finished: close the bootstrap again if the node is idle, and answer the refreshes.
+fn pull_done(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    if let Some(pull) = state.pull.take() {
+        debug!(bootstrap = %pull.bootstrap, models = state.catalogue.models.len(), "catalogue: pulled");
+        // Fix plan G: the watched swarm tags ride the same connection; it closes once they answer.
+        if !swarm_ops::watch_from(swarm, state, pull.bootstrap) {
+            close_after_pull(swarm, state, pull.bootstrap);
+        }
+    }
+    state.pull_failures = 0;
+    let n = state.catalogue.models.len();
+    finish_refresh(state, Ok(n));
+}
+
+/// The pull failed at its bootstrap (no answer, no catalogue there, a dial that failed): the next
+/// bootstrap now, until each has been tried once in this pull and while the pull's time is not up
+/// (regression test 29 Nov: one unreachable IPv6 address failed a refresh outright while the other
+/// bootstraps were up).
+fn pull_failed(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, now: std::time::Instant) {
+    let Some(pull) = state.pull.take() else { return };
+    state.pending_catalogue.retain(|_, p| *p != pull.bootstrap);
+    close_after_pull(swarm, state, pull.bootstrap);
+    if now.saturating_duration_since(pull.started) < crate::on_demand::PULL_TIMEOUT {
+        pull_from_next(swarm, state, pull.started, pull.tried);
+        return;
+    }
+    pull_gave_up(state, now);
+}
+
+/// No bootstrap answered this pull with the list: the next one after a jittered back-off
+/// ([`crate::on_demand::pull_retry_delay`]), and the refreshes answered.
+fn pull_gave_up(state: &mut LoopState, now: std::time::Instant) {
+    state.pull = None;
+    // Phase 4 note 1: no bootstrap gave the list: ask a few of the peers this node is connected to.
+    state.snapshot_due = true;
+    // Bootstraps that said when to come back: then (a little spread), not on the failure back-off.
+    if let Some(free) = state.catalogue_busy.next_free(now) {
+        state.next_pull_at = crate::on_demand::after_busy(free, now, rand::random::<f64>());
+    } else {
+        state.pull_failures = state.pull_failures.saturating_add(1);
+        state.next_pull_at = now + crate::on_demand::pull_retry_delay(state.pull_failures, rand::random::<f64>());
+    }
+    // No bootstrap has served the list yet (0.3.25 and before): the node then stays connected and
+    // its list is the one gossip keeps current, so a refresh answers with that, not an error (app
+    // test on the live network 29 Nov: every Refresh click failed against today's bootstraps).
+    if !state.catalogue_supported {
+        debug!("catalogue: no bootstrap serves it; the refresh answers with the models gossip knows");
+        let n = known_model_ids(state).len();
+        finish_refresh(state, Ok(n));
+        return;
+    }
+    finish_refresh(state, Err("no bootstrap answered with the model list".into()));
+}
+
+/// The models this node knows of: from provider records it holds, and from the catalogue while
+/// it is current, less those withdrawn lately that no provider record names (the catalogue was
+/// pulled before the withdrawal; adversarial review 29 Nov). Records are checked on the way in
+/// (verify_peer_record); filtering again keeps an odd name out of /v1/models if any path missed it.
+///
+/// While the node is idle and its catalogue current, a model only provider records name shows only
+/// if the catalogue lists it too, or its provider is still connected (the own provider, a LAN peer):
+/// no gossip renews or withdraws records while idle, so they can name models nobody serves any more,
+/// which the pulled catalogue knows (adversarial review 29 Nov).
+fn known_model_ids(state: &LoopState) -> Vec<String> {
+    let now = std::time::Instant::now();
+    let withdrawn = |m: &String| {
+        state.withdrawn_models.get(m).is_some_and(|at| now.saturating_duration_since(*at) <= WITHDRAWN_MODEL_MEMORY)
+    };
+    let check_records = state.idle_gate.is_idle() && state.catalogue.is_current(now);
+    let record_current = |r: &PeerRecord| {
+        !check_records
+            || state.catalogue.lists(&r.model_id, now)
+            || r.libp2p_peer_id.parse::<PeerId>().is_ok_and(|p| {
+                state.conn_remote_addrs.iter().any(|(id, (q, ..))| *q == p && !state.idle_closed.contains(id))
+                    || state.relayed_conns.iter().any(|(id, q)| *q == p && !state.idle_closed.contains(id))
+            })
+    };
+    let mut models: Vec<String> = state
+        .known_peers
+        .values()
+        .filter(|r| record_current(r))
+        .map(|r| r.model_id.clone())
+        .chain(state.catalogue.current(now).into_iter().filter(|m| !withdrawn(m)))
+        .filter(|m| openhydra_protocol::model_id::is_valid_model_id(m))
+        .collect();
+    models.sort();
+    models.dedup();
+    models
+}
+
+/// Answer the waiting `refresh` callers.
+fn finish_refresh(state: &mut LoopState, result: Result<usize, String>) {
+    for reply in std::mem::take(&mut state.refresh_waiters) {
+        let _ = reply.send(result.clone());
+    }
+}
+
+/// P1: how long the IPv6 QUIC connection to a relay stays open after identify has run on it. Its
+/// only job is to have that relay observe our IPv6 QUIC address: identify reports it to us, and
+/// DCUtR keeps it as a candidate after the connection closes (until the listen address it belongs to
+/// expires). Held, it cost the relay about one QUIC connection (~300 KB) per node: 386 MB instead of
+/// 220 MB at 1,100 users (load test 28 Nov). A few seconds let identify's exchange finish both ways.
+/// It is dialled again only after a rebootstrap (a network change, including a new IPv6 address).
+const RELAY_V6_QUIC_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
+/// P1: the longest the connection stays from when it came up, if identify never runs on it (a relay
+/// that doesn't answer identify on it would otherwise keep it, about 300 KB on the relay, for good;
+/// adversarial review 29 Nov). Identify takes a round trip or two.
+const RELAY_V6_QUIC_MAX_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// P1: the longest a busy relay puts off closing the connection, from when it came up: twice its
+/// hard deadline ([`RELAY_V6_QUIC_MAX_HOLD`]). Registry and catalogue queries take a round trip or
+/// two, so a minute only runs out on a node that never stops asking.
+const RELAY_V6_QUIC_BUSY_CAP: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// P1: whether a due close of the connection that came up at `since` is put off at `now` because
+/// its relay is `busy` with us: only until [`RELAY_V6_QUIC_BUSY_CAP`] from `since`.
+fn p1_close_put_off(busy: bool, since: std::time::Instant, now: std::time::Instant) -> bool {
+    busy && now.saturating_duration_since(since) < RELAY_V6_QUIC_BUSY_CAP
+}
+
+/// P1: when the connection closes, now that identify ran on it at `now`: [`RELAY_V6_QUIC_HOLD`]
+/// from now, or sooner if its hard deadline (`set`, [`RELAY_V6_QUIC_MAX_HOLD`] from when it came
+/// up) is sooner.
+fn relay_v6_quic_close_when(set: Option<std::time::Instant>, now: std::time::Instant) -> std::time::Instant {
+    let after_identify = now + RELAY_V6_QUIC_HOLD;
+    set.map_or(after_identify, |t| t.min(after_identify))
+}
+
+/// Whether request-response work is under way with `peer` that a P1 connection may carry: a proxy
+/// request either way ([`peer_busy`]), one arriving, or a registry or catalogue query of ours (the
+/// relays are the bootstraps, which answer those).
+fn p1_peer_busy(swarm: &libp2p::Swarm<OpenHydraBehaviour>, state: &LoopState, peer: PeerId) -> bool {
+    let b = swarm.behaviour();
+    peer_busy(state, peer, |id| b.grpc_proxy.is_pending_outbound(&peer, id))
+        || b.grpc_proxy.oh_receiving_from(&peer)
+        || state.pending_registry.keys().any(|id| b.registry_query.is_pending_outbound(&peer, id))
+        || state.pending_catalogue.iter().any(|(id, p)| *p == peer && b.registry_query.is_pending_outbound(&peer, id))
+}
+
+/// P1: close the relay IPv6 QUIC connections whose hold ([`RELAY_V6_QUIC_HOLD`]) is over.
+fn drive_relay_v6_quic_closes(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    let now = std::time::Instant::now();
+    for id in relay_v6_quic_due(&mut state.relay_v6_quic_close_at, now) {
+        // Only while another direct connection to that relay stays: if this one has become our only
+        // way to it (the other dropped meanwhile), it is our relay connection now, and stays.
+        if !has_other_direct_conn(&state.conn_remote_addrs, id) {
+            debug!(?id, "P1: kept: it is our only connection to that relay");
+            state.relay_v6_quic_p1.remove(&id);
+            continue;
+        }
+        // Not while a request may be riding it: request-response picks any of the peer's
+        // connections, and closing this one would fail the request (adversarial review 29 Nov). But
+        // not past [`RELAY_V6_QUIC_BUSY_CAP`] either: a node always busy with its relay put the close
+        // off for good, about 300 KB on the relay per node (second adversarial review 29 Nov). A
+        // request it takes down then fails as on any lost connection, and is retried by its caller.
+        if let Some((relay, _, since)) = state.conn_remote_addrs.get(&id).cloned() {
+            if p1_close_put_off(p1_peer_busy(swarm, state, relay), since, now) {
+                state.relay_v6_quic_close_at.insert(id, now + RELAY_V6_QUIC_HOLD);
+                continue;
+            }
+        }
+        debug!(?id, "P1: relay has seen our IPv6 QUIC address; closing that connection");
+        state.idle_closed.insert(id);
+        swarm.close_connection(id);
+    }
+}
+
+/// Whether the peer of direct connection `id` has another direct connection to us, in `conns`
+/// (connection → peer, remote address, since).
+fn has_other_direct_conn(
+    conns: &HashMap<libp2p::swarm::ConnectionId, (PeerId, Multiaddr, std::time::Instant)>,
+    id: libp2p::swarm::ConnectionId,
+) -> bool {
+    let Some((peer, ..)) = conns.get(&id) else { return false };
+    conns.iter().any(|(other, (p, ..))| *other != id && p == peer)
+}
+
+/// Work item 2: how long a peer that refused our direct connection is reached through a relay only.
+/// Long enough not to redial into its limit (a refusal comes back within milliseconds), short
+/// enough to go direct again once it has room.
+const DIRECT_REFUSED_BACKOFF: std::time::Duration = crate::ip_limits::RefusedPeers::BACKOFF;
+/// A direct connection the peer closes this soon after it came up was refused: over TCP there is no
+/// close code to say so, and a node at its limit for our address (0.3.25 and before) closes QUIC
+/// with code 0 too. Nothing else closes a connection we dialled this soon from the peer's side: a
+/// duplicate is closed by its dialler, or by the listener after a grace (`quic_dup_action`).
+const REFUSED_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a sent proxy request is kept for a resend ([`take_resend`]): a refusal arrives a round
+/// trip after the connection came up.
+const RESENDABLE_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+/// Larger requests aren't kept for a resend (they fail as before).
+const RESENDABLE_MAX_BYTES: usize = 256 * 1024;
+/// How long a copy is kept for a request still waiting for a connection to go out on (a dial): its
+/// [`RESENDABLE_FOR`] starts only once it went out.
+const RESEND_COPY_WAITS_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a request's failure is held for its connection's close to say whether it was a
+/// refusal ([`HeldFailure`]): the close follows the stream's failure within a round trip.
+const HELD_FAILURE_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether a request's copy for a resend is still kept at `now`: [`RESENDABLE_FOR`] from when it went
+/// out on connection `conn` (`at` is then that moment), or while it waits for a connection
+/// ([`RESEND_COPY_WAITS_FOR`] from dispatch). Timed from dispatch, a request whose dial took longer
+/// than the window lost its copy before it was ever sent (adversarial review 29 Nov).
+fn resend_copy_kept(at: std::time::Instant, conn: Option<libp2p::swarm::ConnectionId>, now: std::time::Instant) -> bool {
+    let window = if conn.is_some() { RESENDABLE_FOR } else { RESEND_COPY_WAITS_FOR };
+    now.saturating_duration_since(at) < window
+}
+
+/// The QUIC application code the peer closed a connection with, if it closed it that way.
+fn peer_close_code(cause: Option<&libp2p::swarm::ConnectionError>) -> Option<u64> {
+    if let Some(libp2p::swarm::ConnectionError::IO(e)) = cause {
+        if let Some(libp2p::quic::Error::Connection(c)) = muxer_error(e).and_then(|i| i.downcast_ref::<libp2p::quic::Error>()) {
+            return c.application_code();
+        }
+    }
+    None
+}
+
+/// Whether a direct connection we dialled, closed with `cause` after `lived`, was refused by the
+/// peer: closed with [`crate::ip_limits::REFUSED_CLOSE_CODE`], or closed by the peer within
+/// [`REFUSED_WITHIN`] of coming up.
+fn refused_by_peer(cause: Option<&libp2p::swarm::ConnectionError>, lived: std::time::Duration) -> bool {
+    peer_close_code(cause) == Some(u64::from(crate::ip_limits::REFUSED_CLOSE_CODE))
+        || (lived < REFUSED_WITHIN && closed_by_peer(cause))
+}
+
+/// Work item 2: the addresses to dial `peer` on while it refuses our direct connections over some
+/// family, and the relays its record names among them (for [`note_record_relay_dial`]); `None`
+/// when no refusal holds. The relays its record names (every relay when it names none we can use:
+/// adversarial review 29 Nov, the relay-only dial went through every relay, most holding no
+/// reservation of the peer's under policy B), plus its IPv6 QUIC addresses when only IPv4 refused us
+/// and IPv6 works here: the limit is per address, and our IPv6 address isn't the full one.
+fn refused_dial_addrs(state: &LoopState, peer: &PeerId, now: std::time::Instant) -> Option<(Vec<Multiaddr>, Vec<PeerId>)> {
+    let (v4, v6) = (state.direct_refused.active_over(peer, false, now), state.direct_refused.active_over(peer, true, now));
+    if !v4 && !v6 {
+        return None;
+    }
+    let (mut addrs, mut named) = record_circuits(state, peer);
+    if addrs.is_empty() {
+        addrs = relay_circuit_addrs(&state.relays, *peer, state.ipv6_capable);
+        named.clear();
+    }
+    if !v6 && state.ipv6_capable {
+        for a in state.peer_quic_addrs.get(peer).into_iter().flatten().filter(|a| is_ipv6_multiaddr(a)) {
+            let a = if a.iter().any(|p| p == libp2p::multiaddr::Protocol::P2p(*peer)) { a.clone() } else { a.clone().with(libp2p::multiaddr::Protocol::P2p(*peer)) };
+            if !addrs.contains(&a) {
+                addrs.push(a);
+            }
+        }
+    }
+    Some((addrs, named))
+}
+
+/// Forget refusals and request copies that are over.
+fn prune_refusals(state: &mut LoopState, now: std::time::Instant) {
+    state.direct_refused.prune(now);
+    state.resendable.retain(|_, (_, sent, conn)| resend_copy_kept(*sent, *conn, now));
+    state.refused_conns.retain(|_, at| now.duration_since(*at) < RESENDABLE_FOR);
+}
+
+/// Whether direct connection `conn` runs over IPv6 (unknown: `None`).
+fn conn_is_v6(state: &LoopState, conn: libp2p::swarm::ConnectionId) -> Option<bool> {
+    let (_, addr, _) = state.conn_remote_addrs.get(&conn)?;
+    multiaddr_ip(addr).map(|ip| ip.is_ipv6())
+}
+
+/// `peer` refused our direct connection `conn` at `now`: it is reached through a relay for a while
+/// over that connection's address family (both when it isn't known), and requests that went out on
+/// that connection may be sent again ([`take_resend`]).
+fn note_refusal(state: &mut LoopState, peer: PeerId, conn: libp2p::swarm::ConnectionId, v6: Option<bool>, now: std::time::Instant) {
+    match v6 {
+        Some(v6) => state.direct_refused.note(peer, v6, now),
+        None => {
+            state.direct_refused.note(peer, false, now);
+            state.direct_refused.note(peer, true, now);
+        }
+    }
+    state.refused_conns.insert(conn, now);
+}
+
+/// The copy of a failed proxy request to send again through a relay, if its failure was a refused
+/// connection: it went out at most [`RESENDABLE_FOR`] ago, on a connection the peer refused, and
+/// failed with that connection. The peer refused it before any of its protocols ran, so it never saw
+/// the request. Only a request that went out on the refused connection itself: going by the time of
+/// the refusal alone also covered requests on the peer's other connections, which then ran twice
+/// (adversarial review 29 Nov).
+fn take_resend(
+    state: &mut LoopState,
+    peer: &PeerId,
+    request_id: &request_response::OutboundRequestId,
+    error: &request_response::OutboundFailure,
+) -> Option<Vec<u8>> {
+    let (data, sent, conn) = state.resendable.remove(request_id)?;
+    let conn = conn?;
+    let now = std::time::Instant::now();
+    if now.duration_since(sent) >= RESENDABLE_FOR {
+        return None;
+    }
+    // The refusal's own code on the request's stream: the request's stream failed while the
+    // connection was being closed, before its close (and so the refusal) reached us (load test
+    // 28 Nov). The code alone says the peer ran nothing on that connection.
+    if let request_response::OutboundFailure::Io(e) = error {
+        if refusal_in(e) {
+            let v6 = conn_is_v6(state, conn);
+            note_refusal(state, *peer, conn, v6, now);
+            return Some(data);
+        }
+    }
+    resend_due(conn, &state.refused_conns, lost_with_its_connection(error)).then_some(data)
+}
+
+/// Whether a stream's I/O error is its QUIC connection closed with the refusal code
+/// ([`crate::ip_limits::REFUSED_CLOSE_CODE`]).
+fn refusal_in(e: &std::io::Error) -> bool {
+    let refused = |c: &quinn::ConnectionError| {
+        matches!(c, quinn::ConnectionError::ApplicationClosed(a) if a.error_code == quinn::VarInt::from_u32(crate::ip_limits::REFUSED_CLOSE_CODE))
+    };
+    let mut inner = e.get_ref();
+    while let Some(err) = inner {
+        if let Some(w) = err.downcast_ref::<quinn::WriteError>() {
+            return matches!(w, quinn::WriteError::ConnectionLost(c) if refused(c));
+        }
+        if let Some(r) = err.downcast_ref::<quinn::ReadError>() {
+            return matches!(r, quinn::ReadError::ConnectionLost(c) if refused(c));
+        }
+        if let Some(c) = err.downcast_ref::<quinn::ConnectionError>() {
+            return refused(c);
+        }
+        inner = err.downcast_ref::<std::io::Error>().and_then(|io| io.get_ref());
+    }
+    false
+}
+
+/// Whether a proxy request failed because its connection went: closed under it, or its stream cut
+/// off with the connection (load test 28 Nov: a refusal that arrived while the request's stream was
+/// opening came as `Io(NotConnected: ConnectionLost(ApplicationClosed(refused)))`, and wasn't resent).
+fn lost_with_its_connection(error: &request_response::OutboundFailure) -> bool {
+    use std::io::ErrorKind as K;
+    match error {
+        request_response::OutboundFailure::ConnectionClosed => true,
+        request_response::OutboundFailure::Io(e) => {
+            matches!(e.kind(), K::NotConnected | K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe | K::UnexpectedEof)
+        }
+        _ => false,
+    }
+}
+
+/// [`take_resend`]'s rule for a request that went out on connection `conn` and failed with it
+/// (`closed`): the peer refused that very connection (`refused`).
+fn resend_due(
+    conn: libp2p::swarm::ConnectionId,
+    refused: &HashMap<libp2p::swarm::ConnectionId, std::time::Instant>,
+    closed: bool,
+) -> bool {
+    closed && refused.contains_key(&conn)
+}
+
+/// Whether a request that failed with `error` on connection `conn` waits for that connection's close
+/// before it fails: the failure is the connection going, the connection is a direct one we dialled
+/// that is still open and younger than [`REFUSED_WITHIN`], and no close code said it was a refusal
+/// (that is resent at once, [`take_resend`]). Over TCP the stream fails before the close arrives,
+/// and only the close (how soon) can tell a refusal; deciding at the stream's failure failed every
+/// such request instead of resending it (adversarial review 29 Nov).
+fn hold_failure_for_close(state: &LoopState, conn: libp2p::swarm::ConnectionId, error: &request_response::OutboundFailure, now: std::time::Instant) -> bool {
+    let coded = matches!(error, request_response::OutboundFailure::Io(e) if refusal_in(e));
+    lost_with_its_connection(error)
+        && !coded
+        && !state.refused_conns.contains_key(&conn)
+        && state.conn_remote_addrs.contains_key(&conn)
+        && state.dialled_direct_since.get(&conn).is_some_and(|t| now.saturating_duration_since(*t) < REFUSED_WITHIN)
+}
+
+/// A proxy request whose stream failed with its connection before the connection's close came
+/// ([`hold_failure_for_close`]): resent if the close turns out to be a refusal, else failed with
+/// its own error ([`release_held_failures`]).
+struct HeldFailure {
+    peer: PeerId,
+    conn: libp2p::swarm::ConnectionId,
+    data: Vec<u8>,
+    reply: oneshot::Sender<Result<Vec<u8>, String>>,
+    error: String,
+    at: std::time::Instant,
+}
+
+/// Connection `conn` closed (and [`refused_by_peer`] has judged it): the requests held for it are
+/// sent again through a relay if it was refused, and fail with their own error if not.
+fn release_held_failures(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, conn: libp2p::swarm::ConnectionId) {
+    if !state.held_failures.iter().any(|h| h.conn == conn) {
+        return;
+    }
+    let (mine, rest): (Vec<HeldFailure>, Vec<HeldFailure>) = std::mem::take(&mut state.held_failures).into_iter().partition(|h| h.conn == conn);
+    state.held_failures = rest;
+    let refused = state.refused_conns.contains_key(&conn);
+    for h in mine {
+        if refused {
+            info!(peer = %h.peer, "proxy request lost to a refused connection; sending it again through a relay");
+            resend_through_relay(swarm, state, h.peer, conn, h.data, h.reply);
+        } else {
+            let _ = h.reply.send(Err(h.error));
+        }
+    }
+}
+
+/// Held failures whose connection's close never came within [`HELD_FAILURE_FOR`] fail as they were.
+fn sweep_held_failures(state: &mut LoopState, now: std::time::Instant) {
+    let (old, kept): (Vec<HeldFailure>, Vec<HeldFailure>) =
+        std::mem::take(&mut state.held_failures).into_iter().partition(|h| now.saturating_duration_since(h.at) >= HELD_FAILURE_FOR);
+    state.held_failures = kept;
+    for h in old {
+        let _ = h.reply.send(Err(h.error));
+    }
+}
+
+/// Whether a resend to `peer` can go out on the connections it has now. Request-response picks any
+/// of them, so each must be one a refusal can't take down: relayed, or direct and older than
+/// [`REFUSED_WITHIN`] (a refusal comes within milliseconds). A resend that went out on a second new
+/// direct connection could be refused again, and a resend is never resent (adversarial review
+/// 29 Nov). Connections being closed don't count.
+fn resend_path_ready(state: &LoopState, peer: &PeerId, now: std::time::Instant) -> bool {
+    let mut any = false;
+    for (id, (p, ..)) in &state.conn_remote_addrs {
+        if p != peer || state.idle_closed.contains(id) {
+            continue;
+        }
+        if state.refused_conns.contains_key(id) || state.dialled_direct_since.get(id).is_some_and(|t| now.saturating_duration_since(*t) < REFUSED_WITHIN) {
+            return false;
+        }
+        any = true;
+    }
+    any || state.relayed_conns.iter().any(|(id, p)| p == peer && !state.idle_closed.contains(id))
+}
+
+/// Whether `peer` has a relayed connection that isn't being closed.
+fn has_live_relayed_conn(state: &LoopState, peer: &PeerId) -> bool {
+    state.relayed_conns.iter().any(|(id, p)| p == peer && !state.idle_closed.contains(id))
+}
+
+/// A proxy request a refused connection took down, waiting to be sent again ([`drive_resends`]).
+struct Resend {
+    peer: PeerId,
+    /// The refused connection, until it has closed: the copy mustn't go out on it. It still counts
+    /// as connected while it closes, and request-response would pick it again (adversarial review
+    /// 29 Nov: the resend went back onto the dying connection and failed with it).
+    wait_for: Option<libp2p::swarm::ConnectionId>,
+    data: Vec<u8>,
+    reply: oneshot::Sender<Result<Vec<u8>, String>>,
+    at: std::time::Instant,
+}
+
+/// Send a proxy request again that refused connection `refused` took down: once that connection
+/// has closed, on a connection the peer still has, else over a relay-only dial ([`drive_resends`]).
+/// Sent this way it is never sent again: one resend at most.
+fn resend_through_relay(
+    swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
+    state: &mut LoopState,
+    peer: PeerId,
+    refused: libp2p::swarm::ConnectionId,
+    data: Vec<u8>,
+    reply: oneshot::Sender<Result<Vec<u8>, String>>,
+) {
+    if state.resend_queue.len() >= MAX_PENDING_RELAY_FORWARDS {
+        let _ = reply.send(Err("proxy_forward: relay queue full".into()));
+        return;
+    }
+    state.resend_queue.push(Resend { peer, wait_for: Some(refused), data, reply, at: std::time::Instant::now() });
+    drive_resends(swarm, state, peer);
+}
+
+/// Send `peer`'s waiting resends whose refused connection has closed: on a connection it still
+/// has, else once one comes, after one relay-only dial (one already under way will do). Run when a
+/// resend is queued, and as `peer`'s connections come and go.
+fn drive_resends(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, peer: PeerId) {
+    if !state.resend_queue.iter().any(|r| r.peer == peer) {
+        return;
+    }
+    let mut keep = Vec::new();
+    for mut r in std::mem::take(&mut state.resend_queue) {
+        if r.peer != peer {
+            keep.push(r);
+            continue;
+        }
+        if r.reply.is_closed() {
+            continue;
+        }
+        if r.wait_for.is_some_and(|c| state.conn_remote_addrs.contains_key(&c)) {
+            keep.push(r);
+            continue;
+        }
+        r.wait_for = None;
+        let now = std::time::Instant::now();
+        if live_connected(swarm, state, &peer) && resend_path_ready(state, &peer, now) {
+            info!(%peer, "sending a request a refused connection took down again");
+            dispatch_proxy_request(swarm, state, peer, r.data, Some(r.reply), false);
+            continue;
+        }
+        // No connection it can safely go on: a relayed one, dialled through relays alone (made even
+        // while a new direct connection is up: that one may be refused too). Checked again as
+        // connections come and go, and on the relay retry tick.
+        if !has_live_relayed_conn(state, &peer) && state.dials_in_flight.get(&peer).map_or(true, |d| d.is_empty()) {
+            let (addrs, named) = refused_dial_addrs(state, &peer, now).unwrap_or_else(|| {
+                let (c, n) = record_circuits(state, &peer);
+                if c.is_empty() { (relay_circuit_addrs(&state.relays, peer, state.ipv6_capable), Vec::new()) } else { (c, n) }
+            });
+            let opts = relay_only_dial_opts_when(peer, addrs, libp2p::swarm::dial_opts::PeerCondition::NotDialing);
+            match swarm.dial_tracked(&mut state.dials_in_flight, opts) {
+                Ok(()) => note_record_relay_dial(state, peer, named),
+                Err(e) => {
+                    warn!(%peer, error = %e, "proxy_forward: relay dial after a refusal failed");
+                    let _ = r.reply.send(Err("proxy_forward: relay dial failed".into()));
+                    continue;
+                }
+            }
+        }
+        keep.push(r);
+    }
+    // Others queued meanwhile (a dial that failed at once fails them through `fail_resends_for`).
+    keep.append(&mut state.resend_queue);
+    state.resend_queue = keep;
+}
+
+/// Fail the resends waiting for a connection to `peer` (its dial failed and nothing else can reach
+/// it); how many.
+fn fail_resends_for(state: &mut LoopState, peer: PeerId, why: &str) -> usize {
+    let (failed, kept): (Vec<Resend>, Vec<Resend>) =
+        std::mem::take(&mut state.resend_queue).into_iter().partition(|r| r.peer == peer && r.wait_for.is_none());
+    state.resend_queue = kept;
+    let n = failed.len();
+    for r in failed {
+        let _ = r.reply.send(Err(format!("proxy_forward: {why}")));
+    }
+    n
+}
+
+/// Resends that waited longer than `ttl` fail, as a queued forward does ([`sweep_relay_forwards`]).
+fn sweep_resends(state: &mut LoopState, ttl: std::time::Duration, now: std::time::Instant) {
+    let (old, kept): (Vec<Resend>, Vec<Resend>) =
+        std::mem::take(&mut state.resend_queue).into_iter().partition(|r| now.saturating_duration_since(r.at) >= ttl);
+    state.resend_queue = kept;
+    for r in old {
+        let _ = r.reply.send(Err("relay dial timed out".into()));
+    }
+}
+
+/// The connections in `close_at` that are due at `now`, removed from it.
+fn relay_v6_quic_due(
+    close_at: &mut HashMap<libp2p::swarm::ConnectionId, std::time::Instant>,
+    now: std::time::Instant,
+) -> Vec<libp2p::swarm::ConnectionId> {
+    let due: Vec<_> = close_at.iter().filter(|(_, t)| **t <= now).map(|(id, _)| *id).collect();
+    for id in &due {
+        close_at.remove(id);
+    }
+    due
+}
 
 /// The relay's own IPv6 QUIC address in one of our circuit addresses:
 /// `/ip6/<global>/udp/<port>/quic-v1/p2p/<relay>/p2p-circuit…` gives `<relay>` and the part before
@@ -3516,12 +5182,12 @@ fn circuit_relay_v6_quic(addr: &Multiaddr) -> Option<(PeerId, Multiaddr)> {
 /// never starts (diagnosis 2026-10-29: only nodes that happened to reach an inbound-reachable IPv6
 /// peer had one). Dialled after the reservation is held, so the reservation stays on the
 /// connection it was made on. Nothing when IPv6 doesn't work here, the listener isn't one of our
-/// reservations, we already have an IPv6 QUIC connection to that relay, or we tried recently.
+/// reservations, we already have an IPv6 QUIC connection to that relay, or we dialled it since the
+/// last rebootstrap (the connection is short-lived: [`RELAY_V6_QUIC_HOLD`]).
 fn relay_v6_quic_dial(
     state: &LoopState,
     listener: libp2p::core::transport::ListenerId,
     circuit: &Multiaddr,
-    now: std::time::Instant,
 ) -> Option<(PeerId, Multiaddr)> {
     if !state.ipv6_capable {
         return None;
@@ -3529,11 +5195,97 @@ fn relay_v6_quic_dial(
     let (relay, addr) = circuit_relay_v6_quic(circuit)?;
     if state.relay_listeners.get(&listener) != Some(&relay)
         || state.relay_v6_quic_conns.values().any(|r| *r == relay)
-        || state.relay_v6_quic_dialled.get(&relay).is_some_and(|t| now.duration_since(*t) < RELAY_V6_QUIC_REDIAL)
+        || state.relay_v6_quic_dialled.contains(&relay)
     {
         return None;
     }
     Some((relay, addr))
+}
+
+/// P1 for the reservations held ([`LoopState::reserved_circuits`]): each relay with a listener of
+/// ours whose circuits name its own global IPv6 QUIC address, once, unless we have an IPv6 QUIC
+/// connection to it or dialled it since the last rebootstrap ([`relay_v6_quic_dial`]'s rules).
+fn reservation_p1_dials(state: &LoopState) -> Vec<(PeerId, Multiaddr)> {
+    if !state.ipv6_capable {
+        return Vec::new();
+    }
+    let mut circuits: Vec<&String> = state.reserved_circuits.iter().collect();
+    circuits.sort();
+    let mut out: Vec<(PeerId, Multiaddr)> = Vec::new();
+    for c in circuits {
+        let Some((relay, addr)) = c.parse::<Multiaddr>().ok().as_ref().and_then(circuit_relay_v6_quic) else { continue };
+        if relay_has_listener(state, relay)
+            && !state.relay_v6_quic_conns.values().any(|r| *r == relay)
+            && !state.relay_v6_quic_dialled.contains(&relay)
+            && !out.iter().any(|(r, _)| *r == relay)
+        {
+            out.push((relay, addr));
+        }
+    }
+    out
+}
+
+/// Whether we listen on a global IPv6 QUIC address (P1 needs one).
+fn has_global_v6_quic_listener(swarm: &libp2p::Swarm<OpenHydraBehaviour>) -> bool {
+    any_global_v6_quic_listener(swarm.listeners())
+}
+
+/// Whether `listeners` hold a global IPv6 QUIC address of our own. A relay circuit doesn't count:
+/// `/ip6/<relay>/udp/…/quic-v1/p2p/<relay>/p2p-circuit` names the relay's address, not ours (load
+/// test 28 Nov: every node holding a reservation over a relay's IPv6 address passed this check
+/// without listening on IPv6 at all, and dialled its relay from a throwaway socket, about one QUIC
+/// connection per user on the bootstrap, and an address no peer could punch to).
+fn any_global_v6_quic_listener<'a>(mut listeners: impl Iterator<Item = &'a Multiaddr>) -> bool {
+    listeners.any(|a| {
+        is_v6_quic(a)
+            && multiaddr_ip(a).is_some_and(|ip| !is_non_global_ip(ip))
+            && !a.iter().any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit))
+    })
+}
+
+/// P1: dial `relay` at its IPv6 QUIC address `addr`, from our listen socket (QUIC's default), so
+/// the relay sees the address peers can punch to. Once per relay until the next rebootstrap; the
+/// connection closes once identify has run on it ([`RELAY_V6_QUIC_HOLD`]).
+///
+/// Marked as made only when the dial went out: one held back (the node idle) or refused before it
+/// started used up the one dial per rebootstrap, so it never came (adversarial review 29 Nov). It is
+/// made again by the next identify from that relay or reservation, as after waking.
+fn dial_relay_v6_quic(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, relay: PeerId, addr: Multiaddr) {
+    let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(relay)
+        .addresses(vec![addr.clone()])
+        .condition(libp2p::swarm::dial_opts::PeerCondition::Always)
+        .build();
+    let id = opts.connection_id();
+    match swarm.dial_tracked(&mut state.dials_in_flight, opts) {
+        Ok(()) => {
+            state.relay_v6_quic_dialled.insert(relay);
+            state.relay_v6_quic_p1.insert(id);
+            info!(%relay, %addr, "P1: dialling a relay over IPv6 QUIC so peers learn our IPv6 QUIC address")
+        }
+        Err(e) => debug!(%relay, %addr, error = %e, "P1: IPv6 QUIC dial to relay not started"),
+    }
+}
+
+/// P1 for a node that holds no reservation (phase 2: it doesn't share): the IPv6 QUIC address of
+/// `relay` to dial, from the addresses it listens on (`listen_addrs`, identify), once since the last
+/// rebootstrap and to one relay only. Hole punching needs the addresses peers have seen us at from
+/// both ends (DCUtR exchanges them), so a node that only uses the network needs its IPv6 QUIC address
+/// seen too: its one bootstrap connection is IPv4 TCP. Nothing when IPv6 doesn't work here, we
+/// reserve (P1 then follows each reservation, [`relay_v6_quic_dial`]), or the relay lists no global
+/// IPv6 QUIC address.
+fn unreserved_v6_quic_dial(state: &LoopState, relay: PeerId, listen_addrs: &[Multiaddr]) -> Option<Multiaddr> {
+    if !state.ipv6_capable
+        || state.reserving
+        || !state.relay_v6_quic_dialled.is_empty()
+        || !state.relay_v6_quic_conns.is_empty()
+    {
+        return None;
+    }
+    let addr = listen_addrs
+        .iter()
+        .find(|a| is_v6_quic(a) && multiaddr_ip(a).is_some_and(|ip| !is_non_global_ip(ip)) && !a.iter().any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit)))?;
+    let bare: Multiaddr = addr.iter().filter(|p| !matches!(p, libp2p::multiaddr::Protocol::P2p(_))).collect();
+    Some(bare.with(libp2p::multiaddr::Protocol::P2p(relay)))
 }
 
 /// Whether a direct connection's remote address is IPv6 QUIC.
@@ -3673,27 +5425,593 @@ fn addr_loss_leaves_network(gone: &Multiaddr, remaining: &[Multiaddr]) -> bool {
     }
 }
 
-/// P2: the bootstraps a rebootstrap dials: those with no direct connection of ours on the same
-/// transport and IP family made since we last lost an interface address (an older one may run over
-/// a network we've left and be dead without knowing it yet). libp2p doesn't skip them (a dial from a bare address carries no peer
-/// condition), and a second TCP connection to the same bootstrap from our listen port can't share
-/// the first one's addresses and ports, so libp2p-tcp makes it from an ephemeral port instead
-/// (lib.rs, AddrNotAvailable), whose observed address DCUtR then offers to peers (diagnosis
-/// 2026-10-29).
-fn bootstrap_redials(state: &LoopState) -> Vec<(PeerId, Multiaddr)> {
-    state
+/// P2: the bootstraps a rebootstrap dials: those with no direct connection of ours made since we
+/// last lost an interface address (an older one may run over a network we've left and be dead without
+/// knowing it yet), each over one address family (#4, [`bootstrap_dial_plan`]); with the IPv6
+/// addresses held back for a failed IPv4 dial. libp2p doesn't skip connected ones (a dial from a bare
+/// address carries no peer condition), and a second TCP connection to the same bootstrap from our
+/// listen port can't share the first one's addresses and ports, so libp2p-tcp makes it from an
+/// ephemeral port instead (lib.rs, AddrNotAvailable), whose observed address DCUtR then offers to
+/// peers (diagnosis 2026-10-29).
+fn bootstrap_redials(state: &LoopState) -> BootstrapDialPlan {
+    let connected = |peer: &PeerId, addr: &Multiaddr| {
+        let Some((v6, _, quic)) = dial_transport(addr) else { return false };
+        // A connection this node is closing (going idle) is no connection for this: right after
+        // going idle, waking redialled none (adversarial review 29 Nov).
+        state.conn_remote_addrs.iter().any(|(id, (p, remote, since))| {
+            p == peer
+                && !state.idle_closed.contains(id)
+                && state.last_addr_loss.is_none_or(|lost| *since > lost)
+                && dial_transport(remote).is_some_and(|(rv6, _, rquic)| rquic == quic && (v6.is_none() || rv6 == v6))
+        })
+    };
+    // A bootstrap connected over any of its addresses needs nothing more: one connection each (#4).
+    let unconnected: Vec<(PeerId, Multiaddr)> = state
         .bootstrap_peers
         .iter()
-        .filter(|(peer, addr)| {
-            let Some((v6, _, quic)) = dial_transport(addr) else { return true };
-            !state.conn_remote_addrs.values().any(|(p, remote, since)| {
-                p == peer
-                    && state.last_addr_loss.map_or(true, |lost| *since > lost)
-                    && dial_transport(remote).is_some_and(|(rv6, _, rquic)| rquic == quic && (v6.is_none() || rv6 == v6))
+        .filter(|(peer, _)| !state.bootstrap_peers.iter().any(|(p, a)| p == peer && connected(p, a)))
+        .cloned()
+        .collect();
+    bootstrap_dial_plan(&unconnected, &state.bootstrap_first_failed, BOOTSTRAP_PREFER_V6)
+}
+
+/// Bootstrap addresses to dial now, and per bootstrap its IPv6 ones held back ([`bootstrap_dial_plan`]).
+pub(crate) type BootstrapDialPlan = (Vec<(PeerId, Multiaddr)>, HashMap<PeerId, Vec<Multiaddr>>);
+
+/// A start-up dial to a bootstrap, by its peer id: libp2p skips it when that peer is connected or
+/// being dialled already, and Kademlia's own dials (which skip a peer being dialled) see it. A dial
+/// from a bare address is invisible to both, so the two connected twice (27 Nov: 935 of 1,100 nodes
+/// held two TCP connections to the bootstrap).
+fn bootstrap_dial_opts(peer: PeerId, addr: &Multiaddr) -> libp2p::swarm::dial_opts::DialOpts {
+    libp2p::swarm::dial_opts::DialOpts::peer_id(peer)
+        .addresses(vec![addr.clone()])
+        .condition(libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing)
+        .build()
+}
+
+/// #8: the network (`ip_limits::origin_key`) of `peer`'s newest direct connection to us, if it has
+/// one: an author whose address we know, so its network's ingress caps apply here.
+/// When `peer`'s oldest open direct (not relayed) connection opened, and the network it comes from
+/// ([`crate::ip_limits::origin_key`]): what a snapshot answer goes by.
+fn direct_connection_of(state: &LoopState, peer: &PeerId) -> (Option<std::time::Instant>, Option<String>) {
+    let oldest = state
+        .conn_remote_addrs
+        .values()
+        .filter(|(p, addr, _)| p == peer && !addr.iter().any(|x| matches!(x, libp2p::multiaddr::Protocol::P2pCircuit)))
+        .min_by_key(|(_, _, since)| *since);
+    match oldest {
+        Some((_, addr, since)) => (Some(*since), multiaddr_ip(addr).map(crate::ip_limits::origin_key)),
+        None => (None, None),
+    }
+}
+
+fn author_network(state: &LoopState, peer: &PeerId) -> Option<String> {
+    state
+        .conn_remote_addrs
+        .values()
+        .filter(|(p, addr, _)| p == peer && !addr.iter().any(|x| matches!(x, libp2p::multiaddr::Protocol::P2pCircuit)))
+        .max_by_key(|(_, _, since)| *since)
+        .and_then(|(_, addr, _)| multiaddr_ip(addr))
+        .map(crate::ip_limits::origin_key)
+}
+
+/// #8: the peer ids of our configured bootstraps (`state.relays`): gossip they hand on passed their
+/// ingress caps already ([`crate::ingress_caps::Origin::ViaTrusted`]).
+fn trusted_forwarders(relays: &[Multiaddr]) -> std::collections::HashSet<PeerId> {
+    relays
+        .iter()
+        .filter_map(|a| a.iter().find_map(|p| match p {
+            libp2p::multiaddr::Protocol::P2p(id) => Some(id),
+            _ => None,
+        }))
+        .collect()
+}
+
+/// #8: whether a sound gossip message by `author`, handed on by `propagation_source`, is over the
+/// ingress caps: its network's gossip rate when the author is connected directly, and for its own
+/// announcement the model caps, by where it came from ([`crate::ingress_caps::gossip_origin`]): a
+/// new author handed on by a peer that isn't one of `bootstraps` is charged to, and counted under,
+/// that forwarder's network (second adversarial review, 29 Nov). The gossip handler's own path.
+fn gossip_over_ingress_caps(
+    state: &mut LoopState,
+    author: &PeerId,
+    propagation_source: &PeerId,
+    bootstraps: &std::collections::HashSet<PeerId>,
+    parsed: Option<&serde_json::Value>,
+    now_ms: u64,
+) -> bool {
+    let net = author_network(state, author);
+    if let Some(n) = net.as_deref() {
+        if state.ingress_caps.network_message(n, now_ms).is_err() {
+            return true;
+        }
+    }
+    let Some(v) = parsed.filter(|v| {
+        v.get("type").and_then(|t| t.as_str()) == Some(PROVIDER_ANNOUNCE_TYPE)
+            && v.pointer("/record/libp2p_peer_id").and_then(|p| p.as_str()) == Some(author.to_base58().as_str())
+    }) else {
+        return false;
+    };
+    let model = v.pointer("/record/model_id").and_then(|m| m.as_str()).unwrap_or("");
+    let mut forwarder_net = None;
+    let origin = crate::ingress_caps::gossip_origin(net.as_deref(), propagation_source, bootstraps, &mut forwarder_net, |p| {
+        author_network(state, p).unwrap_or_else(|| format!("relayed:{p}"))
+    });
+    match state.ingress_caps.announce(author, model, origin, now_ms) {
+        Ok(()) => false,
+        Err(why) => {
+            debug!(%author, model, why = why.as_str(), "provider_pex: advert over the ingress caps; not listed or passed on");
+            true
+        }
+    }
+}
+
+/// The gossip handler's ingress-caps path, as it decides the origin from `state.relays` and the
+/// connections it holds (second adversarial review, 29 Nov).
+#[cfg(test)]
+mod gossip_ingress_tests {
+    use super::*;
+
+    fn announce(author: &PeerId) -> serde_json::Value {
+        serde_json::json!({ "type": PROVIDER_ANNOUNCE_TYPE, "record": { "libp2p_peer_id": author.to_base58(), "model_id": "m" } })
+    }
+
+    #[test]
+    fn our_bootstraps_forwards_are_trusted_and_anyone_elses_charged_by_the_forwarders_network() {
+        let mut state = LoopState::new();
+        let boot = PeerId::random();
+        state.relays = vec![format!("/ip4/198.51.100.1/tcp/4001/p2p/{boot}").parse().unwrap()];
+        let bootstraps = trusted_forwarders(&state.relays);
+        let now = 1_800_000_000_000;
+        for _ in 0..200 {
+            let a = PeerId::random();
+            assert!(!gossip_over_ingress_caps(&mut state, &a, &boot, &bootstraps, Some(&announce(&a)), now), "handed on by a bootstrap");
+        }
+        // Two forwarders connected from one address share its bucket.
+        let (f1, f2) = (PeerId::random(), PeerId::random());
+        let at = std::time::Instant::now();
+        state.conn_remote_addrs.insert(libp2p::swarm::ConnectionId::new_unchecked(1), (f1, "/ip4/203.0.113.5/tcp/1".parse().unwrap(), at));
+        state.conn_remote_addrs.insert(libp2p::swarm::ConnectionId::new_unchecked(2), (f2, "/ip4/203.0.113.5/tcp/2".parse().unwrap(), at));
+        let per_forwarder = crate::ingress_caps::UNTRUSTED_NEW_PER_FORWARDER_BURST as usize;
+        let mut passed = 0;
+        for i in 0..2 * per_forwarder {
+            let a = PeerId::random();
+            let via = if i % 2 == 0 { &f1 } else { &f2 };
+            passed += !gossip_over_ingress_caps(&mut state, &a, via, &bootstraps, Some(&announce(&a)), now) as usize;
+        }
+        assert_eq!(passed, per_forwarder);
+        // One reached through a relay has a bucket of its own; an author connected directly is
+        // counted under its own network instead.
+        let a = PeerId::random();
+        assert!(!gossip_over_ingress_caps(&mut state, &a, &PeerId::random(), &bootstraps, Some(&announce(&a)), now));
+        let direct = PeerId::random();
+        state.conn_remote_addrs.insert(libp2p::swarm::ConnectionId::new_unchecked(3), (direct, "/ip4/192.0.2.9/tcp/1".parse().unwrap(), at));
+        assert!(!gossip_over_ingress_caps(&mut state, &direct, &f1, &bootstraps, Some(&announce(&direct)), now), "its own network's bucket");
+    }
+}
+
+/// #4 (bootstrap scaling plan, phase 1): which of the bootstraps' addresses to dial now, and which to
+/// hold back. The built-in list gives each bootstrap an IPv4 and an IPv6 address, and a node used to
+/// connect over both: two connections on every bootstrap for every user (41 MB more per bootstrap at
+/// 577 users, load run 31 Oct). Now each bootstrap is dialled over one family: IPv4 (or a name that
+/// resolves to either), or IPv6 first when `prefer_v6` (off: [`BOOTSTRAP_PREFER_V6`]). The other family's addresses are held back, per bootstrap, for the caller
+/// to dial if the first fails or doesn't connect soon ([`BOOTSTRAP_FALLBACK_AFTER`]); a bootstrap
+/// whose first choice already failed on this network (`first_failed`) is dialled over the other.
+pub(crate) fn bootstrap_dial_plan(
+    peers: &[(PeerId, Multiaddr)],
+    first_failed: &std::collections::HashSet<PeerId>,
+    prefer_v6: bool,
+) -> BootstrapDialPlan {
+    let is_v6 = |a: &Multiaddr| matches!(dial_transport(a), Some((Some(true), _, _)));
+    let mut now = Vec::new();
+    let mut held: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
+    for (peer, addr) in peers {
+        let has_v6 = peers.iter().any(|(p, a)| p == peer && is_v6(a));
+        let has_other = peers.iter().any(|(p, a)| p == peer && !is_v6(a));
+        // The family dialled first: IPv6 when preferred and listed, else the other.
+        let first_v6 = if has_v6 && has_other { prefer_v6 } else { has_v6 };
+        // Its first choice failed here: the other family, until the next rebootstrap.
+        let dial_v6 = if has_v6 && has_other && first_failed.contains(peer) { !first_v6 } else { first_v6 };
+        if is_v6(addr) == dial_v6 {
+            now.push((*peer, addr.clone()));
+        } else if !first_failed.contains(peer) {
+            held.entry(*peer).or_default().push(addr.clone());
+        }
+    }
+    (now, held)
+}
+
+/// Whether a bootstrap is dialled over IPv6 first (where the host has it). No: a node learns that an
+/// address family is reachable only over a connection in it (the bootstrap sees the address it comes
+/// from, AutoNAT dials it back), so with its one bootstrap connection over IPv6 a provider's IPv4
+/// addresses were never confirmed and it advertised relay addresses only. Load test 28 Nov, 1,100
+/// users: 22% of requests failed against 1.5% IPv4-first, relayed circuits 3,630 against ~1,160, and
+/// about half of users have no IPv6 to reach such a provider by. IPv4 first covers both families: the
+/// bootstrap confirms IPv4, and a provider's IPv6 QUIC dial to its relay covers IPv6 (P1).
+pub(crate) const BOOTSTRAP_PREFER_V6: bool = false;
+
+/// How long a start-up dial to a bootstrap's first-choice family gets before its other family is
+/// dialled as well (as "Happy Eyeballs" does, RFC 8305): a host can have an IPv6 route that doesn't
+/// work. If both connect, the later connection is closed (`bootstrap_dial_ids`).
+const BOOTSTRAP_FALLBACK_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Start `peer`'s fallback clock as its first-choice dial goes out (not when the plan is made: a
+/// node behind NAT holds its start-up TCP dials up to [`STARTUP_DIAL_WAIT`], and its fallback then
+/// went first; local test 27 Nov).
+fn arm_bootstrap_fallback(state: &mut LoopState, peer: PeerId) {
+    if state.bootstrap_fallback.contains_key(&peer) {
+        state.bootstrap_fallback_at.entry(peer).or_insert_with(|| std::time::Instant::now() + BOOTSTRAP_FALLBACK_AFTER);
+    }
+}
+
+/// Dial the held-back family of each bootstrap not connected [`BOOTSTRAP_FALLBACK_AFTER`] after its
+/// first-choice dial (driven by the 250 ms relay retry tick, so within half a second).
+fn drive_bootstrap_fallbacks(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    if state.bootstrap_fallback_at.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let due: Vec<PeerId> = state.bootstrap_fallback_at.iter().filter(|(_, at)| now >= **at).map(|(p, _)| *p).collect();
+    for pid in due {
+        state.bootstrap_fallback_at.remove(&pid);
+        if swarm.is_connected(&pid) {
+            state.bootstrap_fallback.remove(&pid);
+            continue;
+        }
+        dial_bootstrap_fallback(swarm, state, pid, "no connection yet");
+    }
+}
+
+/// Dial `pid`'s held-back family (see [`bootstrap_dial_plan`]), alongside a first-choice dial
+/// still under way (`PeerCondition::Disconnected`).
+fn dial_bootstrap_fallback(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, pid: PeerId, why: &str) {
+    let Some(addrs) = state.bootstrap_fallback.remove(&pid) else { return };
+    state.bootstrap_fallback_at.remove(&pid);
+    let addrs: Vec<Multiaddr> = addrs
+        .into_iter()
+        .filter(|a| state.ipv6_capable || !matches!(dial_transport(a), Some((Some(true), _, _))))
+        .collect();
+    if addrs.is_empty() {
+        return;
+    }
+    for a in &addrs {
+        swarm.behaviour_mut().kademlia.add_address(&pid, a.clone());
+    }
+    info!(%pid, ?addrs, why, "bootstrap_dial: dialing its other address family");
+    let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(pid)
+        .addresses(addrs)
+        .condition(libp2p::swarm::dial_opts::PeerCondition::Disconnected)
+        .build();
+    if let Err(e) = dial_bootstrap(swarm, &mut state.dials_in_flight, &mut state.bootstrap_dial_ids, opts) {
+        debug!(%pid, %e, "bootstrap_dial: other family not dialled");
+    }
+}
+
+/// Phase 3: how many bootstraps this node holds: its home, or for a sharing node as many as it
+/// reserves relays on (the nearest, home first).
+fn hold_count(state: &LoopState) -> usize {
+    if state.reserving {
+        reserve_target(state)
+    } else {
+        1
+    }
+}
+
+/// Phase 3: the bootstraps in the order the node prefers them: the home, then the rest of this
+/// race's ranking, then the configured order. Without the rule, the configured order.
+fn hold_order(state: &LoopState) -> Vec<PeerId> {
+    let configured = crate::on_demand::distinct_bootstraps(&state.bootstrap_peers);
+    if !state.hold.enabled {
+        return configured;
+    }
+    let mut order: Vec<PeerId> = state.hold.home().into_iter().collect();
+    for b in state.hold.ranked().into_iter().chain(configured) {
+        if !order.contains(&b) {
+            order.push(b);
+        }
+    }
+    order
+}
+
+/// Phase 3: the bootstraps waking from idle reconnects to (the held ones; the next home when there
+/// is none), or `None` when the rule is off or no bootstrap has connected yet (then every one, a race).
+fn hold_wake_set(state: &LoopState) -> Option<Vec<PeerId>> {
+    if !state.hold.enabled || state.hold.ranked().is_empty() {
+        return None;
+    }
+    let now = std::time::Instant::now();
+    let mut keep = state.hold.held(hold_count(state), now);
+    if keep.is_empty() {
+        let configured = crate::on_demand::distinct_bootstraps(&state.bootstrap_peers);
+        keep.extend(state.hold.next_home(&configured, now, |_| false));
+    }
+    Some(keep)
+}
+
+/// Phase 3: whether this node still uses its connection to bootstrap `b`: a relay reservation on
+/// it (held or requested), a relayed connection of ours through it, a catalogue pull or registry
+/// query to it, or a request of ours to it.
+fn bootstrap_needed(swarm: &libp2p::Swarm<OpenHydraBehaviour>, state: &LoopState, b: &PeerId) -> bool {
+    relay_has_listener(state, *b)
+        || state.relay_listeners.values().any(|r| r == b)
+        || state.relayed_via.values().any(|r| r == b)
+        || state.pull.as_ref().is_some_and(|p| p.bootstrap == *b)
+        || state.pending_catalogue.values().any(|p| p == b)
+        || state.pending_registry.keys().any(|id| swarm.behaviour().registry_query.is_pending_outbound(b, id))
+        || state.swarm_net.pending_to(swarm.behaviour(), b)
+        || state.app_peers.wanted(b)
+}
+
+/// How often extra bootstrap connections are looked for, and a sharing node short of its relays
+/// dials the next nearest.
+const HOLD_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+const HOLD_RELAY_DIAL_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Phase 3, on the 250 ms tick: move to the next bootstrap when the home is lost (after its jitter);
+/// a sharing node short of relays dials the next nearest bootstrap; every [`HOLD_SWEEP_EVERY`],
+/// close the connections to bootstraps that aren't held or needed ([`bootstrap_needed`]) once
+/// they've had their [`crate::bootstrap_hold::EXTRA_HOLD`]. Nothing while idle (its connections are
+/// closed on purpose) or with the rule off.
+fn drive_bootstrap_hold(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    if !state.hold.enabled || state.idle_gate.is_idle() {
+        state.hold_home_missing = None;
+        return;
+    }
+    let now = std::time::Instant::now();
+    let configured = crate::on_demand::distinct_bootstraps(&state.bootstrap_peers);
+    // A home with no connection and no dial to it for a few seconds (its connection ended in a way
+    // not counted as losing it, an idle timeout say): move on, to it again if it is still nearest.
+    match state.hold.home() {
+        Some(h) if !live_connected(swarm, state, &h) && !state.dials_in_flight.contains_key(&h) => {
+            let since = *state.hold_home_missing.get_or_insert(now);
+            if now.duration_since(since) >= crate::bootstrap_hold::HOME_MISSING_FOR {
+                state.hold_home_missing = None;
+                info!(%h, "phase 3: home bootstrap not connected; moving on");
+                state.hold.home_missing(now);
+            }
+        }
+        _ => state.hold_home_missing = None,
+    }
+    state.hold.note_holding(now);
+    // Move to the next home.
+    if state.hold.home().is_none()
+        && state.hold.moving_to.is_none()
+        && state.hold.failover_at.is_some_and(|at| now >= at)
+    {
+        state.hold.failover_at = None;
+        let connected: Vec<PeerId> = configured.iter().copied().filter(|b| live_connected(swarm, state, b)).collect();
+        let next = state.hold.plan_move(&configured, now, |b| connected.contains(b));
+        if let Some(b) = next {
+            if live_connected(swarm, state, &b) {
+                if state.hold.connected(b, now) {
+                    info!(%b, "phase 3: home bootstrap (already connected)");
+                    if let Some(path) = state.home_file.clone() {
+                        crate::bootstrap_hold::save_home(&path, &b, now_unix_ms() / 1000);
+                    }
+                }
+            } else {
+                info!(%b, "phase 3: dialing the next bootstrap");
+                state.hold.moving_to = Some(b);
+                dial_held_bootstrap(swarm, state, b);
+            }
+        }
+    }
+    // A sharing node keeps its relays on the nearest bootstraps: short of them, dial the next.
+    if state.reserving
+        && state.hold.home().is_some()
+        && relays_reserved_on(state) < reserve_target(state)
+        && state.hold_relay_dial_at.is_none_or(|t| now.duration_since(t) >= HOLD_RELAY_DIAL_EVERY)
+    {
+        let next = hold_order(state)
+            .into_iter()
+            .find(|b| !live_connected(swarm, state, b) && !state.hold.avoided(b, now) && crate::relay::relay_peer_ids(&state.relays).contains(b));
+        if let Some(b) = next {
+            state.hold_relay_dial_at = Some(now);
+            debug!(%b, "phase 3: short of relays; dialing the next nearest bootstrap");
+            dial_held_bootstrap(swarm, state, b);
+        }
+    }
+    // Close the extras.
+    if state.hold_swept_at.is_some_and(|t| now.duration_since(t) < HOLD_SWEEP_EVERY) {
+        return;
+    }
+    state.hold_swept_at = Some(now);
+    let up: Vec<(PeerId, std::time::Instant)> = state
+        .bootstrap_up_since
+        .iter()
+        .filter(|(b, _)| live_connected(swarm, state, b))
+        .map(|(b, t)| (*b, *t))
+        .collect();
+    let held = state.hold.held(hold_count(state), now);
+    let extras = state.hold.extras_to_close(&up, &held, |b| bootstrap_needed(swarm, state, b), now);
+    for b in extras {
+        let ids: Vec<libp2p::swarm::ConnectionId> = state
+            .conn_remote_addrs
+            .iter()
+            .filter(|(id, (p, ..))| *p == b && !state.idle_closed.contains(id))
+            .map(|(id, _)| *id)
+            .collect();
+        debug!(%b, n = ids.len(), "phase 3: closing a bootstrap connection this node doesn't hold");
+        for id in ids {
+            state.idle_closed.insert(id);
+            swarm.close_connection(id);
+        }
+    }
+}
+
+/// Phase 3: dial bootstrap `b` over one address family (the other held back, as at start-up), every
+/// address of that family in one dial (review 1 Dec: one dial per address, each refused at once as
+/// "already dialling" but the first, passed the bootstrap over). Its failure passes it over
+/// ([`crate::bootstrap_hold::BootstrapHold::dialing`]); a dial already under way to it (Kademlia's,
+/// waking's) is no failure.
+fn dial_held_bootstrap(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, b: PeerId) {
+    let mine: Vec<(PeerId, Multiaddr)> = state.bootstrap_peers.iter().filter(|(p, _)| *p == b).cloned().collect();
+    let (now_dials, held) = bootstrap_dial_plan(&mine, &state.bootstrap_first_failed, BOOTSTRAP_PREFER_V6);
+    for (p, addrs) in held {
+        state.bootstrap_fallback.insert(p, addrs);
+    }
+    let addrs: Vec<Multiaddr> = now_dials.into_iter().map(|(_, a)| a).collect();
+    if addrs.is_empty() {
+        return;
+    }
+    state.hold.dialing(b);
+    arm_bootstrap_fallback(state, b);
+    let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(b)
+        .addresses(addrs)
+        .condition(redial_condition(state, &b))
+        .build();
+    match dial_bootstrap(swarm, &mut state.dials_in_flight, &mut state.bootstrap_dial_ids, opts) {
+        Ok(()) => {}
+        Err(libp2p::swarm::DialError::DialPeerConditionFalse(_)) => {
+            debug!(%b, "phase 3: a dial to it is under way already");
+        }
+        Err(e) => {
+            debug!(%b, %e, "phase 3: bootstrap dial not started");
+            state.hold.dial_failed(b, std::time::Instant::now());
+        }
+    }
+}
+
+/// Phase 3: the bootstraps connected over the network this node is on now (a connection made after
+/// it last lost an interface address, not being closed): what a rebuild keeps in the ranking.
+fn fresh_bootstrap_connections(state: &LoopState) -> Vec<PeerId> {
+    let configured = crate::on_demand::distinct_bootstraps(&state.bootstrap_peers);
+    configured
+        .into_iter()
+        .filter(|b| {
+            state.conn_remote_addrs.iter().any(|(id, (p, _, since))| {
+                p == b && !state.idle_closed.contains(id) && state.last_addr_loss.is_none_or(|lost| *since > lost)
             })
         })
-        .cloned()
         .collect()
+}
+
+/// A registry reply from `peer` carried its clock: compare, if `peer` is one of this node's own
+/// bootstraps (another's time is never taken), and say so when the state changes.
+fn note_server_time(state: &mut LoopState, peer: PeerId, server_ms: u64) {
+    if !state.bootstrap_peers.iter().any(|(b, _)| *b == peer) {
+        return;
+    }
+    // One bootstrap's clock, the home's when there is one: two bootstraps a few minutes apart made
+    // the state flip with every pull that went to the other (review 1 Dec).
+    if state.hold.home().is_some_and(|h| h != peer) {
+        return;
+    }
+    use crate::clock_skew::SkewState;
+    let Some(before) = state.clock_skew.observe(now_unix_ms(), server_ms) else { return };
+    let skew = state.clock_skew.skew_ms.unwrap_or(0);
+    let what = crate::clock_skew::describe(skew);
+    match state.clock_skew.state {
+        SkewState::Error => error!(%peer, skew_ms = skew, "clock: {what}: provider records this node and other nodes exchange are refused (each refuses records dated more than 5 min ahead of its clock), so it finds fewer providers or none, and as a provider it isn't listed; set the system clock right (NTP)"),
+        SkewState::Warn => warn!(%peer, skew_ms = skew, "clock: {what}: set the system clock right (NTP) before it drifts far enough (5 min) for provider records to be refused"),
+        SkewState::Ok if before != SkewState::Unknown => info!(%peer, skew_ms = skew, "clock: back within 2 min of the bootstrap's"),
+        _ => debug!(%peer, skew_ms = skew, "clock: within 2 min of the bootstrap's"),
+    }
+}
+
+/// The clock check: soon after a home bootstrap connects, then hourly, a lookup of nothing (one
+/// line each way) to the home, whose reply carries its time. Not while idle: the model-list pulls an
+/// idle consumer makes carry the time already, and a check mustn't wake it. Skipped while no
+/// bootstrap is connected (the next connection asks for one).
+fn drive_clock_check(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    if state.idle_gate.is_idle() {
+        return;
+    }
+    if !hold_order(state).iter().any(|b| live_connected(swarm, state, b)) {
+        return;
+    }
+    if !state.clock_skew.take_due(std::time::Instant::now()) {
+        return;
+    }
+    let (tx, _rx) = oneshot::channel();
+    handle_query_registry(swarm, "", tx, state);
+}
+
+/// Phase 4 note 1: no bootstrap gave the model list (`pull_gave_up`): ask up to
+/// [`crate::peer_snapshot::ASK_PEERS`] of the peers this node is connected to (not its bootstraps)
+/// for the provider records they know. Not while idle (no connections to ask over).
+fn drive_snapshot(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    if !std::mem::take(&mut state.snapshot_due) || state.idle_gate.is_idle() {
+        return;
+    }
+    use rand::seq::SliceRandom;
+    let bootstraps = crate::on_demand::distinct_bootstraps(&state.bootstrap_peers);
+    let mut peers: Vec<PeerId> = swarm.connected_peers().copied().filter(|p| !bootstraps.contains(p)).collect();
+    peers.shuffle(&mut rand::thread_rng());
+    // Better peers first (review 2 Dec): a DHT server in our routing table (reachable, there a while),
+    // then a peer we use for requests; a fresh connection from anyone last.
+    let routed: std::collections::HashSet<PeerId> = swarm
+        .behaviour_mut()
+        .kademlia
+        .kbuckets()
+        .flat_map(|b| b.iter().map(|e| *e.node.key.preimage()).collect::<Vec<_>>())
+        .collect();
+    peers.sort_by_key(|p| std::cmp::Reverse((routed.contains(p) as u8) * 2 + state.app_peers.wanted(p) as u8));
+    for p in peers.into_iter().take(crate::peer_snapshot::ASK_PEERS) {
+        ask_for_snapshot(swarm, state, p, None, 1);
+    }
+}
+
+/// Ask `peer` for snapshot page number `pages` (after `after`).
+fn ask_for_snapshot(
+    swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
+    state: &mut LoopState,
+    peer: PeerId,
+    after: Option<crate::registry_proto::SyncCursor>,
+    pages: usize,
+) {
+    let q = RegistryQuery { sync: Some(crate::registry_proto::SyncQuery { after: after.clone() }), ..Default::default() };
+    let id = swarm.behaviour_mut().registry_query.send_request(&peer, q);
+    state.pending_snapshots.insert(id, (peer, pages, after));
+    debug!(%peer, pages, "snapshot: asking a peer");
+}
+
+/// A peer's snapshot page: each record verified (signature, content, signed within the age limit)
+/// and held as unconfirmed unless this node knows it already; then the next page, up to
+/// [`crate::peer_snapshot::MAX_PAGES`].
+fn snapshot_arrived(
+    swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
+    state: &mut LoopState,
+    peer: PeerId,
+    pages: usize,
+    after: Option<crate::registry_proto::SyncCursor>,
+    page: Option<crate::registry_proto::SyncPage>,
+) {
+    let Some(page) = page else {
+        debug!(%peer, "snapshot: the peer didn't answer with one");
+        return;
+    };
+    if !crate::peer_snapshot::page_is_sound(&page, after.as_ref()) {
+        debug!(%peer, n = page.items.len(), "snapshot: an unsound page (too long, or a cursor going back); dropped");
+        return;
+    }
+    let now_ms = now_unix_ms();
+    // The network the peer is on, not its peer id (review 2 Dec): identities cost nothing.
+    let source = author_network(state, &peer).unwrap_or_else(|| format!("relayed:{peer}"));
+    let (mut held, mut refused) = (0usize, 0usize);
+    for item in page.items {
+        let r = item.record;
+        let ok = r.libp2p_peer_id != state.local_libp2p
+            && dht::verify_peer_record(&r).is_ok()
+            && dht::check_record_content(&r).is_ok()
+            && dht::check_record_age(&r, now_ms).is_ok();
+        if !ok {
+            refused += 1;
+            continue;
+        }
+        if state.known_peers.contains_key(&known_peer_key(&r)) {
+            continue;
+        }
+        if state.unconfirmed.insert(r, &source) {
+            held += 1;
+        }
+    }
+    debug!(%peer, held, refused, unconfirmed = state.unconfirmed.len(), "snapshot: page read");
+    if let Some(after) = page.next {
+        if pages < crate::peer_snapshot::MAX_PAGES {
+            ask_for_snapshot(swarm, state, peer, Some(after), pages + 1);
+        }
+    }
 }
 
 fn start_kad_bootstrap(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>) {
@@ -3740,6 +6058,20 @@ fn rebootstrap(
 ) {
     state.rebootstrap_count += 1;
     state.last_rebootstrap = Some(tokio::time::Instant::now());
+    // Phase 3: a new network, a new race for the nearest bootstrap (bootstraps that couldn't be
+    // dialled on the old one get a fresh chance; `start_epoch`). The ones still connected on this
+    // network keep their places, the home among them.
+    let still = fresh_bootstrap_connections(state);
+    state.hold.start_epoch(std::time::Instant::now(), &still);
+    // And the other back-offs earned on the old network (review 1 Dec): relays that refused us
+    // (`RELAY_AVOID`, 5 min), and the model-list pull's failure back-off (up to 5 min): pulled again
+    // within a few seconds (spread, so a whole office roaming together doesn't pull at once).
+    state.relay_avoid.clear();
+    state.pull_failures = 0;
+    if state.pull.is_none() {
+        let soon = std::time::Instant::now() + std::time::Duration::from_millis(1000 + rand::random::<u64>() % 4000);
+        state.next_pull_at = state.next_pull_at.min(soon);
+    }
     info!(
         reason,
         count = state.rebootstrap_count,
@@ -3752,8 +6084,16 @@ fn rebootstrap(
     }
 
     // Re-dial the bootstrap peers (relays included) to re-establish the direct links a roam/wake
-    // tore down, skipping those still connected on that transport (P2, see `bootstrap_redials`).
-    for (peer_id, addr) in bootstrap_redials(state) {
+    // tore down, skipping those still connected (P2, see `bootstrap_redials`). On a new network
+    // IPv4 may work again where it failed before (#4).
+    state.bootstrap_first_failed.clear();
+    let (redials, fallback) = bootstrap_redials(state);
+    state.bootstrap_fallback_at.clear();
+    state.bootstrap_fallback = fallback;
+    for (peer_id, _) in &redials {
+        arm_bootstrap_fallback(state, *peer_id);
+    }
+    for (peer_id, addr) in redials {
         let dial_addr = addr.clone().with(libp2p::multiaddr::Protocol::P2p(peer_id));
         if let Err(e) = swarm.dial_tracked(&mut state.dials_in_flight, dial_addr.clone()) {
             debug!(%peer_id, %dial_addr, %e, "rebootstrap: bootstrap re-dial failed");
@@ -3786,6 +6126,15 @@ fn rebootstrap(
         );
     }
 
+    // P1 for the reservations we kept across the change: only a circuit's `NewListenAddr` dialled
+    // it, and a reservation that survives a new IPv6 address reports none, so its relay never saw
+    // the new address (adversarial review 29 Nov).
+    if has_global_v6_quic_listener(swarm) {
+        for (relay, addr) in reservation_p1_dials(state) {
+            dial_relay_v6_quic(swarm, state, relay, addr);
+        }
+    }
+
     // (B) signal the provider to re-announce (fresh relay addr, same PeerId).
     state
         .net_generation
@@ -3814,6 +6163,15 @@ fn maybe_rebootstrap(
 /// due debounced reactive rebootstrap. Runs on the heal ticker.
 fn drive_heal(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
     let now = tokio::time::Instant::now();
+    // Phase 2b: an idle node has no connections on purpose; it reconnects when used. A network
+    // change meanwhile isn't dropped: waking runs the full rebuild for it ([`wake`]).
+    if state.idle_gate.is_idle() {
+        state.degraded_since = None;
+        if state.pending_rebootstrap_at.take().is_some() {
+            state.net_changed_while_idle = true;
+        }
+        return;
+    }
     // Fire a due debounced reactive rebootstrap first (a real interface change).
     if let Some(at) = state.pending_rebootstrap_at {
         if now >= at {
@@ -3993,7 +6351,16 @@ fn handle_swarm_event(
                 if openhydra && same_network {
                     state.lan_dialer.accepted(&connection_id);
                 }
+                // P1: the relay has seen our IPv6 QUIC address and told us; the connection has done
+                // its job.
+                if state.relay_v6_quic_p1.contains(&connection_id) {
+                    let at = relay_v6_quic_close_when(state.relay_v6_quic_close_at.get(&connection_id).copied(), std::time::Instant::now());
+                    state.relay_v6_quic_close_at.insert(connection_id, at);
+                }
                 if state.relay_conns.contains_key(&connection_id) {
+                    if let Some(addr) = unreserved_v6_quic_dial(state, peer_id, &info.listen_addrs).filter(|_| has_global_v6_quic_listener(swarm)) {
+                        dial_relay_v6_quic(swarm, state, peer_id, addr);
+                    }
                     let ours = our_listen_ips(swarm);
                     if let Some(c) = state.relay_conns.get_mut(&connection_id) {
                         c.seen_as = multiaddr_ip(&info.observed_addr).map(|ip| (ip, ours.contains(&ip)));
@@ -4198,6 +6565,19 @@ fn handle_swarm_event(
                     if !renewal && first_time(&mut state.reservation_seen, state.announced) {
                         info!(%relay_peer_id, "first relay reservation: re-announcing (the first announce went out before peers could reach us)");
                         bump_net_generation(state);
+                        state.reannounced_for_reservation_at = Some(std::time::Instant::now());
+                    } else if !renewal && state.announced {
+                        // A reservation back after one was lost (the relay restarted, or we moved to
+                        // another): that relay's registry, and the consumers reading the model list
+                        // from it, learn of us soon, not at the next re-announce up to 2 minutes away
+                        // (load test 29 Nov: a restarted bootstrap's registry took ~2 min to refill).
+                        // Soon, not at once: a restarted relay brings all its providers back together
+                        // (jitter), and one inside the 30 s window waits for its end rather than being
+                        // dropped (adversarial review 29 Nov: a record naming a dead relay stayed).
+                        let at = reannounce_for_reservation_when(state.reannounced_for_reservation_at, std::time::Instant::now(), rand::random::<f64>());
+                        let at = state.reannounce_for_reservation_due_at.map_or(at, |t| t.min(at));
+                        state.reannounce_for_reservation_due_at = Some(at);
+                        debug!(%relay_peer_id, in_ms = at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64, "relay reservation back: re-announce scheduled");
                     }
                 }
                 libp2p::relay::client::Event::OutboundCircuitEstablished {
@@ -4282,6 +6662,11 @@ fn handle_swarm_event(
             handle_registry_query_event(reg_event, swarm, state);
         }
 
+        // ── Private swarms' protocol ──
+        SwarmEvent::Behaviour(OpenHydraBehaviourEvent::SwarmReq(e)) => {
+            swarm_ops::event(e, swarm, state);
+        }
+
         // ── Gossipsub (PR-3 / B1) ──
         SwarmEvent::Behaviour(OpenHydraBehaviourEvent::Gossipsub(gossip_event)) => {
             if let libp2p::gossipsub::Event::Message {
@@ -4293,7 +6678,49 @@ fn handle_swarm_event(
                 // #7: passed on (gossipsub validates through us, `validate_messages`) only while
                 // fresh enough that every node it reaches still remembers it; used here either way.
                 let parsed = serde_json::from_slice::<serde_json::Value>(&message.data).ok();
-                let forward = parsed.as_ref().map_or(true, |v| gossip_forwardable(v, now_unix_ms()));
+                let now_ms = now_unix_ms();
+                // #8 (bootstrap scaling plan): the same check a bootstrap makes (review 2026-10-30), so
+                // a malformed, forged, oversized or unknown message isn't passed on by honest nodes
+                // either (load test L9, 27 Nov: they forwarded junk, and five junk senders cost a
+                // bootstrap 75% of a CPU through those copies). `Keep`: used here, not passed on (#7).
+                let bootstraps = trusted_forwarders(&state.relays);
+                // #8: and the ingress caps: models per author, and for an author connected to us
+                // directly, its network's gossip rate, new authors and models (load test L5b: the
+                // flood reached users through the honest nodes the flooders were connected to); for
+                // a new author handed on by a peer that isn't one of our bootstraps, a node-wide
+                // rate (adversarial review 29 Nov: one connection could bring announces signed by
+                // thousands of fresh keys past every per-network cap). Our bootstraps applied the
+                // caps themselves, and no probation here (`IngressCaps::default`): a bootstrap's is
+                // the one that counts.
+                // (Checked first: they cost little, and a message's author is already verified, so an
+                // author over them only spends its own allowance; a flood then costs no signature
+                // checks, which took a generator to 78% CPU in load test L3, 27 Nov.)
+                // Order: the cheap structural check, then the rate and caps, then an announce's
+                // signature. (A Reject and an Ignore both drop the message: gossipsub scoring is off,
+                // see `GossipVerdict`.)
+                let structure = crate::gossip_check::check_gossip_structure(&message.data, message.source, &bootstraps, now_ms);
+                let sound = matches!(structure, crate::gossip_check::GossipVerdict::Accept | crate::gossip_check::GossipVerdict::Keep(_));
+                let capped = match (sound, message.source) {
+                    (true, Some(author)) => gossip_over_ingress_caps(state, &author, &propagation_source, &bootstraps, parsed.as_ref(), now_ms),
+                    _ => false,
+                };
+                let verdict = if !sound {
+                    structure
+                } else if capped {
+                    crate::gossip_check::GossipVerdict::Ignore("over the ingress caps")
+                } else {
+                    let known = &state.known_peers;
+                    crate::gossip_check::check_gossip(&message.data, message.source, &bootstraps, now_ms, &|r: &PeerRecord| {
+                        known.get(&known_peer_key(r)).is_some_and(|held| held == r)
+                    })
+                };
+                let rejected = matches!(verdict, crate::gossip_check::GossipVerdict::Reject(_));
+                // Over the caps: not passed on, and not used here either (load test L9, 27 Nov: junk
+                // over the rate skipped the check and was still handled, a flood's worth of work).
+                // Nor one the structure check ignored (a stale announce): `handle_provider_pex` would
+                // check its signature before refusing it (adversarial review 29 Nov).
+                let dropped = rejected || capped || !crate::gossip_check::usable_after_structure(structure);
+                let forward = verdict == crate::gossip_check::GossipVerdict::Accept && !capped;
                 // Diagnostic (target oh_gossip_types): every delivered gossip message, by type, author,
                 // model and the record's own time, with its sequence number.
                 if tracing::enabled!(target: "oh_gossip_types", tracing::Level::DEBUG) {
@@ -4306,9 +6733,13 @@ fn handle_swarm_event(
                 }
                 let acceptance = if forward {
                     libp2p::gossipsub::MessageAcceptance::Accept
+                } else if rejected {
+                    libp2p::gossipsub::MessageAcceptance::Reject
                 } else {
                     libp2p::gossipsub::MessageAcceptance::Ignore
                 };
+                // A rejected or capped message is used for nothing here either.
+                let parsed = if dropped { None } else { parsed };
                 let _ = swarm.behaviour_mut().gossipsub.report_message_validation_result(&message_id, &propagation_source, acceptance);
                 // Phase 4.2: Fast-path eviction for PEER_DEPARTED messages.
                 // Parse and evict before queuing for Python to minimize the
@@ -4336,7 +6767,7 @@ fn handle_swarm_event(
                     let msg_type = parsed.get("type").and_then(|v| v.as_str());
                     if msg_type == Some(PROVIDER_ANNOUNCE_TYPE) {
                         handled_internally = true;
-                        if handle_provider_pex(state, &parsed, message.source) {
+                        if !capped && handle_provider_pex(state, &parsed, message.source) {
                             if let Some(source) = message.source {
                                 pursue_v6_holepunch_debounced(swarm, state, source, "record");
                             }
@@ -4353,6 +6784,7 @@ fn handle_swarm_event(
                                 if message.source == Some(departed_pid) && fresh {
                                     let at = at_ms.unwrap_or(0);
                                     let evicted = evict_departed(&mut state.known_peers, departed_id_str, at);
+                                    state.unconfirmed.forget_provider(departed_id_str);
                                     if !state.known_peers.values().any(|r| r.libp2p_peer_id == departed_id_str) {
                                         swarm.behaviour_mut().kademlia.remove_peer(&departed_pid);
                                     }
@@ -4406,6 +6838,7 @@ fn handle_swarm_event(
                                             state.gone_providers.insert(id.clone(), (last, first));
                                         }
                                         let mut models = evict_gone_provider(&mut state.known_peers, &state.known_received, &id, last, first);
+                                        state.unconfirmed.forget_provider(&id);
                                         // And what it served that's no longer cached here (a disconnect
                                         // already dropped its records): the browse list's sticky cache
                                         // keeps those for minutes unless they're marked gone too (e2e
@@ -4453,7 +6886,10 @@ fn handle_swarm_event(
                                     // re-publish (F2) carries a current one.
                                     if !withdrawal_is_fresh(ts, now_unix_ms() / 1000, MODEL_WITHDRAWN_MAX_AGE_SECS) {
                                         debug!(%pid, %model, ts, "ignored stale MODEL_WITHDRAWN (replay?)");
-                                    } else if evict_withdrawn_model(&mut state.known_peers, id_str, model) > 0 {
+                                    } else if {
+                                        state.unconfirmed.withdraw(id_str, model, ts.saturating_mul(1000), now_unix_ms());
+                                        evict_withdrawn_model(&mut state.known_peers, id_str, model) > 0
+                                    } {
                                         info!(%pid, %model, "evicted model via MODEL_WITHDRAWN gossip");
                                         note_withdrawn_model(&mut state.withdrawn_models, &state.known_peers, &mut state.model_seen, model, id_str, std::time::Instant::now());
                                     }
@@ -4473,7 +6909,9 @@ fn handle_swarm_event(
                 // author) — we surface it so Python can build a 2-observer
                 // quorum from distinct hop sources when needed. R-DHT-1:
                 // Rust-consumed messages (PROVIDER_ANNOUNCE) skip the queue.
-                if !handled_internally {
+                // (Only what passed the check: the queue is for message types this node doesn't handle
+                // itself, and an unknown type isn't one an OpenHydra node publishes.)
+                if !handled_internally && verdict == crate::gossip_check::GossipVerdict::Accept && !capped {
                     if state.gossip_inbound_queue.len() >= GOSSIP_INBOUND_QUEUE_MAX {
                         state.gossip_inbound_queue.pop_front();
                         warn!("gossipsub_queue_overflow: dropped oldest message");
@@ -4483,11 +6921,14 @@ fn handle_swarm_event(
                         .push_back((propagation_source.to_string(), message.data));
                 }
             } else if let libp2p::gossipsub::Event::Subscribed { peer_id, topic } = gossip_event {
-                if topic.as_str() == crate::swarm::GOSSIPSUB_TOPIC
-                    && first_time(&mut state.gossip_peer_seen, state.announced)
-                {
-                    info!(%peer_id, "first gossip peer: re-announcing (the first announce had nobody to tell)");
-                    bump_net_generation(state);
+                if topic.as_str() == crate::swarm::GOSSIPSUB_TOPIC {
+                    if first_time(&mut state.gossip_peer_seen, state.announced) {
+                        info!(%peer_id, "first gossip peer: re-announcing (the first announce had nobody to tell)");
+                        bump_net_generation(state);
+                    } else if reannounce_for_bootstrap(state, &peer_id, std::time::Instant::now()) {
+                        info!(%peer_id, "a bootstrap joined the topic: re-announcing");
+                        bump_net_generation(state);
+                    }
                 }
             }
         }
@@ -4584,27 +7025,19 @@ fn handle_swarm_event(
                 // #42: track live reservations so rebootstrap re-requests only
                 // the missing ones (avoids leaking duplicate circuit listeners).
                 state.reserved_circuits.insert(address.to_string());
-                let now = std::time::Instant::now();
-                let v6_quic_listener = swarm.listeners().any(|a| is_v6_quic(a) && multiaddr_ip(a).is_some_and(|ip| !is_non_global_ip(ip)));
-                if let Some((relay, addr)) = relay_v6_quic_dial(state, listener_id, &address, now).filter(|_| v6_quic_listener) {
-                    state.relay_v6_quic_dialled.insert(relay, now);
-                    // From the listen socket (QUIC's default), so the relay sees the address peers
-                    // can punch to.
-                    let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(relay)
-                        .addresses(vec![addr.clone()])
-                        .condition(libp2p::swarm::dial_opts::PeerCondition::Always)
-                        .build();
-                    match swarm.dial_tracked(&mut state.dials_in_flight, opts) {
-                        Ok(()) => info!(%relay, %addr, "P1: dialling our relay over IPv6 QUIC so peers learn our IPv6 QUIC address"),
-                        Err(e) => debug!(%relay, %addr, error = %e, "P1: IPv6 QUIC dial to relay not started"),
-                    }
+                if let Some((relay, addr)) = relay_v6_quic_dial(state, listener_id, &address).filter(|_| has_global_v6_quic_listener(swarm)) {
+                    dial_relay_v6_quic(swarm, state, relay, addr);
                 }
+                // Phase 2: an own bootstrap's reservation landing past the target releases one.
+                release_extra_reservation(swarm, state);
             } else {
                 for (peer_id, addr) in startup_dials_ready(&mut state.startup_dials, &address) {
                     let dial_addr = addr.clone().with(libp2p::multiaddr::Protocol::P2p(peer_id));
                     info!(%peer_id, %dial_addr, from = %address, "bootstrap_dial: explicitly dialing bootstrap peer");
-                    if let Err(e) = swarm.dial_tracked(&mut state.dials_in_flight, dial_addr.clone()) {
-                        warn!(%peer_id, %dial_addr, %e, "bootstrap_dial: failed");
+                    let opts = bootstrap_dial_opts(peer_id, &addr);
+                    arm_bootstrap_fallback(state, peer_id);
+                    if let Err(e) = dial_bootstrap(swarm, &mut state.dials_in_flight, &mut state.bootstrap_dial_ids, opts) {
+                        debug!(%peer_id, %dial_addr, %e, "bootstrap_dial: not dialled");
                     }
                 }
                 if state.startup_dials.is_empty() && state.startup_dials_until.take().is_some() {
@@ -4618,18 +7051,49 @@ fn handle_swarm_event(
                 }
             }
         }
-        SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
+        SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, num_established, .. } => {
+            // #4: a bootstrap reached, so no fallback for it; and if both of its families connected
+            // (first choice and fallback), this later one goes.
+            if state.bootstrap_fallback_at.remove(&peer_id).is_some() {
+                state.bootstrap_fallback.remove(&peer_id);
+            }
+            if state.bootstrap_dial_ids.remove(&connection_id) && num_established.get() > 1 {
+                debug!(%peer_id, ?connection_id, "bootstrap_dial: already connected to it; closing the second connection");
+                swarm.close_connection(connection_id);
+            }
             state.relay_dial_backoff.remove(&peer_id);
+            state.record_relay_dials.remove(&peer_id);
+            clear_named_relay_failed(state, peer_id, endpoint.get_remote_address());
             // Back within the grace: its provider records stay (#30).
             state.lost_at_ms.remove(&peer_id);
+            // Phase 4 note 1: a provider only a peer's snapshot named is reached: its records are
+            // known now, as any other provider's.
+            let confirmed = state.unconfirmed.take_provider(&peer_id.to_base58(), now_unix_ms());
+            if !confirmed.is_empty() {
+                let now_ms = now_unix_ms();
+                for r in &confirmed {
+                    install_known_peer(state, r, now_ms);
+                }
+                info!(%peer_id, models = confirmed.len(), "snapshot: provider reached; its records are confirmed");
+            }
             state.lan_dialer.established(&connection_id, std::time::Instant::now());
             if endpoint.is_relayed() {
                 state.relayed_conns.insert(connection_id, peer_id);
+            } else if endpoint.is_dialer() && !crate::relay::relay_peer_ids(&state.relays).contains(&peer_id) {
+                state.dialled_direct_since.insert(connection_id, std::time::Instant::now());
             }
             if !endpoint.is_relayed() && crate::relay::relay_peer_ids(&state.relays).contains(&peer_id) {
+                state.relay_connected_at.entry(peer_id).or_insert_with(std::time::Instant::now);
+                if !state.wake_dials.is_empty() {
+                    release_wake_dials(swarm, state);
+                }
                 state.relay_conns.insert(connection_id, RelayConn { since: std::time::Instant::now(), seen_as: None });
                 if is_v6_quic(endpoint.get_remote_address()) {
                     state.relay_v6_quic_conns.insert(connection_id, peer_id);
+                }
+                // P1: closed at the latest this long after it came up, identify or not.
+                if state.relay_v6_quic_p1.contains(&connection_id) {
+                    state.relay_v6_quic_close_at.insert(connection_id, std::time::Instant::now() + RELAY_V6_QUIC_MAX_HOLD);
                 }
             }
             // An address we reached a relay of ours at directly is one it's known at (the circuit
@@ -4653,6 +7117,30 @@ fn handle_swarm_event(
             if !endpoint.is_relayed() {
                 state.conn_remote_addrs.insert(connection_id, (peer_id, endpoint.get_remote_address().clone(), std::time::Instant::now()));
             }
+            // Phase 2b: the bootstrap a pull dialled (or any, for registry queries that waited).
+            if state.bootstrap_peers.iter().any(|(b, _)| *b == peer_id) {
+                if state.pull.as_ref().is_some_and(|p| p.bootstrap == peer_id) && !state.pending_catalogue.values().any(|p| *p == peer_id) {
+                    send_catalogue_query(swarm, state, peer_id, None);
+                }
+                for (model, reply, _) in std::mem::take(&mut state.registry_waiting) {
+                    handle_query_registry(swarm, &model, reply, state);
+                }
+                for (model, reply, _) in std::mem::take(&mut state.discover_waiting) {
+                    start_discover_lookup(swarm, state, &model, Some(reply));
+                }
+                for (lookup, reply, _) in std::mem::take(&mut state.swarm_get_waiting) {
+                    swarm_ops::get(swarm, state, lookup, reply);
+                }
+            }
+            // Phase 2: a sharing node short of its relays reserves on this one if it's among the first to
+            // connect (after the line above: the reservation goes over the family this connection uses).
+            if !endpoint.is_relayed()
+                && state.reserve_policy == crate::relay::ReservePolicy::WhenSharing
+                && state.reserving
+                && state.relay_connected_at.contains_key(&peer_id)
+            {
+                reserve_on_relays(swarm, state, "relay connected");
+            }
             let addr_str = match &endpoint {
                 libp2p::core::ConnectedPoint::Dialer { address, .. } => address.to_string(),
                 libp2p::core::ConnectedPoint::Listener { send_back_addr, .. } => send_back_addr.to_string(),
@@ -4661,6 +7149,34 @@ fn handle_swarm_event(
             let endpoint_ip = extract_ip_from_multiaddr_str(&addr_str);
             if is_local_link(&addr_str, endpoint_ip.as_deref()) {
                 *state.local_link_peers.entry(peer_id).or_insert(0) += 1;
+            }
+            // Phase 2b: a connection that came up while the node is idle (a dial in flight when it went
+            // idle, a peer dialling in) closes again, unless going idle would have kept it.
+            if close_new_conn_while_idle(state, &peer_id) {
+                debug!(%peer_id, ?connection_id, "on-demand: idle; closing a connection that came up meanwhile");
+                state.idle_closed.insert(connection_id);
+                swarm.close_connection(connection_id);
+            } else if endpoint.is_relayed() {
+                // Phase 3: the relay a relayed connection of ours runs through stays connected.
+                if let Some(relay) = circuit_relay(endpoint.get_remote_address()) {
+                    state.relayed_via.insert(connection_id, relay);
+                }
+            } else if state.bootstrap_peers.iter().any(|(b, _)| *b == peer_id) {
+                // Phase 3: a bootstrap connected; the first this epoch (or the remembered one, about
+                // as near) is the home.
+                let now = std::time::Instant::now();
+                state.bootstrap_up_since.entry(peer_id).or_insert(now);
+                // A clock check soon after a home connects (or the only bootstrap, the rule off).
+                if state.hold.home().is_none_or(|h| h == peer_id) || !state.hold.enabled {
+                    state.clock_skew.check_soon(now);
+                }
+                if state.hold.connected(peer_id, now) {
+                    state.clock_skew.check_soon(now);
+                    info!(%peer_id, ranked = ?state.hold.ranked(), "phase 3: home bootstrap");
+                    if let Some(path) = state.home_file.clone() {
+                        crate::bootstrap_hold::save_home(&path, &peer_id, now_unix_ms() / 1000);
+                    }
+                }
             }
             let is_relay_ip = endpoint_ip
                 .as_ref()
@@ -4801,6 +7317,10 @@ fn handle_swarm_event(
                 }
             }
             state.pending_relay_forwards = remaining;
+            // Work item 2: requests kept for a resend learn the connection they went out on, and
+            // resends waiting for a connection go on this one.
+            note_request_connections(swarm, state, peer_id);
+            drive_resends(swarm, state, peer_id);
 
             // C-N6: a forward we just flushed rode this connection only because it
             // was the one available. If that was a *relay* connection and we still
@@ -4823,17 +7343,50 @@ fn handle_swarm_event(
             // a crash, a reset or a timeout is a loss whatever the peer runs (review 22 Nov). Over
             // QUIC, from a peer that closes idle connections with its own code, only that code
             // counts, so its quit is a loss too (25 Nov; `closed_as_idle_by_peer`).
+            // So does a close by the swarm's own idle timeout, and an orderly close of a relayed
+            // connection by its peer (adversarial review 30 Nov): since gossip no longer holds relayed
+            // connections open, both ends close an idle one after 300 s, the first by its timeout and
+            // the other seeing the peer close it. Taking either for a lost peer dropped the provider
+            // from routing and, 30 s later, its records, until its next announcement. A relayed
+            // connection that resets or fails is still a loss.
             let closed_as_idle = state.idle_closed.remove(&connection_id)
+                || close_is_idle(state.relayed_conns.contains_key(&connection_id), cause.as_ref())
                 || (state.kad_idle_peers.contains(&peer_id)
                     && !state.app_peers.wanted(&peer_id)
                     && closed_as_idle_by_peer(cause.as_ref(), state.kad_idle_code_peers.contains(&peer_id)));
             state.relay_ping_failures.remove(&connection_id);
+            state.relayed_via.remove(&connection_id);
+            // Phase 3: a bootstrap's last connection gone; the home's means moving to the next.
+            if !swarm.is_connected(&peer_id) && state.bootstrap_peers.iter().any(|(b, _)| *b == peer_id) {
+                let now = std::time::Instant::now();
+                let up_for = state.bootstrap_up_since.remove(&peer_id).map(|t| now.saturating_duration_since(t));
+                let ours = closed_as_idle || state.idle_gate.is_idle();
+                match state.hold.lost(peer_id, now, up_for, closed_orderly_by_peer(cause.as_ref()), ours) {
+                    crate::bootstrap_hold::Lost::Nothing => {}
+                    crate::bootstrap_hold::Lost::Home => info!(%peer_id, ?up_for, "phase 3: home bootstrap lost; moving to the next"),
+                    crate::bootstrap_hold::Lost::HomeFull => warn!(%peer_id, ?up_for, "phase 3: home bootstrap closed us at once (full); passing it over"),
+                }
+            }
             state.relay_conns.remove(&connection_id);
             state.relay_v6_quic_conns.remove(&connection_id);
+            state.relay_v6_quic_close_at.remove(&connection_id);
+            state.relay_v6_quic_p1.remove(&connection_id);
+            if let Some(since) = state.dialled_direct_since.remove(&connection_id) {
+                if refused_by_peer(cause.as_ref(), since.elapsed()) {
+                    info!(%peer_id, lived_ms = since.elapsed().as_millis() as u64, backoff_s = DIRECT_REFUSED_BACKOFF.as_secs(),
+                        "peer refused our direct connection (full for our address); reaching it through a relay");
+                    let v6 = multiaddr_ip(endpoint.get_remote_address()).map(|ip| ip.is_ipv6());
+                    note_refusal(state, peer_id, connection_id, v6, std::time::Instant::now());
+                }
+            }
             state.relayed_conns.remove(&connection_id);
             state.relayed_ping_failures.remove(&connection_id);
             state.conn_remote_addrs.remove(&connection_id);
             state.lan_dialer.closed(&connection_id, std::time::Instant::now());
+            // Work item 2: requests held for this connection's close, now that it is judged.
+            release_held_failures(swarm, state, connection_id);
+            // Work item 2: resends that waited for this (refused) connection to go.
+            drive_resends(swarm, state, peer_id);
             let addr_str = match &endpoint {
                 libp2p::core::ConnectedPoint::Dialer { address, .. } => address.to_string(),
                 libp2p::core::ConnectedPoint::Listener { send_back_addr, .. } => send_back_addr.to_string(),
@@ -4903,6 +7456,7 @@ fn handle_swarm_event(
             // This is the PRIMARY ghost peer elimination path (Phase 1.1).
             if !swarm.is_connected(&peer_id) {
                 state.peer_connections.remove(&peer_id);
+                state.relay_connected_at.remove(&peer_id);
                 // A round trip stands for a live path; with no connection left there is none.
                 state.peer_rtts.forget(&peer_id.to_base58());
 
@@ -5001,6 +7555,46 @@ fn handle_swarm_event(
         // providers on transient dial failures; the TTL reaper owns cache lifecycle. See
         // [`evict_unreachable_peer`].
         SwarmEvent::OutgoingConnectionError { peer_id, connection_id, error } => {
+            // A dial `ip_limits` holds back (the node idle, `HeldWhileIdle`; the peer refused us
+            // lately, `RefusedUsLately`) never comes here: libp2p 0.45 denies it inside `Swarm::dial`,
+            // which returns it as `Err` with no event (swarm lib.rs, `handle_pending_outbound_connection`),
+            // and a behaviour's own dial is denied the same way. So each dial call site handles it
+            // (adversarial review 29 Nov: the branches that looked for them here never ran, and are gone).
+            // P1: that dial is over (it went out, so it counts as this rebootstrap's one; a dial
+            // that never started doesn't, `dial_relay_v6_quic`).
+            state.relay_v6_quic_p1.remove(&connection_id);
+            state.bootstrap_dial_ids.remove(&connection_id);
+            // A bootstrap dial refused because our port's previous connection to it is still in
+            // TIME_WAIT (just restarted, or a connection this node closed itself moments ago): dialled
+            // again at once from a new port below, at most once per bootstrap per IN_USE_REDIAL_EVERY.
+            // Decided here, before Phase 3 looks: that dial goes on (review 2 Dec: a move to a
+            // bootstrap whose extra connection the node had closed 13 s before passed it over, and the
+            // redial then connected it anyway, held but never home).
+            let in_use_redial: Option<(PeerId, Vec<Multiaddr>)> = peer_id
+                .filter(|p| state.bootstrap_peers.iter().any(|(b, _)| b == p) && !state.lan_dialer.is_lan_dial(&connection_id))
+                .map(|pid| {
+                    let addrs: Vec<Multiaddr> = crate::transport::addrs_refused_as_in_use(&error)
+                        .into_iter()
+                        .map(|a: Multiaddr| a.into_iter().filter(|p| !matches!(p, libp2p::multiaddr::Protocol::P2p(_))).collect())
+                        .collect();
+                    (pid, addrs)
+                })
+                .filter(|(pid, addrs)| !addrs.is_empty() && state.in_use_redials.get(pid).map_or(true, |t| t.elapsed() >= IN_USE_REDIAL_EVERY));
+            // Phase 3: a dial of the rule's that couldn't connect (a move, a next relay): passed over,
+            // unless another dial to it is still under way (the other address family, a wake dial) or
+            // about to be (the redial above).
+            if let Some(p) = peer_id.filter(|p| !swarm.is_connected(p)) {
+                let others = state.dials_in_flight.get(&p).is_some_and(|d| d.iter().any(|c| *c != connection_id))
+                    || in_use_redial.as_ref().is_some_and(|(pid, _)| *pid == p);
+                if !others {
+                    state.hold.dial_failed(p, std::time::Instant::now());
+                }
+            }
+            // Phase 2b: the bootstrap a pull dialled can't be reached: the next one, soon.
+            let redialled = |p: PeerId| in_use_redial.as_ref().is_some_and(|(r, _)| *r == p);
+            if peer_id.is_some_and(|p| !redialled(p) && pull_dial_failed(state, p, connection_id, swarm.is_connected(&p))) {
+                pull_failed(swarm, state, std::time::Instant::now());
+            }
             if state.lan_dialer.is_lan_dial(&connection_id) {
                 // A LAN dial that failed says nothing about the peer's other routes (a firewall that
                 // refuses LAN connections, or someone on the LAN announcing that peer at their own
@@ -5015,16 +7609,9 @@ fn handle_swarm_event(
             } else {
                 warn!(?peer_id, %error, "outgoing_connection_error");
             }
-            // A bootstrap dial refused because our port's previous connection to it is still in
-            // TIME_WAIT (just restarted): dial those addresses again at once from a new port, at most
-            // once per bootstrap per IN_USE_REDIAL_EVERY.
+            // The TIME_WAIT redial decided above.
             if let Some(pid) = peer_id.filter(|p| state.bootstrap_peers.iter().any(|(b, _)| b == p)) {
-                let addrs: Vec<Multiaddr> = crate::transport::addrs_refused_as_in_use(&error)
-                    .into_iter()
-                    .map(|a: Multiaddr| a.into_iter().filter(|p| !matches!(p, libp2p::multiaddr::Protocol::P2p(_))).collect())
-                    .collect();
-                let due = state.in_use_redials.get(&pid).map_or(true, |t| t.elapsed() >= IN_USE_REDIAL_EVERY);
-                if !addrs.is_empty() && due {
+                if let Some((_, addrs)) = in_use_redial.filter(|(p, _)| *p == pid) {
                     state.in_use_redials.insert(pid, std::time::Instant::now());
                     info!(%pid, ?addrs, "bootstrap_dial: local address in use (restart), dialing from a new port");
                     let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(pid)
@@ -5035,6 +7622,10 @@ fn handle_swarm_event(
                     if let Err(e) = swarm.dial_tracked(&mut state.dials_in_flight, opts) {
                         warn!(%pid, %e, "bootstrap_dial: failed");
                     }
+                } else if !swarm.is_connected(&pid) && state.bootstrap_fallback.contains_key(&pid) {
+                    // #4: its first-choice family failed and nothing connects us to it: the other.
+                    state.bootstrap_first_failed.insert(pid);
+                    dial_bootstrap_fallback(swarm, state, pid, "first choice failed");
                 }
             }
             if let Some(pid) = peer_id {
@@ -5044,7 +7635,24 @@ fn handle_swarm_event(
                 }
                 // Nothing else can reach it now: fail its queued forwards at once (the caller
                 // retries with a fresh lookup) instead of after RELAY_FORWARD_TTL.
-                if dial_ended_unreachable(&mut state.dials_in_flight, pid, connection_id, connected) {
+                // Its record's relays didn't reach it: every relay, once, before its requests fail.
+                let ended = dial_ended_unreachable(&mut state.dials_in_flight, pid, connection_id, connected);
+                let named = if ended { state.record_relay_dials.remove(&pid) } else { None };
+                if let Some(relays) = named {
+                    // Those relays didn't reach it: for a while its next dial goes through every
+                    // relay at once rather than failing through them first (adversarial review 29 Nov).
+                    note_named_relays_failed(state, pid, &relays, std::time::Instant::now());
+                    let waiting = state.pending_relay_forwards.iter().any(|(p, ..)| *p == pid)
+                        || state.resend_queue.iter().any(|r| r.peer == pid && r.wait_for.is_none());
+                    if waiting {
+                        info!(%pid, "proxy_forward: not reached through its record's relays; trying every relay");
+                        let opts = every_relay_dial_opts(state, pid);
+                        if swarm.dial_tracked(&mut state.dials_in_flight, opts).is_ok() {
+                            return;
+                        }
+                    }
+                }
+                if ended {
                     let relay_limit = crate::transport::dial_refused_by_relay_limits(&error);
                     let why = if relay_limit { DIAL_FAILED_RELAY_LIMIT } else { DIAL_FAILED_UNREACHABLE };
                     // Never for a pinned peer: a loopback dial is cheap, and the own provider that was
@@ -5063,6 +7671,7 @@ fn handle_swarm_event(
                     let drained = std::mem::take(&mut state.pending_relay_forwards);
                     let (kept, failed) = fail_relay_forwards_for(drained, pid, why);
                     state.pending_relay_forwards = kept;
+                    let failed = failed + fail_resends_for(state, pid, why);
                     if failed > 0 {
                         info!(%pid, failed, "proxy_forward: dial failed, no other dial in flight — failing queued forwards now");
                     }
@@ -5095,7 +7704,8 @@ fn handle_swarm_event(
                     if relay_has_listener(state, relay) {
                         info!(%address, "relay reservation expired; its listener renews it");
                     } else if let Some(circuit) = reservation_circuit(&state.relays, relay, Some(&address)) {
-                        schedule_reservation_retry(state, relay, circuit);
+                        named_relay_lost(state, relay, std::time::Instant::now(), rand::random::<f64>());
+                        reservation_lost(swarm, state, relay, circuit, false);
                     }
                 }
             } else if is_real_interface_addr(&address) {
@@ -5135,8 +7745,15 @@ fn handle_swarm_event(
             // for a relay another listener of ours is still on. An immediate re-listen against a
             // flapping or capped relay tight-loops the event loop and spams the relay; the
             // relay_retry_ticker re-listens once the backoff window elapses.
-            for (relay, circuit) in relays_to_re_reserve(state, listener_id, &addresses) {
-                schedule_reservation_retry(state, relay, circuit);
+            let refused = reason.as_ref().err().is_some_and(reservation_refused);
+            if state.released_listeners.remove(&listener_id) {
+                // One we closed ourselves (`release_extra_reservation`): nothing was lost.
+                debug!(?listener_id, "released reservation closed");
+            } else {
+                for (relay, circuit) in relays_to_re_reserve(state, listener_id, &addresses) {
+                    named_relay_lost(state, relay, std::time::Instant::now(), rand::random::<f64>());
+                    reservation_lost(swarm, state, relay, circuit, refused);
+                }
             }
             if real_interface_closed {
                 // #42: a real interface listener closed (roam / wake) — expire
@@ -5176,248 +7793,6 @@ fn handle_kad_event(
     state: &mut LoopState,
 ) {
     match event {
-        // Task 2.1: Provider-based discovery (Option C)
-        kad::Event::OutboundQueryProgressed {
-            id,
-            result: kad::QueryResult::GetProviders(result),
-            ..
-        } => {
-            match result {
-                Ok(kad::GetProvidersOk::FoundProviders { providers, .. }) => {
-                    if let Some(pending) = state.pending_discovers.get_mut(&id) {
-                        for provider_pid in providers {
-                            let pid_str = provider_pid.to_base58();
-                            // 1. Check known_peers cache: this provider's record FOR THIS MODEL (a
-                            //    provider of several models has one record each; another model's
-                            //    would answer this discover with the wrong model).
-                            let cached = state.known_peers.values()
-                                .find(|r| r.libp2p_peer_id == pid_str && r.model_id == pending.model_id)
-                                .cloned();
-                            if let Some(record) = cached {
-                                pending.merge(record, now_unix_ms());
-                                continue;
-                            }
-                            // 2. Check local Kademlia store (populated by put_record replication)
-                            let per_peer_key = dht::peer_record_key(&pending.model_id, &pid_str);
-                            let stored_value = swarm.behaviour_mut().kademlia.store_mut()
-                                .get(&per_peer_key)
-                                .map(|cow| cow.into_owned());
-                            if let Some(kad_record) = stored_value {
-                                if let Ok(record) = dht::decode_record(&kad_record.value) {
-                                    // H1: reject unverified records (DHT poisoning).
-                                    if let Err(e) = dht::verify_peer_record(&record) {
-                                        warn!(%pid_str, %e, "dht_record_rejected: provider-store verify failed");
-                                    } else if !is_gone_record(&state.gone_providers, &record, now_unix_ms())
-                                        && install_known_peer_in(
-                                        &mut state.known_peers,
-                                        &mut state.known_received,
-                                        &state.local_libp2p,
-                                        &record,
-                                        now_unix_ms(),
-                                    )
-                                    .is_some()
-                                    {
-                                        pending.merge(record, now_unix_ms());
-                                    }
-                                }
-                            } else {
-                                // 3. Cross-relay: the full record was put_record'd to the
-                                //    bootstrap nodes, not replicated to us. Chain a
-                                //    get_record to fetch it, and defer this discover's reply
-                                //    until the fetch lands (GetRecord handler + finalize).
-                                let rec_qid =
-                                    swarm.behaviour_mut().kademlia.get_record(per_peer_key);
-                                state.pending_record_fetches.insert(rec_qid, id);
-                                pending.outstanding += 1;
-                                debug!(%provider_pid, "provider record not local; fetching via get_record");
-                            }
-                        }
-                    }
-                    // Reply the instant the resolved providers are in hand (local hits with no
-                    // outstanding fetches) — don't wait for the query's slow convergence tail.
-                    maybe_reply_discover(state, id);
-                }
-                Ok(kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. }) => {
-                    // Query converged: mark done so an *empty* result can return (a populated
-                    // one already replied early via maybe_reply_discover above).
-                    if let Some(pending) = state.pending_discovers.get_mut(&id) {
-                        pending.providers_done = true;
-                    }
-                    maybe_reply_discover(state, id);
-                }
-                Err(_e) => {
-                    // get_providers timed out / failed: mark done so a no-provider result can
-                    // resolve. Any providers already resolved were returned early.
-                    if let Some(pending) = state.pending_discovers.get_mut(&id) {
-                        pending.providers_done = true;
-                    }
-                    maybe_reply_discover(state, id);
-                }
-            }
-        }
-        // Task 2.1: Log start_providing results
-        kad::Event::OutboundQueryProgressed {
-            result: kad::QueryResult::StartProviding(result),
-            ..
-        } => {
-            match result {
-                Ok(kad::AddProviderOk { key }) => {
-                    debug!(?key, "start_providing succeeded");
-                }
-                Err(e) => {
-                    warn!("start_providing failed: {e:?}");
-                }
-            }
-        }
-        // Backward compat: keep GetRecord handler for records stored before Task 2.1
-        kad::Event::OutboundQueryProgressed {
-            id,
-            result: kad::QueryResult::GetRecord(result),
-            ..
-        } => {
-            // Is this a record fetch chained from a get_providers discover (cross-relay)?
-            if let Some(discover_id) = state.pending_record_fetches.get(&id).copied() {
-                match result {
-                    Ok(kad::GetRecordOk::FoundRecord(kad::PeerRecord { record, .. })) => {
-                        ingest_discovered_record(swarm, state, discover_id, &record.value);
-                        // Got the provider's record — this fetch is resolved.
-                        if state.pending_record_fetches.remove(&id).is_some() {
-                            finalize_discover_fetch(state, discover_id);
-                        }
-                    }
-                    Ok(kad::GetRecordOk::FinishedWithNoAdditionalRecord { .. }) | Err(_) => {
-                        // Terminal without a record — still resolve the fetch so the
-                        // discover can complete (one fewer provider).
-                        if state.pending_record_fetches.remove(&id).is_some() {
-                            finalize_discover_fetch(state, discover_id);
-                        }
-                    }
-                }
-                return;
-            }
-            match result {
-                Ok(kad::GetRecordOk::FoundRecord(kad::PeerRecord { record, .. })) => {
-                    // D-S5: compute the trusted relay set before borrowing
-                    // `pending_discovers` mutably below (disjoint-borrow dodge).
-                    let trusted = trusted_relay_pids(state);
-                    // Decode the record and add to pending discover results.
-                    if let Some(pending) = state.pending_discovers.get_mut(&id) {
-                        match dht::decode_record(&record.value) {
-                            Ok(peer_record) => {
-                                // H1: reject unverified records BEFORE trusting
-                                // any field — otherwise an attacker's record
-                                // injects an attacker multiaddr into the routing
-                                // table (add_address below) and poisons discovery.
-                                if let Err(e) = dht::verify_peer_record(&peer_record) {
-                                    warn!(%e, "dht_record_rejected: GetRecord verify failed");
-                                    return;
-                                }
-                                // Auto-populate Kademlia's routing table with
-                                // the peer's advertised relay_address so a
-                                // subsequent ``dial_peer`` / ``proxy_forward``
-                                // can find a dialable multiaddr. Without this,
-                                // ``discover()`` returns records to Python
-                                // but the Swarm's address book stays empty
-                                // (surfaced as "no addresses for peer" in the
-                                // 2026-04-24 cross-VPC benchmark).
-                                //
-                                // The relay_address may be empty (peer is
-                                // publicly reachable and didn't advertise a
-                                // circuit), in which case we skip — the
-                                // direct host:port dial will be attempted by
-                                // the gRPC layer instead.
-                                // D-S5: only inject a bootstrap-relay circuit
-                                // address that names this peer — a signed record
-                                // proves authorship, not that the declared address
-                                // is honest, so a direct/foreign address here is a
-                                // reflection-attack vector and is dropped.
-                                if !peer_record.relay_address.is_empty()
-                                    && !peer_record.libp2p_peer_id.is_empty()
-                                {
-                                    match peer_record.libp2p_peer_id.parse::<PeerId>() {
-                                        Ok(pid) => {
-                                            match crate::relay::safe_injectable_circuit_addr(
-                                                &peer_record.relay_address,
-                                                &pid,
-                                                &trusted,
-                                            ) {
-                                                Some(ma) => {
-                                                    // The address book, not Kademlia: Kademlia's
-                                                    // filter refuses relay circuits (review 22 Nov:
-                                                    // this address was silently dropped), and the
-                                                    // address book is what our own dials to the peer
-                                                    // use, as `accept_and_install_record` does.
-                                                    swarm.behaviour_mut().address_book.insert(pid, ma.clone());
-                                                    debug!(%pid, %ma, "discover_auto_added_address");
-                                                }
-                                                None => {
-                                                    warn!(
-                                                        %pid,
-                                                        addr = %peer_record.relay_address,
-                                                        "discover: rejected non-injectable relay_address (D-S5)"
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        Err(e) => {
-                                            warn!(
-                                                "discover: invalid libp2p_peer_id in record: {e}"
-                                            );
-                                        }
-                                    }
-                                }
-                                // Cache the peer, under the same rules as every other path (review
-                                // 2026-10-30: this one skipped the age, newer-only and receive-time checks).
-                                if !is_gone_record(&state.gone_providers, &peer_record, now_unix_ms())
-                                    && install_known_peer_in(
-                                    &mut state.known_peers,
-                                    &mut state.known_received,
-                                    &state.local_libp2p,
-                                    &peer_record,
-                                    now_unix_ms(),
-                                )
-                                .is_some()
-                                {
-                                    pending.merge(peer_record, now_unix_ms());
-                                }
-                            }
-                            Err(e) => {
-                                warn!("failed to decode DHT record: {e}");
-                            }
-                        }
-                    }
-                }
-                Ok(kad::GetRecordOk::FinishedWithNoAdditionalRecord { .. }) => {
-                    // Query complete — send results back.
-                    if let Some(pending) = state.pending_discovers.get_mut(&id) {
-                        pending.providers_done = true;
-                        pending.outstanding = 0;
-                    }
-                    maybe_reply_discover(state, id);
-                }
-                Err(e) => {
-                    if let Some(pending) = state.pending_discovers.remove(&id) {
-                        settle_discover(state, &pending);
-                        for w in pending.waiters {
-                            let _ = w.reply.send(Err(format!("kademlia get_record: {e:?}")));
-                        }
-                    }
-                }
-            }
-        }
-        kad::Event::OutboundQueryProgressed {
-            result: kad::QueryResult::PutRecord(result),
-            ..
-        } => {
-            match result {
-                Ok(kad::PutRecordOk { .. }) => {
-                    debug!("kademlia put_record succeeded");
-                }
-                Err(e) => {
-                    warn!("kademlia put_record failed: {e:?}");
-                }
-            }
-        }
         // D-S3: with StoreInserts::FilterBoth, inbound PUTs are NOT auto-stored —
         // we must explicitly accept them, which lets us verify signed records
         // before storing/replicating so this node never amplifies poison.
@@ -5563,6 +7938,10 @@ fn note_relay_server_use(state: &mut LoopState, event: &libp2p::relay::Event) {
 /// Dial the LAN peers mDNS lists that are due a dial ([`crate::mdns::LanDialer::due`]). On every
 /// discovery and on the heal tick, so a peer skipped or backed off is tried again.
 fn drive_lan_dials(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    // Phase 2b: while idle the gate would refuse them; they stay due and go once the node wakes.
+    if state.idle_gate.is_idle() {
+        return;
+    }
     // Nothing to gain dialling a peer we already reach over the LAN, or directly by any path.
     let due = state.lan_dialer.due(
         |p| state.local_link_peers.contains_key(p) || state.peer_connections.get(p).is_some_and(|c| c.has_direct()),
@@ -5619,95 +7998,26 @@ fn relay_self_addrs(listen_addrs: &[Multiaddr], public_network: bool) -> Vec<Mul
 /// they are stored as-is to preserve PEX/provider discovery.
 fn handle_inbound_kad_request(
     request: kad::InboundRequest,
-    swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
-    state: &mut LoopState,
+    _swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
+    _state: &mut LoopState,
 ) {
     match request {
-        kad::InboundRequest::PutRecord { source, record: Some(record), .. } => {
-            use libp2p::kad::store::RecordStore;
-            // Verified, recent, stored only under its canonical key (H key-binding) and never over
-            // a newer one, within its publisher's and network's share (see `dht`).
-            let peer_record = match dht::check_put_record(&record, now_unix_ms()) {
-                Ok(r) => r,
-                Err(e) => {
-                    debug!(%source, %e, "kad_put_rejected");
-                    return;
-                }
-            };
-            if !dht::newer_than_stored(swarm.behaviour_mut().kademlia.store_mut().get(&record.key).as_deref(), &peer_record) {
-                debug!(%source, "kad_put_rejected: older than the record we hold");
-                return;
-            }
-            let origin = state
-                .conn_remote_addrs
-                .values()
-                .find(|(p, _, _)| *p == source)
-                .and_then(|(_, a, _)| multiaddr_ip(a))
-                .map(crate::ip_limits::origin_key)
-                .unwrap_or_else(|| format!("relayed:{source}"));
-            if !state.put_quota.admit(&record.key, &peer_record.libp2p_peer_id, &origin, std::time::Instant::now()) {
-                debug!(%source, %origin, "kad_put_rejected: publisher or network over its share of the store");
-                return;
-            }
-            if let Err(e) = swarm.behaviour_mut().kademlia.store_mut().put(record) {
-                debug!(%source, ?e, "kad_put: store rejected verified record (capacity?)");
-            }
+        // Phase 4 (1 Dec 2026): Kademlia holds no model records. A record or provider record sent to
+        // us (`FilterBoth` hands each to us to decide) is not stored.
+        kad::InboundRequest::PutRecord { source, record: Some(_), .. } => {
+            debug!(%source, "kad_put refused: no records are kept (phase 4)");
         }
-        // Filtered but empty (shouldn't happen with FilterBoth) — nothing to store.
-        kad::InboundRequest::PutRecord { record: None, .. } => {}
         kad::InboundRequest::AddProvider { record: Some(provider) } => {
-            // No signature to verify here; the read side fetches + verifies the
-            // provider's actual signed record before trusting it. Each provider and network gets its
-            // share of the provider store (model keys are free).
-            let origin = state
-                .conn_remote_addrs
-                .values()
-                .find(|(p, _, _)| *p == provider.provider)
-                .and_then(|(_, a, _)| multiaddr_ip(a))
-                .map(crate::ip_limits::origin_key)
-                .unwrap_or_else(|| format!("relayed:{}", provider.provider));
-            if !state.provider_quota.admit(&provider.key, &provider.provider.to_base58(), &origin, std::time::Instant::now()) {
-                debug!(provider = %provider.provider, %origin, "kad_add_provider: over its share of the store");
-                return;
-            }
-            if let Err(e) = swarm.behaviour_mut().kademlia.store_mut().add_provider(provider) {
-                debug!(?e, "kad_add_provider: store rejected (capacity?)");
-            }
+            debug!(provider = %provider.provider, "kad_add_provider refused: no records are kept (phase 4)");
         }
-        kad::InboundRequest::AddProvider { record: None } => {}
         // Read-side inbound requests (FindNode/GetProvider/GetRecord) need no action.
         _ => {}
     }
 }
 
-/// Handle AutoNAT events.
-/// Decode + verify a fetched `PeerRecord`, make it dialable (add its advertised
-/// relay address to the routing table so a later `proxy_forward` can reach a NAT'd
-/// provider), cache it, and append it to the named pending discover (deduped).
-fn ingest_discovered_record(
-    swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
-    state: &mut LoopState,
-    discover_id: kad::QueryId,
-    value: &[u8],
-) {
-    let peer_record = match dht::decode_record(value) {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("failed to decode fetched DHT record: {e}");
-            return;
-        }
-    };
-    if !accept_and_install_record(swarm, state, &peer_record) {
-        return;
-    }
-    if let Some(pending) = state.pending_discovers.get_mut(&discover_id) {
-        pending.merge(peer_record, now_unix_ms());
-    }
-}
-
 /// Verify a freshly-learned provider record and make it usable, returning whether it was
-/// accepted. Shared by the DHT record-fetch path ([`ingest_discovered_record`]) and the C7
-/// registry-query path so every newly-learned record goes through the identical trust +
+/// accepted. Used by the C7 registry-query path (the DHT record-fetch path went with phase 4) so
+/// every newly-learned record goes through the identical trust +
 /// dialability steps — there is exactly one place that decides "is this record safe to use?":
 ///
 /// * H1 — reject records that fail `verify_peer_record` before trusting any field (DHT/registry
@@ -5771,12 +8081,18 @@ fn handle_query_registry(
     reply: oneshot::Sender<Result<Vec<DiscoveredPeer>, String>>,
     state: &mut LoopState,
 ) {
-    let target = state
-        .bootstrap_peers
-        .iter()
-        .map(|(pid, _)| *pid)
-        .find(|pid| swarm.is_connected(pid));
+    // Phase 3: the home first (then the nearest others), so a lookup doesn't keep another bootstrap's
+    // connection in use.
+    // A connection being closed (going idle, an extra the sweep closed) is none: the query would fail
+    // with it (review 1 Dec).
+    let target = hold_order(state).into_iter().find(|pid| live_connected(swarm, state, pid));
     let Some(pid) = target else {
+        // Phase 2b: just woke up, its bootstrap connections still coming: wait for one.
+        if state.woke_at.is_some_and(|t| t.elapsed() < crate::on_demand::WAKE_WAIT) && state.registry_waiting.len() < 256 {
+            debug!(model_id, "registry: waiting for a bootstrap connection (just woke)");
+            state.registry_waiting.push((model_id.to_string(), reply, std::time::Instant::now() + crate::on_demand::WAKE_WAIT));
+            return;
+        }
         debug!(model_id, "registry: no connected bootstrap to query — returning empty");
         let _ = reply.send(Ok(Vec::new()));
         return;
@@ -5784,9 +8100,16 @@ fn handle_query_registry(
     let req_id = swarm
         .behaviour_mut()
         .registry_query
-        .send_request(&pid, RegistryQuery { model_id: model_id.to_string() });
+        .send_request(&pid, RegistryQuery { model_id: model_id.to_string(), ..Default::default() });
     state.pending_registry.insert(req_id, reply);
     debug!(%pid, model_id, "registry: querying bootstrap");
+}
+
+/// Inbound enrollment messages waiting for the agent, shared with its [`crate::handle::EnrollInbox`].
+#[derive(Default)]
+pub struct EnrollInboxShared {
+    pub queue: std::sync::Mutex<std::collections::VecDeque<crate::swarm_enroll::InboundEnroll>>,
+    pub ready: std::sync::Condvar,
 }
 
 /// C7 event handler (consumer side): route registry request/response events. Responses carry the
@@ -5801,14 +8124,50 @@ fn handle_registry_query_event(
         request_response::Event::Message { peer, message } => match message {
             // This node advertises Outbound support only, so it should never receive an inbound
             // query. If a peer sends one anyway, answer empty rather than leave the stream hung.
+            // Phase 4 note 1: a peer's snapshot query is answered with a page of the provider records
+            // this node knows (fresh ones), within its rate; anything else, and a query over the rate
+            // or while idle, empty (as a node that doesn't answer it).
             request_response::Message::Request { request, channel, .. } => {
-                debug!(%peer, model = %request.model_id, "registry: unexpected inbound query — answering empty");
-                let _ = swarm
-                    .behaviour_mut()
-                    .registry_query
-                    .send_response(channel, RegistryReply::default());
+                let mut reply = RegistryReply::default();
+                if let Some(q) = request.sync.as_ref() {
+                    let now = std::time::Instant::now();
+                    // Review 2 Dec (accepted risk 3): a direct connection a minute old, and one full
+                    // read per network an hour, before the per-second limits.
+                    let (since, network) = direct_connection_of(state, &peer);
+                    if let Some(why) = crate::peer_snapshot::refuse_asker(since, now) {
+                        debug!(%peer, why, "snapshot: not answering");
+                    } else if !state.idle_gate.is_idle()
+                        && state.snapshot_rate.take(peer, now)
+                        && network.is_some_and(|n| state.snapshot_hourly.take(&n, now))
+                    {
+                        let page = state.snapshot_source.page(state.known_peers.values(), q.after.as_ref(), now, now_unix_ms());
+                        debug!(%peer, n = page.items.len(), "snapshot: answering a peer");
+                        reply.sync = Some(page);
+                    }
+                } else {
+                    debug!(%peer, model = %request.model_id, "registry: a query only bootstraps answer; answering empty");
+                }
+                let _ = swarm.behaviour_mut().registry_query.send_response(channel, reply);
             }
             request_response::Message::Response { request_id, response } => {
+                if let Some(server_ms) = response.server_time_ms {
+                    note_server_time(state, peer, server_ms);
+                }
+                if let Some((asked, pages, after)) = state.pending_snapshots.remove(&request_id) {
+                    snapshot_arrived(swarm, state, asked, pages, after, response.sync);
+                    return;
+                }
+                if state.discover_by_request.contains_key(&request_id) {
+                    for rec in &response.records {
+                        accept_and_install_record(swarm, state, rec);
+                    }
+                    finish_discover_lookup(swarm, state, request_id, response.retry_after_s.is_none());
+                    return;
+                }
+                if state.pending_catalogue.remove(&request_id).is_some() {
+                    catalogue_page_arrived(swarm, state, peer, response.catalogue, response.retry_after_s, std::time::Instant::now());
+                    return;
+                }
                 if let Some(reply) = state.pending_registry.remove(&request_id) {
                     let mut verified: Vec<PeerRecord> = Vec::new();
                     for rec in response.records {
@@ -5823,110 +8182,26 @@ fn handle_registry_query_event(
             }
         },
         request_response::Event::OutboundFailure { peer, request_id, error, .. } => {
+            if state.pending_snapshots.remove(&request_id).is_some() {
+                debug!(%peer, %error, "snapshot: query failed");
+                return;
+            }
+            if state.discover_by_request.contains_key(&request_id) {
+                debug!(%peer, %error, "discover: registry lookup failed");
+                finish_discover_lookup(swarm, state, request_id, false);
+                return;
+            }
+            if state.pending_catalogue.remove(&request_id).is_some() {
+                debug!(%peer, %error, "catalogue: query failed");
+                pull_failed(swarm, state, std::time::Instant::now());
+                return;
+            }
             if let Some(reply) = state.pending_registry.remove(&request_id) {
                 let _ = reply.send(Err(format!("registry query to {peer} failed: {error}")));
             }
         }
         request_response::Event::InboundFailure { .. }
         | request_response::Event::ResponseSent { .. } => {}
-    }
-}
-
-/// Whether a lookup has finished: the query is done and no record fetch is outstanding.
-fn lookup_done(p: &PendingDiscover) -> bool {
-    p.providers_done && p.outstanding == 0
-}
-
-/// Whether a waiting caller can be answered now: the lookup finished; or, with no record fetch
-/// outstanding, a caller with nothing known has providers, or a retry has new information (a
-/// provider new, or reachable at a different address, since it joined); or a retry's deadline has
-/// passed, whatever is outstanding.
-fn waiter_settled(
-    kind: DiscoverKind,
-    done: bool,
-    outstanding: usize,
-    records: usize,
-    info_gen: u64,
-    info_at_join: u64,
-    deadline: Option<std::time::Instant>,
-    now: std::time::Instant,
-) -> bool {
-    done || deadline.is_some_and(|d| now >= d)
-        || (outstanding == 0
-            && match kind {
-                DiscoverKind::Reply => records > 0,
-                DiscoverKind::Retry => info_gen > info_at_join,
-            })
-}
-
-/// Did a lookup numbered `seq` start after the invalidate numbered `set_at` (or was there none)?
-fn started_after(set_at: Option<u64>, seq: u64) -> bool {
-    set_at.map_or(true, |set_at| seq > set_at)
-}
-
-/// A finished lookup: true if it started after the model's last `InvalidateDiscover` (or there was
-/// none), in which case it clears the model's wait flag and may mark the model fresh in the C11
-/// cache. One started before predates the failure that set the flag, so it does neither.
-fn settle_discover(state: &mut LoopState, pending: &PendingDiscover) -> bool {
-    let fresh = started_after(state.discover_wait_for_lookup.get(&pending.model_id).copied(), pending.seq);
-    if fresh {
-        state.discover_wait_for_lookup.remove(&pending.model_id);
-    }
-    fresh
-}
-
-/// Answer a lookup's waiting callers whose answer is settled ([`waiter_settled`]), **without
-/// waiting for the get_providers query to converge** (that tail is a fixed ~10 s timeout that
-/// otherwise dominates per-request latency); once the lookup has finished, answer the rest and
-/// retire it. Ranking / empty handling is the consumer's job.
-fn maybe_reply_discover(state: &mut LoopState, discover_id: kad::QueryId) {
-    let now = std::time::Instant::now();
-    let Some(pending) = state.pending_discovers.get(&discover_id) else { return };
-    let done = lookup_done(pending);
-    let any_settled = pending.waiters.iter().any(|w| {
-        waiter_settled(w.kind, done, pending.outstanding, pending.records.len(), pending.info_gen, w.info_at_join, w.deadline, now)
-    });
-    if !done && !any_settled {
-        return;
-    }
-    // Answer from the current state: a provider's newer record may have arrived by gossip or PEX
-    // while the lookup ran (`known_peers`), not only from the DHT.
-    let now_ms = now_unix_ms();
-    let current: Vec<PeerRecord> = state
-        .known_peers
-        .values()
-        .filter(|r| r.model_id == pending.model_id && r.libp2p_peer_id != state.local_libp2p)
-        .cloned()
-        .collect();
-    let pending = state.pending_discovers.get_mut(&discover_id).expect("present");
-    for record in current {
-        merge_record(&mut pending.records, record, now_ms);
-    }
-    // R-DHT-8: `discovered_from_records` stamps the liveness hint (live libp2p connection?)
-    // so the consumer prefers connected providers and failover is the exception. All
-    // records here are already H1/PEX-verified, so we never surface an unverified candidate.
-    let records = pending.records.clone();
-    let peers = discovered_from_records(state, &records);
-    let pending = state.pending_discovers.get_mut(&discover_id).expect("present");
-    let (settled, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut pending.waiters).into_iter().partition(|w| {
-        waiter_settled(w.kind, done, pending.outstanding, pending.records.len(), pending.info_gen, w.info_at_join, w.deadline, now)
-    });
-    pending.waiters = waiting;
-    for w in settled {
-        let _ = w.reply.send(Ok(peers.clone()));
-    }
-    if done {
-        let pending = state.pending_discovers.remove(&discover_id).expect("present");
-        let fresh = settle_discover(state, &pending);
-        // C11: remember this successful discover so the next request for the same model can
-        // answer from `known_peers` without a fresh get_providers round-trip. Only cache a
-        // non-empty result — an empty one has nothing to serve and should re-query.
-        if fresh && !peers.is_empty() {
-            state.discover_cache.insert(
-                pending.model_id.clone(),
-                (now_unix_ms(), state.net_generation.load(std::sync::atomic::Ordering::Relaxed)),
-            );
-        }
     }
 }
 
@@ -5976,27 +8251,6 @@ fn drive_lan_announce(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut
     for record in &own {
         publish_provider_pex(swarm, record);
     }
-}
-
-/// The discover tick: answer waiting callers whose retry deadline has passed or whose lookup
-/// learned something by gossip since ([`install_known_peer`] merges into running lookups).
-fn drive_discover_waiters(state: &mut LoopState) {
-    let ids: Vec<kad::QueryId> =
-        state.pending_discovers.iter().filter(|(_, p)| !p.waiters.is_empty()).map(|(id, _)| *id).collect();
-    for id in ids {
-        maybe_reply_discover(state, id);
-    }
-}
-
-/// One chained record fetch resolved: drop the discover's outstanding count and try to
-/// reply (it will the instant the last fetch lands — see [`maybe_reply_discover`]).
-fn finalize_discover_fetch(state: &mut LoopState, discover_id: kad::QueryId) {
-    if let Some(pending) = state.pending_discovers.get_mut(&discover_id) {
-        if pending.outstanding > 0 {
-            pending.outstanding -= 1;
-        }
-    }
-    maybe_reply_discover(state, discover_id);
 }
 
 /// C7-flicker fix: the `known_peers` cache key. Keyed by **`(node, model_id)`**, not the node
@@ -6349,6 +8603,18 @@ fn muxer_error(e: &std::io::Error) -> Option<&(dyn std::error::Error + Send + Sy
     Some(inner)
 }
 
+/// Whether the swarm closed a connection because nothing kept it alive for the idle timeout.
+fn closed_by_own_idle_timeout(cause: Option<&libp2p::swarm::ConnectionError>) -> bool {
+    matches!(cause, Some(libp2p::swarm::ConnectionError::KeepAliveTimeout))
+}
+
+/// Whether a connection's close (by `cause`) was for being idle, from its cause alone: our own idle
+/// timeout, or a relayed connection the peer closed on purpose (the peer's idle timeout; review 30
+/// Nov). A direct connection the peer closed counts only through `kad_idle` (the caller).
+fn close_is_idle(relayed: bool, cause: Option<&libp2p::swarm::ConnectionError>) -> bool {
+    closed_by_own_idle_timeout(cause) || (relayed && closed_by_peer(cause))
+}
+
 fn closed_by_peer(cause: Option<&libp2p::swarm::ConnectionError>) -> bool {
     let Some(libp2p::swarm::ConnectionError::IO(e)) = cause else { return false };
     let Some(inner) = muxer_error(e) else { return false };
@@ -6370,6 +8636,19 @@ fn closed_by_peer(cause: Option<&libp2p::swarm::ConnectionError>) -> bool {
         source = err.source();
     }
     false
+}
+
+/// Whether the peer ended the connection on purpose: [`closed_by_peer`] without the socket errors
+/// (a reset, a broken pipe, an end of stream with no orderly close), which a network blip causes as
+/// well. Phase 3 takes a bootstrap that ends our connection soon after it came up as full; a blip
+/// must not count (review 1 Dec).
+fn closed_orderly_by_peer(cause: Option<&libp2p::swarm::ConnectionError>) -> bool {
+    let Some(libp2p::swarm::ConnectionError::IO(e)) = cause else { return false };
+    let Some(inner) = muxer_error(e) else { return false };
+    if let Some(q) = inner.downcast_ref::<libp2p::quic::Error>() {
+        return matches!(q, libp2p::quic::Error::Connection(c) if c.closed_by_peer());
+    }
+    inner.to_string() == "connection is closed"
 }
 
 fn identify_dial_addrs(
@@ -6555,11 +8834,58 @@ fn send_proxy_request(
         waiting.push_back((data, reply));
         return;
     }
+    dispatch_proxy_request(swarm, state, peer, data, reply, true);
+}
+
+/// Send a proxy request to `peer` now. When `resendable`, a copy is kept with the connection it went
+/// out on, so a refusal of that connection can send it once more ([`take_resend`]); a resend itself
+/// isn't (adversarial review 29 Nov: a resent request could be resent again, without end). A resend
+/// skips the wait for a free slot: it held one already, and waiting would lose that it was resent.
+fn dispatch_proxy_request(
+    swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
+    state: &mut LoopState,
+    peer: PeerId,
+    data: Vec<u8>,
+    reply: Option<oneshot::Sender<Result<Vec<u8>, String>>>,
+    resendable: bool,
+) {
+    let copy = resend_copy(&data, resendable, reply.is_some());
     let req_id = swarm.behaviour_mut().grpc_proxy.send_request(&peer, ProxyRequest(data));
+    if let Some(copy) = copy {
+        // The connection it went out on (none yet while request-response waits for one: filled in
+        // when the connection comes, `note_request_connections`).
+        let conn = swarm.behaviour().grpc_proxy.oh_connection_of(&peer, &req_id);
+        state.resendable.insert(req_id, (copy, std::time::Instant::now(), conn));
+    }
     *state.proxy_inflight.entry(peer).or_default() += 1;
     state.proxy_request_peer.insert(req_id, peer);
     if let Some(reply) = reply {
         state.pending_proxy.insert(req_id, reply);
+    }
+}
+
+/// The copy of a proxy request kept for a resend: none for a request that is itself a resend (at
+/// most one resend), one past [`RESENDABLE_MAX_BYTES`], or a fire-and-forget one (`answered` false):
+/// a resend needs the caller's reply channel, so its copy could never be used (adversarial review
+/// 29 Nov).
+fn resend_copy(data: &[u8], resendable: bool, answered: bool) -> Option<Vec<u8>> {
+    (resendable && answered && data.len() <= RESENDABLE_MAX_BYTES).then(|| data.to_vec())
+}
+
+/// A connection to `peer` came up: the requests kept for a resend that waited for one now know the
+/// connection they went out on.
+fn note_request_connections(swarm: &libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, peer: PeerId) {
+    let grpc = &swarm.behaviour().grpc_proxy;
+    let peers = &state.proxy_request_peer;
+    let now = std::time::Instant::now();
+    for (id, (_, at, conn)) in state.resendable.iter_mut() {
+        if conn.is_none() && peers.get(id) == Some(&peer) {
+            *conn = grpc.oh_connection_of(&peer, id);
+            if conn.is_some() {
+                // Its resend window starts now that it went out.
+                *at = now;
+            }
+        }
     }
 }
 
@@ -6588,6 +8914,9 @@ fn proxy_request_finished(
         *n = n.saturating_sub(1);
         if *n == 0 {
             state.proxy_inflight.remove(&peer);
+            // Phase 2b: the node was in use until now, not only when the request went out: a long
+            // request mustn't let it go idle seconds after its reply (adversarial review 29 Nov).
+            state.last_use = std::time::Instant::now();
         }
     }
     if !usable {
@@ -6670,6 +8999,8 @@ fn handle_grpc_proxy_event(
                     // in-tree peer sends them (libp2p's own ping handles liveness); if a future
                     // need arises, add the inline responder in the agent's dispatch `_` arm.
                     state.inbound_proxy_counter += 1;
+                    // Phase 2b: serving is use.
+                    state.last_use = std::time::Instant::now();
                     let req_id = format!("proxy-{}", state.inbound_proxy_counter);
                     // F6b: trace (not info — this fires for EVERY inbound request) for debugging.
                     trace!(%peer, id = %req_id, bytes = request.0.len(), "proxy request queued for the agent");
@@ -6677,6 +9008,7 @@ fn handle_grpc_proxy_event(
                     state.inbound_proxy_channels.insert(req_id, (channel, std::time::Instant::now(), peer.clone(), rid));
                 }
                 request_response::Message::Response { request_id, response } => {
+                    state.resendable.remove(&request_id);
                     let usable = swarm.is_connected(&peer);
                     proxy_request_finished(swarm, state, proxy_queue, request_id, usable);
                     if let Some(reply) = state.pending_proxy.remove(&request_id) {
@@ -6690,6 +9022,34 @@ fn handle_grpc_proxy_event(
             }
         }
         request_response::Event::OutboundFailure { peer, request_id, error, .. } => {
+            // Work item 2: the connection it went out on was refused (the peer is full for our
+            // address): the peer never saw it, so it goes again through a relay, and isn't counted
+            // as a failure of the path.
+            let refused_conn = state.resendable.get(&request_id).and_then(|(_, _, c)| *c);
+            // Its young direct connection went with it, and that connection's close hasn't said yet
+            // whether it was a refusal (over TCP only how soon it closed tells): wait for the close.
+            let held = refused_conn
+                .filter(|c| hold_failure_for_close(state, *c, &error, std::time::Instant::now()))
+                .filter(|_| state.pending_proxy.contains_key(&request_id));
+            if let Some(conn) = held {
+                if let (Some((data, ..)), Some(reply)) = (state.resendable.remove(&request_id), state.pending_proxy.remove(&request_id)) {
+                    debug!(%peer, ?error, "proxy request lost with a new direct connection; waiting for its close to tell a refusal");
+                    let usable = swarm.is_connected(&peer);
+                    proxy_request_finished(swarm, state, proxy_queue, request_id, usable);
+                    state.held_failures.push(HeldFailure { peer, conn, data, reply, error: proxy_failure_text(&error), at: std::time::Instant::now() });
+                    return;
+                }
+            }
+            if let Some((data, conn)) = take_resend(state, &peer, &request_id, &error).zip(refused_conn) {
+                if let Some(reply) = state.pending_proxy.remove(&request_id) {
+                    info!(%peer, "proxy request lost to a refused connection; sending it again through a relay");
+                    let usable = swarm.is_connected(&peer);
+                    proxy_request_finished(swarm, state, proxy_queue, request_id, usable);
+                    resend_through_relay(swarm, state, peer, conn, data, reply);
+                    return;
+                }
+            }
+            state.resendable.remove(&request_id);
             warn!(%peer, ?error, "proxy outbound failure");
             if let Some(reply) = state.pending_proxy.remove(&request_id) {
                 let _ = reply.send(Err(proxy_failure_text(&error)));
@@ -6786,7 +9146,8 @@ fn handle_proxy_forward(
     // Blocking proxy_forward always uses request-response: it's proven
     // reliable over both direct and relay connections. Tensor stream is
     // only used in the fire-and-forget path (proxy_forward_no_wait / push mode).
-    if swarm.is_connected(&peer_id) {
+    // Phase 2b: not on connections being closed (the node just went idle): dialled afresh below.
+    if live_connected(swarm, state, &peer_id) {
         // Truthful dispatch log. `send_request` dispatches via NotifyHandler::Any,
         // so when a peer has BOTH a direct and a relay connection the chosen path
         // is arbitrary — the old single "direct"/"relay" label (derived from
@@ -6853,16 +9214,20 @@ fn handle_proxy_forward(
                 return;
             }
         }
-        // The own provider is dialled on its loopback addresses alone: a relay circuit can't reach it
-        // when they can't (it's on this machine), and waiting for circuits to time out made every
-        // request fail 5 s late while it was down.
-        let opts = if pinned.is_empty() {
-            relay_dial_opts(peer_id, relay_circuit_addrs(&state.relays, peer_id, state.ipv6_capable))
-        } else {
-            pinned_dial_opts(peer_id, pinned, libp2p::swarm::dial_opts::PeerCondition::Disconnected)
-        };
+        // Phase 2b: just woke, and no relay connection back yet: a circuit dialled now fails at once
+        // (the relay client's own dial to the relay meets ours, already under way), so the request
+        // waits for the first relay connection, at most `on_demand::WAKE_WAIT` (load test 29 Nov:
+        // the first request after waking took 2.6 s of instant failures and retries).
+        if pinned.is_empty() && waking_without_relay(swarm, state) {
+            debug!(%peer_id, "proxy_forward: just woke; dialling once a relay is connected");
+            state.wake_dials.insert(peer_id);
+            state.pending_relay_forwards.push((peer_id, data, reply, std::time::Instant::now()));
+            return;
+        }
+        let (opts, named) = forward_dial_opts(state, peer_id);
         match swarm.dial_tracked(&mut state.dials_in_flight, opts) {
             Ok(()) => {
+                note_record_relay_dial(state, peer_id, named);
                 state
                     .pending_relay_forwards
                     .push((peer_id, data, reply, std::time::Instant::now()));
@@ -6871,6 +9236,79 @@ fn handle_proxy_forward(
                 warn!(%peer_id, error=%e, "proxy_forward: relay dial failed");
                 let _ = reply.send(Err("proxy_forward: relay dial failed".into()));
             }
+        }
+    }
+}
+
+/// How a request dials a peer it isn't connected to. The own provider on its loopback addresses
+/// alone: a relay circuit can't reach it when they can't (it's on this machine), and waiting for
+/// circuits to time out made every request fail 5 s late while it was down. A peer that refused our
+/// direct connection lately (work item 2) through relays only. Else through the relays its record
+/// names, when it names any, with its direct addresses (through every relay only if that fails,
+/// `record_relay_dials`); else through every relay. With the relays named, when it went through
+/// some ([`note_record_relay_dial`] once the dial is out).
+///
+/// A peer connected only by connections being closed (the node just went idle) is dialled anyway:
+/// the request mustn't go on a closing connection (adversarial review 29 Nov).
+fn forward_dial_opts(state: &LoopState, peer_id: PeerId) -> (libp2p::swarm::dial_opts::DialOpts, Vec<PeerId>) {
+    use libp2p::swarm::dial_opts::PeerCondition;
+    let cond = if only_closing(state, &peer_id) { PeerCondition::NotDialing } else { PeerCondition::Disconnected };
+    let pinned = pinned_addrs(state, &peer_id);
+    if !pinned.is_empty() {
+        return (pinned_dial_opts(peer_id, pinned, cond), Vec::new());
+    }
+    if let Some((addrs, named)) = refused_dial_addrs(state, &peer_id, std::time::Instant::now()) {
+        return (relay_only_dial_opts_when(peer_id, addrs, cond), named);
+    }
+    let (circuits, named) = record_circuits(state, &peer_id);
+    if circuits.is_empty() {
+        (relay_dial_opts_when(peer_id, relay_circuit_addrs(&state.relays, peer_id, state.ipv6_capable), cond), Vec::new())
+    } else {
+        (relay_dial_opts_when(peer_id, circuits, cond), named)
+    }
+}
+
+/// The dial after a dial through the relays `peer`'s record names failed: through every relay, and
+/// with its direct addresses unless it refuses our direct connections ([`refused_dial_addrs`]).
+fn every_relay_dial_opts(state: &LoopState, peer: PeerId) -> libp2p::swarm::dial_opts::DialOpts {
+    let circuits = relay_circuit_addrs(&state.relays, peer, state.ipv6_capable);
+    if state.direct_refused.active(&peer, std::time::Instant::now()) {
+        relay_only_dial_opts(peer, circuits)
+    } else {
+        relay_dial_opts(peer, circuits)
+    }
+}
+
+/// A dial to `peer` through the relays its record names (`named`; none: not such a dial) went out:
+/// noted only now, as one that never started would never end and leave it behind (adversarial
+/// review 29 Nov).
+fn note_record_relay_dial(state: &mut LoopState, peer: PeerId, named: Vec<PeerId>) {
+    if !named.is_empty() {
+        state.record_relay_dials.insert(peer, named);
+    }
+}
+
+/// Whether the node woke within `on_demand::WAKE_WAIT` and has no relay connection back yet. A
+/// relay connection still closing from going idle isn't one: a circuit dialled over it fails with it
+/// (adversarial review 29 Nov).
+fn waking_without_relay(swarm: &libp2p::Swarm<OpenHydraBehaviour>, state: &LoopState) -> bool {
+    state.woke_at.is_some_and(|t| t.elapsed() < crate::on_demand::WAKE_WAIT)
+        && !crate::relay::relay_peer_ids(&state.relays).iter().any(|r| live_connected(swarm, state, r))
+}
+
+/// Dial the peers whose requests waited for a relay connection after waking (a relay connected, or
+/// the wait is over).
+fn release_wake_dials(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    for peer in std::mem::take(&mut state.wake_dials) {
+        if swarm.is_connected(&peer) || !state.pending_relay_forwards.iter().any(|(p, ..)| *p == peer) {
+            continue;
+        }
+        let (opts, named) = forward_dial_opts(state, peer);
+        if let Err(e) = swarm.dial_tracked(&mut state.dials_in_flight, opts).map(|()| note_record_relay_dial(state, peer, named)) {
+            warn!(%peer, error = %e, "proxy_forward: dial after waking failed");
+            let drained = std::mem::take(&mut state.pending_relay_forwards);
+            let (kept, _) = fail_relay_forwards_for(drained, peer, DIAL_FAILED_UNREACHABLE);
+            state.pending_relay_forwards = kept;
         }
     }
 }
@@ -7014,14 +9452,43 @@ fn relay_dial_opts(
     peer_id: PeerId,
     addrs: Vec<Multiaddr>,
 ) -> libp2p::swarm::dial_opts::DialOpts {
-    use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
+    relay_dial_opts_when(peer_id, addrs, libp2p::swarm::dial_opts::PeerCondition::Disconnected)
+}
+
+/// [`relay_dial_opts`] under dial condition `cond`.
+fn relay_dial_opts_when(
+    peer_id: PeerId,
+    addrs: Vec<Multiaddr>,
+    cond: libp2p::swarm::dial_opts::PeerCondition,
+) -> libp2p::swarm::dial_opts::DialOpts {
+    use libp2p::swarm::dial_opts::DialOpts;
     DialOpts::peer_id(peer_id)
-        .condition(PeerCondition::Disconnected)
+        .condition(cond)
         .addresses(addrs)
         .extend_addresses_through_behaviour()
         // The circuits come first, and on a dual-stack host there are eight (four relays, both
         // families): at libp2p's default of eight dials at once, the direct addresses only got a turn
         // after a circuit failed. Room for them to race too (review 2026-10-14, L10).
+        .override_dial_concurrency_factor(RELAY_DIAL_CONCURRENCY)
+        .build()
+}
+
+/// A dial to `peer` through the relay circuits `addrs` alone: none of the direct addresses the
+/// behaviours know for it (work item 2: it refused our direct connection lately).
+fn relay_only_dial_opts(peer_id: PeerId, addrs: Vec<Multiaddr>) -> libp2p::swarm::dial_opts::DialOpts {
+    relay_only_dial_opts_when(peer_id, addrs, libp2p::swarm::dial_opts::PeerCondition::Disconnected)
+}
+
+/// [`relay_only_dial_opts`] under dial condition `cond`.
+fn relay_only_dial_opts_when(
+    peer_id: PeerId,
+    addrs: Vec<Multiaddr>,
+    cond: libp2p::swarm::dial_opts::PeerCondition,
+) -> libp2p::swarm::dial_opts::DialOpts {
+    use libp2p::swarm::dial_opts::DialOpts;
+    DialOpts::peer_id(peer_id)
+        .condition(cond)
+        .addresses(addrs)
         .override_dial_concurrency_factor(RELAY_DIAL_CONCURRENCY)
         .build()
 }
@@ -7101,13 +9568,11 @@ fn handle_proxy_forward_no_wait(
             debug!(%peer_id, "proxy_forward_no_wait: peer in relayed-dial back-off — dropped");
             return;
         }
-        let opts = if pinned.is_empty() {
-            relay_dial_opts(peer_id, relay_circuit_addrs(&state.relays, peer_id, state.ipv6_capable))
-        } else {
-            pinned_dial_opts(peer_id, pinned, libp2p::swarm::dial_opts::PeerCondition::Disconnected)
-        };
+        // As a blocking forward dials ([`forward_dial_opts`]).
+        let (opts, named) = forward_dial_opts(state, peer_id);
         match swarm.dial_tracked(&mut state.dials_in_flight, opts) {
             Ok(()) => {
+                note_record_relay_dial(state, peer_id, named);
                 let (dummy_tx, _dummy_rx) = oneshot::channel();
                 state
                     .pending_relay_forwards
@@ -7270,6 +9735,12 @@ fn v6_holepunch_targets(state: &mut LoopState, peer_id: PeerId) -> Vec<Multiaddr
         debug!(%peer_id, "auto_quic_holepunch_skip: public relay");
         return Vec::new();
     }
+    // Work item 2: it refused our direct IPv6 connection lately (full for our address). A refusal
+    // over IPv4 says nothing about IPv6, the way past a carrier NAT.
+    if state.direct_refused.active_over(&peer_id, true, std::time::Instant::now()) {
+        debug!(%peer_id, "auto_quic_holepunch_skip: refused us lately");
+        return Vec::new();
+    }
     let attempts = state.quic_holepunch_attempts.entry(peer_id).or_insert(0);
     if *attempts >= MAX_QUIC_HOLEPUNCH_ATTEMPTS {
         debug!(%peer_id, attempts = *attempts, "auto_quic_holepunch_skip: backed off");
@@ -7398,6 +9869,7 @@ mod tests {
     #[test]
     fn a_rebootstrap_skips_bootstraps_already_connected_on_that_transport_since_the_last_move() {
         let mut state = LoopState::new();
+        state.ipv6_capable = false; // IPv4 first (the IPv6-first case is in the dial plan's test)
         let a = PeerId::random();
         let b = PeerId::random();
         let a4: Multiaddr = "/ip4/45.79.190.172/tcp/4001".parse().unwrap();
@@ -7410,16 +9882,76 @@ mod tests {
         state.conn_remote_addrs.insert(conn(1), (a, "/ip4/45.79.190.172/tcp/4001".parse().unwrap(), t0));
         state.conn_remote_addrs.insert(conn(2), (b, "/ip4/172.105.69.49/udp/4001/quic-v1".parse().unwrap(), t0));
         state.conn_remote_addrs.insert(conn(3), (a, "/ip6/2600:3c03::1/udp/4001/quic-v1".parse().unwrap(), t0));
-        assert_eq!(bootstrap_redials(&state), vec![(a, a6.clone()), (b, b4.clone())]);
+        // a is connected (v4 TCP): nothing more for it (#4); b's QUIC one doesn't count for its TCP address.
+        assert_eq!(bootstrap_redials(&state).0, vec![(b, b4.clone())]);
         // A /dns4 address is connected once a v4 TCP connection to that peer is.
         state.conn_remote_addrs.insert(conn(4), (b, "/ip4/172.105.69.49/tcp/4001".parse().unwrap(), t0));
-        assert_eq!(bootstrap_redials(&state), vec![(a, a6.clone())]);
-        // After we lost an interface address, older connections don't count: dial everything.
+        assert!(bootstrap_redials(&state).0.is_empty());
+        // After we lost an interface address, older connections don't count: dial each over IPv4,
+        // with a's IPv6 address held back for a failed IPv4 dial.
         state.last_addr_loss = Some(t0 + std::time::Duration::from_secs(1));
-        assert_eq!(bootstrap_redials(&state).len(), 3);
-        // A connection made since then does.
-        state.conn_remote_addrs.insert(conn(5), (a, "/ip4/45.79.190.172/tcp/4001".parse().unwrap(), t0 + std::time::Duration::from_secs(2)));
-        assert_eq!(bootstrap_redials(&state), vec![(a, a6), (b, b4)]);
+        let (now, held) = bootstrap_redials(&state);
+        assert_eq!(now, vec![(a, a4.clone()), (b, b4.clone())]);
+        assert_eq!(held.get(&a), Some(&vec![a6.clone()]));
+        // A connection made since then does (its v6 QUIC one, older, doesn't).
+        state.conn_remote_addrs.insert(conn(5), (a, "/ip6/2600:3c03::1/tcp/4001".parse().unwrap(), t0 + std::time::Duration::from_secs(2)));
+        assert_eq!(bootstrap_redials(&state).0, vec![(b, b4)]);
+    }
+
+    #[test]
+    fn a_reservation_goes_over_the_family_we_are_connected_to_the_relay_by() {
+        let mut state = LoopState::new();
+        let r: PeerId = "12D3KooWEL5wEL3foSWUk1E1rXHLbveqTahoHKhAsEYhDsLUkyWb".parse().unwrap();
+        let v4: Multiaddr = format!("/ip4/45.79.190.172/tcp/4001/p2p/{r}").parse().unwrap();
+        let v6: Multiaddr = format!("/ip6/2600:3c03::2000:68ff:fe81:55b0/tcp/4001/p2p/{r}").parse().unwrap();
+        state.relays = vec![v4.clone(), v6.clone()];
+        let c4 = v4.clone().with(libp2p::multiaddr::Protocol::P2pCircuit);
+        let c6 = v6.clone().with(libp2p::multiaddr::Protocol::P2pCircuit);
+        assert_eq!(reservation_family(&state, r, c4.clone()), c4, "not connected yet: as listed");
+        let conn = libp2p::swarm::ConnectionId::new_unchecked;
+        let t0 = std::time::Instant::now();
+        state.conn_remote_addrs.insert(conn(1), (r, "/ip6/2600:3c03::2000:68ff:fe81:55b0/tcp/4001".parse().unwrap(), t0));
+        assert_eq!(reservation_family(&state, r, c4.clone()), c6, "connected over IPv6");
+        state.conn_remote_addrs.insert(conn(2), (r, "/ip4/45.79.190.172/tcp/4001".parse().unwrap(), t0 + std::time::Duration::from_secs(1)));
+        assert_eq!(reservation_family(&state, r, c6.clone()), c4, "the newest connection, IPv4");
+        state.relays = vec![v6];
+        assert_eq!(reservation_family(&state, r, c6.clone()), c6, "no IPv4 address listed: as given");
+    }
+
+    #[test]
+    fn each_bootstrap_is_dialled_over_one_address_family() {
+        let a = PeerId::random();
+        let b = PeerId::random();
+        let c = PeerId::random();
+        let a4: Multiaddr = "/ip4/45.79.190.172/tcp/4001".parse().unwrap();
+        let a6: Multiaddr = "/ip6/2600:3c03::1/tcp/4001".parse().unwrap();
+        let b6: Multiaddr = "/ip6/2a01:7e01::1/tcp/4001".parse().unwrap();
+        let c_dns: Multiaddr = "/dns/bootstrap.example/tcp/4001".parse().unwrap();
+        let c6: Multiaddr = "/dns6/bootstrap.example/tcp/4001".parse().unwrap();
+        let peers = vec![(a, a4.clone()), (a, a6.clone()), (b, b6.clone()), (c, c_dns.clone()), (c, c6.clone())];
+        let none = std::collections::HashSet::new();
+        // A host with IPv6: each over IPv6, the other family held back.
+        let (now, held) = bootstrap_dial_plan(&peers, &none, true);
+        assert_eq!(now, vec![(a, a6.clone()), (b, b6.clone()), (c, c6.clone())]);
+        assert_eq!(held.len(), 2);
+        assert_eq!(held[&a], vec![a4.clone()]);
+        assert_eq!(held[&c], vec![c_dns.clone()]);
+        // Without: IPv4 (or a name that resolves to either); b has only IPv6, so IPv6.
+        let (now, held) = bootstrap_dial_plan(&peers, &none, false);
+        assert_eq!(now, vec![(a, a4.clone()), (b, b6.clone()), (c, c_dns.clone())]);
+        assert_eq!(held[&a], vec![a6.clone()]);
+        assert_eq!(held[&c], vec![c6.clone()]);
+        // a's first choice failed on this network: the other family straight away, nothing held.
+        let failed: std::collections::HashSet<PeerId> = [a].into_iter().collect();
+        let (now, held) = bootstrap_dial_plan(&peers, &failed, true);
+        assert_eq!(now, vec![(a, a4.clone()), (b, b6.clone()), (c, c6.clone())]);
+        assert!(!held.contains_key(&a));
+        let (now, _) = bootstrap_dial_plan(&peers, &failed, false);
+        assert!(now.contains(&(a, a6.clone())) && !now.contains(&(a, a4.clone())));
+        // A bootstrap with one address is dialled over it, failure or not.
+        let (now, held) = bootstrap_dial_plan(&[(a, a4.clone())], &failed, true);
+        assert_eq!(now, vec![(a, a4)]);
+        assert!(held.is_empty());
     }
 
     #[test]
@@ -7437,18 +9969,21 @@ mod tests {
     }
 
     #[test]
-    fn an_undated_record_is_checked_and_renewed_every_time_it_comes() {
+    /// Phase 4 (1 Dec 2026): a record with no signed time (from a node older than 29 Oct) is refused,
+    /// signature and all: no node that old is left, and such a record could be replayed for ever.
+    fn an_undated_record_is_refused_since_phase_4() {
         let key = libp2p::identity::Keypair::generate_ed25519();
         let me = key.public().to_peer_id();
         let unsigned = PeerRecord { peer_id: "node".into(), model_id: "m".into(), host: "1.2.3.4".into(), port: 4001, libp2p_peer_id: me.to_base58(), updated_unix_ms: 0, ..Default::default() };
         let record = dht::sign_peer_record(&unsigned, &key).unwrap();
         let advert = serde_json::json!({"type": PROVIDER_ANNOUNCE_TYPE, "record": record});
         let mut state = LoopState::new();
-        assert!(handle_provider_pex(&mut state, &advert, Some(me)));
-        let k = known_peer_key(&record);
-        state.known_received.insert(k.clone(), 1);
-        assert!(handle_provider_pex(&mut state, &advert, Some(me)));
-        assert!(state.known_received[&k] > 1, "renewed on receipt, as before #9");
+        assert!(!handle_provider_pex(&mut state, &advert, Some(me)));
+        assert!(state.known_peers.is_empty());
+        // Dated, the same record is taken.
+        let dated = dht::sign_peer_record(&PeerRecord { updated_unix_ms: now_unix_ms(), ..unsigned }, &key).unwrap();
+        assert!(handle_provider_pex(&mut state, &serde_json::json!({"type": PROVIDER_ANNOUNCE_TYPE, "record": dated}), Some(me)));
+        assert_eq!(state.known_peers.len(), 1);
     }
 
     #[test]
@@ -7554,6 +10089,21 @@ mod tests {
     }
 
     #[test]
+    fn a_relay_ipv6_quic_connection_closes_once_its_hold_is_over() {
+        use libp2p::swarm::ConnectionId;
+        let now = std::time::Instant::now();
+        let mut close_at = HashMap::new();
+        close_at.insert(ConnectionId::new_unchecked(1), now + RELAY_V6_QUIC_HOLD);
+        close_at.insert(ConnectionId::new_unchecked(2), now + RELAY_V6_QUIC_HOLD * 2);
+        assert!(relay_v6_quic_due(&mut close_at, now).is_empty());
+        assert_eq!(relay_v6_quic_due(&mut close_at, now + RELAY_V6_QUIC_HOLD), vec![ConnectionId::new_unchecked(1)]);
+        assert_eq!(close_at.len(), 1, "a due connection is taken off the list once");
+        assert!(relay_v6_quic_due(&mut close_at, now + RELAY_V6_QUIC_HOLD).is_empty());
+        assert_eq!(relay_v6_quic_due(&mut close_at, now + RELAY_V6_QUIC_HOLD * 3), vec![ConnectionId::new_unchecked(2)]);
+        assert!(close_at.is_empty());
+    }
+
+    #[test]
     fn a_held_reservation_makes_one_ipv6_quic_dial_to_its_relay() {
         let me = PeerId::random();
         let circuits = eu_circuits(&me);
@@ -7561,32 +10111,33 @@ mod tests {
         state.ipv6_capable = true;
         let listener = libp2p::core::transport::ListenerId::next();
         state.relay_listeners.insert(listener, eu());
-        let now = std::time::Instant::now();
         let want: Multiaddr = "/ip6/2a01:7e01::2000:84ff:fec5:4520/udp/4001/quic-v1/p2p/12D3KooWEzegXr4qcj37EWF2aQo9vp121MGrCaCwYcJF2oTkW3WT".parse().unwrap();
         // Only the relay's IPv6 QUIC circuit names an address to dial; v4 and TCP ones don't.
         for c in &circuits[..3] {
-            assert_eq!(relay_v6_quic_dial(&state, listener, c, now), None, "{c}");
+            assert_eq!(relay_v6_quic_dial(&state, listener, c), None, "{c}");
         }
-        assert_eq!(relay_v6_quic_dial(&state, listener, &circuits[3], now), Some((eu(), want.clone())));
+        assert_eq!(relay_v6_quic_dial(&state, listener, &circuits[3]), Some((eu(), want.clone())));
         // A non-global IPv6 relay address is never dialled.
         let ula: Multiaddr = format!("/ip6/fd00::1/udp/4001/quic-v1/p2p/{}/p2p-circuit/p2p/{me}", eu()).parse().unwrap();
-        assert_eq!(relay_v6_quic_dial(&state, listener, &ula, now), None);
+        assert_eq!(relay_v6_quic_dial(&state, listener, &ula), None);
         // Not one of our reservation listeners (or a listener on another relay): nothing.
-        assert_eq!(relay_v6_quic_dial(&state, libp2p::core::transport::ListenerId::next(), &circuits[3], now), None);
+        assert_eq!(relay_v6_quic_dial(&state, libp2p::core::transport::ListenerId::next(), &circuits[3]), None);
         state.relay_listeners.insert(listener, PeerId::random());
-        assert_eq!(relay_v6_quic_dial(&state, listener, &circuits[3], now), None);
+        assert_eq!(relay_v6_quic_dial(&state, listener, &circuits[3]), None);
         state.relay_listeners.insert(listener, eu());
         // No working IPv6 here: nothing.
         state.ipv6_capable = false;
-        assert_eq!(relay_v6_quic_dial(&state, listener, &circuits[3], now), None);
+        assert_eq!(relay_v6_quic_dial(&state, listener, &circuits[3]), None);
         state.ipv6_capable = true;
-        // Dialled recently: not again until RELAY_V6_QUIC_REDIAL has passed.
-        state.relay_v6_quic_dialled.insert(eu(), now);
-        assert_eq!(relay_v6_quic_dial(&state, listener, &circuits[3], now + std::time::Duration::from_secs(60)), None);
-        assert!(relay_v6_quic_dial(&state, listener, &circuits[3], now + RELAY_V6_QUIC_REDIAL).is_some());
+        // Dialled since the last rebootstrap: not again, however long ago (the connection is
+        // short-lived by design). A rebootstrap clears the set.
+        state.relay_v6_quic_dialled.insert(eu());
+        assert_eq!(relay_v6_quic_dial(&state, listener, &circuits[3]), None);
+        state.relay_v6_quic_dialled.clear();
+        assert!(relay_v6_quic_dial(&state, listener, &circuits[3]).is_some());
         // Already connected to it over IPv6 QUIC: nothing.
         state.relay_v6_quic_conns.insert(libp2p::swarm::ConnectionId::new_unchecked(7), eu());
-        assert_eq!(relay_v6_quic_dial(&state, listener, &circuits[3], now + RELAY_V6_QUIC_REDIAL), None);
+        assert_eq!(relay_v6_quic_dial(&state, listener, &circuits[3]), None);
         assert!(is_v6_quic(&"/ip6/2a01:7e01::1/udp/4001/quic-v1".parse().unwrap()));
         assert!(!is_v6_quic(&"/ip6/2a01:7e01::1/tcp/4001".parse().unwrap()));
         assert!(!is_v6_quic(&"/ip4/1.2.3.4/udp/4001/quic-v1".parse().unwrap()));
@@ -7923,28 +10474,11 @@ mod tests {
     fn discover_answers_from_known_providers_unless_they_all_just_failed() {
         use DiscoverMode::*;
         assert_eq!(discover_mode(true, true, false), CacheHit);
-        assert_eq!(discover_mode(true, false, false), AnswerThenRefresh, "no wait on the DHT when providers are known");
-        assert_eq!(discover_mode(true, true, true), WaitForLookup, "the retry after every candidate failed looks in the DHT");
+        assert_eq!(discover_mode(true, false, false), AnswerThenRefresh, "no wait on the registry when providers are known");
+        assert_eq!(discover_mode(true, true, true), WaitForLookup, "the retry after every candidate failed asks the registry");
         assert_eq!(discover_mode(true, false, true), WaitForLookup);
         assert_eq!(discover_mode(false, false, false), WaitForLookup);
         assert_eq!(discover_mode(false, true, false), WaitForLookup);
-    }
-
-    #[test]
-    fn a_retry_waits_for_new_information_or_its_deadline() {
-        use DiscoverKind::*;
-        let now = std::time::Instant::now();
-        let soon = Some(now + RETRY_SETTLE);
-        let late = Some(now - std::time::Duration::from_millis(1));
-        assert!(waiter_settled(Reply, false, 0, 1, 0, 0, None, now), "a caller with nothing known takes the first providers");
-        assert!(!waiter_settled(Reply, false, 0, 0, 0, 0, None, now));
-        assert!(!waiter_settled(Retry, false, 0, 2, 3, 3, soon, now), "the providers that just failed aren't an answer");
-        assert!(waiter_settled(Retry, false, 0, 2, 4, 3, soon, now), "a new provider, or a new address, is");
-        assert!(!waiter_settled(Retry, false, 1, 2, 4, 3, soon, now), "not with a record fetch outstanding");
-        assert!(waiter_settled(Retry, false, 1, 2, 3, 3, late, now), "the deadline answers whatever is outstanding");
-        for kind in [Reply, Retry] {
-            assert!(waiter_settled(kind, true, 0, 0, 0, 0, None, now), "a finished lookup answers everyone");
-        }
     }
 
     #[test]
@@ -7961,33 +10495,6 @@ mod tests {
         assert!(!lan_announce_due(&mut a, t0 + LAN_ANNOUNCE_DELAY + std::time::Duration::from_secs(5)));
         assert!(lan_announce_due(&mut a, t0 + LAN_ANNOUNCE_DELAY + LAN_ANNOUNCE_EVERY));
         assert!(!lan_announce_due(&mut a, t0 + LAN_ANNOUNCE_DELAY + LAN_ANNOUNCE_EVERY * 2), "nothing new since");
-    }
-
-    fn rec_at(peer: &str, ms: u64, relay: &str) -> PeerRecord {
-        PeerRecord { libp2p_peer_id: peer.into(), model_id: "m".into(), updated_unix_ms: ms, relay_address: relay.into(), ..Default::default() }
-    }
-
-    #[test]
-    fn the_newest_signed_record_wins_and_only_an_address_change_is_news() {
-        let now = 1_000_000;
-        let mut list = vec![rec_at("A", now - 10_000, "")];
-        assert_eq!(merge_record(&mut list, rec_at("A", now - 20_000, "/old"), now), Merge::Kept, "older");
-        assert_eq!(merge_record(&mut list, rec_at("A", now - 10_000, "/same-time"), now), Merge::Kept, "as old");
-        assert_eq!(
-            merge_record(&mut list, rec_at("A", now - 5_000, ""), now),
-            Merge::Replaced { address_changed: false },
-            "a republish with the same address"
-        );
-        assert_eq!(
-            merge_record(&mut list, rec_at("A", now - 1_000, "/ip4/1.2.3.4/tcp/4001/p2p/R/p2p-circuit"), now),
-            Merge::Replaced { address_changed: true },
-            "reachable through a relay now"
-        );
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].relay_address, "/ip4/1.2.3.4/tcp/4001/p2p/R/p2p-circuit");
-        assert_eq!(merge_record(&mut list, rec_at("A", now + MAX_RECORD_SKEW_MS + 1, "/future"), now), Merge::Kept, "dated too far ahead");
-        assert_eq!(merge_record(&mut list, rec_at("B", now, ""), now), Merge::Added);
-        assert_eq!(list.len(), 2);
     }
 
     /// GPU test 2026-10-29: records carried no time, and the reaper kept an unconnected provider
@@ -8161,17 +10668,9 @@ mod tests {
         // Over an hour old: refused outright.
         let (mut k2, mut r2) = (HashMap::new(), HashMap::new());
         assert_eq!(install_known_peer_in(&mut k2, &mut r2, "me", &rec(now - dht::MAX_RECORD_AGE_MS - 1, "x"), now), None);
-        // Undated records from older nodes still renew on receipt.
-        assert_eq!(install_known_peer_in(&mut k2, &mut r2, "me", &rec(0, "a"), now - 5), Some(Install::New));
-        assert_eq!(install_known_peer_in(&mut k2, &mut r2, "me", &rec(0, "a"), now), Some(Install::Renewed));
-        assert_eq!(r2[&key], now);
-    }
-
-    #[test]
-    fn only_a_lookup_started_after_the_invalidate_clears_it() {
-        assert!(started_after(None, 1));
-        assert!(started_after(Some(5), 6));
-        assert!(!started_after(Some(5), 4), "a lookup already running when every candidate failed");
+        // Undated records (from nodes older than 29 Oct) are refused since phase 4.
+        assert_eq!(install_known_peer_in(&mut k2, &mut r2, "me", &rec(0, "a"), now - 5), None);
+        assert!(k2.is_empty());
     }
 
     fn ma(s: &str) -> Multiaddr {
@@ -8331,8 +10830,7 @@ mod tests {
     }
 
     /// Round 8 N8-2 / round 9 C9-1: a record dated far ahead is refused; one peer's records, and
-    /// all of them, are bounded by when they were received (honest records carry time 0), never
-    /// evicting our own.
+    /// all of them, are bounded by when they were received, never evicting our own.
     #[test]
     fn known_provider_records_are_bounded_and_never_dated_ahead() {
         let now = 10_000_000;
@@ -8347,10 +10845,11 @@ mod tests {
         let mut received: HashMap<String, u64> = HashMap::new();
         let mut put = |r: PeerRecord, t: u64| install_known_peer_in(&mut known, &mut received, "ME", &r, t);
         assert_eq!(put(rec("A", "m", now + MAX_RECORD_SKEW_MS + 1), now), None);
-        assert_eq!(put(rec("A", "m", 0), now), Some(Install::New), "an honest record, dated 0");
-        assert_eq!(put(rec("A", "m", 0), now + 1), Some(Install::Renewed), "a refresh");
-        assert_eq!(put(rec("ME", "mine", 0), now), Some(Install::New));
-        assert_eq!(put(rec("C", "x\" onclick=\"y", 0), now), None, "an odd model name is never cached");
+        assert_eq!(put(rec("A", "m", 0), now), None, "undated: refused since phase 4");
+        assert_eq!(put(rec("A", "m", now), now), Some(Install::New), "an honest record");
+        assert_eq!(put(rec("A", "m", now + 1), now + 1), Some(Install::Renewed), "a refresh");
+        assert_eq!(put(rec("ME", "mine", now), now), Some(Install::New));
+        assert_eq!(put(rec("C", "x\" onclick=\"y", now), now), None, "an odd model name is never cached");
         // A flood of one peer's records, dated "now" by its signer, received after A's: its own
         // least recently received go, nobody else's.
         for i in 0..MAX_KNOWN_RECORDS_PER_PEER as u64 + 5 {
@@ -9274,6 +11773,21 @@ mod tests {
         assert!(state.relay_circuits.is_empty());
     }
 
+    /// Adversarial review 30 Nov: an idle relayed connection is closed by both ends' 300 s timers,
+    /// the first by its own and the other seeing the peer close it; neither is a lost peer.
+    #[tokio::test]
+    async fn an_idle_close_of_a_relayed_connection_is_not_a_loss_by_either_end() {
+        use libp2p::swarm::ConnectionError;
+        let peer_closed = cause_seen_when_the_peer_closes("/ip4/127.0.0.1/tcp/0").await;
+        assert!(close_is_idle(true, peer_closed.as_ref()), "relayed, closed by the peer on purpose: idle ({peer_closed:?})");
+        assert!(!close_is_idle(false, peer_closed.as_ref()), "the same close of a direct connection: decided elsewhere (kad_idle)");
+        assert!(close_is_idle(true, Some(&ConnectionError::KeepAliveTimeout)), "our own idle timeout");
+        assert!(close_is_idle(false, Some(&ConnectionError::KeepAliveTimeout)), "our own idle timeout, direct too");
+        let timed_out = ConnectionError::IO(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        assert!(!close_is_idle(true, Some(&timed_out)), "a relayed connection that timed out is still a loss");
+        assert!(!close_is_idle(true, None), "our own close is not the peer's idle close");
+    }
+
     #[tokio::test]
     async fn a_close_the_peer_meant_is_told_from_a_crash() {
         for listen in ["/ip4/127.0.0.1/udp/0/quic-v1", "/ip4/127.0.0.1/tcp/0"] {
@@ -9308,5 +11822,1268 @@ mod tests {
         assert!(!closed_as_idle_by_peer(None, true));
         let reset = libp2p::swarm::ConnectionError::IO(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
         assert!(!closed_as_idle_by_peer(Some(&reset), true));
+    }
+
+    /// What the dialler sees when the node it dials is at its limit for the dialler's address: over
+    /// QUIC the refusal's own code (sent from the dropped connection, patched libp2p-quic), over TCP a
+    /// close by the peer at once. Either way [`refused_by_peer`] takes it as a refusal; a connection
+    /// that lived longer and was closed without the code is not one.
+    #[tokio::test]
+    async fn a_refused_connection_says_so_to_the_dialler() {
+        for listen in ["/ip4/127.0.0.1/udp/0/quic-v1", "/ip4/127.0.0.1/tcp/0"] {
+            let (cause, lived) = cause_seen_when_refused(listen).await;
+            assert!(refused_by_peer(cause.as_ref(), lived), "{listen}: {cause:?} after {lived:?}");
+            if listen.contains("quic") {
+                assert_eq!(peer_close_code(cause.as_ref()), Some(u64::from(crate::ip_limits::REFUSED_CLOSE_CODE)), "{cause:?}");
+                assert!(refused_by_peer(cause.as_ref(), std::time::Duration::from_secs(30)), "the code is enough");
+            } else {
+                assert!(!refused_by_peer(cause.as_ref(), std::time::Duration::from_secs(30)), "over TCP only a quick close is");
+            }
+        }
+        assert!(!refused_by_peer(None, std::time::Duration::ZERO), "our own close");
+    }
+
+    /// The close cause, and how long it lived, of a second connection to a node that takes one per
+    /// address.
+    async fn cause_seen_when_refused(listen: &str) -> (Option<libp2p::swarm::ConnectionError>, std::time::Duration) {
+        use futures::StreamExt;
+        use libp2p::swarm::{dial_opts::DialOpts, dummy, SwarmEvent};
+        let codes = crate::kad_idle::QuicCloseCodes::default();
+        let config = crate::ip_limits::IpLimitsConfig {
+            max_pending_per_ip: 8,
+            max_established_per_ip: 1,
+            max_established_per_v6: 1,
+            exempt_loopback: false,
+        };
+        let mut b = libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(libp2p::tcp::Config::default(), libp2p::noise::Config::new, libp2p::yamux::Config::default)
+            .unwrap()
+            .with_other_transport(|key| crate::transport::build_quic_transport(key, Some(codes.clone())).unwrap())
+            .unwrap()
+            .with_behaviour(|_| crate::ip_limits::Behaviour::new(config).with_close_codes(codes.clone()))
+            .unwrap()
+            .with_swarm_config(|c| c.with_idle_connection_timeout(std::time::Duration::from_secs(60)))
+            .build();
+        let mut a = libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(libp2p::tcp::Config::default(), libp2p::noise::Config::new, libp2p::yamux::Config::default)
+            .unwrap()
+            .with_other_transport(|key| crate::transport::build_quic_transport(key, None).unwrap())
+            .unwrap()
+            .with_behaviour(|_| dummy::Behaviour)
+            .unwrap()
+            .with_swarm_config(|c| c.with_idle_connection_timeout(std::time::Duration::from_secs(60)))
+            .build();
+        b.listen_on(listen.parse().unwrap()).unwrap();
+        let addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = b.select_next_some().await {
+                break address;
+            }
+        };
+        let dial = |a: &mut libp2p::Swarm<dummy::Behaviour>, peer| {
+            a.dial(DialOpts::peer_id(peer).addresses(vec![addr.clone()]).condition(libp2p::swarm::dial_opts::PeerCondition::Always).build()).unwrap()
+        };
+        let peer = *b.local_peer_id();
+        dial(&mut a, peer);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut up = std::collections::HashMap::new();
+        loop {
+            tokio::select! {
+                e = a.select_next_some() => match e {
+                    SwarmEvent::ConnectionEstablished { connection_id, num_established, .. } => {
+                        up.insert(connection_id, std::time::Instant::now());
+                        if num_established.get() == 1 {
+                            dial(&mut a, peer);
+                        }
+                    }
+                    SwarmEvent::ConnectionClosed { connection_id, cause, .. } => {
+                        return (cause, up[&connection_id].elapsed());
+                    }
+                    _ => {}
+                },
+                _ = b.select_next_some() => {}
+                _ = tokio::time::sleep_until(deadline) => panic!("no refusal seen over {listen}"),
+            }
+        }
+    }
+
+    /// A request lost to a refused connection is sent again only when it went out on that very
+    /// connection and failed with it; anything else fails as before (adversarial review 29 Nov: a
+    /// request on another of the peer's connections was resent too, and ran twice). A refusal holds
+    /// for [`DIRECT_REFUSED_BACKOFF`].
+    #[test]
+    fn only_a_request_a_refusal_took_down_is_sent_again() {
+        use libp2p::swarm::ConnectionId;
+        let sent = std::time::Instant::now();
+        let (refused_conn, other) = (ConnectionId::new_unchecked(1), ConnectionId::new_unchecked(2));
+        let mut refused = HashMap::new();
+        refused.insert(refused_conn, sent);
+        assert!(resend_due(refused_conn, &refused, true), "on the refused connection, failed with it");
+        assert!(!resend_due(other, &refused, true), "on another connection: fails as before");
+        assert!(!resend_due(refused_conn, &refused, false), "a timeout or another failure isn't the refusal's");
+        assert!(!resend_due(refused_conn, &HashMap::new(), true), "no refusal: fails as before");
+
+        let mut state = LoopState::new();
+        let peer = PeerId::random();
+        let at = sent;
+        state.direct_refused.note(peer, false, at);
+        assert!(refused_dial_addrs(&state, &peer, at + DIRECT_REFUSED_BACKOFF - std::time::Duration::from_secs(1)).is_some());
+        assert!(refused_dial_addrs(&state, &peer, at + DIRECT_REFUSED_BACKOFF).is_none());
+        assert!(refused_dial_addrs(&state, &PeerId::random(), at).is_none());
+        prune_refusals(&mut state, at + DIRECT_REFUSED_BACKOFF);
+        assert_eq!(state.direct_refused.len(), 0);
+    }
+
+    /// While a peer refuses us, a request dials it through relay circuits only: its direct
+    /// addresses from the behaviours aren't added.
+    #[test]
+    fn a_relay_only_dial_names_only_the_circuits() {
+        let peer = PeerId::random();
+        let circuits = relay_circuit_addrs(&["/ip4/45.79.190.172/tcp/4001/p2p/12D3KooWEL5wEL3foSWUk1E1rXHLbveqTahoHKhAsEYhDsLUkyWb".parse().unwrap()], peer, false);
+        let opts = relay_only_dial_opts(peer, circuits.clone());
+        assert_eq!(opts.get_peer_id(), Some(peer));
+        let dbg = format!("{opts:?}");
+        assert!(dbg.contains("extend_addresses_through_behaviour: false"), "{dbg}");
+        let race = format!("{:?}", relay_dial_opts(peer, circuits));
+        assert!(race.contains("extend_addresses_through_behaviour: true"), "{race}");
+    }
+
+    /// Phase 2 (policy B): a node reserves nothing until it shares; then on the first two relays it
+    /// connected to, passing over one that dropped it lately, and only as many as it is short of.
+    #[test]
+    fn a_sharing_node_reserves_on_the_two_relays_it_reached_first() {
+        let mut state = LoopState::new();
+        state.reserve_policy = crate::relay::ReservePolicy::WhenSharing;
+        state.reserving = false;
+        state.relays = crate::relay::relay_addrs(&[], crate::relay::PublicRelays::Auto);
+        let mut ids: Vec<PeerId> = Vec::new();
+        for id in crate::relay::relay_peer_ids(&state.relays) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        assert_eq!(ids.len(), 4);
+        let now = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        // Connected in this order: ids[2], ids[0], ids[3]; ids[1] not at all.
+        state.relay_connected_at.insert(ids[2], now);
+        state.relay_connected_at.insert(ids[0], now + s(1));
+        state.relay_connected_at.insert(ids[3], now + s(2));
+        assert!(relays_to_reserve(&state).is_empty(), "not sharing: no reservation");
+        state.reserving = true;
+        let picks: Vec<PeerId> = relays_to_reserve(&state).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(picks, vec![ids[2], ids[0]], "the first two to connect");
+        // One held: one more, the next in order.
+        state.relay_listeners.insert(libp2p::core::transport::ListenerId::next(), ids[2]);
+        let picks: Vec<PeerId> = relays_to_reserve(&state).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(picks, vec![ids[0]]);
+        // That one dropped us while we stayed connected: the next one instead.
+        state.relay_avoid.insert(ids[0], std::time::Instant::now());
+        let picks: Vec<PeerId> = relays_to_reserve(&state).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(picks, vec![ids[3]]);
+        // Two held: nothing more.
+        state.relay_listeners.insert(libp2p::core::transport::ListenerId::next(), ids[3]);
+        assert!(relays_to_reserve(&state).is_empty());
+        // A relay we aren't connected to isn't picked, even with room.
+        state.relay_listeners.clear();
+        state.relay_connected_at.clear();
+        assert!(relays_to_reserve(&state).is_empty());
+        // The probe and older behaviour: every relay, sharing or not.
+        state.reserve_policy = crate::relay::ReservePolicy::AllRelays;
+        state.reserving = false;
+        assert_eq!(relays_to_reserve(&state).len(), 4);
+    }
+
+    /// Phase 2: a lost relay's backed-off retry isn't made once two relays are held again (it was
+    /// replaced meanwhile); with every relay (`AllRelays`) it still is.
+    #[test]
+    fn a_replaced_relay_is_not_retried() {
+        let mut state = LoopState::new();
+        state.reserve_policy = crate::relay::ReservePolicy::WhenSharing;
+        state.relays = crate::relay::relay_addrs(&[], crate::relay::PublicRelays::Auto);
+        let mut ids: Vec<PeerId> = Vec::new();
+        for id in crate::relay::relay_peer_ids(&state.relays) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let circuit = reservation_circuit(&state.relays, ids[0], None).unwrap();
+        schedule_reservation_retry(&mut state, ids[0], circuit.clone());
+        let later = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+        state.relay_listeners.insert(libp2p::core::transport::ListenerId::next(), ids[1]);
+        assert_eq!(due_reservation_retries(&state, later), vec![(ids[0], circuit.clone())], "one held: retried");
+        state.relay_listeners.insert(libp2p::core::transport::ListenerId::next(), ids[2]);
+        assert!(due_reservation_retries(&state, later).is_empty(), "two held: replaced");
+        state.reserve_policy = crate::relay::ReservePolicy::AllRelays;
+        assert_eq!(due_reservation_retries(&state, later), vec![(ids[0], circuit)]);
+    }
+
+    /// P1 for a node that doesn't reserve: one IPv6 QUIC dial, to one relay, at a global IPv6 QUIC
+    /// address the relay listens on; none while it reserves (P1 follows each reservation then), or
+    /// once one has been made since the last rebootstrap, or without working IPv6.
+    #[test]
+    fn a_node_that_does_not_reserve_still_has_its_ipv6_quic_address_seen() {
+        let mut state = LoopState::new();
+        state.reserve_policy = crate::relay::ReservePolicy::WhenSharing;
+        state.reserving = false;
+        state.ipv6_capable = true;
+        let a = |s: &str| -> Multiaddr { s.parse().unwrap() };
+        let listen = vec![
+            a("/ip4/172.105.69.49/tcp/4001"),
+            a("/ip4/172.105.69.49/udp/4001/quic-v1"),
+            a("/ip6/fd00::1/udp/4001/quic-v1"),
+            a("/ip6/2a01:7e01::2000:84ff:fec5:4520/tcp/4001"),
+            a("/ip6/2a01:7e01::2000:84ff:fec5:4520/udp/4001/quic-v1"),
+        ];
+        let want = a(&format!("/ip6/2a01:7e01::2000:84ff:fec5:4520/udp/4001/quic-v1/p2p/{}", eu()));
+        assert_eq!(unreserved_v6_quic_dial(&state, eu(), &listen), Some(want));
+        assert_eq!(unreserved_v6_quic_dial(&state, eu(), &listen[..4]), None, "no global IPv6 QUIC address");
+        state.relay_v6_quic_dialled.insert(PeerId::random());
+        assert_eq!(unreserved_v6_quic_dial(&state, eu(), &listen), None, "one relay only, once");
+        state.relay_v6_quic_dialled.clear();
+        state.reserving = true;
+        assert_eq!(unreserved_v6_quic_dial(&state, eu(), &listen), None, "reserving: P1 follows the reservations");
+        state.reserving = false;
+        state.ipv6_capable = false;
+        assert_eq!(unreserved_v6_quic_dial(&state, eu(), &listen), None);
+    }
+
+    #[test]
+    fn the_reserve_policy_parses() {
+        use crate::relay::ReservePolicy as R;
+        assert_eq!(R::parse("sharing"), Some(R::WhenSharing));
+        assert_eq!(R::parse(" ALL "), Some(R::AllRelays));
+        assert_eq!(R::parse("some"), None);
+        assert_eq!(R::default(), R::WhenSharing);
+    }
+
+    /// A relay circuit over the relay's IPv6 QUIC address isn't a listener of ours on IPv6 QUIC.
+    #[test]
+    fn a_circuit_over_a_relays_ipv6_quic_address_is_not_our_listener() {
+        let a = |s: &str| -> Multiaddr { s.parse().unwrap() };
+        let circuit = a(&format!("/ip6/2a01:7e01::2000:84ff:fec5:4520/udp/4001/quic-v1/p2p/{}/p2p-circuit", eu()));
+        let ours = a("/ip6/2406:7400:56:9e97::4/udp/4001/quic-v1");
+        let lan = a("/ip6/fd00::4/udp/4001/quic-v1");
+        let v4 = a("/ip4/49.207.1.2/udp/4001/quic-v1");
+        assert!(!any_global_v6_quic_listener([&circuit, &lan, &v4].into_iter()));
+        assert!(any_global_v6_quic_listener([&circuit, &ours].into_iter()));
+    }
+
+    /// A request whose stream went with its connection counts as lost with the connection (a
+    /// refusal arriving while the stream opened); a timeout or a refused protocol doesn't.
+    #[test]
+    fn a_stream_cut_off_with_its_connection_is_lost_with_it() {
+        use request_response::OutboundFailure as F;
+        let io = |k| F::Io(std::io::Error::new(k, "ConnectionLost(ApplicationClosed)"));
+        assert!(lost_with_its_connection(&F::ConnectionClosed));
+        assert!(lost_with_its_connection(&io(std::io::ErrorKind::NotConnected)));
+        assert!(lost_with_its_connection(&io(std::io::ErrorKind::ConnectionReset)));
+        assert!(!lost_with_its_connection(&F::Timeout));
+        assert!(!lost_with_its_connection(&F::DialFailure));
+        assert!(!lost_with_its_connection(&io(std::io::ErrorKind::Other)));
+    }
+
+    /// P1's connection is closed only while another direct connection to that relay stays.
+    #[test]
+    fn a_p1_connection_that_became_the_only_one_to_its_relay_stays() {
+        use libp2p::swarm::ConnectionId;
+        let now = std::time::Instant::now();
+        let a: Multiaddr = "/ip6/2a01:7e01::1/udp/4001/quic-v1".parse().unwrap();
+        let mut conns = HashMap::new();
+        conns.insert(ConnectionId::new_unchecked(1), (eu(), a.clone(), now));
+        assert!(!has_other_direct_conn(&conns, ConnectionId::new_unchecked(1)), "only one: keep it");
+        conns.insert(ConnectionId::new_unchecked(2), (PeerId::random(), a.clone(), now));
+        assert!(!has_other_direct_conn(&conns, ConnectionId::new_unchecked(1)), "another peer's doesn't count");
+        conns.insert(ConnectionId::new_unchecked(3), (eu(), a, now));
+        assert!(has_other_direct_conn(&conns, ConnectionId::new_unchecked(1)));
+        assert!(!has_other_direct_conn(&conns, ConnectionId::new_unchecked(9)), "unknown: keep");
+    }
+
+    /// A request's stream that failed with the refusal's code on its connection is a refusal's,
+    /// however it is wrapped; another code, or none, isn't.
+    #[test]
+    fn the_refusal_code_on_a_failed_stream_is_recognised() {
+        let close = |code: u32| quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: quinn::VarInt::from_u32(code),
+            reason: Default::default(),
+        });
+        let write = |code| std::io::Error::from(quinn::WriteError::ConnectionLost(close(code)));
+        let read = |code| std::io::Error::from(quinn::ReadError::ConnectionLost(close(code)));
+        assert!(refusal_in(&write(crate::ip_limits::REFUSED_CLOSE_CODE)));
+        assert!(refusal_in(&read(crate::ip_limits::REFUSED_CLOSE_CODE)));
+        assert!(refusal_in(&std::io::Error::new(std::io::ErrorKind::Other, write(crate::ip_limits::REFUSED_CLOSE_CODE))), "wrapped once more");
+        assert!(!refusal_in(&write(crate::kad_idle::IDLE_CLOSE_CODE)));
+        assert!(!refusal_in(&write(0)));
+        assert!(!refusal_in(&std::io::Error::from(std::io::ErrorKind::NotConnected)));
+    }
+
+    /// A provider names one of its circuits in its record: an IPv4 TCP one when it holds one, the
+    /// same one each time; none when it holds no reservation.
+    #[test]
+    fn a_provider_names_an_ipv4_tcp_circuit_of_its_own() {
+        let held = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<String>>();
+        let r = "12D3KooWEzegXr4qcj37EWF2aQo9vp121MGrCaCwYcJF2oTkW3WT";
+        let v6 = format!("/ip6/2a01:7e01::1/udp/4001/quic-v1/p2p/{r}/p2p-circuit");
+        let v4 = format!("/ip4/172.105.69.49/tcp/4001/p2p/{r}/p2p-circuit");
+        let none = HashMap::new();
+        assert_eq!(record_relay_circuit(&held(&[&v6, &v4]), &none), Some(v4.clone()));
+        assert_eq!(record_relay_circuit(&held(&[&v6]), &none), Some(v6.clone()));
+        assert_eq!(record_relay_circuit(&held(&["/ip4/1.2.3.4/tcp/4001"]), &none), None, "not a circuit");
+        assert_eq!(record_relay_circuit(&held(&[]), &none), None);
+    }
+
+    /// A reservation back after a loss re-announces at most every 30 s (a flapping relay mustn't
+    /// make us re-announce on every accept); one inside the window is put off to its end, not
+    /// dropped; and each waits a random 0–20 s, so a restarted relay's providers don't all
+    /// re-announce at once (adversarial review 29 Nov).
+    #[test]
+    fn a_reservation_coming_back_re_announces_at_most_every_30_s() {
+        let t = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        assert_eq!(reannounce_for_reservation_when(None, t, 0.0), t, "none yet: now");
+        assert_eq!(reannounce_for_reservation_when(Some(t), t + s(29), 0.0), t + REANNOUNCE_FOR_RESERVATION_EVERY, "inside the window: at its end");
+        assert_eq!(reannounce_for_reservation_when(Some(t), t + s(31), 0.0), t + s(31), "window over: now");
+        for unit in [0.0, 0.3, 0.999, 1.0, 7.0] {
+            let at = reannounce_for_reservation_when(None, t, unit);
+            assert!(at >= t && at <= t + REANNOUNCE_FOR_RESERVATION_JITTER, "jitter within 0-20 s: {unit}");
+        }
+        assert!(reannounce_for_reservation_when(None, t, 0.5) > t);
+        let mut state = LoopState::new();
+        state.announced = true;
+        state.reannounce_for_reservation_due_at = Some(t + s(5));
+        let g = state.net_generation.load(std::sync::atomic::Ordering::Relaxed);
+        drive_reservation_reannounce(&mut state, t + s(4));
+        assert_eq!(state.net_generation.load(std::sync::atomic::Ordering::Relaxed), g, "not yet");
+        drive_reservation_reannounce(&mut state, t + s(5));
+        assert_eq!(state.net_generation.load(std::sync::atomic::Ordering::Relaxed), g + 1, "made once due");
+        assert_eq!(state.reannounced_for_reservation_at, Some(t + s(5)));
+        assert!(state.reannounce_for_reservation_due_at.is_none());
+    }
+}
+
+/// Fixes from the adversarial review of the bootstrap-scaling work (29 Nov 2026).
+#[cfg(test)]
+mod scaling_review_tests {
+    use super::*;
+
+    fn production_relays() -> (Vec<Multiaddr>, Vec<PeerId>) {
+        let relays = crate::relay::relay_addrs(&[], crate::relay::PublicRelays::Auto);
+        let mut ids: Vec<PeerId> = Vec::new();
+        for id in crate::relay::relay_peer_ids(&relays) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        (relays, ids)
+    }
+
+    fn sharing_state() -> LoopState {
+        let mut state = LoopState::new();
+        state.reserve_policy = crate::relay::ReservePolicy::WhenSharing;
+        state.reserving = true;
+        state
+    }
+
+    /// A node's own bootstrap (not OpenHydra's) is always among the relays it reserves on, and the
+    /// nearest of the others fill up to two in all.
+    #[test]
+    fn an_own_bootstrap_is_always_reserved_on() {
+        let own = PeerId::random();
+        let mut state = sharing_state();
+        state.bootstrap_peers = vec![(own, "/ip4/192.0.2.10/tcp/4001".parse().unwrap())];
+        state.relays = crate::relay::relay_addrs(&state.bootstrap_peers, crate::relay::PublicRelays::On);
+        let (_, prod) = production_relays();
+        let now = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        // The production relays all connected before the own bootstrap.
+        for (i, id) in prod.iter().enumerate() {
+            state.relay_connected_at.insert(*id, now + s(i as u64));
+        }
+        state.relay_connected_at.insert(own, now + s(10));
+        assert_eq!(own_bootstrap_relays(&state), vec![own]);
+        let picks: Vec<PeerId> = relays_to_reserve(&state).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(picks, vec![own, prod[0]], "the own bootstrap, and the nearest other");
+        state.relay_listeners.insert(libp2p::core::transport::ListenerId::next(), own);
+        let picks: Vec<PeerId> = relays_to_reserve(&state).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(picks, vec![prod[0]]);
+        state.relay_listeners.insert(libp2p::core::transport::ListenerId::next(), prod[0]);
+        assert!(relays_to_reserve(&state).is_empty(), "two held");
+        // The own one lost: retried, not replaced by another production relay.
+        state.relay_listeners.retain(|_, r| *r != own);
+        let picks: Vec<PeerId> = relays_to_reserve(&state).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(picks, vec![own]);
+        // A node on OpenHydra's bootstraps only has none of its own.
+        let mut public = sharing_state();
+        public.relays = production_relays().0;
+        public.bootstrap_peers = vec![(prod[0], "/ip4/45.79.190.172/tcp/4001".parse().unwrap())];
+        assert!(own_bootstrap_relays(&public).is_empty());
+        assert_eq!(reserve_target(&public), RESERVE_ON);
+    }
+
+    /// Once the target is held, the retries of relays replaced meanwhile go, before any is made; an
+    /// own bootstrap's stays, and is counted within the two: when it lands, the farthest OpenHydra
+    /// relay is released, so the node ends with two, not three (second adversarial review 29 Nov:
+    /// this test asserted "two held: no third" and kept the own retry that made a third).
+    #[test]
+    fn retries_stop_once_two_reservations_are_held() {
+        let own = PeerId::random();
+        let mut state = sharing_state();
+        state.bootstrap_peers = vec![(own, "/ip4/192.0.2.10/tcp/4001".parse().unwrap())];
+        state.relays = crate::relay::relay_addrs(&state.bootstrap_peers, crate::relay::PublicRelays::On);
+        let (_, prod) = production_relays();
+        for r in [prod[0], prod[1], own] {
+            let circuit = reservation_circuit(&state.relays, r, None).unwrap();
+            schedule_reservation_retry(&mut state, r, circuit);
+        }
+        let later = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+        let now = std::time::Instant::now();
+        state.relay_connected_at.insert(prod[2], now);
+        state.relay_connected_at.insert(prod[3], now + std::time::Duration::from_secs(1));
+        state.relay_listeners.insert(libp2p::core::transport::ListenerId::next(), prod[2]);
+        assert!(retry_still_wanted(&state, prod[0]), "one held of two");
+        assert_eq!(due_reservation_retries(&state, later).len(), 3);
+        let far = libp2p::core::transport::ListenerId::next();
+        state.relay_listeners.insert(far, prod[3]);
+        assert!(!retry_still_wanted(&state, prod[0]), "two held: no third OpenHydra one");
+        assert!(retry_still_wanted(&state, own), "the own bootstrap is always wanted");
+        prune_unwanted_retries(&mut state);
+        let left: Vec<PeerId> = state.relay_reservation_retries.keys().copied().collect();
+        assert_eq!(left, vec![own]);
+        assert_eq!(due_reservation_retries(&state, later).iter().map(|(r, _)| *r).collect::<Vec<_>>(), vec![own]);
+        assert_eq!(reservation_to_release(&state), None, "two held, the own one not among them: none to release");
+        // The own one is requested: nothing released until it is held.
+        state.relay_listeners.insert(libp2p::core::transport::ListenerId::next(), own);
+        assert_eq!(reservation_to_release(&state), None, "the own one may still be refused");
+        // It lands: the farthest OpenHydra relay goes.
+        let me = PeerId::random();
+        state.reserved_circuits.insert(format!("/ip4/192.0.2.10/tcp/4001/p2p/{own}/p2p-circuit/p2p/{me}"));
+        assert_eq!(reservation_to_release(&state), Some(far), "the own one counts within the two");
+        state.relay_listeners.remove(&far);
+        assert_eq!(reservation_to_release(&state), None, "two held: the own one and the nearest");
+        state.reserve_policy = crate::relay::ReservePolicy::AllRelays;
+        assert!(retry_still_wanted(&state, prod[0]), "every relay: always");
+        state.relay_listeners.insert(far, prod[3]);
+        assert_eq!(reservation_to_release(&state), None, "every relay: none released");
+    }
+
+    /// A refused reservation is told from a lost connection.
+    #[test]
+    fn a_refused_reservation_is_told_from_a_lost_connection() {
+        use libp2p::relay::outbound::hop::ReserveError;
+        let wrap = |e: ReserveError| std::io::Error::new(std::io::ErrorKind::Other, libp2p::relay::client::transport::Error::Reservation(e));
+        assert!(reservation_refused(&wrap(ReserveError::Refused)));
+        assert!(reservation_refused(&wrap(ReserveError::ResourceLimitExceeded)));
+        assert!(reservation_refused(&wrap(ReserveError::Unsupported)));
+        assert!(!reservation_refused(&wrap(ReserveError::Io(std::io::ErrorKind::UnexpectedEof.into()))), "the connection went");
+        assert!(!reservation_refused(&std::io::Error::from(std::io::ErrorKind::ConnectionReset)));
+    }
+
+    /// The record names the circuit through the relay this node connected to first (the nearest),
+    /// not whichever address sorts first.
+    #[test]
+    fn a_record_names_the_circuit_of_the_relay_connected_first() {
+        let (near, far) = (PeerId::random(), PeerId::random());
+        let held: std::collections::HashSet<String> = [
+            format!("/ip4/1.1.1.1/tcp/4001/p2p/{far}/p2p-circuit"),
+            format!("/ip6/2001:db8::9/udp/4001/quic-v1/p2p/{near}/p2p-circuit"),
+            format!("/ip4/9.9.9.9/tcp/4001/p2p/{near}/p2p-circuit"),
+        ]
+        .into_iter()
+        .collect();
+        let now = std::time::Instant::now();
+        let mut at = HashMap::new();
+        at.insert(near, now);
+        at.insert(far, now + std::time::Duration::from_secs(1));
+        assert_eq!(record_relay_circuit(&held, &at), Some(format!("/ip4/9.9.9.9/tcp/4001/p2p/{near}/p2p-circuit")), "the nearest relay, its IPv4 TCP circuit");
+        at.insert(far, now - std::time::Duration::from_secs(1));
+        assert_eq!(record_relay_circuit(&held, &at), Some(format!("/ip4/1.1.1.1/tcp/4001/p2p/{far}/p2p-circuit")));
+    }
+
+    fn record_naming(provider: PeerId, relay_address: String) -> PeerRecord {
+        PeerRecord {
+            peer_id: "oh-provider".into(),
+            model_id: "qwen3:8b".into(),
+            libp2p_peer_id: provider.to_string(),
+            relay_address,
+            ..Default::default()
+        }
+    }
+
+    /// A circuit a record names through one of our relays is dialled at the addresses we know that
+    /// relay by (no IPv6 ones without working IPv6), and a relay that didn't reach the peer lately is
+    /// left out, so the next dial goes through every relay.
+    #[test]
+    fn named_circuits_use_our_own_relay_addresses_and_skip_a_relay_that_failed() {
+        let mut state = LoopState::new();
+        let (relays, prod) = production_relays();
+        state.relays = relays;
+        state.ipv6_capable = false;
+        let provider = PeerId::random();
+        let relay = prod[1];
+        state.known_peers.insert("k".into(), record_naming(provider, format!("/ip6/2a01:7e01::1/udp/4001/quic-v1/p2p/{relay}/p2p-circuit")));
+        let (circuits, named) = record_circuits(&state, &provider);
+        assert_eq!(named, vec![relay]);
+        assert!(!circuits.is_empty());
+        for c in &circuits {
+            assert!(!is_ipv6_multiaddr(c), "no IPv6 circuit on an IPv4-only host: {c}");
+            assert_eq!(circuit_relay(c), Some(relay));
+            assert!(c.iter().any(|p| p == libp2p::multiaddr::Protocol::P2p(provider)));
+        }
+        note_named_relays_failed(&mut state, provider, &named, std::time::Instant::now());
+        let (circuits, named) = record_circuits(&state, &provider);
+        assert!(circuits.is_empty() && named.is_empty(), "that relay failed lately: every relay instead");
+        let (_, named) = forward_dial_opts(&state, provider);
+        assert!(named.is_empty(), "a dial through every relay names none");
+        // After a minute it is tried again.
+        state.named_relay_failed.insert((provider, relay), std::time::Instant::now() - NAMED_RELAY_FAILED_FOR);
+        assert_eq!(record_circuits(&state, &provider).1, vec![relay]);
+    }
+
+    /// A request that is itself a resend keeps no copy: at most one resend.
+    #[test]
+    fn a_resend_is_never_sent_again() {
+        assert_eq!(resend_copy(b"req", true, true), Some(b"req".to_vec()));
+        assert_eq!(resend_copy(b"req", false, true), None, "a resend");
+        assert_eq!(resend_copy(&vec![0u8; RESENDABLE_MAX_BYTES + 1], true, true), None, "too big");
+    }
+
+    /// A refusal is noted for the family of the connection refused (both when it isn't known), and
+    /// the connection itself is remembered for the resend rule.
+    #[test]
+    fn a_refusal_is_noted_for_its_address_family_and_connection() {
+        use libp2p::swarm::ConnectionId;
+        let mut state = LoopState::new();
+        let (peer, now) = (PeerId::random(), std::time::Instant::now());
+        let c = ConnectionId::new_unchecked(7);
+        state.conn_remote_addrs.insert(c, (peer, "/ip4/203.0.113.1/udp/4001/quic-v1".parse().unwrap(), now));
+        let v6 = conn_is_v6(&state, c);
+        assert_eq!(v6, Some(false));
+        note_refusal(&mut state, peer, c, v6, now);
+        assert!(state.direct_refused.active_over(&peer, false, now) && !state.direct_refused.active_over(&peer, true, now));
+        assert!(resend_due(c, &state.refused_conns, true));
+        let other = PeerId::random();
+        note_refusal(&mut state, other, ConnectionId::new_unchecked(8), None, now);
+        assert!(state.direct_refused.active_over(&other, false, now) && state.direct_refused.active_over(&other, true, now), "unknown: both");
+        prune_refusals(&mut state, now + RESENDABLE_FOR);
+        assert!(state.refused_conns.is_empty());
+    }
+
+    /// Provider records an idle node held age on from where they were when it went idle.
+    #[test]
+    fn records_held_while_idle_age_on_from_waking() {
+        let mut received = HashMap::new();
+        received.insert("a".to_string(), 1_000u64);
+        received.insert("b".to_string(), 9_000u64);
+        resume_ages(&mut received, 10_000, 610_000);
+        assert_eq!(received["a"], 601_000, "9 s old when idle: 9 s old on waking");
+        assert_eq!(received["b"], 609_000);
+        assert!(keep_known_peer(false, Some(received["a"]), None, 610_000), "kept after ten minutes idle");
+        let mut late = HashMap::new();
+        late.insert("c".to_string(), 700_000u64);
+        resume_ages(&mut late, 10_000, 610_000);
+        assert_eq!(late["c"], 610_000, "never in the future");
+    }
+
+    /// Going idle keeps the own provider, a peer a push stream is open with, and a LAN peer, but not
+    /// a bootstrap or relay on a private address.
+    #[test]
+    fn an_idle_node_keeps_lan_peers_but_not_its_bootstraps() {
+        let mut state = LoopState::new();
+        let (relays, prod) = production_relays();
+        state.relays = relays;
+        let (boot, lan, streamed, stranger) = (PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random());
+        state.bootstrap_peers = vec![(boot, "/ip4/172.31.21.29/tcp/4001".parse().unwrap())];
+        for p in [boot, lan, prod[0]] {
+            state.local_link_peers.insert(p, 1);
+        }
+        assert!(!kept_while_idle(&state, &boot), "a bootstrap on a private address");
+        assert!(!kept_while_idle(&state, &prod[0]), "a relay");
+        assert!(kept_while_idle(&state, &lan), "a LAN peer");
+        assert!(!kept_while_idle(&state, &stranger));
+        let _held = state.app_peers.hold(streamed);
+        assert!(kept_while_idle(&state, &streamed), "a push stream is open with it");
+    }
+
+    /// An open push stream, a pull someone waits on, and a resend waiting all count as in use.
+    #[test]
+    fn open_streams_and_waited_on_pulls_keep_the_node_busy() {
+        let mut state = LoopState::new();
+        assert!(!busy(&state));
+        let held = state.app_peers.hold(PeerId::random());
+        assert!(busy(&state), "a push stream is open");
+        drop(held);
+        assert!(!busy(&state));
+        state.pull = Some(crate::on_demand::Pull::new(PeerId::random(), std::time::Instant::now(), true, Vec::new()));
+        assert!(!busy(&state), "a timer's pull, nobody waiting");
+        let (tx, _rx) = oneshot::channel();
+        state.refresh_waiters.push(tx);
+        assert!(busy(&state), "a refresh waits on it");
+        state.pull = None;
+        state.refresh_waiters.clear();
+        let (tx, _rx) = oneshot::channel();
+        state.resend_queue.push(Resend { peer: PeerId::random(), wait_for: None, data: Vec::new(), reply: tx, at: std::time::Instant::now() });
+        assert!(busy(&state), "a resend waits");
+    }
+
+    /// A provider counts as sharing from the start: it never goes idle.
+    #[test]
+    fn a_provider_shares_before_it_announces() {
+        let mut state = LoopState::new();
+        state.reserve_policy = crate::relay::ReservePolicy::WhenSharing;
+        state.reserving = false;
+        assert!(!sharing(&state));
+        state.provides = true;
+        assert!(sharing(&state));
+        let a = crate::on_demand::Activity { sharing: sharing(&state), busy: false, catalogue_supported: true };
+        let t0 = std::time::Instant::now();
+        assert!(!crate::on_demand::should_go_idle(crate::on_demand::ConsumerConnection::OnDemand, a, t0, t0 + crate::on_demand::IDLE_AFTER));
+    }
+
+    /// A model withdrawn lately leaves the list even while the catalogue pulled before still names it;
+    /// one a provider record still names stays.
+    #[test]
+    fn a_withdrawn_model_leaves_the_list_though_the_catalogue_names_it() {
+        let mut state = LoopState::new();
+        let now = std::time::Instant::now();
+        state.catalogue.replace(
+            vec![
+                crate::registry_proto::CatalogueEntry { model_id: "gone".into(), providers: 1 },
+                crate::registry_proto::CatalogueEntry { model_id: "kept".into(), providers: 1 },
+            ],
+            Some("t".into()),
+            now,
+        );
+        assert_eq!(known_model_ids(&state), vec!["gone".to_string(), "kept".to_string()]);
+        state.withdrawn_models.insert("gone".into(), now);
+        assert_eq!(known_model_ids(&state), vec!["kept".to_string()]);
+        let mut r = record_naming(PeerId::random(), String::new());
+        r.model_id = "gone".into();
+        state.known_peers.insert("k".into(), r);
+        assert_eq!(known_model_ids(&state).len(), 2, "a provider serves it again");
+        state.known_peers.clear();
+        state.withdrawn_models.insert("gone".into(), now - WITHDRAWN_MODEL_MEMORY - std::time::Duration::from_secs(1));
+        assert_eq!(known_model_ids(&state).len(), 2, "the withdrawal is forgotten");
+    }
+
+    /// P1 closes after identify, or at a hard deadline from when it came up if identify never runs.
+    #[test]
+    fn p1_closes_at_its_deadline_without_identify() {
+        let t = std::time::Instant::now();
+        assert_eq!(relay_v6_quic_close_when(None, t), t + RELAY_V6_QUIC_HOLD);
+        let hard = t + std::time::Duration::from_secs(2);
+        assert_eq!(relay_v6_quic_close_when(Some(hard), t), hard, "the hard deadline is sooner");
+        let later = t + RELAY_V6_QUIC_MAX_HOLD;
+        assert_eq!(relay_v6_quic_close_when(Some(later), t), t + RELAY_V6_QUIC_HOLD);
+        assert!(RELAY_V6_QUIC_MAX_HOLD > RELAY_V6_QUIC_HOLD);
+    }
+
+    /// After a network change, each relay we hold a reservation on is dialled over IPv6 QUIC again.
+    #[test]
+    fn a_rebootstrap_redials_p1_for_each_reservation_kept() {
+        let mut state = LoopState::new();
+        state.ipv6_capable = true;
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let me = PeerId::random();
+        state.reserved_circuits.insert(format!("/ip6/2a01:7e01::1/udp/4001/quic-v1/p2p/{a}/p2p-circuit/p2p/{me}"));
+        state.reserved_circuits.insert(format!("/ip4/1.2.3.4/tcp/4001/p2p/{a}/p2p-circuit/p2p/{me}"));
+        state.reserved_circuits.insert(format!("/ip6/2a01:7e01::2/udp/4001/quic-v1/p2p/{b}/p2p-circuit/p2p/{me}"));
+        state.relay_listeners.insert(libp2p::core::transport::ListenerId::next(), a);
+        let dials = reservation_p1_dials(&state);
+        assert_eq!(dials.len(), 1, "only a relay we hold a listener on");
+        assert_eq!(dials[0].0, a);
+        assert_eq!(dials[0].1, format!("/ip6/2a01:7e01::1/udp/4001/quic-v1/p2p/{a}").parse::<Multiaddr>().unwrap());
+        state.relay_v6_quic_dialled.insert(a);
+        assert!(reservation_p1_dials(&state).is_empty(), "dialled since the rebootstrap");
+        state.relay_v6_quic_dialled.clear();
+        state.ipv6_capable = false;
+        assert!(reservation_p1_dials(&state).is_empty());
+    }
+}
+
+/// Fixes from the second adversarial review of the bootstrap-scaling work (29 Nov 2026).
+#[cfg(test)]
+mod second_review_tests {
+    use super::*;
+
+    /// A swarm of the node's own behaviour, listening nowhere (mDNS off), for the handlers that need
+    /// one. Its idle gate is the one the state must use.
+    fn test_swarm() -> libp2p::Swarm<OpenHydraBehaviour> {
+        let dir = tempfile::tempdir().unwrap();
+        let id = crate::identity::Identity::generate(&dir.path().join("id.key")).unwrap();
+        let opts = crate::swarm::SwarmOptions { listen_addrs: Vec::new(), enable_mdns: false, ..Default::default() };
+        crate::swarm::build_swarm(&id, opts).unwrap().0
+    }
+
+    /// A state on the swarm's idle gate, with one bootstrap `b` it is pulling the catalogue from.
+    fn pulling_from(swarm: &libp2p::Swarm<OpenHydraBehaviour>, b: PeerId) -> LoopState {
+        let mut state = LoopState::new();
+        state.idle_gate = swarm.behaviour().ip_limits.idle_gate();
+        state.consumer_mode = crate::on_demand::ConsumerConnection::OnDemand;
+        state.bootstrap_peers = vec![(b, "/ip4/127.0.0.1/tcp/9".parse().unwrap())];
+        state.pull = Some(crate::on_demand::Pull::new(b, std::time::Instant::now(), true, Vec::new()));
+        state
+    }
+
+    fn page(entries: Vec<(&str, u32)>, tag: &str) -> crate::registry_proto::CataloguePage {
+        crate::registry_proto::CataloguePage {
+            entries: entries.into_iter().map(|(m, n)| crate::registry_proto::CatalogueEntry { model_id: m.into(), providers: n }).collect(),
+            next: None,
+            tag: tag.into(),
+            unchanged: false,
+        }
+    }
+
+    /// #1: "busy, try later" is a passing failure: the bootstrap isn't marked as one without the
+    /// catalogue, the node keeps counting on the catalogue, stays idle, and pulls again when told.
+    #[tokio::test]
+    async fn a_busy_answer_is_a_passing_failure() {
+        let mut swarm = test_swarm();
+        let b = PeerId::random();
+        let mut state = pulling_from(&swarm, b);
+        state.catalogue_supported = true;
+        state.idle_gate.set_idle(true);
+        let now = std::time::Instant::now();
+        catalogue_page_arrived(&mut swarm, &mut state, b, None, Some(30), now);
+        assert!(state.catalogue_supported, "still counts on the catalogue");
+        assert!(!state.no_catalogue.backed_off(&b, now), "not marked as a bootstrap without it");
+        assert!(state.idle_gate.is_idle(), "not woken");
+        assert!(state.catalogue_busy.backed_off(&b, now + std::time::Duration::from_secs(29)));
+        assert!(state.pull.is_none());
+        let wait = state.next_pull_at.saturating_duration_since(now);
+        assert!(wait >= std::time::Duration::from_secs(30) && wait <= std::time::Duration::from_secs(33), "when it said: {wait:?}");
+        assert_eq!(state.pull_failures, 0, "no failure back-off");
+    }
+
+    /// #2: the last bootstrap answering "no catalogue" clears support before the pull ends, so the
+    /// refresh waiting on it gets the list gossip keeps, not an error.
+    #[tokio::test]
+    async fn the_last_no_catalogue_answer_gives_a_waiting_refresh_the_gossip_list() {
+        let mut swarm = test_swarm();
+        let b = PeerId::random();
+        let mut state = pulling_from(&swarm, b);
+        state.catalogue_supported = true;
+        let (tx, mut rx) = oneshot::channel();
+        state.refresh_waiters.push(tx);
+        catalogue_page_arrived(&mut swarm, &mut state, b, None, None, std::time::Instant::now());
+        assert!(!state.catalogue_supported);
+        assert_eq!(rx.try_recv().unwrap(), Ok(0), "the gossip list, not an error");
+    }
+
+    /// #3: a pull waiting on dials it didn't make fails only once none is left in flight.
+    #[test]
+    fn a_pull_fails_only_when_no_dial_to_its_bootstrap_is_left() {
+        use libp2p::swarm::ConnectionId;
+        let b = PeerId::random();
+        let mut state = LoopState::new();
+        state.pull = Some(crate::on_demand::Pull::new(b, std::time::Instant::now(), true, Vec::new()));
+        let (v4, v6) = (ConnectionId::new_unchecked(41), ConnectionId::new_unchecked(42));
+        state.dials_in_flight.insert(b, [v4, v6].into_iter().collect());
+        assert!(!pull_dial_failed(&state, b, v6, false), "the IPv4 dial is still connecting");
+        state.dials_in_flight.insert(b, [v4].into_iter().collect());
+        assert!(pull_dial_failed(&state, b, v4, false), "the last one failed");
+        assert!(!pull_dial_failed(&state, b, v4, true), "connected meanwhile");
+        assert!(!pull_dial_failed(&state, PeerId::random(), v4, false), "another peer");
+    }
+
+    /// #4: a pull that left entries out keeps no tag, so the next pull isn't answered "unchanged".
+    #[tokio::test]
+    async fn a_cut_short_catalogue_is_stored_without_its_tag() {
+        let mut swarm = test_swarm();
+        let b = PeerId::random();
+        let mut state = pulling_from(&swarm, b);
+        catalogue_page_arrived(&mut swarm, &mut state, b, Some(page(vec![("qwen3:8b", 1), ("bad\nid", 1)], "t1")), None, std::time::Instant::now());
+        assert_eq!(state.catalogue.models.len(), 1);
+        assert_eq!(state.catalogue.tag, None, "cut short: untagged");
+        state.pull = Some(crate::on_demand::Pull::new(b, std::time::Instant::now(), true, Vec::new()));
+        catalogue_page_arrived(&mut swarm, &mut state, b, Some(page(vec![("qwen3:8b", 1)], "t2")), None, std::time::Instant::now());
+        assert_eq!(state.catalogue.tag.as_deref(), Some("t2"), "whole: tagged");
+    }
+
+    /// #5: an awake node's pull dial leaves no allowance in the idle gate.
+    #[tokio::test]
+    async fn an_awake_pull_leaves_no_allowance() {
+        let mut swarm = test_swarm();
+        let b = PeerId::random();
+        let mut state = pulling_from(&swarm, b);
+        state.pull = None;
+        let gate = swarm.behaviour().ip_limits.idle_gate();
+        for _ in 0..5 {
+            pull_from_next(&mut swarm, &mut state, std::time::Instant::now(), Vec::new());
+            state.pull = None;
+            state.dials_in_flight.clear();
+        }
+        assert_eq!(gate.allowances(), 0);
+    }
+
+    /// #6: connections being closed don't count as connected for a redial.
+    #[test]
+    fn connections_being_closed_are_no_connection_for_a_redial() {
+        use libp2p::swarm::ConnectionId;
+        let b = PeerId::random();
+        let mut state = LoopState::new();
+        state.bootstrap_peers = vec![(b, "/ip4/192.0.2.7/tcp/4001".parse().unwrap())];
+        let c = ConnectionId::new_unchecked(61);
+        state.conn_remote_addrs.insert(c, (b, "/ip4/192.0.2.7/tcp/4001".parse().unwrap(), std::time::Instant::now()));
+        assert!(bootstrap_redials(&state).0.is_empty(), "connected");
+        assert!(!only_closing(&state, &b));
+        state.idle_closed.insert(c);
+        assert!(only_closing(&state, &b));
+        assert_eq!(bootstrap_redials(&state).0.len(), 1, "its only connection is closing: dialled again");
+        // The exact variant (mutation check 30 Nov: `contains("NotDialing")` also matched
+        // `DisconnectedAndNotDialing`, which would wait for the closing connection to go).
+        assert!(matches!(redial_condition(&state, &b), PeerCondition::NotDialing));
+        assert!(matches!(dial_condition(&bootstrap_redial_opts(&state, b, &state.bootstrap_peers[0].1)), PeerCondition::NotDialing));
+        assert!(matches!(dial_condition(&forward_dial_opts(&state, b).0), PeerCondition::NotDialing), "a request doesn't wait for the closing one");
+        let r = ConnectionId::new_unchecked(62);
+        state.relayed_conns.insert(r, b);
+        assert!(!only_closing(&state, &b), "a live relayed connection");
+        assert!(!only_closing(&state, &PeerId::random()), "no connection at all");
+        // With a live connection, a redial waits for it to go; a request uses it.
+        assert!(matches!(redial_condition(&state, &b), PeerCondition::DisconnectedAndNotDialing));
+        assert!(matches!(dial_condition(&bootstrap_redial_opts(&state, b, &state.bootstrap_peers[0].1)), PeerCondition::DisconnectedAndNotDialing));
+        assert!(matches!(dial_condition(&forward_dial_opts(&state, b).0), PeerCondition::Disconnected));
+    }
+
+    use libp2p::swarm::dial_opts::PeerCondition;
+
+    /// The condition `opts` was built with. libp2p keeps it crate-private, so it is read from the
+    /// `Debug` form, whole: a name that is only part of the field's value is no match.
+    fn dial_condition(opts: &libp2p::swarm::dial_opts::DialOpts) -> PeerCondition {
+        let debug = format!("{opts:?}");
+        let value = debug
+            .split_once("condition: ")
+            .and_then(|(_, rest)| rest.split([',', ' ', '}']).next())
+            .unwrap_or_else(|| panic!("no condition in {debug}"));
+        match value {
+            "Disconnected" => PeerCondition::Disconnected,
+            "NotDialing" => PeerCondition::NotDialing,
+            "DisconnectedAndNotDialing" => PeerCondition::DisconnectedAndNotDialing,
+            "Always" => PeerCondition::Always,
+            other => panic!("unknown condition {other:?} in {debug}"),
+        }
+    }
+
+    /// #7: a connection that comes up while the node is idle is closed (handled as the event loop
+    /// does), unless going idle would keep it.
+    #[tokio::test]
+    async fn a_connection_coming_up_while_idle_is_closed() {
+        use futures::StreamExt;
+        let mut swarm = test_swarm();
+        swarm.listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap()).unwrap();
+        let addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = swarm.select_next_some().await {
+                break address;
+            }
+        };
+        let mut state = LoopState::new();
+        state.idle_gate = swarm.behaviour().ip_limits.idle_gate();
+        state.idle_gate.set_idle(true);
+        let queue = SharedProxyQueue::new();
+        let mut other = libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(libp2p::tcp::Config::default(), libp2p::noise::Config::new, libp2p::yamux::Config::default)
+            .unwrap()
+            .with_behaviour(|_| libp2p::swarm::dummy::Behaviour)
+            .unwrap()
+            .with_swarm_config(|c| c.with_idle_connection_timeout(std::time::Duration::from_secs(60)))
+            .build();
+        // One of its bootstraps (a dial of ours in flight when it went idle, or the bootstrap's own):
+        // on loopback any other peer would count as a LAN peer, which going idle keeps.
+        state.bootstrap_peers = vec![(*other.local_peer_id(), addr.clone())];
+        other.dial(addr).unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut established = None;
+        loop {
+            tokio::select! {
+                e = swarm.select_next_some() => {
+                    let closed = matches!(&e, SwarmEvent::ConnectionClosed { connection_id, .. } if Some(*connection_id) == established);
+                    if let SwarmEvent::ConnectionEstablished { connection_id, .. } = &e {
+                        established = Some(*connection_id);
+                    }
+                    handle_swarm_event(e, &mut swarm, &mut state, &queue);
+                    if let Some(id) = established {
+                        if !closed {
+                            assert!(state.idle_closed.contains(&id), "closed as soon as it came up");
+                        }
+                    }
+                    if closed {
+                        break;
+                    }
+                }
+                _ = other.select_next_some() => {}
+                _ = tokio::time::sleep_until(deadline) => panic!("the connection that came up while idle stayed open"),
+            }
+        }
+        assert!(!swarm.is_connected(other.local_peer_id()));
+        // What going idle keeps is kept: the pull's bootstrap, a LAN peer.
+        let b = PeerId::random();
+        state.pull = Some(crate::on_demand::Pull::new(b, std::time::Instant::now(), true, Vec::new()));
+        assert!(!close_new_conn_while_idle(&state, &b));
+        let lan = PeerId::random();
+        state.local_link_peers.insert(lan, 1);
+        assert!(!close_new_conn_while_idle(&state, &lan));
+        state.idle_gate.set_idle(false);
+        assert!(!close_new_conn_while_idle(&state, &PeerId::random()), "awake: nothing closed");
+    }
+
+    /// #8: a bootstrap dial refused before it started leaves nothing in `bootstrap_dial_ids`.
+    #[tokio::test]
+    async fn a_bootstrap_dial_that_never_started_is_not_remembered() {
+        let mut swarm = test_swarm();
+        let mut dials: DialsInFlight = HashMap::new();
+        let mut ids = std::collections::HashSet::new();
+        // No address to dial: refused at once.
+        let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(PeerId::random()).build();
+        assert!(dial_bootstrap(&mut swarm, &mut dials, &mut ids, opts).is_err());
+        assert!(ids.is_empty());
+        let opts = bootstrap_dial_opts(PeerId::random(), &"/ip4/127.0.0.1/tcp/9".parse().unwrap());
+        let id = opts.connection_id();
+        assert!(dial_bootstrap(&mut swarm, &mut dials, &mut ids, opts).is_ok());
+        assert!(ids.contains(&id), "one that went out is");
+    }
+
+    /// #9: a node running a peer relay counts as sharing: it never goes idle.
+    #[test]
+    fn a_peer_relay_shares() {
+        let mut state = LoopState::new();
+        state.reserve_policy = crate::relay::ReservePolicy::WhenSharing;
+        state.reserving = false;
+        assert!(!sharing(&state));
+        state.peer_relay_leech = Some(Arc::new(std::sync::Mutex::new(crate::relay::LeechTable::new())));
+        assert!(sharing(&state), "runs a relay for others");
+    }
+
+    /// #10: a node reserving on every relay counts as sharing: it never goes idle.
+    #[test]
+    fn a_node_reserving_on_every_relay_shares() {
+        let mut state = LoopState::new();
+        state.reserve_policy = crate::relay::ReservePolicy::AllRelays;
+        state.reserving = true;
+        assert!(sharing(&state), "reserves on every relay");
+    }
+
+    /// #10: an idle node makes no reservation retry (its dial would be refused); it stays due.
+    #[tokio::test]
+    async fn an_idle_node_makes_no_reservation_retry() {
+        let mut swarm = test_swarm();
+        let mut state = LoopState::new();
+        state.idle_gate = swarm.behaviour().ip_limits.idle_gate();
+        let (relays, prod) = scaling_review_tests_relays();
+        state.relays = relays;
+        let circuit = reservation_circuit(&state.relays, prod[0], None).unwrap();
+        state.relay_reservation_retries.insert(prod[0], (1, tokio::time::Instant::now() - std::time::Duration::from_secs(1), circuit));
+        state.idle_gate.set_idle(true);
+        drive_reservation_retries(&mut swarm, &mut state);
+        assert!(state.relay_listeners.is_empty(), "no reservation requested while idle");
+        assert!(state.relay_reservation_retries.contains_key(&prod[0]), "still due");
+        state.idle_gate.set_idle(false);
+        drive_reservation_retries(&mut swarm, &mut state);
+        assert_eq!(state.relay_listeners.len(), 1, "awake: retried");
+    }
+
+    fn scaling_review_tests_relays() -> (Vec<Multiaddr>, Vec<PeerId>) {
+        let relays = crate::relay::relay_addrs(&[], crate::relay::PublicRelays::Auto);
+        let mut ids: Vec<PeerId> = Vec::new();
+        for id in crate::relay::relay_peer_ids(&relays) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        (relays, ids)
+    }
+
+    /// #11: while idle, a provider lost before going idle and not heard from within the grace goes;
+    /// records otherwise stay whatever their age.
+    #[test]
+    fn an_idle_node_still_drops_providers_lost_past_their_grace() {
+        let now = 10_000_000u64;
+        let old = now - KNOWN_PEER_TTL_MS - 1;
+        assert!(keep_known_peer_when(true, false, Some(old), None, now), "idle: plain age doesn't count");
+        assert!(!keep_known_peer_when(false, false, Some(old), None, now), "awake it does");
+        let lost = now - LOST_PEER_GRACE_MS;
+        assert!(!keep_known_peer_when(true, false, Some(lost - 1), Some(lost), now), "lost past the grace: gone, idle or not");
+        assert!(keep_known_peer_when(true, false, Some(lost - 1), Some(now - 1_000), now), "within the grace");
+        assert!(keep_known_peer_when(true, false, Some(lost + 1), Some(lost), now), "heard from since");
+        assert!(keep_known_peer_when(true, true, None, Some(lost), now), "connected");
+    }
+
+    /// #11: while idle with a current catalogue, a model only stale records name is left out of the
+    /// list, unless its provider is still connected.
+    #[test]
+    fn an_idle_node_lists_record_models_only_the_catalogue_confirms() {
+        let mut state = LoopState::new();
+        let now = std::time::Instant::now();
+        state.catalogue.replace(vec![crate::registry_proto::CatalogueEntry { model_id: "listed".into(), providers: 1 }], Some("t".into()), now);
+        let (gone, kept) = (PeerId::random(), PeerId::random());
+        for (key, peer, model) in [("a", gone, "stale"), ("b", kept, "local"), ("c", gone, "listed")] {
+            state.known_peers.insert(key.into(), PeerRecord { model_id: model.into(), libp2p_peer_id: peer.to_string(), ..Default::default() });
+        }
+        state.conn_remote_addrs.insert(libp2p::swarm::ConnectionId::new_unchecked(71), (kept, "/ip4/192.168.1.5/tcp/4001".parse().unwrap(), now));
+        assert_eq!(known_model_ids(&state), vec!["listed", "local", "stale"], "awake: gossip keeps records current");
+        state.idle_gate.set_idle(true);
+        assert_eq!(known_model_ids(&state), vec!["listed", "local"], "idle: the catalogue says what is served");
+        state.catalogue = Default::default();
+        assert_eq!(known_model_ids(&state).len(), 3, "no current catalogue: the records as they are");
+    }
+
+    /// #13: on a private deployment (no OpenHydra relays) the bootstraps aren't "own" ones reserved
+    /// on all: the nearest two, as policy B says.
+    #[test]
+    fn a_private_deployment_reserves_on_its_nearest_two_bootstraps() {
+        let mut state = LoopState::new();
+        state.reserve_policy = crate::relay::ReservePolicy::WhenSharing;
+        state.reserving = true;
+        let ids: Vec<PeerId> = (0..3).map(|_| PeerId::random()).collect();
+        state.bootstrap_peers = ids.iter().enumerate().map(|(i, p)| (*p, format!("/ip4/10.0.0.{}/tcp/4001", i + 1).parse().unwrap())).collect();
+        state.relays = crate::relay::relay_addrs(&state.bootstrap_peers, crate::relay::PublicRelays::Off);
+        let now = std::time::Instant::now();
+        for (i, p) in ids.iter().enumerate() {
+            state.relay_connected_at.insert(*p, now + std::time::Duration::from_secs(i as u64));
+        }
+        assert!(own_bootstrap_relays(&state).is_empty());
+        assert_eq!(reserve_target(&state), RESERVE_ON);
+        let picks: Vec<PeerId> = relays_to_reserve(&state).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(picks, vec![ids[0], ids[1]], "the nearest two");
+    }
+
+    /// #14: an own bootstrap refusing us isn't counted as pending, so two OpenHydra relays are held
+    /// meanwhile.
+    #[test]
+    fn an_own_bootstrap_refusing_us_leaves_room_for_two_others() {
+        let own = PeerId::random();
+        let mut state = LoopState::new();
+        state.reserve_policy = crate::relay::ReservePolicy::WhenSharing;
+        state.reserving = true;
+        state.bootstrap_peers = vec![(own, "/ip4/192.0.2.10/tcp/4001".parse().unwrap())];
+        state.relays = crate::relay::relay_addrs(&state.bootstrap_peers, crate::relay::PublicRelays::On);
+        let (_, prod) = scaling_review_tests_relays();
+        let now = std::time::Instant::now();
+        for (i, p) in [own, prod[0], prod[1]].iter().enumerate() {
+            state.relay_connected_at.insert(*p, now + std::time::Duration::from_secs(i as u64));
+        }
+        state.relay_avoid.insert(own, now);
+        let picks: Vec<PeerId> = relays_to_reserve(&state).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(picks, vec![prod[0], prod[1]], "two others while the own one refuses");
+    }
+
+    /// #15: a relay connection clears only that relay's failure for the peer; a direct one none.
+    #[test]
+    fn only_the_relay_that_reached_a_peer_is_cleared() {
+        let mut state = LoopState::new();
+        let (peer, dead, alive) = (PeerId::random(), PeerId::random(), PeerId::random());
+        let now = std::time::Instant::now();
+        note_named_relays_failed(&mut state, peer, &[dead, alive], now);
+        clear_named_relay_failed(&mut state, peer, &"/ip4/192.0.2.9/tcp/4001".parse().unwrap());
+        assert_eq!(state.named_relay_failed.len(), 2, "a direct connection clears nothing");
+        clear_named_relay_failed(&mut state, peer, &format!("/ip4/192.0.2.9/tcp/4001/p2p/{alive}/p2p-circuit/p2p/{peer}").parse().unwrap());
+        assert!(state.named_relay_failed.contains_key(&(peer, dead)), "the dead named relay is still passed over");
+        assert!(!state.named_relay_failed.contains_key(&(peer, alive)));
+    }
+
+    /// #15: losing the reservation on the relay our record names schedules a re-announce.
+    #[test]
+    fn losing_the_named_relays_reservation_re_announces() {
+        let mut state = LoopState::new();
+        let (dead, alive) = (PeerId::random(), PeerId::random());
+        let now = std::time::Instant::now();
+        state.announced = true;
+        state.record_named_relay = Some(dead);
+        named_relay_lost(&mut state, alive, now, 0.0);
+        assert!(state.reannounce_for_reservation_due_at.is_none(), "not the relay the record names");
+        named_relay_lost(&mut state, dead, now, 0.5);
+        let at = state.reannounce_for_reservation_due_at.expect("re-announce scheduled");
+        assert!(at > now && at <= now + REANNOUNCE_FOR_RESERVATION_JITTER, "soon, jittered");
+    }
+
+    /// #17: no copy of a fire-and-forget request (it can never be resent).
+    #[test]
+    fn a_fire_and_forget_request_keeps_no_copy() {
+        assert_eq!(resend_copy(b"req", true, false), None, "fire-and-forget: never resent");
+        assert!(resend_copy(b"req", true, true).is_some());
+    }
+
+    /// #17: the resend window starts when the request went out on a connection.
+    #[test]
+    fn the_resend_window_starts_when_the_request_went_out() {
+        use libp2p::swarm::ConnectionId;
+        let t = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        assert!(resend_copy_kept(t, None, t + s(10)), "still waiting for its connection");
+        assert!(!resend_copy_kept(t, Some(ConnectionId::new_unchecked(1)), t + RESENDABLE_FOR));
+        assert!(!resend_copy_kept(t, None, t + RESEND_COPY_WAITS_FOR), "bounded");
+    }
+
+    /// #17: a young direct connection's failure waits for its close (TCP has no close code).
+    #[test]
+    fn a_failure_with_a_young_direct_connection_waits_for_its_close() {
+        use libp2p::swarm::ConnectionId;
+        let t = std::time::Instant::now();
+        let mut state = LoopState::new();
+        let peer = PeerId::random();
+        let young = ConnectionId::new_unchecked(81);
+        state.conn_remote_addrs.insert(young, (peer, "/ip4/192.0.2.5/tcp/4001".parse().unwrap(), t));
+        state.dialled_direct_since.insert(young, t);
+        let closed = request_response::OutboundFailure::ConnectionClosed;
+        assert!(hold_failure_for_close(&state, young, &closed, t + std::time::Duration::from_millis(5)), "TCP: the close will tell");
+        assert!(!hold_failure_for_close(&state, young, &closed, t + REFUSED_WITHIN), "too old to be a refusal");
+        assert!(!hold_failure_for_close(&state, young, &request_response::OutboundFailure::Timeout, t), "not lost with it");
+    }
+
+    /// #17: a resend goes only on relayed or proven connections.
+    #[test]
+    fn a_resend_goes_only_on_a_relayed_or_proven_connection() {
+        use libp2p::swarm::ConnectionId;
+        let t = std::time::Instant::now();
+        let mut state = LoopState::new();
+        let peer = PeerId::random();
+        let young = ConnectionId::new_unchecked(81);
+        state.conn_remote_addrs.insert(young, (peer, "/ip4/192.0.2.5/tcp/4001".parse().unwrap(), t));
+        state.dialled_direct_since.insert(young, t);
+        assert!(!resend_path_ready(&state, &peer, t + std::time::Duration::from_millis(5)), "a young direct connection may be refused too");
+        assert!(resend_path_ready(&state, &peer, t + REFUSED_WITHIN), "it outlived the window");
+        state.dialled_direct_since.clear();
+        state.conn_remote_addrs.clear();
+        assert!(!resend_path_ready(&state, &peer, t), "no connection");
+        state.relayed_conns.insert(ConnectionId::new_unchecked(82), peer);
+        assert!(resend_path_ready(&state, &peer, t), "relayed");
+    }
+
+    /// #18: a refused peer is dialled through the relays its record names, not every relay, and
+    /// over IPv6 too when only IPv4 refused us.
+    #[test]
+    fn a_refused_peer_is_dialled_through_its_records_relays_and_its_other_family() {
+        let mut state = LoopState::new();
+        let (relays, prod) = scaling_review_tests_relays();
+        state.relays = relays;
+        state.ipv6_capable = true;
+        let provider = PeerId::random();
+        let relay = prod[1];
+        state.known_peers.insert("k".into(), PeerRecord {
+            model_id: "m".into(),
+            libp2p_peer_id: provider.to_string(),
+            relay_address: format!("/ip4/45.79.190.172/tcp/4001/p2p/{relay}/p2p-circuit"),
+            ..Default::default()
+        });
+        let v6: Multiaddr = "/ip6/2001:db8::7/udp/4001/quic-v1".parse().unwrap();
+        state.peer_quic_addrs.insert(provider, vec![v6.clone()]);
+        let now = std::time::Instant::now();
+        state.direct_refused.note(provider, false, now);
+        let (addrs, named) = refused_dial_addrs(&state, &provider, now).unwrap();
+        assert_eq!(named, vec![relay]);
+        for a in addrs.iter().filter(|a| circuit_relay(a).is_some()) {
+            assert_eq!(circuit_relay(a), Some(relay), "only the record's relay: {a}");
+        }
+        assert!(addrs.contains(&v6.clone().with(libp2p::multiaddr::Protocol::P2p(provider))), "IPv6 wasn't refused: {addrs:?}");
+        state.direct_refused.note(provider, true, now);
+        let (addrs, _) = refused_dial_addrs(&state, &provider, now).unwrap();
+        assert!(addrs.iter().all(|a| circuit_relay(a).is_some()), "both refused: relays only");
+    }
+
+    /// #19: a busy relay puts P1's close off only up to the cap.
+    #[test]
+    fn a_busy_relay_puts_p1_off_only_up_to_the_cap() {
+        let t = std::time::Instant::now();
+        assert!(p1_close_put_off(true, t, t + RELAY_V6_QUIC_MAX_HOLD));
+        assert!(!p1_close_put_off(true, t, t + RELAY_V6_QUIC_BUSY_CAP), "the cap");
+        assert!(!p1_close_put_off(false, t, t));
+    }
+}
+
+#[cfg(test)]
+mod reannounce_for_bootstrap_tests {
+    use super::*;
+
+    /// Review 1 Dec (restored with the registry lookups): only a lookup started after a model's
+    /// invalidate clears its wait flag; one already running when every candidate failed doesn't.
+    #[test]
+    fn only_a_lookup_started_after_the_invalidate_clears_it() {
+        assert!(lookup_clears_wait(None, 0));
+        assert!(lookup_clears_wait(Some(5), 5), "started after the invalidate numbered 5");
+        assert!(lookup_clears_wait(Some(5), 6));
+        assert!(!lookup_clears_wait(Some(5), 4), "running already when every candidate failed");
+    }
+
+    /// Review 1 Dec: a node that announces re-announces when one of its bootstraps joins the topic
+    /// (a new home, a new relay), at most once per 10 s; never for another peer, never if it doesn't
+    /// announce.
+    #[test]
+    fn a_bootstrap_joining_the_topic_brings_a_re_announce() {
+        let mut state = LoopState::new();
+        let (b, other) = (PeerId::random(), PeerId::random());
+        state.bootstrap_peers = vec![(b, "/ip4/192.0.2.1/tcp/4001".parse().unwrap())];
+        let t0 = std::time::Instant::now();
+        assert!(!reannounce_for_bootstrap(&mut state, &b, t0), "nothing announced yet");
+        state.announced = true;
+        assert!(reannounce_for_bootstrap(&mut state, &b, t0));
+        assert!(!reannounce_for_bootstrap(&mut state, &b, t0 + std::time::Duration::from_secs(5)), "within 10 s");
+        assert!(reannounce_for_bootstrap(&mut state, &b, t0 + REANNOUNCE_FOR_BOOTSTRAP_EVERY));
+        assert!(!reannounce_for_bootstrap(&mut state, &other, t0 + REANNOUNCE_FOR_BOOTSTRAP_EVERY * 3), "not a bootstrap");
+        // With the hold rule on, only a held one (this node shares: its two nearest): a short-lived
+        // extra, the third, isn't reason to announce.
+        assert!(state.reserving);
+        let (second, extra) = (PeerId::random(), PeerId::random());
+        state.bootstrap_peers.push((second, "/ip4/192.0.2.2/tcp/4001".parse().unwrap()));
+        state.bootstrap_peers.push((extra, "/ip4/192.0.2.3/tcp/4001".parse().unwrap()));
+        state.hold = crate::bootstrap_hold::BootstrapHold::new(true, None);
+        state.hold.start_epoch(t0, &[]);
+        state.hold.connected(b, t0);
+        state.hold.connected(second, t0);
+        state.hold.connected(extra, t0);
+        let later = t0 + REANNOUNCE_FOR_BOOTSTRAP_EVERY * 10;
+        assert!(!reannounce_for_bootstrap(&mut state, &extra, later), "not held");
+        assert!(reannounce_for_bootstrap(&mut state, &b, later), "the home");
+    }
+}
+
+/// Fix plan A: an owner of an active private swarm stays reachable while the node runs.
+#[cfg(test)]
+mod swarm_reach_tests {
+    use super::*;
+
+    fn test_swarm() -> libp2p::Swarm<OpenHydraBehaviour> {
+        let dir = tempfile::tempdir().unwrap();
+        let id = crate::identity::Identity::generate(&dir.path().join("id.key")).unwrap();
+        let opts = crate::swarm::SwarmOptions { listen_addrs: Vec::new(), enable_mdns: false, ..Default::default() };
+        crate::swarm::build_swarm(&id, opts).unwrap().0
+    }
+
+    /// Turned on, a consumer-only node (a gateway that owns a swarm) counts as sharing (never idles,
+    /// woken if idle), reserves, and holds one reservation, or the usual two once it shares; turned
+    /// off, it lets its reservations go and may idle again. A provider keeps reserving either way.
+    #[tokio::test]
+    async fn a_swarm_owner_is_kept_reachable_while_it_runs() {
+        let mut swarm = test_swarm();
+        let mut state = LoopState::new();
+        state.idle_gate = swarm.behaviour().ip_limits.idle_gate();
+        state.reserve_policy = crate::relay::ReservePolicy::WhenSharing;
+        state.reserving = false;
+        state.consumer_mode = crate::on_demand::ConsumerConnection::OnDemand;
+        assert!(!sharing(&state));
+        state.idle_gate.set_idle(true);
+
+        set_swarm_reach(&mut swarm, &mut state, 1);
+        assert!(sharing(&state), "never idles while it owns an active swarm");
+        assert!(!state.idle_gate.is_idle(), "woken");
+        assert!(state.reserving);
+        assert_eq!((reserve_on_count(&state), reserve_target(&state)), (1, 1), "one reservation when not sharing");
+        state.announced = true;
+        assert_eq!(reserve_on_count(&state), RESERVE_ON, "the usual two once it shares");
+        state.announced = false;
+
+        // A reservation held, then turned off: let go, and it may idle again.
+        let held = libp2p::core::transport::ListenerId::next();
+        state.relay_listeners.insert(held, PeerId::random());
+        set_swarm_reach(&mut swarm, &mut state, 0);
+        assert!(!sharing(&state) && !state.reserving);
+        assert!(state.relay_listeners.is_empty() && state.released_listeners.contains(&held), "released as ours, not lost");
+
+        // A provider (or a node that announced) keeps reserving when its swarms go quiet.
+        state.provides = true;
+        state.reserving = true;
+        set_swarm_reach(&mut swarm, &mut state, 1);
+        assert_eq!(reserve_on_count(&state), RESERVE_ON);
+        set_swarm_reach(&mut swarm, &mut state, 0);
+        assert!(state.reserving && sharing(&state));
     }
 }

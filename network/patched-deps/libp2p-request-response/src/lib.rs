@@ -503,6 +503,17 @@ where
         self.oh_reading.iter().any(|(p, _, _)| p == peer)
     }
 
+    /// OpenHydra patch (29 Nov 2026): the connection an outbound request went out on, while it waits
+    /// for its response there; `None` while it waits for a connection (a dial). OpenHydra resends a
+    /// request a refused connection took down, and only one that went out on that connection.
+    pub fn oh_connection_of(&self, peer: &PeerId, request_id: &OutboundRequestId) -> Option<ConnectionId> {
+        self.connected
+            .get(peer)?
+            .iter()
+            .find(|c| c.pending_outbound_responses.contains(request_id))
+            .map(|c| c.id)
+    }
+
     pub fn is_pending_outbound(&self, peer: &PeerId, request_id: &OutboundRequestId) -> bool {
         // Check if request is already sent on established connection.
         let est_conn = self

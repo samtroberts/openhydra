@@ -111,6 +111,9 @@ pub struct TransferStats {
     /// transaction, so kept out of `tokens_served` and the per-model served totals.
     pub tokens_local: AtomicU64,
     per_model: Mutex<HashMap<String, ModelStats>>,
+    /// Fix plan J (J6), provider-side: what each private swarm's members used, by the quota class
+    /// their credential names (`(swarm, class)`). Metering only: the receipt is unchanged.
+    swarm_usage: Mutex<HashMap<(String, String), SwarmUsage>>,
     /// Per-model consumed aggregates (consumer/gateway side). TPS is not meaningful here.
     consumed_per_model: Mutex<HashMap<String, ModelStats>>,
     /// Newest-first ring of recent ledger rows (both `served` and `used`), for the Ledger view.
@@ -119,6 +122,74 @@ pub struct TransferStats {
     /// by the provider on each announce and read by the `/status/share` endpoint. Empty for the
     /// consumer/gateway role, which announces nothing.
     share: Mutex<crate::share_policy::ShareStatusView>,
+    /// Provider-side: "Announce now" requests and when the provider last announced, shared by the
+    /// status endpoint (which takes the requests) and the provider's serve loop (which runs them).
+    pub announce_requests: AnnounceRequests,
+}
+
+/// The least time between an announce and one "Announce now" asks for. Each is a full announce of
+/// every model, and a bootstrap takes 300 messages from one author at once and then 3 a second: a
+/// 100-model provider clicking three or four times in a row had its announcements dropped
+/// (adversarial review 29 Nov).
+pub const MANUAL_ANNOUNCE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// "Announce now" (`POST /control/announce`: the app's button, `openhydra-agent announce`). Kept
+/// apart from the network generation, which it used to bump: the serve loop could not tell a
+/// request from a network change (it logged one as the other), and nothing could rate-limit the
+/// requests without also delaying a re-announce after a real network change.
+#[derive(Debug, Default)]
+pub struct AnnounceRequests {
+    inner: Mutex<AnnounceRequestState>,
+}
+
+#[derive(Debug, Default)]
+struct AnnounceRequestState {
+    /// Requests taken so far; the serve loop owes an announce while this is past what it last saw.
+    requested: u64,
+    /// When the provider last announced successfully (any reason).
+    announced_at: Option<std::time::Instant>,
+}
+
+/// The answer to an "Announce now" request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnounceAnswer {
+    /// The serve loop announces at its next tick.
+    Queued,
+    /// The provider announced `seconds_ago` seconds ago; another may be asked for in `retry_in`.
+    Recent { seconds_ago: u64, retry_in: u64 },
+}
+
+impl AnnounceRequests {
+    /// Take a request made at `now`, unless the provider announced less than
+    /// [`MANUAL_ANNOUNCE_MIN_INTERVAL`] before it.
+    pub fn request(&self, now: std::time::Instant) -> AnnounceAnswer {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = s.announced_at {
+            let ago = now.saturating_duration_since(at);
+            if ago < MANUAL_ANNOUNCE_MIN_INTERVAL {
+                let retry_in = (MANUAL_ANNOUNCE_MIN_INTERVAL - ago).as_secs_f64().ceil() as u64;
+                return AnnounceAnswer::Recent { seconds_ago: ago.as_secs(), retry_in };
+            }
+        }
+        s.requested += 1;
+        AnnounceAnswer::Queued
+    }
+
+    /// How many requests have been taken.
+    pub fn requested(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).requested
+    }
+
+    /// The provider announced successfully at `at`.
+    pub fn announced(&self, at: std::time::Instant) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).announced_at = Some(at);
+    }
+
+    /// When the provider last announced successfully, if it has. Read-only, so a test can watch the
+    /// serve loop record its announces without taking a request (mutation check 30 Nov).
+    pub fn announced_at(&self) -> Option<std::time::Instant> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).announced_at
+    }
 }
 
 impl TransferStats {
@@ -153,6 +224,38 @@ impl TransferStats {
             entry.tps_n += 1;
             entry.avg_native_tps = (entry.tps_sum / entry.tps_n.max(1) as f64 * 10.0).round() / 10.0;
         }
+    }
+
+    /// Fix plan J (J6): meter one serve to a private swarm's member under its credential's quota
+    /// class (empty: `default`). At most [`MAX_SWARM_USAGE_ROWS`] rows; past that, new ones fold
+    /// into `(swarm, "other")`. Metering only: nothing is refused or billed by it.
+    pub fn record_swarm_usage(&self, swarm: &str, quota_class: &str, tokens: u64) {
+        let class: String = match quota_class.trim() {
+            "" => "default".to_string(),
+            c => c.chars().take(MAX_QUOTA_CLASS_CHARS).collect(),
+        };
+        let swarm: String = swarm.chars().take(128).collect();
+        if let Ok(mut map) = self.swarm_usage.lock() {
+            let key = if map.len() >= MAX_SWARM_USAGE_ROWS && !map.contains_key(&(swarm.clone(), class.clone())) {
+                (swarm, "other".to_string())
+            } else {
+                (swarm, class)
+            };
+            let e = map.entry(key).or_default();
+            e.requests += 1;
+            e.tokens += tokens;
+        }
+    }
+
+    /// Fix plan J (J6): the metered rows, by swarm then class.
+    pub fn swarm_usage_rows(&self) -> Vec<SwarmUsageRow> {
+        let mut rows: Vec<SwarmUsageRow> = self
+            .swarm_usage
+            .lock()
+            .map(|m| m.iter().map(|((swarm, class), u)| SwarmUsageRow { swarm: swarm.clone(), quota_class: class.clone(), requests: u.requests, tokens: u.tokens }).collect())
+            .unwrap_or_default();
+        rows.sort_by(|a, b| (&a.swarm, &a.quota_class).cmp(&(&b.swarm, &b.quota_class)));
+        rows
     }
 
     /// Record one completed **consumption** (called by the consumer after a completion). The
@@ -269,6 +372,7 @@ impl TransferStats {
             credits_spent: self.credits_spent.load(Ordering::Relaxed),
             tokens_local: self.tokens_local.load(Ordering::Relaxed),
             per_model: self.per_model.lock().map(|m| m.clone()).unwrap_or_default(),
+            swarm_usage: self.swarm_usage_rows(),
             consumed_per_model: self.consumed_per_model.lock().map(|m| m.clone()).unwrap_or_default(),
             recent: self.recent.lock().map(|r| r.iter().cloned().collect()).unwrap_or_default(),
         }
@@ -292,8 +396,31 @@ struct TransfersView {
     credits_spent: u64,
     tokens_local: u64,
     per_model: HashMap<String, ModelStats>,
+    /// Fix plan J (J6): private swarms' use, by quota class.
+    swarm_usage: Vec<SwarmUsageRow>,
     consumed_per_model: HashMap<String, ModelStats>,
     recent: Vec<LedgerRow>,
+}
+
+/// Fix plan J (J6): how many `(swarm, quota class)` rows the provider keeps.
+pub const MAX_SWARM_USAGE_ROWS: usize = 256;
+/// Fix plan J (J6): a quota class is cut to this many characters.
+pub const MAX_QUOTA_CLASS_CHARS: usize = 64;
+
+/// One private swarm's use under one quota class (provider-side, since this process started).
+#[derive(Debug, Default, Clone, Copy)]
+struct SwarmUsage {
+    requests: u64,
+    tokens: u64,
+}
+
+/// One `(swarm, quota class)` row of [`TransferStats::swarm_usage_rows`].
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SwarmUsageRow {
+    pub swarm: String,
+    pub quota_class: String,
+    pub requests: u64,
+    pub tokens: u64,
 }
 
 /// One counterparty's earned reputation for one model (consumer-side). Reputation is per
@@ -401,6 +528,11 @@ impl EconomyStats {
     }
 }
 
+/// Set to `1` to allow the control actions on a non-loopback `--status-bind`. Off by default: the
+/// bearer token travels in clear over plain HTTP there, and the reads (which keep working, with a
+/// warning, as before) are the least a remote dashboard needs (adversarial review 29 Nov).
+pub const REMOTE_CONTROL_ENV: &str = "OPENHYDRA_STATUS_REMOTE_CONTROL";
+
 /// Everything the status server needs, bundled for the serving thread.
 pub struct StatusServer {
     pub role: &'static str,
@@ -416,6 +548,10 @@ pub struct StatusServer {
     pub started_at_ms: u64,
     /// Required bearer token, if any (`OPENHYDRA_STATUS_TOKEN`).
     pub token: Option<String>,
+    /// The two control actions (`POST /control/announce`, `POST /control/refresh`), if this role
+    /// offers them. They need the bearer token, whatever `token` is for reads: a page in a browser
+    /// can't send one, so it can't trigger them.
+    pub control: Option<openhydra_network::handle::ControlClient>,
 }
 
 impl StatusServer {
@@ -424,12 +560,30 @@ impl StatusServer {
     pub fn spawn(self, addr: &str) -> Result<std::net::SocketAddr, String> {
         let listener = TcpListener::bind(addr).map_err(|e| format!("status bind {addr}: {e}"))?;
         let local = listener.local_addr().map_err(|e| e.to_string())?;
+        let remote_control = std::env::var(REMOTE_CONTROL_ENV).is_ok_and(|v| v == "1");
+        let control_refused = !local.ip().is_loopback() && !remote_control;
         if !local.ip().is_loopback() {
+            // Say everything a non-loopback bind exposes, not just the reads (adversarial review
+            // 29 Nov): the bearer token travels in clear over plain HTTP, so anyone on the path can
+            // read it and then use whatever it unlocks.
             eprintln!(
-                "openhydra-agent: WARNING — status endpoint bound to non-loopback {local}; \
-                 anyone who can reach it can read peer/DHT state"
+                "openhydra-agent: WARNING — status endpoint bound to non-loopback {local}: anyone who \
+                 can reach it can read peer/DHT/transfer state (unless OPENHYDRA_STATUS_TOKEN is set), \
+                 and the token travels in clear over plain HTTP. {}",
+                if control_refused {
+                    format!("Its control actions (announce, refresh) are off on this bind; set {REMOTE_CONTROL_ENV}=1 to allow them.")
+                } else {
+                    format!("{REMOTE_CONTROL_ENV}=1: its control actions (announce, refresh) are on for anyone holding the token.")
+                },
             );
         }
+        self.serve(listener, control_refused);
+        Ok(local)
+    }
+
+    /// Serve `listener` forever on a background thread; `control_refused` turns the control actions
+    /// off (a non-loopback bind without the opt-in).
+    fn serve(self, listener: TcpListener, control_refused: bool) {
         let server = Arc::new(self);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -437,14 +591,13 @@ impl StatusServer {
                 let server = Arc::clone(&server);
                 // Tiny one-shot responses; a thread per connection is plenty here.
                 std::thread::spawn(move || {
-                    let _ = server.handle(stream);
+                    let _ = server.handle(stream, control_refused);
                 });
             }
         });
-        Ok(local)
     }
 
-    fn handle(&self, mut stream: TcpStream) -> std::io::Result<()> {
+    fn handle(&self, mut stream: TcpStream, control_refused: bool) -> std::io::Result<()> {
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut request_line = String::new();
@@ -479,7 +632,8 @@ impl StatusServer {
             }
         }
 
-        if method != "GET" {
+        let control_path = path.starts_with("/control/");
+        if method != "GET" && !(method == "POST" && control_path) {
             return respond(&mut stream, 405, r#"{"error":"GET only"}"#);
         }
         // Bound to loopback: answer only requests addressed to loopback (DNS rebinding, as on the
@@ -489,8 +643,61 @@ impl StatusServer {
                 return respond(&mut stream, 403, r#"{"error":"loopback host names only"}"#);
             }
         }
+        // An empty token counts as none: control must never be one empty bearer away. Checked before
+        // the bearer, so an agent started with OPENHYDRA_STATUS_TOKEN empty says why control is
+        // refused instead of a 401 no bearer could ever pass.
+        if control_path && method == "POST" && self.token.as_deref().is_none_or(str::is_empty) {
+            return respond(&mut stream, 403, r#"{"error":"control needs OPENHYDRA_STATUS_TOKEN set on the agent"}"#);
+        }
         if !authorized {
             return respond(&mut stream, 401, r#"{"error":"missing/invalid bearer token"}"#);
+        }
+
+        // Phase 2b: the control actions, POST and bearer token only.
+        if control_path {
+            if method != "POST" {
+                return respond(&mut stream, 405, r#"{"error":"POST only"}"#);
+            }
+            // On a non-loopback bind the token crosses the network in clear, so a control action
+            // there needs the operator's explicit opt-in (adversarial review 29 Nov).
+            if control_refused {
+                return respond(
+                    &mut stream,
+                    403,
+                    &json(&ErrBody {
+                        error: format!("control actions are off on a non-loopback --status-bind; start the agent with {REMOTE_CONTROL_ENV}=1 to allow them"),
+                    }),
+                );
+            }
+            let Some(control) = &self.control else {
+                return respond(&mut stream, 404, r#"{"error":"no control actions on this role"}"#);
+            };
+            return match path.split('?').next().unwrap_or(path) {
+                // Announcing is the provider's job. On a gateway the generation bump this makes
+                // only clears a discovery cache, so a 200 "queued" there would claim an announce
+                // that never happens (adversarial review 29 Nov).
+                "/control/announce" if self.role != "provider" => respond(
+                    &mut stream,
+                    404,
+                    &json(&ErrBody { error: format!("announce is a provider action; this agent is a {}", self.role) }),
+                ),
+                // Taken by the provider's serve loop through the shared stats, not by bumping the
+                // network generation (see `AnnounceRequests`); refused within
+                // MANUAL_ANNOUNCE_MIN_INTERVAL of the last announce.
+                "/control/announce" => match self.stats.announce_requests.request(std::time::Instant::now()) {
+                    AnnounceAnswer::Queued => respond(&mut stream, 200, r#"{"ok":true,"announce":"queued"}"#),
+                    AnnounceAnswer::Recent { seconds_ago, retry_in } => respond(
+                        &mut stream,
+                        200,
+                        &format!(r#"{{"ok":true,"announce":"recent","seconds_ago":{seconds_ago},"retry_in":{retry_in}}}"#),
+                    ),
+                },
+                "/control/refresh" => match control.refresh_models() {
+                    Ok(n) => respond(&mut stream, 200, &format!(r#"{{"ok":true,"models":{n}}}"#)),
+                    Err(e) => respond(&mut stream, 502, &json(&ErrBody { error: e })),
+                },
+                _ => respond(&mut stream, 404, r#"{"error":"unknown path"}"#),
+            };
         }
 
         // Route: /healthz is tokenless-cheap; everything else serializes a view.
@@ -507,6 +714,7 @@ impl StatusServer {
                     network: net,
                     transfers: self.stats.snapshot(),
                     economy: self.economy.snapshot(),
+                    swarms: crate::swarm_sync::reconnect_state(),
                 }),
                 Err(e) => return respond(&mut stream, 500, &json(&ErrBody { error: e })),
             },
@@ -553,6 +761,9 @@ struct FullStatus<'a> {
     network: openhydra_network::types::StatusSnapshot,
     transfers: TransfersView,
     economy: EconomyView,
+    /// Fix plan G: the private swarms read on demand now ("Reconnecting to your swarm…") and the
+    /// last such read, for the app (never in an API response).
+    swarms: crate::swarm_sync::ReconnectState,
 }
 
 /// Wall-clock seconds since `started_at_ms` (saturating; 0 if the clock went backwards).
@@ -622,14 +833,28 @@ mod auth_tests {
     }
 }
 
-fn respond(stream: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
-    let reason = match code {
+/// The standard reason phrase for each status this server sends. Every code has its own: the
+/// catch-all used to label a 403 or a 502 "Internal Server Error" (adversarial review 29 Nov).
+fn reason_phrase(code: u16) -> &'static str {
+    match code {
         200 => "OK",
+        400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
-        _ => "Internal Server Error",
-    };
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        // The reason phrase is advisory (RFC 9112 §4); an unlisted code gets a neutral one rather
+        // than a wrong one.
+        _ => "Unknown",
+    }
+}
+
+fn respond(stream: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
+    let reason = reason_phrase(code);
     write!(
         stream,
         "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -667,6 +892,31 @@ mod tests {
         assert_eq!(llama.tokens, 30);
         assert_eq!(llama.avg_native_tps, 100.0);
         assert_eq!(view.per_model["tinyllama"].avg_native_tps, 0.0);
+    }
+
+    /// Fix plan J (J6): private swarms' use is metered by quota class (empty: `default`), bounded,
+    /// and shown in the transfers view.
+    #[test]
+    fn swarm_use_is_metered_by_quota_class_and_bounded() {
+        let s = TransferStats::default();
+        s.record_swarm_usage("swarmA", "gold", 10);
+        s.record_swarm_usage("swarmA", "gold", 5);
+        s.record_swarm_usage("swarmA", "", 7);
+        s.record_swarm_usage("swarmB", &"x".repeat(500), 1);
+        let rows = s.swarm_usage_rows();
+        assert_eq!(rows.len(), 3);
+        assert_eq!((rows[0].quota_class.as_str(), rows[0].requests, rows[0].tokens), ("default", 1, 7));
+        assert_eq!((rows[1].quota_class.as_str(), rows[1].requests, rows[1].tokens), ("gold", 2, 15));
+        assert_eq!(rows[2].quota_class.len(), MAX_QUOTA_CLASS_CHARS, "a long class is cut");
+        assert_eq!(s.snapshot().swarm_usage, rows, "in the transfers view");
+        // Bounded: past the cap, new classes fold into "other"; known rows still count.
+        for i in 0..MAX_SWARM_USAGE_ROWS {
+            s.record_swarm_usage("swarmC", &format!("c{i}"), 1);
+        }
+        assert!(s.swarm_usage_rows().len() <= MAX_SWARM_USAGE_ROWS + 1);
+        assert!(s.swarm_usage_rows().iter().any(|r| r.swarm == "swarmC" && r.quota_class == "other"));
+        s.record_swarm_usage("swarmA", "gold", 1);
+        assert_eq!(s.swarm_usage_rows().iter().find(|r| r.swarm == "swarmA" && r.quota_class == "gold").unwrap().tokens, 16);
     }
 
     #[test]
@@ -754,6 +1004,9 @@ mod tests {
             enable_connection_reversal: false,
             pcp_gateway: None,
             public_relays: openhydra_network::relay::PublicRelays::Off,
+            reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+            consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+            provides: false,
         };
         let net = openhydra_network::handle::NetworkHandle::start(config).unwrap();
         let stats = Arc::new(TransferStats::default());
@@ -774,6 +1027,7 @@ mod tests {
             economy: Arc::new(EconomyStats::default()),
             started_at_ms: 0,
             token: Some("s3cret".into()),
+            control: Some(net.control_client()),
         }
         .spawn("127.0.0.1:0")
         .unwrap();
@@ -813,5 +1067,127 @@ mod tests {
         assert_eq!(sbody["share_mode"], "list");
         assert_eq!(sbody["shared_models"], serde_json::json!(["m1", "m2"]));
         assert_eq!(sbody["announced_models"], serde_json::json!(["m1"]));
+
+        // Phase 2b controls: POST with the token only; reads stay GET only.
+        let send = |method: &str, path: &str, auth: Option<&str>| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let auth_line = auth.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+            write!(s, "{method} {path} HTTP/1.1\r\nHost: {local_host}\r\nContent-Length: 0\r\n{auth_line}\r\n").unwrap();
+            read_response(&mut s)
+        };
+        let before = net.network_generation();
+        assert!(send("POST", "/control/announce", None).starts_with("HTTP/1.1 401"), "no token");
+        assert!(send("GET", "/control/announce", Some("s3cret")).starts_with("HTTP/1.1 405"), "GET doesn't act");
+        assert!(send("POST", "/status", Some("s3cret")).starts_with("HTTP/1.1 405"), "reads stay GET");
+        assert!(send("POST", "/control/nope", Some("s3cret")).starts_with("HTTP/1.1 404"));
+        let r = send("POST", "/control/announce", Some("s3cret"));
+        assert!(r.starts_with("HTTP/1.1 200") && r.contains(r#""announce":"queued""#), "got: {r}");
+        assert_eq!(stats.announce_requests.requested(), 1, "the provider's serve loop takes this");
+        // A request, not a network change: the network generation stays (adversarial review 29 Nov).
+        assert_eq!(net.network_generation(), before, "no network bump for a request");
+        // Within MANUAL_ANNOUNCE_MIN_INTERVAL of the provider's last announce: not taken.
+        stats.announce_requests.announced(std::time::Instant::now() - std::time::Duration::from_secs(4));
+        let r = send("POST", "/control/announce", Some("s3cret"));
+        assert!(r.starts_with("HTTP/1.1 200"), "got: {r}");
+        assert!(r.contains(r#""announce":"recent","seconds_ago":4,"retry_in":11"#), "got: {r}");
+        assert_eq!(stats.announce_requests.requested(), 1, "a recent announce answers for this one");
+        // No bootstrap in this test: the list can't be read, and says so.
+        assert!(send("POST", "/control/refresh", Some("s3cret")).starts_with("HTTP/1.1 502 Bad Gateway\r\n"));
+        // Each status carries its own reason phrase (a 403 was sent as "Internal Server Error").
+        assert!(get_from(&format!("evil.example:{}", addr.port()), "/status", Some("s3cret")).starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+        // Another server on the same node, built with the given role / token / control switch.
+        let server = |role: &'static str, token: Option<&str>| StatusServer {
+            role,
+            agent_version: "test",
+            libp2p_peer_id: net.libp2p_peer_id().to_string(),
+            openhydra_peer_id: net.openhydra_peer_id().to_string(),
+            net: net.status_client(),
+            stats: Arc::clone(&stats),
+            economy: Arc::new(EconomyStats::default()),
+            started_at_ms: 0,
+            token: token.map(str::to_string),
+            control: Some(net.control_client()),
+        };
+        let post_to = |addr: std::net::SocketAddr, method: &str, path: &str, auth: Option<&str>| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let auth_line = auth.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+            write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\n{auth_line}\r\n", addr.port()).unwrap();
+            read_response(&mut s)
+        };
+
+        // A gateway doesn't announce: 404, and the generation (its discovery cache's clock) stays.
+        let gw = server("gateway", Some("s3cret")).spawn("127.0.0.1:0").unwrap();
+        let before = net.network_generation();
+        let r = post_to(gw, "POST", "/control/announce", Some("s3cret"));
+        assert!(r.starts_with("HTTP/1.1 404 Not Found\r\n"), "got: {r}");
+        assert!(r.contains("provider action"), "got: {r}");
+        assert_eq!(net.network_generation(), before, "no announce, no bump");
+        // Its refresh is still its own action (502 here only for want of a bootstrap).
+        assert!(post_to(gw, "POST", "/control/refresh", Some("s3cret")).starts_with("HTTP/1.1 502"));
+
+        // No token on the agent (the main reason control answers 403): reads are open, control is
+        // not, even with no bearer to check.
+        let requested = stats.announce_requests.requested();
+        let open = server("provider", None).spawn("127.0.0.1:0").unwrap();
+        assert!(post_to(open, "GET", "/status/transfers", None).starts_with("HTTP/1.1 200"), "reads stay open");
+        let r = post_to(open, "POST", "/control/announce", None);
+        assert!(r.starts_with("HTTP/1.1 403 Forbidden\r\n"), "got: {r}");
+        assert!(r.contains("control needs OPENHYDRA_STATUS_TOKEN"), "got: {r}");
+        let r = post_to(open, "POST", "/control/announce", Some("anything"));
+        assert!(r.starts_with("HTTP/1.1 403 Forbidden\r\n"), "got: {r}");
+        assert_eq!(stats.announce_requests.requested(), requested, "no token on the agent, no announce");
+        assert_eq!(net.network_generation(), before, "no token on the agent, no bump");
+
+        // An empty token is no token for control: the same 403, not a 401 no bearer could pass.
+        let empty = server("provider", Some("")).spawn("127.0.0.1:0").unwrap();
+        for auth in [None, Some("")] {
+            let r = post_to(empty, "POST", "/control/announce", auth);
+            assert!(r.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{auth:?}, got: {r}");
+            assert!(r.contains("control needs OPENHYDRA_STATUS_TOKEN"), "got: {r}");
+        }
+        assert_eq!(stats.announce_requests.requested(), requested, "an empty token can't announce");
+        assert_eq!(net.network_generation(), before, "an empty token can't announce");
+
+        // Control refused (as on a non-loopback bind without the opt-in): reads still answer.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused = listener.local_addr().unwrap();
+        server("provider", Some("s3cret")).serve(listener, true);
+        let r = post_to(refused, "POST", "/control/announce", Some("s3cret"));
+        assert!(r.starts_with("HTTP/1.1 403 Forbidden\r\n"), "got: {r}");
+        assert!(r.contains(REMOTE_CONTROL_ENV), "names the opt-in: {r}");
+        assert_eq!(net.network_generation(), before, "refused, no bump");
+        assert!(post_to(refused, "GET", "/healthz", Some("s3cret")).starts_with("HTTP/1.1 200 OK\r\n"));
+    }
+
+    /// Adversarial review 29 Nov: "Announce now" is refused within MANUAL_ANNOUNCE_MIN_INTERVAL of
+    /// the provider's last announce, and taken again after it.
+    #[test]
+    fn announce_requests_are_rate_limited_by_the_last_announce() {
+        let r = AnnounceRequests::default();
+        let t0 = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        // Never announced yet (the first announce is still running): taken.
+        assert_eq!(r.request(t0), AnnounceAnswer::Queued);
+        assert_eq!(r.requested(), 1);
+        r.announced(t0);
+        assert_eq!(r.request(t0), AnnounceAnswer::Recent { seconds_ago: 0, retry_in: 15 });
+        assert_eq!(r.request(t0 + s(10)), AnnounceAnswer::Recent { seconds_ago: 10, retry_in: 5 });
+        assert_eq!(r.request(t0 + std::time::Duration::from_millis(14_500)), AnnounceAnswer::Recent { seconds_ago: 14, retry_in: 1 });
+        assert_eq!(r.requested(), 1, "refused requests are not owed");
+        assert_eq!(r.request(t0 + MANUAL_ANNOUNCE_MIN_INTERVAL), AnnounceAnswer::Queued);
+        assert_eq!(r.requested(), 2);
+    }
+
+    #[test]
+    fn every_status_has_its_own_reason_phrase() {
+        assert_eq!(reason_phrase(200), "OK");
+        assert_eq!(reason_phrase(401), "Unauthorized");
+        assert_eq!(reason_phrase(403), "Forbidden");
+        assert_eq!(reason_phrase(404), "Not Found");
+        assert_eq!(reason_phrase(405), "Method Not Allowed");
+        assert_eq!(reason_phrase(500), "Internal Server Error");
+        assert_eq!(reason_phrase(502), "Bad Gateway");
+        assert_ne!(reason_phrase(418), "Internal Server Error", "no wrong catch-all");
     }
 }

@@ -146,6 +146,41 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       return v;
     }
     if (cmd === "forget_swarm") { mk.swarms = (mk.swarms || []).filter((x) => x.swarm_public_key !== args?.swarmPublicKey); return null; }
+    // ── online enrollment (mock, 2 Dec 2026): an invite, a join that a mock owner sees as pending ──
+    if (cmd === "swarm_create_invite") return "openhydra:invite:" + btoa("mock-invite:" + (args?.swarmPublicKey || "") + ":" + (args?.autoApprove ? "auto" : "hand"));
+    if (cmd === "preview_swarm_invite") {
+      const t = (args?.invite || "").trim();
+      if (!t.startsWith("openhydra:invite:")) return Promise.reject("not an openhydra:invite: string");
+      return { swarm_public_key: mockHex(64), swarm_label: "Acme lab", expires_at: Date.now() + 7 * 86400000, approves_by_itself: t.includes("YXV0") };
+    }
+    if (cmd === "swarm_join") {
+      const pk = mockHex(64);
+      const v = { swarm_public_key: pk, fingerprint: mockFp(pk), label: "Acme lab", role: "member", members: [], member_count: 0, revoked_count: 0, credential_expires_at: null, member_can_control: false, control_credential_expires_at: null, pending: [], joining: "waiting for the owner to approve", member_can_provide: false, created_at: Date.now() };
+      (mk.swarms || (mk.swarms = [])).push(v);
+      // And, so the owner side shows something, a request on the first owned swarm.
+      const own = (mk.swarms || []).find((x) => x.role === "owner");
+      if (own) (own.pending || (own.pending = [])).push({ member_public_key: mockHex(64), fingerprint: mockFp(mockHex(64)), label: args?.label || "a device", role: "both", received_at: Date.now() });
+      return v;
+    }
+    if (cmd === "swarm_retry_now") return 0;
+    if (cmd === "swarm_backup_export") return "/tmp/openhydra-swarm-backup.json";
+    if (cmd === "swarm_backup_import") return null;
+    if (cmd === "swarm_catalogue_change") return 1;
+    if (cmd === "clock_skew") return { state: "ok", skew_ms: 0 };
+    if (cmd === "swarm_rotate_locator") return null;
+    if (cmd === "swarm_invite_ready" || cmd === "swarm_reachable") return true;
+    if (cmd === "swarm_approve_pending" || cmd === "swarm_deny_pending") {
+      const s = (mk.swarms || []).find((x) => x.swarm_public_key === args?.swarmPublicKey);
+      const p = s && (s.pending || []).find((x) => x.member_public_key === args?.memberPublicKey);
+      if (s && p) {
+        s.pending = s.pending.filter((x) => x !== p);
+        if (cmd === "swarm_approve_pending") {
+          s.members.push({ member_public_key: p.member_public_key, fingerprint: p.fingerprint, member_openhydra_peer_id: "oh_mock", label: p.label, issued_at: Date.now(), expires_at: Date.now() + 90 * 86400000 });
+          s.member_count = s.members.length;
+        }
+      }
+      return null;
+    }
     if (cmd === "gateway_health") return mk.gateway;
     if (cmd === "connector_status") {
       const c = (o) => ({ declared_models: [], ...o, connected: !!(mk.connected && mk.connected[o.key]) });
@@ -231,6 +266,15 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       setTimeout(tick, 300);
       return null;
     }
+    if (cmd === "announce_now") {
+      if (!mk.provider) return Promise.reject("Start sharing first");
+      // As the provider answers: within 15 s of its last announce, "recent" instead of another.
+      const ago = Math.floor((Date.now() - (mk.announcedAt ?? -Infinity)) / 1000);
+      if (ago < 15) return { ok: true, announce: "recent", seconds_ago: ago, retry_in: 15 - ago };
+      mk.announcedAt = Date.now();
+      return { ok: true, announce: "queued" };
+    }
+    if (cmd === "refresh_models") return (mk.provider || mk.gateway) ? 6 : Promise.reject("Start the gateway or sharing first");
     if (cmd === "status_snapshot") {
       if (!mk.provider && !mk.gateway) return null;
       return {

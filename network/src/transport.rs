@@ -449,9 +449,10 @@ pub fn build_quic_transport(
             quinn::congestion::BbrConfig::default(),
         ));
     let quic_transport = libp2p::quic::tokio::Transport::new(quic_config)
-    .map(move |(peer_id, muxer), _| {
+    .map(move |(peer_id, muxer), endpoint| {
         if let Some(codes) = &close_codes {
-            codes.register(peer_id, &muxer);
+            // Inbound or ours: only an inbound connection is ever refused (`QuicCloseCodes`).
+            codes.register(peer_id, &muxer, endpoint.is_listener());
         }
         (peer_id, libp2p::core::muxing::StreamMuxerBox::new(muxer))
     })

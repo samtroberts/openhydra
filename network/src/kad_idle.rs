@@ -43,6 +43,11 @@ pub const AGENT_TOKEN: &str = "kad-idle=1";
 const MAX_REMEMBERED: usize = 16384;
 
 /// Whether a peer's identify agent version says it knows idle Kademlia closes ([`AGENT_TOKEN`]).
+///
+/// Kept after the phase 4 cutover (1 Dec 2026), though no 0.3.24 node is left: bootstraps don't send
+/// the token, so a close by a bootstrap is never taken as an idle one. Phase 3 relies on that: a home
+/// bootstrap that closes us soon after we connect is full (`bootstrap_hold`), which an idle close
+/// would hide (the event loop's `closed_as_idle`).
 pub fn peer_supports(agent_version: &str) -> bool {
     agent_version.split_whitespace().any(|w| w == AGENT_TOKEN)
 }
@@ -68,15 +73,22 @@ pub fn peer_sends_idle_code(agent_version: &str) -> bool {
 /// the QUIC connection behind it, so the transport registers each one here as it comes up
 /// (`transport::build_quic_transport`) and the sweep finds it by the peer and the address.
 #[derive(Clone, Default)]
-pub struct QuicCloseCodes(Arc<Mutex<HashMap<PeerId, Vec<(SocketAddr, libp2p::quic::CloseCode)>>>>);
+pub struct QuicCloseCodes(Arc<Mutex<HashMap<PeerId, Vec<Registered>>>>);
+
+/// One registered QUIC connection: the peer's address, the handle to its close code, whether this
+/// node accepted it (`ip_limits` let it through), and whether it is inbound (the peer dialled it).
+/// Two connections from one socket can register together, and only the order tells them apart, so a
+/// refusal marks one not yet accepted ([`QuicCloseCodes::close_newest_with`]) and an acceptance
+/// claims one ([`QuicCloseCodes::accepted`]); only inbound ones are refused or accepted.
+type Registered = (SocketAddr, libp2p::quic::CloseCode, bool, bool);
 
 impl QuicCloseCodes {
-    /// A QUIC connection with `peer` came up.
-    pub fn register(&self, peer: PeerId, connection: &libp2p::quic::Connection) {
+    /// A QUIC connection with `peer` came up; `inbound` when the peer dialled it.
+    pub fn register(&self, peer: PeerId, connection: &libp2p::quic::Connection, inbound: bool) {
         let mut by_peer = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let codes = by_peer.entry(peer).or_default();
-        codes.retain(|(_, c)| c.in_use());
-        codes.push((connection.remote_address(), connection.close_code()));
+        codes.retain(|(_, c, ..)| c.in_use());
+        codes.push((connection.remote_address(), connection.close_code(), false, inbound));
     }
 
     /// The connection with `peer` at `remote` is about to be closed as idle: it will close with
@@ -86,9 +98,9 @@ impl QuicCloseCodes {
         let Some(at) = quic_socket_addr(remote) else { return false };
         let mut by_peer = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(codes) = by_peer.get_mut(peer) else { return false };
-        codes.retain(|(_, c)| c.in_use());
+        codes.retain(|(_, c, ..)| c.in_use());
         let mut set = false;
-        for (addr, code) in codes.iter() {
+        for (addr, code, ..) in codes.iter() {
             if canonical(*addr) == canonical(at) {
                 code.set(IDLE_CLOSE_CODE);
                 set = true;
@@ -103,11 +115,57 @@ impl QuicCloseCodes {
         set
     }
 
+    /// The inbound connection with `peer` at `remote` that is being refused will close with `code`.
+    /// Only an inbound one not yet accepted whose code is still 0, and only when exactly one such
+    /// matches: our own outbound connections register here too, and with two candidates the refusal
+    /// could land on the one that goes on to be accepted, which then closed as a refusal later and
+    /// sent its dialler to a relay to resend requests the node had already run (adversarial review
+    /// 29 Nov). With two, no code is set and the dialler goes by how soon the connection closed, as
+    /// over TCP. False when `remote` isn't a direct QUIC address or no single connection matches.
+    pub fn close_newest_with(&self, peer: &PeerId, remote: &Multiaddr, code: u32) -> bool {
+        let Some(at) = quic_socket_addr(remote) else { return false };
+        let mut by_peer = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(codes) = by_peer.get_mut(peer) else { return false };
+        codes.retain(|(_, c, ..)| c.in_use());
+        let mut candidates = codes
+            .iter()
+            .filter(|(addr, c, accepted, inbound)| *inbound && !*accepted && c.get() == 0 && canonical(*addr) == canonical(at));
+        match (candidates.next(), candidates.next()) {
+            (Some((_, c, ..)), None) => {
+                c.set(code);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A QUIC connection with `peer` at `remote` was accepted. Which registered one it is: one not
+    /// yet accepted there that a refusal marked with `refused_code` (that refusal was the other
+    /// connection's from the same socket, and marked this one instead), else the oldest not yet
+    /// accepted. Its code goes back to 0, so its later close isn't sent as a refusal.
+    pub fn accepted(&self, peer: &PeerId, remote: &Multiaddr, refused_code: u32) {
+        let Some(at) = quic_socket_addr(remote) else { return };
+        let mut by_peer = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(codes) = by_peer.get_mut(peer) else { return };
+        codes.retain(|(_, c, ..)| c.in_use());
+        let here = |(addr, _, accepted, inbound): &Registered| *inbound && !*accepted && canonical(*addr) == canonical(at);
+        let pick = codes
+            .iter()
+            .position(|r| here(r) && r.1.get() == refused_code)
+            .or_else(|| codes.iter().position(|r| here(r)));
+        if let Some(i) = pick {
+            codes[i].2 = true;
+            if codes[i].1.get() == refused_code {
+                codes[i].1.set(0);
+            }
+        }
+    }
+
     /// Forget closed connections, and peers with none left.
     pub fn prune(&self) {
         let mut by_peer = self.0.lock().unwrap_or_else(|e| e.into_inner());
         by_peer.retain(|_, codes| {
-            codes.retain(|(_, c)| c.in_use());
+            codes.retain(|(_, c, ..)| c.in_use());
             !codes.is_empty()
         });
     }
@@ -204,6 +262,19 @@ impl AppPeers {
         at.insert(peer, now);
     }
 
+    /// Whether `peer` has a push stream open now.
+    pub fn is_open(&self, peer: &PeerId) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).open.contains_key(peer)
+    }
+
+    /// Whether any push stream is open now: such a stream is opened straight on the connection
+    /// (`push::PushStreams::open`), past the event loop's commands, so an on-demand node counts it
+    /// as use this way (adversarial review 29 Nov: a long pushed response was cut when the node
+    /// went idle under it).
+    pub fn any_open(&self) -> bool {
+        !self.0.lock().unwrap_or_else(|e| e.into_inner()).open.is_empty()
+    }
+
     /// Whether `peer` has a push stream open or was used within [`APP_KEEP`].
     pub fn wanted(&self, peer: &PeerId) -> bool {
         self.wanted_at(peer, Instant::now())
@@ -294,6 +365,65 @@ mod tests {
         assert!(!codes.close_as_idle(&peer, &"/ip4/192.0.2.1/udp/4001/quic-v1".parse().unwrap()));
         codes.prune();
         assert_eq!(codes.len(), 0);
+    }
+
+    /// Two QUIC connections from one socket registered together: a refusal marks one this node
+    /// hasn't accepted, whichever order the two are judged in, and an accepted one never keeps the
+    /// refusal's code (adversarial review 29 Nov).
+    #[test]
+    fn a_refusal_marks_a_connection_not_accepted_and_an_accepted_one_never_keeps_it() {
+        const REFUSED: u32 = 0x4f48_f011;
+        let peer = PeerId::random();
+        let at: SocketAddr = "192.0.2.1:4001".parse().unwrap();
+        let remote: Multiaddr = "/ip4/192.0.2.1/udp/4001/quic-v1".parse().unwrap();
+        let two = || {
+            let codes = QuicCloseCodes::default();
+            let (first, second) = (libp2p::quic::CloseCode::default(), libp2p::quic::CloseCode::default());
+            codes.0.lock().unwrap().entry(peer).or_default().extend([(at, first.clone(), false, true), (at, second.clone(), false, true)]);
+            (codes, first, second)
+        };
+        // The first is accepted, then the second refused: the refusal marks the second.
+        let (codes, first, second) = two();
+        codes.accepted(&peer, &remote, REFUSED);
+        assert!(codes.close_newest_with(&peer, &remote, REFUSED));
+        assert_eq!((first.get(), second.get()), (0, REFUSED));
+        // Two inbound ones not yet accepted: which is being refused can't be told, so neither is
+        // marked (the dialler goes by how soon it closed); the one accepted then never closes as a
+        // refusal (second adversarial review 29 Nov: the newest was marked, and the refusal could
+        // land on the one that went on to be accepted).
+        let (codes, first, second) = two();
+        assert!(!codes.close_newest_with(&peer, &remote, REFUSED), "two candidates: no code");
+        codes.accepted(&peer, &remote, REFUSED);
+        assert_eq!((first.get(), second.get()), (0, 0), "an accepted connection doesn't close as refused");
+        // Our own outbound connection to the same socket is never the refused one.
+        let codes = QuicCloseCodes::default();
+        let (ours, theirs) = (libp2p::quic::CloseCode::default(), libp2p::quic::CloseCode::default());
+        codes.0.lock().unwrap().entry(peer).or_default().extend([(at, ours.clone(), false, false), (at, theirs.clone(), false, true)]);
+        assert!(codes.close_newest_with(&peer, &remote, REFUSED));
+        assert_eq!((ours.get(), theirs.get()), (0, REFUSED), "only the inbound one");
+        let codes = QuicCloseCodes::default();
+        let ours = libp2p::quic::CloseCode::default();
+        codes.0.lock().unwrap().entry(peer).or_default().push((at, ours.clone(), false, false));
+        assert!(!codes.close_newest_with(&peer, &remote, REFUSED), "an outbound one alone: nothing to mark");
+        assert_eq!(ours.get(), 0);
+        // A connection already marked isn't marked again, nor is an accepted one.
+        let (codes, first, second) = two();
+        codes.accepted(&peer, &remote, REFUSED);
+        codes.accepted(&peer, &remote, REFUSED);
+        assert!(!codes.close_newest_with(&peer, &remote, REFUSED), "both accepted: nothing to mark");
+        assert_eq!((first.get(), second.get()), (0, 0));
+    }
+
+    #[test]
+    fn open_push_streams_show_as_open() {
+        let peers = AppPeers::default();
+        let p = PeerId::random();
+        assert!(!peers.any_open() && !peers.is_open(&p));
+        let held = peers.hold(p);
+        assert!(peers.any_open() && peers.is_open(&p));
+        assert!(!peers.is_open(&PeerId::random()));
+        drop(held);
+        assert!(!peers.any_open() && !peers.is_open(&p), "used lately, but no longer open");
     }
 
     fn idle_kad_conn() -> ConnFacts {

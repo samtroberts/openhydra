@@ -19,10 +19,14 @@ pub const PEER_MAX_PENDING_INCOMING: u32 = 128;
 pub const PEER_MAX_ESTABLISHED_INCOMING: u32 = 1024;
 /// A peer node: all established connections, both directions.
 pub const PEER_MAX_ESTABLISHED_TOTAL: u32 = 2048;
-/// A bootstrap: every node of the network may connect to it. The established cap fits the 1 GB
-/// servers the bootstraps run on: an idle connection costs some 67 KB of the process's memory before
-/// any traffic (measured 2026-10-29), so 8,192 would have been ~550 MB; 2,048 is ~140 MB, and well
-/// above what the network uses (each node holds two or three connections to a bootstrap).
+/// A bootstrap: every node of the network may connect to it. Measured at production limits on a
+/// 1-CPU server with the unit's 850 MB memory cap (stress test 30 Nov: 1-CPU c6a.large, firewall on,
+/// no test overrides, users spread over 154 source addresses): with current clients each connected
+/// user holds about one incoming connection; at 2,000 users connected at once the bootstrap held
+/// 2,000 incoming connections in about 490 MB; past about 2,250 its CPU saturated, the gossip queue
+/// grew from 14 to over 100 MB and memory ran to the cap (killed at about 2,500). So 2,048: a surge
+/// beyond it is refused (those nodes reach another bootstrap, or retry) instead of taking the
+/// bootstrap down for everyone (adversarial review 29 Nov: at 6,144 one address could exhaust it).
 pub const BOOTSTRAP_MAX_PENDING_INCOMING: u32 = 512;
 pub const BOOTSTRAP_MAX_ESTABLISHED_INCOMING: u32 = 2048;
 
@@ -37,13 +41,16 @@ pub fn peer_connection_limits() -> libp2p::connection_limits::ConnectionLimits {
         .with_max_established_per_peer(Some(MAX_ESTABLISHED_PER_PEER))
 }
 
-/// The same bounds for a bootstrap node, sized for the whole network connecting to it.
+/// The per-peer bound for a bootstrap node. Its caps on incoming connections in all
+/// ([`BOOTSTRAP_MAX_ESTABLISHED_INCOMING`], [`BOOTSTRAP_MAX_PENDING_INCOMING`]) are kept by
+/// `incoming_cap` since 2 Dec 2026, which lets its peer bootstraps in when it is full; this can't.
 pub fn bootstrap_connection_limits() -> libp2p::connection_limits::ConnectionLimits {
-    libp2p::connection_limits::ConnectionLimits::default()
-        .with_max_pending_incoming(Some(BOOTSTRAP_MAX_PENDING_INCOMING))
-        .with_max_established_incoming(Some(BOOTSTRAP_MAX_ESTABLISHED_INCOMING))
-        .with_max_established_per_peer(Some(MAX_ESTABLISHED_PER_PEER))
+    libp2p::connection_limits::ConnectionLimits::default().with_max_established_per_peer(Some(MAX_ESTABLISHED_PER_PEER))
 }
+
+/// Phase 3: a bootstrap over its soft limit lets fewer handshakes run at once, so a wave of users
+/// moving from a failed bootstrap waits at the door instead of filling the room kept for providers.
+pub const BOOTSTRAP_SHED_PENDING_INCOMING: u32 = 64;
 
 /// The composed behaviour for an OpenHydra peer node.
 #[derive(NetworkBehaviour)]
@@ -89,6 +96,9 @@ pub struct OpenHydraBehaviour {
     /// the cross-NAT discovery gap where the D-sized gossip mesh doesn't forward a provider's
     /// advert to this specific consumer and the NAT'd provider's DHT `put_record` times out.
     pub registry_query: request_response::Behaviour<crate::registry_proto::RegistryCodec>,
+    /// `/openhydra/swarm/1.0.0` (private swarms, fix plan D7): sealed blobs to and from bootstraps,
+    /// members' lookups from each other, and online enrollment to a swarm owner's node.
+    pub swarm_req: request_response::Behaviour<crate::swarm_proto::SwarmCodec>,
     /// Gossipsub (PR-3 / B1) — swarm-wide event bus on a single topic,
     /// ``openhydra/swarm/v1/events``. Used for:
     /// * ``PEER_DEAD`` — broadcast when a peer observes another peer's

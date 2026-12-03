@@ -129,6 +129,8 @@ function go(v, noHist) {
   $("#searchwrap").style.visibility = searchable[v] ? "visible" : "hidden"; $("#search").value = "";
   if (!noHist && hist[hi] !== v) { hist = hist.slice(0, hi + 1); hist.push(v); hi = hist.length - 1; }
   updNavBtns(); renderView(); refreshStatus();
+  // Fix plan G: opening the swarm page tries the owners now (the enrollment back-off starts over).
+  if (changed && v === "swarms") call("swarm_retry_now", { swarmPublicKey: null }).catch(() => {});
 }
 $$(".nav[data-v]").forEach((n) => n.onclick = () => go(n.dataset.v));
 $("#modeswitch").onclick = (e) => { const b = e.target.closest("button"); if (b) go(b.dataset.m === "home" ? "home" : "providers"); };
@@ -679,6 +681,32 @@ $("#feedback").onkeydown = (e) => { if (document.querySelector(".menu")) return;
 $("#fbreport").onclick = () => openLink(reportUrl(appVersion()));
 $("#fbknown").onclick = () => openLink(KNOWN_ISSUES_URL);
 $("#fbdiscord").onclick = () => openLink(DISCORD_URL);
+// Phase 2b: announce now / refresh the model list now (the CLI's `announce` / `refresh`).
+// Each button is disabled while its click is in flight, so repeated clicks don't queue repeated
+// announces or bootstrap reads (adversarial review 29 Nov).
+$("#announcenow") && ($("#announcenow").onclick = async (e) => {
+  e.stopPropagation();
+  const b = e.currentTarget; if (b.disabled) return; b.disabled = true;
+  try {
+    // The provider announces at most once every 15 s: within that it answers "recent" (adversarial
+    // review 29 Nov), and the toast says when another announce can be asked for.
+    const r = await call("announce_now");
+    toast(r?.announce === "recent"
+      ? `Your models were announced ${r.seconds_ago} s ago; you can announce again in ${r.retry_in} s`
+      : "Announcing your models now", r?.announce === "recent" ? 4000 : undefined);
+  } catch (err) { failToast("Announce failed", err); } finally { b.disabled = false; }
+});
+$("#provrefresh") && ($("#provrefresh").onclick = async (e) => {
+  e.stopPropagation();
+  const b = e.currentTarget; if (b.disabled) return; b.disabled = true;
+  try {
+    const n = await call("refresh_models");
+    toast(`Model list updated: ${n} model${n === 1 ? "" : "s"} on the network`);
+    // Re-read the status now so the table shows the fresh list, not the one from before the
+    // refresh until the next 2.5 s poll (adversarial review 29 Nov).
+    await refreshStatus();
+  } catch (err) { failToast("Refresh failed", err); } finally { b.disabled = false; }
+});
 $("#addmodel") && ($("#addmodel").onclick = (e) => { e.stopPropagation(); const opts = engines.flatMap((e) => e.models.map((m) => ({ label: `${m} · ${e.label}`, fn: () => openShareDialog([m]) }))); menu($("#addmodel"), opts.length ? opts : [{ label: "No engine models — start an engine", fn: () => go("engines") }]); });
 
 // ── settings ──
