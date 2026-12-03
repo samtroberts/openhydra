@@ -2428,6 +2428,12 @@ pub async fn run_event_loop(
                     Some(SwarmCommand::Shutdown { reply }) => {
                         info!("swarm shutting down — cleaning up DHT records");
 
+                        // 0. No more commands: closed now, so a request sent during the flush below
+                        // fails at once ("not running"), and the ones already queued are dropped (their
+                        // callers told "dropped reply channel") instead of waiting out the flush.
+                        cmd_rx.close();
+                        while cmd_rx.try_recv().is_ok() {}
+
                         // 1. Publish self-departure gossip so other peers
                         // can immediately evict us (Phase 4.2 receiver side).
                         let departure_payload = format!(

@@ -399,9 +399,101 @@ pub(crate) fn send_and_wait<T>(
         .map_err(|_| "swarm dropped reply channel".to_string())
 }
 
+/// [`send_and_wait`] within `within` at most, for the reads no caller may wait on for ever (the
+/// status snapshot: the app and the status endpoint poll it; a status that never answered after a
+/// node departed once hung a whole test run, 3 Dec 2026). A full command channel is retried until
+/// the deadline; the reply is polled. No thread per call.
+pub(crate) fn send_and_wait_within<T>(
+    cmd_tx: &mpsc::Sender<SwarmCommand>,
+    make_cmd: impl FnOnce(oneshot::Sender<T>) -> SwarmCommand,
+    within: std::time::Duration,
+) -> Result<T, String> {
+    let deadline = std::time::Instant::now() + within;
+    let (reply_tx, mut reply_rx) = oneshot::channel();
+    let mut cmd = make_cmd(reply_tx);
+    loop {
+        match cmd_tx.try_send(cmd) {
+            Ok(()) => break,
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err("swarm event loop not running".into()),
+            Err(mpsc::error::TrySendError::Full(back)) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("swarm event loop busy: no room for the request in {within:?}"));
+                }
+                cmd = back;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+    loop {
+        match reply_rx.try_recv() {
+            Ok(v) => return Ok(v),
+            Err(oneshot::error::TryRecvError::Closed) => return Err("swarm dropped reply channel".into()),
+            Err(oneshot::error::TryRecvError::Empty) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("swarm event loop didn't answer in {within:?}"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 3 Dec 2026: a bounded request never waits past its deadline: a loop that doesn't answer, one
+    /// whose channel stays full, and one that has stopped each give an error in time.
+    #[test]
+    fn a_bounded_request_never_waits_past_its_deadline() {
+        let within = std::time::Duration::from_millis(150);
+        let status = |reply| SwarmCommand::Status { reply };
+        // Taken, never answered.
+        let (tx, _rx) = mpsc::channel::<SwarmCommand>(4);
+        let t = std::time::Instant::now();
+        let e = send_and_wait_within(&tx, status, within).unwrap_err();
+        assert!(e.contains("didn't answer") && t.elapsed() < std::time::Duration::from_secs(1), "{e} after {:?}", t.elapsed());
+        // The channel full for the whole wait.
+        let (tx, _rx) = mpsc::channel::<SwarmCommand>(1);
+        let (filler, _keep) = oneshot::channel();
+        tx.try_send(SwarmCommand::Status { reply: filler }).unwrap();
+        let t = std::time::Instant::now();
+        let e = send_and_wait_within(&tx, status, within).unwrap_err();
+        assert!(e.contains("busy") && t.elapsed() < std::time::Duration::from_secs(1), "{e} after {:?}", t.elapsed());
+        // Stopped: at once.
+        let (tx, rx) = mpsc::channel::<SwarmCommand>(4);
+        drop(rx);
+        let t = std::time::Instant::now();
+        assert!(send_and_wait_within(&tx, status, within).unwrap_err().contains("not running"));
+        assert!(t.elapsed() < std::time::Duration::from_millis(100));
+    }
+
+    /// 3 Dec 2026: a node that departs stops taking commands at once: a status asked during its
+    /// departure flush fails straight away instead of waiting the flush out, and a running node's
+    /// status answers well within the default bound.
+    #[test]
+    fn a_departing_node_refuses_commands_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = crate::handle::NetworkHandle::start(NodeConfig {
+            identity_path: dir.path().join("n.key"),
+            listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".into()],
+            public_relays: crate::relay::PublicRelays::Off,
+            ..NodeConfig::default()
+        })
+        .unwrap();
+        let t = std::time::Instant::now();
+        net.status().unwrap();
+        assert!(t.elapsed() < crate::handle::STATUS_TIMEOUT);
+        let leaving = net.departure_handle();
+        let departed = std::thread::spawn(move || leaving.depart(std::time::Duration::from_secs(5)));
+        // Into the flush (800 ms), then a status.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let t = std::time::Instant::now();
+        let e = net.status().unwrap_err();
+        assert!(t.elapsed() < std::time::Duration::from_millis(300), "{e} after {:?}: it waited for the flush", t.elapsed());
+        departed.join().unwrap().unwrap();
+        assert!(net.status().is_err());
+    }
 
     #[test]
     fn openhydras_own_bootstraps_are_recognised_by_peer_id() {

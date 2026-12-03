@@ -109,15 +109,9 @@ fn wait<T>(secs: u64, what: &str, mut f: impl FnMut() -> Option<T>) -> T {
 }
 
 /// Whether a departed node has stopped answering: its status is an error, or doesn't come within
-/// 2 s. (A status call has no deadline of its own: one that never returned hung a whole suite run
-/// on 3 Dec, a `wait` timeout can't cut a call short.)
+/// 2 s (a status that never returned hung a whole suite run on 3 Dec; status is bounded now).
 fn down(net: &NetworkHandle) -> bool {
-    let client = net.status_client();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(client.status().is_err());
-    });
-    rx.recv_timeout(Duration::from_secs(2)).unwrap_or(true)
+    net.status_with_timeout(Duration::from_secs(2)).is_err()
 }
 
 /// A node, its key, its swarms folder, and its loop's directory.
@@ -423,8 +417,9 @@ fn a_joiner_fails_over_to_the_owners_other_node() {
     assert_eq!(parsed.owner_peer_id, o1.peer());
     assert!(parsed.nodes.iter().any(|n| n.peer_id == o2.peer()), "node 2 named");
     // Node 1 goes down; the joiner gets in through node 2.
-    let _ = o1.net.departure_handle().depart(Duration::from_secs(5));
-    wait(15, "node 1 down", || down(&o1.net).then_some(()));
+    let departed = o1.net.departure_handle().depart(Duration::from_secs(5));
+    eprintln!("node 1 departed: {departed:?}");
+    wait(15, &format!("node 1 down (its departure: {departed:?})"), || down(&o1.net).then_some(()));
     let j = Node::new(root.path(), "j", &[&baddr], true, ConsumerConnection::Held, true);
     request_join(&j.dir, &invite, &j.id(), None, None, "laptop", now_unix_ms()).unwrap();
     j.run(Some("model-j"));
@@ -518,8 +513,9 @@ fn lost_machine_restore(rotated_since: bool) {
     // The member still on the secret the backup holds (or, with `rotated_since`, past it).
     assert_eq!(joined(&m.dir, &swarm).unwrap().credential.unwrap().secret_epoch > backup_epoch, rotated_since);
     // The machine is lost.
-    let _ = o.net.departure_handle().depart(Duration::from_secs(5));
-    wait(15, "the old machine down", || down(&o.net).then_some(()));
+    let departed = o.net.departure_handle().depart(Duration::from_secs(5));
+    eprintln!("the old machine departed: {departed:?}");
+    wait(15, &format!("the old machine down (its departure: {departed:?})"), || down(&o.net).then_some(()));
 
     let heard = |dir: &Path| read_swarm(dir, &swarm).ok().flatten().filter(|r| r.restore_pending).and_then(|r| r.restore_heard);
     let restore_on = |name: &str, bootstraps: &[&str]| {

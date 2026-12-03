@@ -31,10 +31,19 @@ pub struct StatusClient {
     cmd_tx: mpsc::Sender<SwarmCommand>,
 }
 
+/// How long a status read waits at most ([`StatusClient::status`], [`NetworkHandle::status`]): the
+/// loop answers at once when it runs; past this the node is taken for stopped or stuck.
+pub const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+
 impl StatusClient {
-    /// One read-only snapshot of the node's live network state.
+    /// One read-only snapshot of the node's live network state, within [`STATUS_TIMEOUT`].
     pub fn status(&self) -> Result<StatusSnapshot, String> {
-        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::Status { reply })
+        self.status_with_timeout(STATUS_TIMEOUT)
+    }
+
+    /// The same, waiting `within` at most.
+    pub fn status_with_timeout(&self, within: Duration) -> Result<StatusSnapshot, String> {
+        crate::node::send_and_wait_within(&self.cmd_tx, |reply| SwarmCommand::Status { reply }, within)
     }
 }
 
@@ -361,7 +370,12 @@ impl NetworkHandle {
 
     /// P0 introspection: one read-only snapshot of the node's live network state.
     pub fn status(&self) -> Result<StatusSnapshot, String> {
-        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::Status { reply })
+        self.status_with_timeout(STATUS_TIMEOUT)
+    }
+
+    /// [`Self::status`], waiting `within` at most.
+    pub fn status_with_timeout(&self, within: Duration) -> Result<StatusSnapshot, String> {
+        crate::node::send_and_wait_within(&self.cmd_tx, |reply| SwarmCommand::Status { reply }, within)
     }
 
     /// A cloneable read-only status handle for a background thread (the agent's
@@ -677,6 +691,25 @@ pub fn ed25519_pubkey_of_peer(peer_id: &str) -> Result<[u8; 32], String> {
         .map_err(|e| format!("bad public key in peer id: {e}"))?;
     let ed = pk.try_into_ed25519().map_err(|e| format!("peer key not ed25519: {e}"))?;
     Ok(ed.to_bytes())
+}
+
+#[cfg(test)]
+mod status_bound_tests {
+    use super::*;
+
+    /// 3 Dec 2026: status() is bounded by default: a node that takes the request and never answers
+    /// gives an error after [`STATUS_TIMEOUT`], not never.
+    #[test]
+    fn status_is_bounded_by_default() {
+        let (tx, _rx) = mpsc::channel::<SwarmCommand>(4);
+        let client = StatusClient { cmd_tx: tx };
+        let t = std::time::Instant::now();
+        assert!(client.status_with_timeout(Duration::from_millis(100)).is_err());
+        assert!(t.elapsed() < Duration::from_secs(1));
+        let t = std::time::Instant::now();
+        assert!(client.status().unwrap_err().contains("didn't answer"));
+        assert!(t.elapsed() >= STATUS_TIMEOUT && t.elapsed() < STATUS_TIMEOUT + Duration::from_secs(2), "{:?}", t.elapsed());
+    }
 }
 
 #[cfg(test)]
