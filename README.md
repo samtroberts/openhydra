@@ -22,13 +22,15 @@
 
 **The app.** Download it from [openhydra.co/downloads](https://openhydra.co/downloads) or the
 [latest release](https://github.com/samtroberts/openhydra/releases/latest): `.dmg` (macOS,
-Apple Silicon), `-setup.exe` / `.msi` (Windows x64), `.AppImage` / `.deb` / `.rpm` (Linux x86-64).
+Apple Silicon), `.msi` (Windows x64), `.AppImage` / `.deb` / `.rpm` (Linux x86-64).
 
 **The command line** (macOS Apple Silicon, Linux x86-64 and Linux arm64):
 
 ```bash
 curl -fsSL https://openhydra.co/install.sh | sh
 ```
+
+On Windows, download `openhydra-agent-x86_64-pc-windows-msvc.exe` from the latest release instead.
 
 ```bash
 openhydra provide          # share the models your local engine serves
@@ -70,7 +72,7 @@ don't serve, never a refusal). The repo also contains draft settlement contracts
 | `POST /v1/embeddings` | OpenAI embeddings |
 | `GET /v1/models` | models found on the network, plus `openhydra/auto` |
 | `GET /health` | liveness, no key needed |
-| `GET /metrics` | Prometheus metrics, no key needed |
+| `GET /metrics` | Prometheus metrics (needs the same key as `/v1/*`) |
 
 `model: "openhydra/auto"` lets the gateway pick a live model. The gateway binds
 `127.0.0.1:16527` by default.
@@ -206,8 +208,9 @@ Full policy: [openhydra.co/privacy](https://openhydra.co/privacy).
 
 ## Downloads and signing
 
-- **Desktop app:** macOS (Apple Silicon) `.dmg`, Windows x64 `-setup.exe` and `.msi`, Linux
-  x86-64 `.AppImage`, `.deb` and `.rpm`. The macOS app is signed and notarized by Apple. The
+- **Desktop app:** macOS (Apple Silicon) `.dmg`, Windows x64 `.msi` (for example
+  `OpenHydra_0.3.25_x64_en-US.msi`; a `-setup.exe` installer is attached too), Linux x86-64
+  `.AppImage`, `.deb` and `.rpm`. The macOS app is signed and notarized by Apple. The
   Windows build isn't code-signed yet, so SmartScreen may warn on first run. The app updates
   itself from `dl.openhydra.co`.
 - **CLI:** `openhydra-agent-<target>` for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`,
@@ -234,15 +237,14 @@ cargo build --release -p openhydra-agent
 
 - `agent/` — the `openhydra-agent` binary: engine adapters, provider, gateway, connectors.
 - `network/` — libp2p swarm (Kademlia, mDNS, relay, DCUtR, AutoNAT, UPnP) and the
-  `openhydra-bootstrap` binary. `network/patched-deps/` holds the libp2p crates we carry fixes
-  for; each one's changes from upstream are noted in its CHANGELOG.md (in the code, marked
-  "OpenHydra", for libp2p-quic).
+  `openhydra-bootstrap` binary.
 - `protocol/` — model ids, routing, receipts, verification, the redb ledger.
 - `desktop/` — the Tauri desktop app.
 - `engine-mlx/` — the built-in Mac engine (Apple MLX in-process; a build feature, not in the
   release builds yet).
 - `scorer/` — the log-prob scorer builds (patched llama.cpp and mistral.rs).
-- `ops/` — bootstrap deploy scripts. `onchain/` — draft contracts, not used.
+- `ops/` — deploy, monitoring and seed scripts for the public network. `onchain/` — draft
+  contracts, not used.
 - `benchmarks/` — historical numbers from before the bring-your-own-engine design.
 
 ## Security
