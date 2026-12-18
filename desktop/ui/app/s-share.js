@@ -90,7 +90,7 @@ const TAGROOM = html`<span style="width:62px;flex:none"></span>`;
 // Example rows for the parts that aren't built.
 const EX_WEEK = ["Fri", "Sat", "Sun", "Mon", "Tue", "Wed", "Thu"];
 const EX_WANTED = [["llama3.3:70b", 212, 1, "big"], ["qwen3-coder:30b", 148, 2, "large"], ["flux.1-schnell", 96, 1, "big"], ["phi-4:14b", 61, 3, "tight"]];
-const EX_LIVE = [["qwen3:8b", "12D3…9f04de", "Europe", 412, "width:62%"], ["qwen3:8b", "Ishita · Roberts family", "private group", 96, "width:18%"]];
+const EX_LIVE = [["qwen3:8b", "12D3…9f04de", "Europe", 412, "width:62%"], ["qwen3:8b", "Asha · Roberts family", "private group", 96, "width:18%"]];
 // A model whose name says it is uncensored is shared with everyone only after the user agrees, once
 // per model (the share policy's `uncensored_consent`). The same rule as the agent's
 // `is_uncensored_name` (agent/src/share_policy.rs): the name contains one of these, in any case.
