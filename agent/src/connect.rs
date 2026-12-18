@@ -135,6 +135,20 @@ impl ToolSpec {
     }
 }
 
+/// How to install a tool, for `openhydra launch` and the app's Connect screen: its install command,
+/// or "see <its site>". Empty for a tool with no install to suggest (Continue is an editor extension,
+/// installed from the editor).
+pub fn install_hint(key: &str) -> &'static str {
+    match key {
+        "claude" => "npm install -g @anthropic-ai/claude-code",
+        "opencode" => "see https://opencode.ai",
+        "hermes" => "see https://hermes-agent.nousresearch.com",
+        "pi" => "curl -fsSL https://pi.dev/install.sh | sh",
+        "codex" => "npm install -g @openai/codex",
+        _ => "",
+    }
+}
+
 /// `$HOME` (unix) / `%USERPROFILE%` (windows).
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -198,13 +212,8 @@ pub fn resolve_tool_bin(bins: &[&str]) -> Option<PathBuf> {
     for b in bins {
         // Capture the *full resolved path* (with extension on Windows, e.g. `…\claude.cmd`) — a bare
         // name won't run on Windows, and the full path is what `exec_tool` needs to detect a shim.
-        let mut cmd = std::process::Command::new(probe);
+        let mut cmd = crate::proc::command(probe);
         cmd.arg(b).stderr(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: the app calls this too
-        }
         if let Ok(out) = cmd.output() {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
@@ -781,6 +790,129 @@ pub fn preview_with_models(key: &str, origin: &str, models: &[String]) -> Result
         preview,
         warning,
     })
+}
+
+/// What Connect would write, for the app to show before it is done ("See what changes"): the file,
+/// whether it is made or changed, any caveat, and the part of the content that is OpenHydra's, with
+/// the local API key masked.
+#[derive(Serialize)]
+pub struct ConnectPlan {
+    pub path: String,
+    /// "create" | "update".
+    pub action: String,
+    pub warning: Option<String>,
+    /// OpenHydra's entry as it would be written (the whole new file where the format can't show
+    /// one entry alone), each character of the local API key replaced by `•`.
+    pub content: String,
+}
+
+/// [`preview_with_models`] as a [`ConnectPlan`]: only OpenHydra's entry, the key masked. The rest of
+/// the file is the user's own and may hold other secrets, so it isn't shown.
+pub fn plan(key: &str, origin: &str, models: &[String]) -> Result<ConnectPlan, String> {
+    let spec = spec(key).ok_or_else(|| format!("unknown connector '{key}'"))?;
+    let p = preview_with_models(key, origin, models)?;
+    plan_of(spec.kind, p, !declared(models).is_empty(), &gateway_key::for_tools())
+}
+
+/// [`plan`]'s last step: OpenHydra's part of `p`'s new content, `key` masked. When that part can't be
+/// picked out, an error: never the whole file, which is the user's own and may hold other secrets.
+fn plan_of(kind: Kind, p: ConnectPreview, models_declared: bool, key: &str) -> Result<ConnectPlan, String> {
+    let ours = ours_only(kind, &p.preview, models_declared).ok_or("OpenHydra's part of the new config couldn't be shown on its own")?;
+    Ok(ConnectPlan { path: p.path, action: p.action, warning: p.warning, content: mask_key(&ours, key) })
+}
+
+/// `content` with every occurrence of `key` replaced by as many `•` as it has characters, so the
+/// layout stays as written.
+pub fn mask_key(content: &str, key: &str) -> String {
+    if key.is_empty() {
+        return content.to_string();
+    }
+    content.replace(key, &"•".repeat(key.chars().count()))
+}
+
+/// The part of a tool's merged config that is OpenHydra's, in the file's own format: OpenCode's and
+/// Pi's provider entry, Continue's model entries, Hermes' `model:` block, the Claude Code settings we
+/// set, Codex's provider and the keys selecting it. `models_declared`: a model was chosen (Claude Code's
+/// `model` and custom-option keys are ours only then). `None` when the content can't be read back.
+fn ours_only(kind: Kind, merged: &str, models_declared: bool) -> Option<String> {
+    match kind {
+        Kind::OpencodeJson => {
+            let v: Value = serde_json::from_str(merged).ok()?;
+            let mut out = json!({ "provider": { "openhydra": v.get("provider")?.get("openhydra")?.clone() } });
+            if let Some(m) = v.get("model").filter(|m| m.as_str().is_some_and(|m| m.starts_with("openhydra/"))) {
+                out["model"] = m.clone();
+            }
+            to_json_pretty(&out).ok()
+        }
+        Kind::PiModelsJson => {
+            let v: Value = serde_json::from_str(merged).ok()?;
+            to_json_pretty(&json!({ "providers": { "openhydra": v.get("providers")?.get("openhydra")?.clone() } })).ok()
+        }
+        Kind::ClaudeSettings => {
+            let v: Value = serde_json::from_str(merged).ok()?;
+            let env = v.get("env")?.as_object()?;
+            let mut ours = serde_json::Map::new();
+            for k in ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] {
+                if let Some(x) = env.get(k) {
+                    ours.insert(k.into(), x.clone());
+                }
+            }
+            if models_declared {
+                for k in ["ANTHROPIC_CUSTOM_MODEL_OPTION", "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME"] {
+                    if let Some(x) = env.get(k) {
+                        ours.insert(k.into(), x.clone());
+                    }
+                }
+            }
+            let mut out = json!({ "env": Value::Object(ours) });
+            if models_declared {
+                if let Some(m) = v.get("model") {
+                    out["model"] = m.clone();
+                }
+            }
+            to_json_pretty(&out).ok()
+        }
+        Kind::ContinueYaml => {
+            use serde_yaml::Value as Y;
+            let v: Y = serde_yaml::from_str(merged).ok()?;
+            let ours: Vec<Y> = v.get("models")?.as_sequence()?.iter().filter(|m| is_our_continue_entry(m)).cloned().collect();
+            let mut out = serde_yaml::Mapping::new();
+            out.insert(Y::String("models".into()), Y::Sequence(ours));
+            serde_yaml::to_string(&Y::Mapping(out)).ok()
+        }
+        Kind::HermesYaml => {
+            use serde_yaml::Value as Y;
+            let v: Y = serde_yaml::from_str(merged).ok()?;
+            let mut out = serde_yaml::Mapping::new();
+            out.insert(Y::String("model".into()), v.get("model")?.clone());
+            serde_yaml::to_string(&Y::Mapping(out)).ok()
+        }
+        Kind::CodexToml => {
+            let d = codex_doc(merged).ok()?;
+            let mut out = toml_edit::DocumentMut::new();
+            for k in ["model_provider", "model", "model_catalog_json"] {
+                if let Some(x) = d.doc.get(k).and_then(|i| i.as_value()) {
+                    let mut x = x.clone();
+                    x.decor_mut().clear();
+                    out.insert(k, toml_edit::Item::Value(x));
+                }
+            }
+            let provider = d.doc.get("model_providers")?.as_table_like()?.get(CODEX_PROVIDER)?.as_table_like()?;
+            let mut table = toml_edit::Table::new();
+            for (k, x) in provider.iter() {
+                if let Some(x) = x.as_value() {
+                    let mut x = x.clone();
+                    x.decor_mut().clear();
+                    table.insert(k, toml_edit::value(x));
+                }
+            }
+            let mut parent = toml_edit::Table::new();
+            parent.set_implicit(true);
+            parent.insert(CODEX_PROVIDER, toml_edit::Item::Table(table));
+            out.insert("model_providers", toml_edit::Item::Table(parent));
+            Some(out.to_string())
+        }
+    }
 }
 
 /// The single, stable path holding the PRISTINE pre-OpenHydra file: `<file>.openhydra.bak`. One fixed
@@ -1877,6 +2009,77 @@ pub(crate) fn disconnect_at(spec: &ToolSpec, path: &Path) -> Result<DisconnectRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C7 (live test 7 Dec): the plan the app shows holds only OpenHydra's entry, never the user's
+    /// other settings or keys, and the local API key is masked character for character.
+    #[test]
+    fn a_plan_shows_only_our_entry_with_the_key_masked() {
+        let key = "ohk-secret123";
+        let mask = "•".repeat(key.chars().count());
+        let models = vec!["qwen3:8b".to_string()];
+        let check = |kind: Kind, merged: &str, declared: bool, must: &[&str]| {
+            let ours = mask_key(&ours_only(kind, merged, declared).unwrap_or_else(|| panic!("{}: {merged}", kind_str(kind))), key);
+            assert!(!ours.contains(key) && ours.contains(&mask), "{}: {ours}", kind_str(kind));
+            assert!(!ours.contains("user-secret") && !ours.contains("theirs"), "{} shows the user's own: {ours}", kind_str(kind));
+            for m in must {
+                assert!(ours.contains(m), "{} lacks {m}: {ours}", kind_str(kind));
+            }
+            ours
+        };
+        let base = "http://127.0.0.1:16527/v1";
+        let (m, _) = merge_opencode_json(r#"{"provider":{"theirs":{"options":{"apiKey":"user-secret"}}},"model":"theirs/x"}"#, base, &models, key).unwrap();
+        let o = check(Kind::OpencodeJson, &m, true, &["\"openhydra\"", "qwen3:8b"]);
+        assert!(!o.contains("\"model\""), "the user's own default model isn't ours: {o}");
+        let (m, _) = merge_pi_models_json(r#"{"providers":{"theirs":{"apiKey":"user-secret"}}}"#, base, &models, key).unwrap();
+        check(Kind::PiModelsJson, &m, true, &["\"openhydra\""]);
+        let (m, _) = merge_claude_settings(r#"{"env":{"OTHER_TOKEN":"user-secret"},"model":"theirs"}"#, "http://127.0.0.1:16527", key, &[]).unwrap();
+        let c = check(Kind::ClaudeSettings, &m, false, &["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY"]);
+        assert!(!c.contains("OTHER_TOKEN") && !c.contains("\"model\""), "{c}");
+        let (m, _) = merge_claude_settings("{}", "http://127.0.0.1:16527", key, &models).unwrap();
+        check(Kind::ClaudeSettings, &m, true, &["\"model\": \"qwen3:8b\"", "ANTHROPIC_CUSTOM_MODEL_OPTION"]);
+        let (m, _) = merge_continue_yaml("models:\n- name: theirs\n  apiKey: user-secret\n", base, &models, key).unwrap();
+        check(Kind::ContinueYaml, &m, true, &["OpenHydra Auto", "OpenHydra: qwen3:8b"]);
+        let (m, _) = merge_hermes_yaml("model:\n  provider: openrouter\nother:\n  api_key: user-secret\n", base, key).unwrap();
+        check(Kind::HermesYaml, &m, false, &["base_url", "custom"]);
+        let (m, _) = merge_codex_toml(
+            "model = \"gpt-5\"\n[model_providers.theirs]\nexperimental_bearer_token = \"user-secret\"\n",
+            base,
+            &models,
+            key,
+            false,
+        )
+        .unwrap();
+        let t = check(Kind::CodexToml, &m, true, &["model_provider = \"openhydra\"", "[model_providers.openhydra]", "base_url"]);
+        assert!(t.parse::<toml_edit::DocumentMut>().is_ok(), "{t}");
+        // The masked text keeps its layout: same lines, same widths in characters.
+        let raw = ours_only(Kind::PiModelsJson, &merge_pi_models_json("", base, &[], key).unwrap().0, false).unwrap();
+        let masked = mask_key(&raw, key);
+        assert_eq!(raw.lines().map(|l| l.chars().count()).collect::<Vec<_>>(), masked.lines().map(|l| l.chars().count()).collect::<Vec<_>>());
+        assert_eq!(mask_key("abc", ""), "abc");
+    }
+
+    /// The plan's last step masks the key, and a content it can't pick OpenHydra's part out of is an
+    /// error, never the whole file (which may hold the user's other keys).
+    #[test]
+    fn a_plan_never_falls_back_to_the_whole_file() {
+        let key = "ohk-secret123";
+        let pv = |preview: String| ConnectPreview { key: "pi".into(), kind: "pi".into(), path: "/x/models.json".into(), action: "update".into(), preview, warning: None };
+        let (m, _) = merge_pi_models_json(r#"{"providers":{"theirs":{"apiKey":"user-secret"}}}"#, "http://127.0.0.1:16527/v1", &[], key).unwrap();
+        let plan = plan_of(Kind::PiModelsJson, pv(m), false, key).unwrap();
+        assert!(!plan.content.contains(key) && !plan.content.contains("user-secret") && plan.content.contains("openhydra"), "{}", plan.content);
+        // Not readable as OpenHydra's entry (here: no `providers.openhydra`): nothing of the file is shown.
+        let theirs = r#"{"providers":{"theirs":{"apiKey":"user-secret"}}}"#.to_string();
+        assert!(plan_of(Kind::PiModelsJson, pv(theirs), false, key).is_err());
+    }
+
+    /// Contract 6: every tool on the Connect screen that has a command to run says how to install it.
+    #[test]
+    fn install_hints_cover_the_runnable_tools() {
+        for t in TOOLS.iter().filter(|t| !t.bins.is_empty()) {
+            assert!(!install_hint(t.key).is_empty(), "{}", t.key);
+        }
+        assert_eq!(install_hint("continue"), "");
+    }
 
     /// Surface classification the UI switcher depends on: OpenCode/Claude/Hermes are dual-surface,
     /// Pi/Continue single; model selector only on opencode/pi/continue; GUI-openable everywhere but Pi.

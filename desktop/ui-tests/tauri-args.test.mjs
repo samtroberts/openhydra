@@ -12,6 +12,12 @@ const here = dirname(fileURLToPath(import.meta.url));
 const uiDir = join(here, "..", "ui");
 const mainRs = readFileSync(join(here, "..", "src-tauri", "src", "main.rs"), "utf8");
 
+// The interface's modules: ui/*.js and the screens in ui/app/*.js.
+const uiFiles = () => [
+  ...readdirSync(uiDir).filter((f) => f.endsWith(".js")),
+  ...readdirSync(join(uiDir, "app")).filter((f) => f.endsWith(".js")).map((f) => "app/" + f),
+];
+
 const camel = (s) => s.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
 
 // Rust commands: name → [{ key, optional }], skipping injected params (State, AppHandle, Window).
@@ -19,7 +25,9 @@ function rustCommands() {
   const out = new Map();
   const re = /#\[tauri::command[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)\s*(?:<[^>]*>)?\(([^)]*)\)/g;
   let m;
-  while ((m = re.exec(mainRs))) {
+  // Comments inside a signature (they may hold brackets) are left out before reading it.
+  const src = mainRs.replace(/\/\/[^\n]*/g, "");
+  while ((m = re.exec(src))) {
     const params = [];
     for (const raw of m[2].split(",")) {
       const p = raw.trim();
@@ -58,7 +66,7 @@ function literalKeys(text, start) {
 
 function jsCalls() {
   const calls = [];
-  for (const f of readdirSync(uiDir).filter((f) => f.endsWith(".js") && f !== "bridge.js")) {
+  for (const f of uiFiles().filter((f) => f !== "bridge.js")) {
     const text = readFileSync(join(uiDir, f), "utf8");
     const re = /\bcall\(\s*"(\w+)"\s*(,\s*)?/g;
     let m;
@@ -88,7 +96,7 @@ test("every UI call names a registered command with the right argument keys", ()
 
 test("no window.confirm/alert/prompt (they do nothing in the Tauri webview)", () => {
   const problems = [];
-  for (const f of readdirSync(uiDir).filter((f) => f.endsWith(".js"))) {
+  for (const f of uiFiles()) {
     readFileSync(join(uiDir, f), "utf8").split("\n").forEach((l, i) => {
       const code = l.replace(/\/\/.*$/, "");
       if (/(^|[^\w.$])((window|globalThis|self)\.)?(confirm|alert|prompt)\s*\(/.test(code)) problems.push(`${f}:${i + 1}: ${l.trim()}`);

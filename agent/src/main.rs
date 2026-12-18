@@ -21,6 +21,32 @@
 //! internally. A single node can't yet be both provider and gateway at once
 //! (`NetworkHandle` is owned by one role); run two processes for the M3.1 two-node test.
 
+// Printing never panics in this crate (see `protocol/src/quiet_out.rs`): these shadow `std`'s print macros in every
+// module declared below. Keep them above the first `mod`; `quiet_out_guard` checks it. Not in test
+// builds, so the test harness still captures what tests print.
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! print {
+    ($($arg:tt)*) => { ::openhydra_protocol::quiet_out::out(::std::format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! println {
+    () => { ::openhydra_protocol::quiet_out::out_line(::std::format_args!("")) };
+    ($($arg:tt)*) => { ::openhydra_protocol::quiet_out::out_line(::std::format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! eprint {
+    ($($arg:tt)*) => { ::openhydra_protocol::quiet_out::err(::std::format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! eprintln {
+    () => { ::openhydra_protocol::quiet_out::err_line(::std::format_args!("")) };
+    ($($arg:tt)*) => { ::openhydra_protocol::quiet_out::err_line(::std::format_args!($($arg)*)) };
+}
+
 use openhydra_agent::side_scorer::SideScored;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -85,6 +111,23 @@ struct NodeArgs {
     #[arg(long = "public-relays", default_value = "auto", value_parser = ["auto", "on", "off"])]
     public_relays: String,
 
+    /// Never use OpenHydra's own relays as a relay hop: no reservation on them, no connection through
+    /// them. The node stays on the public network (it still dials OpenHydra's bootstraps directly,
+    /// finds peers and announces through them), but behind NAT nobody can reach it unless a direct
+    /// connection works (a public or mapped port, IPv6, the LAN, or a relay of your own given with
+    /// `--bootstrap`), and it can use only providers it can dial directly. No effect with
+    /// `--public-relays off`, which already keeps away from every OpenHydra peer.
+    #[arg(long = "no-openhydra-relays")]
+    no_openhydra_relays: bool,
+
+    /// Where the signed list of OpenHydra's bootstraps is fetched from (HTTPS, or http:// to
+    /// localhost), or `off`: start from the bootstraps built into this release. Default: OpenHydra's
+    /// (dl.openhydra.co) on the public network, `off` on a private deployment (`--public-relays off`,
+    /// a peer allowlist, a private network key, or only bootstraps of its own). With a list, OpenHydra's
+    /// bootstraps are the list's, however they were given; your own stay.
+    #[arg(long = "bootstrap-list-url")]
+    bootstrap_list_url: Option<String>,
+
     /// Which relays to hold a slot on, so peers behind NAT can reach this node. `sharing`
     /// (default): only while it shares models, on the two nearest relays. `all`: on every relay from
     /// the start, as 0.3.25 and before did. The probe always uses `all`.
@@ -133,6 +176,14 @@ struct NodeArgs {
     /// are always allowed. Off unless set.
     #[arg(long = "allow-peers-file")]
     allow_peers_file: Option<std::path::PathBuf>,
+
+    /// Refuse the peers listed in this file (one peer id per line; `#` starts a comment): no
+    /// connection with them is made or taken, and this node never asks them for an answer. The
+    /// desktop app keeps the list its "Block this computer" makes here. A peer can also be blocked
+    /// while the node runs (the status API's `POST /control/block?peer=<id>`); that lasts until it
+    /// stops. A missing file is no list; a line that isn't a peer id stops the agent.
+    #[arg(long = "block-peers-file")]
+    block_peers_file: Option<std::path::PathBuf>,
 
     /// Allow connections with the peers this node's swarms and cards name, kept current while it
     /// runs: the members of every swarm it owns (`--swarms-dir`; a member approved now gets in, one
@@ -234,17 +285,101 @@ fn keep_credential_peers(what: &'static str, peers: impl Fn(u64) -> std::collect
 
 /// The cards file the desktop app's gateway reads: `~/.openhydra/cards.json` (the home folder from
 /// `HOME`, or `USERPROFILE` on Windows, as the app finds it).
+/// The list of cards made here, as the desktop app keeps it (`~/.openhydra/made-cards.json`).
+fn default_made_cards_file() -> std::path::PathBuf {
+    default_cards_file().with_file_name("made-cards.json")
+}
+
 fn default_cards_file() -> std::path::PathBuf {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_else(|| ".".into());
     std::path::PathBuf::from(home).join(".openhydra").join("cards.json")
 }
 
+/// The start-up line for `--no-openhydra-relays`, saying what is true (live run 10 Dec, defect 6): a
+/// bootstrap of your own (not OpenHydra's) is still used as a relay, so through it this node can be
+/// reached from outside; with none, only directly (or from the same network).
+fn no_openhydra_relays_line(bootstraps: &[String]) -> String {
+    let own = bootstraps
+        .iter()
+        .filter(|a| openhydra_network::fence::peer_id_in(a).is_some() && !openhydra_network::node::is_openhydra_bootstrap(a))
+        .count();
+    let start = "openhydra-agent: not using OpenHydra's relays (--no-openhydra-relays): reachable from outside";
+    match own {
+        0 => format!("{start} only directly, or from the same network"),
+        n => format!(
+            "{start} directly, or through a relay of your own ({n} bootstrap{} you gave, when {} a relay)",
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "it runs" } else { "they run" }
+        ),
+    }
+}
+
 impl NodeArgs {
-    /// Build a [`NodeConfig`], overriding defaults only where a flag was given.
-    fn into_config(self) -> NodeConfig {
+    /// Whether this node is on OpenHydra's public network and not fenced (no peer allowlist, no
+    /// private network key): the only node that fetches or starts from the signed bootstrap list.
+    /// Review 7 Dec (A2): `kept` is the list kept from an earlier run (verified, not fetched); its
+    /// bootstraps count as OpenHydra's here, so a node given only one that the list added since this
+    /// release is on the public network (it then starts from that list: `set_signed`).
+    fn public_and_unfenced(&self, kept: Option<&openhydra_network::bootstrap_list::BootstrapList>) -> bool {
+        let fenced = self.allow_peers_file.is_some() || self.allow_swarm_peers || self.private_network_key_file.is_some();
+        let public = match openhydra_network::relay::PublicRelays::parse(&self.public_relays).unwrap_or_default() {
+            openhydra_network::relay::PublicRelays::Off => false,
+            openhydra_network::relay::PublicRelays::On => true,
+            openhydra_network::relay::PublicRelays::Auto => {
+                let mut production = openhydra_network::relay::bootstrap_relay_peer_ids();
+                production.extend(kept.map(|l| l.peer_ids()).unwrap_or_default());
+                self.bootstrap.is_empty()
+                    || self.bootstrap.iter().any(|a| openhydra_network::fence::peer_id_in(a).is_some_and(|p| production.contains(&p)))
+            }
+        };
+        !fenced && public
+    }
+
+    /// Where to fetch the signed bootstrap list from, or `None` (`off`, or not the public network:
+    /// a private deployment never fetches anything from OpenHydra). `kept`: as
+    /// [`Self::public_and_unfenced`].
+    fn bootstrap_list_url(&self, kept: Option<&openhydra_network::bootstrap_list::BootstrapList>) -> Option<String> {
+        match self.bootstrap_list_url.as_deref() {
+            Some("off") => None,
+            _ if !self.public_and_unfenced(kept) => None,
+            Some(url) => Some(url.to_string()),
+            None => Some(openhydra_agent::bootstrap_list::DEFAULT_URL.to_string()),
+        }
+    }
+
+    /// Phase 3 (7 Dec 2026): OpenHydra's bootstraps from the signed list kept at `cache` (checked
+    /// against `pinned`), on the public network only; process-wide, before any node starts. Review 7
+    /// Dec (A3): a private or fenced node never starts from or fetches it, but keeps away from the
+    /// bootstraps it names (the kept list, else the one built into this release). Returns the list's
+    /// URL when it is used.
+    fn apply_bootstrap_list(&self, cache: std::path::PathBuf, pinned: &str) -> Option<String> {
+        let kept = openhydra_agent::bootstrap_list::load_cached(&cache, pinned);
+        if let Some(url) = self.bootstrap_list_url(kept.as_ref()) {
+            if !openhydra_agent::registry_client::registry_url_allowed(&url) {
+                eprintln!("openhydra-agent: --bootstrap-list-url {url}: HTTPS, or http:// to localhost");
+                std::process::exit(2);
+            }
+            openhydra_agent::bootstrap_list::start_from(&url, pinned, cache, kept);
+            return Some(url);
+        }
+        if !self.public_and_unfenced(kept.as_ref()) {
+            openhydra_agent::bootstrap_list::keep_away_from_known(kept, pinned);
+        }
+        None
+    }
+
+    /// Build a [`NodeConfig`], overriding defaults only where a flag was given. `starts_node`: the
+    /// command goes on to start a node; only then is OpenHydra's signed bootstrap list used (and
+    /// fetched): a command that starts none makes no network request (live run 10 Dec, defect 4).
+    fn into_config(self, starts_node: bool) -> NodeConfig {
         if self.no_mdns {
             // A process-wide setting (see `disable_mdns`), applied before any node starts.
             openhydra_network::node::disable_mdns();
+        }
+        if self.no_openhydra_relays {
+            // Process-wide too (see `disable_openhydra_relays`), before any node starts.
+            openhydra_network::relay::disable_openhydra_relays();
+            eprintln!("{}", no_openhydra_relays_line(&self.bootstrap));
         }
         if let Some(name) = &self.network_id {
             // Process-wide too (see `set_network_name`).
@@ -256,6 +391,25 @@ impl NodeArgs {
         if self.private_network_quic && self.allow_peers_file.is_none() && !self.allow_swarm_peers {
             eprintln!("openhydra-agent: --private-network-quic needs a peer allowlist: --allow-peers-file or --allow-swarm-peers");
             std::process::exit(2);
+        }
+        if let Some(path) = &self.block_peers_file {
+            match std::fs::read_to_string(path) {
+                Ok(text) => {
+                    let peers = openhydra_network::fence::parse_allowlist(&text).unwrap_or_else(|e| {
+                        eprintln!("openhydra-agent: --block-peers-file {}: {e}", path.display());
+                        std::process::exit(2);
+                    });
+                    if !peers.is_empty() {
+                        eprintln!("openhydra-agent: {} blocked peer(s) from {}", peers.len(), path.display());
+                    }
+                    openhydra_network::fence::set_blocked_peers(peers);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!("openhydra-agent: --block-peers-file {}: {e}", path.display());
+                    std::process::exit(2);
+                }
+            }
         }
         if self.allow_peers_file.is_some() || self.allow_swarm_peers {
             // Process-wide, before any node starts. The configured bootstraps are always allowed (a
@@ -319,6 +473,11 @@ impl NodeArgs {
                 openhydra_network::transport::private_network_fingerprint(&key)
             );
         }
+        // Phase 3 (7 Dec 2026): OpenHydra's bootstraps from the signed list, on the public network
+        // only. Process-wide, before any node starts; never for a command that starts none.
+        if starts_node {
+            self.apply_bootstrap_list(openhydra_agent::bootstrap_list::cache_path(), openhydra_agent::tokenizer_index::PINNED_INDEX_KEY);
+        }
         let mut config = NodeConfig {
             enable_peer_relay: self.peer_relay,
             public_relays: openhydra_network::relay::PublicRelays::parse(&self.public_relays).unwrap_or_default(),
@@ -354,8 +513,9 @@ enum Role {
     /// `--status-bind` and OPENHYDRA_STATUS_TOKEN set to a secret of your choosing, e.g.
     /// `OPENHYDRA_STATUS_TOKEN=<secret> openhydra-agent --status-bind 127.0.0.1:9464 provide …`;
     /// run this with the same OPENHYDRA_STATUS_TOKEN, and `--status-url` set to that address if it
-    /// isn't 127.0.0.1:9464. The desktop app's agents use a random token it never writes down: use
-    /// its Announce now button instead. No swarm.
+    /// isn't 127.0.0.1:9464. The desktop app's agents use a random token of each run, kept (this
+    /// user's only) just so its next start can stop what a crash left: use its Announce now button
+    /// instead. No swarm.
     Announce(ControlArgs),
     /// Read a running gateway's model list from a bootstrap now, instead of at its next pull (up to
     /// 5 minutes away while it is idle). For a gateway you started yourself with `--status-bind`
@@ -363,6 +523,18 @@ enum Role {
     /// `--status-url` set to that address if it isn't 127.0.0.1:9465. In the desktop app, use the
     /// Refresh button on the Models view. No swarm.
     Refresh(ControlArgs),
+    /// Pause a running provider's sharing: new requests are told it is closed (no penalty to
+    /// it), its models are withdrawn, and the answers it is giving finish. It stays paused until
+    /// `resume`. For a provider you started yourself with `--status-bind` and
+    /// OPENHYDRA_STATUS_TOKEN set, as for `announce`. In the desktop app, use Pause. No swarm.
+    Pause(PauseArgs),
+    /// End a pause made with `pause`: the engine is warmed, then the models are announced again.
+    /// A rule or the timetable that holds sharing still holds it. No swarm.
+    Resume(ControlArgs),
+    /// Check or read a sharing schedule (`schedule.json`: a week of hours in a named time zone,
+    /// and the rules that cap it). `validate` says what is wrong with a file before a provider is
+    /// started on it (`provide --schedule-file`); `show` says what it means right now. No swarm.
+    Schedule(ScheduleArgs),
     /// Launch a coding tool (Claude Code, OpenCode, …) wired to the local OpenHydra gateway:
     /// sets its endpoint env, defaults the model to `openhydra/auto`, then execs it. No swarm.
     /// See `openhydra launch --list`.
@@ -398,6 +570,37 @@ enum Role {
     /// by you only; on Windows it takes its folder's permissions, so keep it in a folder only you can
     /// read. No swarm.
     NetworkKey(NetworkKeyArgs),
+    /// Check that bootstrap addresses answer (the desktop's Settings › Network › "Check they
+    /// answer"): dials each at once from a throwaway identity and waits for the identify handshake,
+    /// nothing else (no announcement, no request, no reservation, no listening). Uses
+    /// `--private-network-key-file` if given. Prints a JSON array, one object per address in the order
+    /// given: `{address, status: answered|no_answer|unparsable, ms, detail}`. No swarm of its own.
+    CheckBootstraps(CheckBootstrapsArgs),
+}
+
+/// `check-bootstraps` — see [`Role::CheckBootstraps`].
+#[derive(Args)]
+struct CheckBootstrapsArgs {
+    /// Seconds each address is given (all are dialled at once), 1–10.
+    #[arg(long = "within-secs", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=10))]
+    within_secs: u64,
+    /// The addresses, each `/…/p2p/<peer id>` (at most 40; the rest are left out).
+    #[arg(value_name = "ADDR")]
+    addrs: Vec<String>,
+}
+
+/// `check-bootstraps`: the check, with the private network key from `key_file` if given.
+fn check_bootstraps(args: CheckBootstrapsArgs, key_file: Option<&std::path::Path>) -> Result<(), String> {
+    if let Some(path) = key_file {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("--private-network-key-file {}: {e}", path.display()))?;
+        let key = openhydra_network::transport::parse_private_network_key(&text)?;
+        openhydra_network::transport::set_private_network_key(key)?;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let within = std::time::Duration::from_secs(args.within_secs);
+    let report = rt.block_on(openhydra_network::bootstrap_check::check_bootstraps(&args.addrs, within));
+    println!("{}", serde_json::to_string(&report).map_err(|e| e.to_string())?);
+    Ok(())
 }
 
 /// `network-key` — see [`Role::NetworkKey`].
@@ -467,8 +670,15 @@ enum SwarmAction {
     /// Build a signed enrollment request from THIS node's `--identity`, to send to a swarm owner.
     /// Prints the `openhydra:enroll:...` magnet.
     Request(SwarmRequestArgs),
+    /// Build one request code for several keys of this device (`openhydra:enroll-bundle:...`): its
+    /// consume (use), provide (serve) and control keys, each signing its own request, as the app's
+    /// "request to join" makes. Prints the code on stdout and the device code to read out on stderr.
+    /// The owner approves it with `swarm approve --request`.
+    RequestBundle(SwarmRequestBundleArgs),
     /// (Owner) Approve an enrollment request into a signed credential. Prints the `openhydra:cred:...`
-    /// magnet to send back to the member.
+    /// magnet to send back to the member (for a bundled request code, one
+    /// `openhydra:credential-bundle:...` code). A key that was removed (revoked) from the group can
+    /// never be approved again, and neither can any key of a device one of whose keys was removed.
     Approve(SwarmApproveArgs),
     /// (Member) Accept a credential the owner returned (verifies + binds to `--identity`). Prints the
     /// stored JSON view.
@@ -497,7 +707,7 @@ enum SwarmAction {
     /// (Owner) Approve a request that came in online; the member's node collects the credential.
     ApprovePending(SwarmDecideArgs),
     /// (Owner) Turn a request that came in online down.
-    Deny(SwarmDecideArgs),
+    Deny(SwarmDenyArgs),
     /// (Owner, credentials v2) Change the swarm's key set: add, retire or revoke an issuing key, or
     /// accept only credentials v2 (`--min-schema 3`). Members and providers get it with the swarm's
     /// blobs.
@@ -640,6 +850,17 @@ struct SwarmDecideArgs {
 }
 
 #[derive(Args)]
+struct SwarmDenyArgs {
+    #[arg(long)]
+    swarm: String,
+    /// The requester's member public key (from `swarm pending`).
+    #[arg(long)]
+    member: String,
+    #[command(flatten)]
+    dir: SwarmDirArg,
+}
+
+#[derive(Args)]
 struct SwarmKeysetArgs {
     #[arg(long)]
     swarm: String,
@@ -701,11 +922,45 @@ struct SwarmRequestArgs {
 }
 
 #[derive(Args)]
+struct SwarmRequestBundleArgs {
+    /// A label for this device (shown to the owner).
+    #[arg(long)]
+    label: String,
+    /// The group's key, when you have it (the owner's "Group key"): the keys are then bound
+    /// together and the owner sees one device. Without it, one line per key.
+    #[arg(long)]
+    swarm: Option<String>,
+    /// The key that uses the group's models (role `consume`).
+    #[arg(long = "consume-key")]
+    consume_key: Option<std::path::PathBuf>,
+    /// The key that serves this device's models to the group (role `provide`).
+    #[arg(long = "provide-key")]
+    provide_key: Option<std::path::PathBuf>,
+    /// The key that controls the owner's rigs (role `control`).
+    #[arg(long = "control-key")]
+    control_key: Option<std::path::PathBuf>,
+}
+
+/// `swarm request-bundle`: the code and its device code.
+fn request_bundle_from(a: &SwarmRequestBundleArgs, now_ms: u64) -> Result<(String, String), String> {
+    let keys: Vec<(&str, &std::path::Path)> = [("consume", &a.consume_key), ("provide", &a.provide_key), ("control", &a.control_key)]
+        .into_iter()
+        .filter_map(|(role, p)| p.as_deref().map(|p| (role, p)))
+        .collect();
+    if keys.is_empty() {
+        return Err("name at least one key: --consume-key, --provide-key or --control-key".into());
+    }
+    openhydra_agent::swarms::request_bundle_at(&keys, a.swarm.as_deref().unwrap_or("").trim(), a.label.trim(), now_ms)
+}
+
+#[derive(Args)]
 struct SwarmApproveArgs {
     /// The swarm (group public key) to approve into — must be one you own.
     #[arg(long)]
     swarm: String,
-    /// The enrollment request (magnet or JSON) the member sent.
+    /// The enrollment request the member sent: a bare code (`openhydra:enroll:...`, from `swarm
+    /// request`, or JSON) or a bundled request code (`openhydra:enroll-bundle:...`, from `swarm
+    /// request-bundle` or the app's "Request to join").
     #[arg(long)]
     request: String,
     /// A label for this member.
@@ -719,10 +974,19 @@ struct SwarmApproveArgs {
     /// (a provider key's credential); `control` → a **remote-control**-only
     /// credential (`CAP_CONTROL`) that can send `swarm remote-scope` commands to flip this owner's rig
     /// models' scope. A control credential is minted against the member's *control* key and carries no
-    /// serve access. Granting "both" is two approvals — run this once per request (the member sends a
-    /// consume request from their consumer key and a control request from their control key).
+    /// serve access. For a bare code, granting "both" is two approvals — run this once per request (the
+    /// member sends a consume request from their consumer key and a control request from their control
+    /// key). For a bundled request code (also `both`: use and control, and `all`), each key gets at
+    /// most what its role allows: a `consume` key use only, a `provide` key serving only, a `control`
+    /// key control only; so `member` gives a device its consume key's use and its provide key's
+    /// serving, and a bundle with only a `consume` key gets use only.
     #[arg(long, default_value = "member")]
     grant: String,
+    /// For a bundled request code (`openhydra:enroll-bundle:`): the device code the member read out
+    /// to you. Approving is refused when it doesn't match. Without it, the code is shown and, at a
+    /// terminal, you are asked to confirm.
+    #[arg(long)]
+    expect_code: Option<String>,
     #[command(flatten)]
     dir: SwarmDirArg,
 }
@@ -808,6 +1072,7 @@ struct CardArgs {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // a CLI command parsed once per run; boxing `Export` buys nothing here
 enum CardAction {
     /// Sign and print a card as JSON `{ "card": {...}, "magnet": "openhydra:card:..." }` for MODEL.
     Export(CardExportArgs),
@@ -822,6 +1087,54 @@ enum CardAction {
     /// version), `same-version` (use one of them, and say so in the reply; the default) or `never`.
     /// A request's `x-openhydra-fallback` header wins. A private card's model never falls back.
     Fallback(CardFallbackArgs),
+    /// Print the link of a card made here that works as a key (`card export --holder`), with its
+    /// key, made again from this computer's card-links key. Anyone who has the link can use the
+    /// model: send it only to people you trust. Refused for a cancelled or expired card.
+    Link(CardLinkArgs),
+    /// Cancel a card made here that works as a key: from then on its link opens nothing. This
+    /// can't be undone; other cards for the same model keep working.
+    Cancel(CardCancelArgs),
+    /// Print the signed preview summary of a card made with this identity: the part of its web link
+    /// before the `#` (`https://openhydra.co/c/<summary>#<card>`), from which the website draws the
+    /// link's preview. It carries no secret. Refused for a card another key made.
+    Summary(CardSummaryArgs),
+}
+
+#[derive(Args)]
+struct CardSummaryArgs {
+    /// A `.openhydra` file.
+    #[arg(long, conflicts_with = "magnet")]
+    file: Option<std::path::PathBuf>,
+    /// A link `openhydra:card:...`.
+    #[arg(long)]
+    magnet: Option<String>,
+    /// The maker the preview names (a Hugging Face organisation). Default: the organisation of the
+    /// card's source link, else the model family's, else none.
+    #[arg(long)]
+    maker: Option<String>,
+}
+
+#[derive(Args)]
+struct CardLinkArgs {
+    /// The card's id: its holder key, or at least its first 8 characters (My cards shows them).
+    #[arg(long)]
+    id: String,
+    /// The list of cards made here (default `~/.openhydra/made-cards.json`).
+    #[arg(long = "made-cards-file")]
+    made_cards_file: Option<std::path::PathBuf>,
+    /// This computer's card-links key (default: `card-links.key` beside the list).
+    #[arg(long = "card-links-key")]
+    card_links_key: Option<std::path::PathBuf>,
+}
+
+#[derive(Args)]
+struct CardCancelArgs {
+    /// The card's id: its holder key, or at least its first 8 characters.
+    #[arg(long)]
+    id: String,
+    /// The list of cards made here (default `~/.openhydra/made-cards.json`).
+    #[arg(long = "made-cards-file")]
+    made_cards_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Args)]
@@ -877,6 +1190,14 @@ struct CardExportArgs {
     /// Pricing posture the card declares (a self-claim).
     #[arg(long, value_enum, default_value_t = CardPricingArg::Reciprocal)]
     pricing: CardPricingArg,
+    /// State a price on the card: USDC for a million input tokens (plain decimals, such as 0.10).
+    /// With `--rate-out`; the card then says "paid". It is your own statement to whoever holds the
+    /// card: nothing is charged from a card.
+    #[arg(long = "rate-in", requires = "rate_out")]
+    rate_in: Option<String>,
+    /// USDC for a million output tokens, with `--rate-in`.
+    #[arg(long = "rate-out", requires = "rate_in")]
+    rate_out: Option<String>,
     /// Optional region hint (e.g. "in", "us").
     #[arg(long)]
     region: Option<String>,
@@ -887,6 +1208,32 @@ struct CardExportArgs {
     /// M4: swarms directory (`~/.openhydra/swarms/`), to confirm you own the `--swarm` you're binding.
     #[arg(long = "swarms-dir")]
     swarms_dir: Option<std::path::PathBuf>,
+    /// Make a card that works as a key: only people who hold it can use the model (its reach must
+    /// be "holder"). The card is kept in the list of cards made here as active, and its link, with
+    /// the key, is printed as `magnet`. Anyone who has the link can use the model.
+    #[arg(long, conflicts_with = "swarm")]
+    holder: bool,
+    /// With `--holder`: the list of cards made here (default `~/.openhydra/made-cards.json`).
+    #[arg(long = "made-cards-file", requires = "holder")]
+    made_cards_file: Option<std::path::PathBuf>,
+    /// With `--holder`: this computer's card-links key, created on first use (default:
+    /// `card-links.key` beside the list).
+    #[arg(long = "card-links-key", requires = "holder")]
+    card_links_key: Option<std::path::PathBuf>,
+    /// Put this source link on the card: `hf:<org>/<repo>@<revision>`,
+    /// `ollama:<namespace>/<model>@<tag>` or `hf-ollama:<org>/<repo>@<tag>`. Default: the link
+    /// typed for the model in the share policy, if any. Older apps can't open a card with a source.
+    #[arg(long, conflicts_with = "no_source")]
+    source: Option<String>,
+    /// Put no source link on the card.
+    #[arg(long = "no-source")]
+    no_source: bool,
+    /// The engine the sharing process serves the model with (as `provide --engine-kind`: `auto`,
+    /// `ollama`, `llama-cpp`, `lm-studio`, …), so the source found on this computer is that engine's
+    /// file's. Not given: a found source goes on only when every engine with a model of this name
+    /// agrees on it.
+    #[arg(long = "engine-kind")]
+    engine_kind: Option<String>,
     /// Save the card as a `.openhydra` file here (the extension is added if missing) — the file the
     /// desktop app opens on a double-click, and `card import --file` reads. Prints the magnet link.
     /// Without it, prints the card and magnet as JSON.
@@ -905,6 +1252,11 @@ struct CardExportArgs {
     /// (`--model-name`). Default: the name `provide` would choose.
     #[arg(long = "model-name", requires = "model_dir")]
     model_name: Option<String>,
+    /// With `--model-dir`: the status address of the provider running the built-in engine (its
+    /// `--status-bind`; default 127.0.0.1:9464), asked which models it serves: the card's name must
+    /// be one of them. OPENHYDRA_STATUS_TOKEN is sent when set.
+    #[arg(long = "status-url", requires = "model_dir")]
+    status_url: Option<String>,
 }
 
 #[derive(Copy, Clone, clap::ValueEnum)]
@@ -1114,6 +1466,59 @@ impl ByokArgs {
     }
 }
 
+/// Payment channels (x402 `batch-settlement` on Solana): a buyer deposits once into a channel with
+/// a provider, then pays after each answer by a voucher in its receipt; the provider claims on chain.
+#[derive(Args, Clone)]
+struct ChannelArgs {
+    /// Take part in payment channels through this Solana JSON-RPC endpoint (with `--channel-wallet`
+    /// and `--channel-state`). Off unless given.
+    #[arg(long = "channel-rpc")]
+    channel_rpc: Option<String>,
+    /// The Solana keypair file (as `solana-keygen` writes it) of this node's channel wallet. A
+    /// buyer's holds the tokens it deposits and signs its deposits; a provider's pays the fees and
+    /// rent of the channels it opens for buyers, and claims. Vouchers are signed by the node's
+    /// identity key, not this one.
+    #[arg(long = "channel-wallet")]
+    channel_wallet: Option<PathBuf>,
+    /// Where this node saves what it has counted on its channels (a JSON file, rewritten after every
+    /// change). Losing it loses the count: keep it with the node's other state.
+    #[arg(long = "channel-state")]
+    channel_state: Option<PathBuf>,
+    /// Which Solana network: `devnet` (default) or `mainnet` (real money).
+    #[arg(long = "channel-network", default_value = "devnet", value_parser = ["devnet", "mainnet"])]
+    channel_network: String,
+    /// The token paid in (its mint address). Default: USDC on that network.
+    #[arg(long = "channel-asset")]
+    channel_asset: Option<String>,
+}
+
+/// Payment-channel settings: (rpc, wallet, state, network id, asset).
+type ChannelSettings = (
+    openhydra_agent::paychan::rpc::Rpc<openhydra_agent::http::ReqwestClient>,
+    openhydra_agent::paychan::wallet::Wallet,
+    PathBuf,
+    String,
+    openhydra_agent::paychan::svm::Address,
+);
+
+impl ChannelArgs {
+    /// (rpc, wallet, state, network id, asset), when payment channels are asked for. An error when
+    /// they are asked for in part.
+    fn settings(&self) -> Result<Option<ChannelSettings>, String> {
+        use openhydra_agent::paychan::{rpc::Rpc, svm, wallet::Wallet};
+        let (rpc, wallet) = match (&self.channel_rpc, &self.channel_wallet) {
+            (None, None) => return Ok(None),
+            (Some(r), Some(w)) => (r, w),
+            _ => return Err("payment channels need both --channel-rpc and --channel-wallet".into()),
+        };
+        let state = self.channel_state.clone().ok_or("payment channels need --channel-state: what was counted must survive a restart")?;
+        let (network, usdc) = if self.channel_network == "mainnet" { (svm::NETWORK_MAINNET, svm::USDC_MAINNET) } else { (svm::NETWORK_DEVNET, svm::USDC_DEVNET) };
+        let asset = svm::Address::parse(self.channel_asset.as_deref().unwrap_or(usdc)).map_err(|_| "--channel-asset isn't a Solana address")?;
+        let http = openhydra_agent::http::ReqwestClient::new().map_err(|e| format!("payment channels: {e}"))?;
+        Ok(Some((Rpc::new(rpc.clone(), http), Wallet::load(wallet)?, state, network.to_string(), asset)))
+    }
+}
+
 #[derive(Args)]
 struct ProvideArgs {
     /// Which local engine to proxy to. Defaults to `auto` (detect + serve whatever's running).
@@ -1169,6 +1574,58 @@ struct ProvideArgs {
     /// the static `--share-models` behavior.
     #[arg(long = "share-policy-file")]
     share_policy_file: Option<std::path::PathBuf>,
+    /// Start paused, as after `pause` (sharing scheduler): nothing is announced or served to
+    /// others until `resume`, or until this unix time in milliseconds. 0 = until resumed; a time
+    /// already past is ignored. The desktop app passes it so a pause outlives a restart.
+    #[arg(long = "paused-until-ms")]
+    paused_until_ms: Option<u64>,
+    /// Share by a timetable and rules (sharing scheduler): a `schedule.json` with a week of hours in
+    /// a named time zone (each hour F share, O off, L light sharing, P private only) and the rules
+    /// "not on battery" and "not while this computer is in use". Re-read when it changes. A file
+    /// that can't be used stops the agent at start; a bad edit later keeps the schedule that was
+    /// running. Check one with `openhydra-agent schedule validate <file>`. Without this option
+    /// there is no timetable, whatever files exist.
+    #[arg(long = "schedule-file")]
+    schedule_file: Option<std::path::PathBuf>,
+    /// What this provider asks for its models: a `prices.json` giving, for each model it prices, USDC
+    /// for a million input and a million output tokens, and optionally the address on Base payment
+    /// would go to. Re-read when it changes. A buyer's node asks for the prices and is answered with
+    /// an x402 version 2 quote for each. Nothing is charged by this option: it states prices.
+    #[arg(long = "prices-file")]
+    prices_file: Option<std::path::PathBuf>,
+    /// Serve holder cards (cards that work as a key) made on this computer: the list of cards made
+    /// here (`~/.openhydra/made-cards.json`), read only, and re-read within a second of a change (a
+    /// cancelled card stops working then). Without it no holder card is accepted.
+    #[arg(long = "made-cards-file")]
+    made_cards_file: Option<std::path::PathBuf>,
+    /// With `--made-cards-file`: where this provider keeps how often each holder card is used
+    /// (default `card-uses.json` beside the list). It is the file's only writer.
+    #[arg(long = "card-uses-file", requires = "made_cards_file")]
+    card_uses_file: Option<std::path::PathBuf>,
+    /// State where each model's files were published (its source link) in this provider's records
+    /// and group adverts: the links found on this computer are kept in this file
+    /// (`model-sources.json`), found again at start and every 10 minutes. A link typed in the share
+    /// policy wins; a guess is never stated. Without it, only typed links are stated.
+    #[arg(long = "model-sources-file")]
+    model_sources_file: Option<std::path::PathBuf>,
+
+    #[command(flatten)]
+    channels: ChannelArgs,
+    /// With payment channels: where every payout goes (a Solana address). Default: the channel wallet.
+    #[arg(long = "channel-pay-to")]
+    channel_pay_to: Option<String>,
+    /// With payment channels: how long a buyer that leaves without this provider waits for its
+    /// refund, which is how long this provider has to claim (seconds, 900 to 2592000).
+    #[arg(long = "channel-grace-secs", default_value_t = 86_400)]
+    channel_grace_secs: u64,
+    /// With payment channels: the smallest deposit a channel opens with (in the token, e.g. "1.00").
+    /// Each open locks about 0.0047 SOL of this provider's rent until it closes.
+    #[arg(long = "channel-min-deposit", default_value = "1.00")]
+    channel_min_deposit: String,
+    /// With payment channels: claim on chain once a channel owes this much (e.g. "0.10"); a channel
+    /// its buyer is closing is claimed whatever it owes.
+    #[arg(long = "channel-claim-at", default_value = "0.10")]
+    channel_claim_at: String,
 
     /// This machine's own gateway (consumer) libp2p PeerId, when it runs one under its own identity
     /// (the desktop app does): its serves are self-serves it never settles, so a provider that charges
@@ -1273,6 +1730,9 @@ struct ServeArgs {
     /// `OPENHYDRA_API_KEY` env var — to leave the gateway open (fine on loopback).
     #[arg(long)]
     api_key: Option<String>,
+
+    #[command(flatten)]
+    channels: ChannelArgs,
 
     /// Persist earned provider reputation to this redb file (durable across restarts).
     /// Omit for an ephemeral, in-memory reputation.
@@ -1425,14 +1885,133 @@ fn seed_list(url: &str) -> Result<Option<std::sync::Arc<openhydra_agent::seed_li
     Ok(Some(store))
 }
 
-/// `announce` / `refresh`: where the running agent's status endpoint is.
+/// `announce` / `refresh` / `pause` / `resume`: where the running agent's status endpoint is.
 #[derive(clap::Args, Debug)]
 struct ControlArgs {
     /// The agent's `--status-bind` address: host:port or an http:// URL, on loopback only
-    /// (127.0.0.1, [::1] or localhost). Default 127.0.0.1:9464 for `announce`, 127.0.0.1:9465 for
-    /// `refresh`.
+    /// (127.0.0.1, [::1] or localhost). Default 127.0.0.1:9465 for `refresh`, 127.0.0.1:9464 for
+    /// the others.
     #[arg(long = "status-url")]
     status_url: Option<String>,
+}
+
+/// `pause`: until resumed, or until a time.
+#[derive(clap::Args, Debug)]
+struct PauseArgs {
+    /// When the pause ends by itself: a time of day (`17:30`, the next time this computer's clock
+    /// says so), a length of time (`45m`, `2h`, `1h30m`), or a date and time (`2026-12-06 08:00`).
+    /// At most 31 days away. Without it the pause lasts until `resume`.
+    #[arg(long)]
+    until: Option<String>,
+    #[command(flatten)]
+    control: ControlArgs,
+}
+
+/// `schedule validate` / `schedule show`.
+#[derive(clap::Args, Debug)]
+struct ScheduleArgs {
+    #[command(subcommand)]
+    cmd: ScheduleCmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum ScheduleCmd {
+    /// Check a schedule file and say what is wrong with it, or that it is fine. Exits 0 only for a
+    /// file a provider would start on.
+    Validate {
+        /// The file. Default: the desktop app's, ~/.openhydra/schedule.json.
+        file: Option<std::path::PathBuf>,
+    },
+    /// What a schedule file means now: whether its week is in force, the mode at this hour, when
+    /// it next changes, and its rules. It reads the file, not a running provider: for that, read
+    /// the provider's status (`/status/gate`).
+    Show {
+        /// The file. Default: the desktop app's, ~/.openhydra/schedule.json.
+        file: Option<std::path::PathBuf>,
+        /// Print JSON (the file, the mode now and the next change) instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// `pause [--until <time>]`: as [`control`], with the time worked out on this computer's clock.
+fn pause(args: PauseArgs) -> Result<(), String> {
+    let token = control_token("pause", std::env::var("OPENHYDRA_STATUS_TOKEN").ok())?;
+    let base = args.control.status_url.unwrap_or_else(|| "127.0.0.1:9464".to_string());
+    let query = match args.until.as_deref() {
+        Some(text) => {
+            let tz = jiff::tz::TimeZone::system();
+            let until = openhydra_agent::schedule::pause_until(text, openhydra_agent::swarms::now_unix_ms(), &tz).map_err(|e| format!("pause: {e}"))?;
+            eprintln!("openhydra-agent: pausing until {}", openhydra_agent::schedule::clock_words(until, &tz));
+            Some(format!("until_ms={until}"))
+        }
+        None => None,
+    };
+    println!("{}", send_control_query(&base, "pause", query.as_deref(), &token)?);
+    Ok(())
+}
+
+/// `schedule validate|show [file]`.
+fn schedule_cmd(args: ScheduleArgs) -> Result<(), String> {
+    use openhydra_agent::schedule::{clock_words, mode_letter, Schedule};
+    let default = || openhydra_agent::tokenizer_index::openhydra_dir().join("schedule.json");
+    match args.cmd {
+        ScheduleCmd::Validate { file } => {
+            let path = file.unwrap_or_else(default);
+            let s = Schedule::load(&path)?;
+            println!(
+                "{}: a valid schedule ({}, time zone {})",
+                path.display(),
+                if s.file.enabled { "its week is in force" } else { "its week is not in force: \"enabled\" is false" },
+                s.file.timezone
+            );
+            Ok(())
+        }
+        ScheduleCmd::Show { file, json } => {
+            let path = file.unwrap_or_else(default);
+            let s = Schedule::load(&path)?;
+            let now = openhydra_agent::swarms::now_unix_ms();
+            let (mode, next) = (s.mode_at(now), s.next_change(now));
+            if json {
+                let v = serde_json::json!({
+                    "file": path,
+                    "schedule": s.file,
+                    "now_ms": now,
+                    "mode": mode,
+                    "next_change_ms": next.map(|(at, _)| at),
+                    "next_mode": next.map(|(_, m)| m),
+                });
+                println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
+                return Ok(());
+            }
+            let tz = openhydra_agent::schedule::time_zone(&s.file.timezone)?;
+            let word = |m: openhydra_agent::gate::Mode| match m {
+                openhydra_agent::gate::Mode::Full => "sharing",
+                openhydra_agent::gate::Mode::Off => "off",
+                openhydra_agent::gate::Mode::Limited => "light sharing",
+                openhydra_agent::gate::Mode::PrivateOnly => "private only",
+            };
+            println!("{}", path.display());
+            println!("  time zone   {}  (now {})", s.file.timezone, clock_words(now, &tz));
+            println!("  week        {}", if s.file.enabled { "in force" } else { "not in force (\"enabled\": false): sharing follows the Share switch" });
+            println!("  now         {}", word(mode));
+            match next {
+                Some((at, m)) => println!("  next        {} at {}", word(m), clock_words(at, &tz)),
+                None => println!("  next        no change"),
+            }
+            for (day, letters) in ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].iter().zip([&s.file.week.mon, &s.file.week.tue, &s.file.week.wed, &s.file.week.thu, &s.file.week.fri, &s.file.week.sat, &s.file.week.sun]) {
+                println!("  {day}         {letters}");
+            }
+            println!("              ({} share, {} off, {} light sharing, {} private only; one letter an hour from midnight)", mode_letter(openhydra_agent::gate::Mode::Full), mode_letter(openhydra_agent::gate::Mode::Off), mode_letter(openhydra_agent::gate::Mode::Limited), mode_letter(openhydra_agent::gate::Mode::PrivateOnly));
+            let r = &s.file.rules;
+            let on = |b: bool| if b { "on" } else { "off" };
+            println!("  rules       not on battery: {}; not while in use: {} (resume after {} quiet min); not when hot: {}; not in a call: {}", on(r.not_on_battery), on(r.not_while_in_use), r.quiet_minutes, on(r.not_when_hot), on(r.not_in_a_call));
+            if s.file.light_requests != 1 || !s.file.always_share.is_empty() || s.file.memory_cap_gb.is_some() {
+                println!("  light       {} request(s) at a time; always shared: {}; memory cap: {}", s.file.light_requests, if s.file.always_share.is_empty() { "none".to_string() } else { s.file.always_share.join(", ") }, s.file.memory_cap_gb.map_or("none".to_string(), |g| format!("{g} GB")));
+            }
+            Ok(())
+        }
+    }
 }
 
 /// The bearer token for `announce` / `refresh`, from OPENHYDRA_STATUS_TOKEN. An empty one is
@@ -1498,7 +2077,13 @@ fn control_targets(url: &reqwest::Url) -> Vec<reqwest::Url> {
 
 /// POST `/control/<action>` with `token` to the agent at `base`; its answer, or why there is none.
 fn send_control(base: &str, action: &str, token: &str) -> Result<String, String> {
-    let url = control_url(base, action)?;
+    send_control_query(base, action, None, token)
+}
+
+/// [`send_control`] with a query string (`until_ms=…`), which this program builds itself.
+fn send_control_query(base: &str, action: &str, query: Option<&str>, token: &str) -> Result<String, String> {
+    let mut url = control_url(base, action)?;
+    url.set_query(query);
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         // No proxy: this reqwest doesn't exempt loopback from HTTP_PROXY / ALL_PROXY, so a proxy
@@ -1531,6 +2116,48 @@ fn send_control(base: &str, action: &str, token: &str) -> Result<String, String>
     ))
 }
 
+/// The models the provider at `base` (its `--status-bind`, loopback only) says it serves: the
+/// `served_models` of its `/status/share`, read with `token` when given (12 Dec 2026, for `card
+/// export --model-dir`). Why not, when it can't be read.
+fn served_models_at(base: &str, token: Option<&str>) -> Result<Vec<String>, String> {
+    let mut url = control_url(base, "card export")?;
+    url.set_path("/status/share");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        // As `send_control`: no proxy (the token would go to it in clear), no redirects.
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+    for target in control_targets(&url) {
+        let mut req = client.get(target);
+        if let Some(t) = token.filter(|t| !t.trim().is_empty()) {
+            req = req.bearer_auth(t);
+        }
+        match req.send() {
+            Ok(resp) => {
+                let status = resp.status();
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    return Err(format!("the provider at {base} wants its status token: set OPENHYDRA_STATUS_TOKEN to it"));
+                }
+                if !status.is_success() {
+                    return Err(format!("the provider at {base} said {status}"));
+                }
+                let body = resp.text().map_err(|e| format!("the provider at {base} didn't answer ({e})"))?;
+                let v: serde_json::Value =
+                    serde_json::from_str(&body).map_err(|e| format!("the provider at {base} answered oddly ({e})"))?;
+                return match v.get("served_models").and_then(serde_json::Value::as_array) {
+                    Some(list) => Ok(list.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()),
+                    None => Err(format!("the provider at {base} doesn't say which models it serves (it is older than this program): update it")),
+                };
+            }
+            Err(e) if e.is_connect() => continue,
+            Err(e) => return Err(format!("the provider at {base} didn't answer ({e})")),
+        }
+    }
+    Err(format!("no provider answers at {base}"))
+}
+
 /// `announce` / `refresh`: POST `/control/<action>` to the running agent at `args.status_url` (or
 /// `default`) with OPENHYDRA_STATUS_TOKEN, and print what it says.
 fn control(args: ControlArgs, action: &str, default: &str) -> Result<(), String> {
@@ -1542,7 +2169,38 @@ fn control(args: ControlArgs, action: &str, default: &str) -> Result<(), String>
 
 #[cfg(test)]
 mod control_tests {
-    use super::{control_targets, control_token, control_url, send_control};
+    use super::{control_targets, control_token, control_url, send_control, served_models_at};
+
+    /// 12 Dec 2026: `card export --model-dir` reads what the provider serves from its status API,
+    /// with the token when one is set, and tells an older provider (no list) or none apart.
+    #[test]
+    fn the_served_models_come_from_the_provider_status() {
+        let ok = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = l.local_addr().unwrap().to_string();
+        let head = answer_once(l, ok(r#"{"share_mode":"list","shared_models":[],"announced_models":[],"served_models":["a","b"]}"#));
+        assert_eq!(served_models_at(&base, Some("t0k")), Ok(vec!["a".to_string(), "b".to_string()]));
+        let head = head.join().unwrap();
+        assert!(head.starts_with("GET /status/share "), "{head}");
+        assert!(head.to_ascii_lowercase().contains("authorization: bearer t0k"), "{head}");
+
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = l.local_addr().unwrap().to_string();
+        let h = answer_once(l, ok(r#"{"share_mode":"list","shared_models":[],"announced_models":[]}"#));
+        assert!(served_models_at(&base, None).unwrap_err().contains("older than this program"));
+        h.join().unwrap();
+
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = l.local_addr().unwrap().to_string();
+        let h = answer_once(l, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into());
+        assert!(served_models_at(&base, None).unwrap_err().contains("OPENHYDRA_STATUS_TOKEN"));
+        h.join().unwrap();
+
+        // Nobody listening, and never off this machine.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        assert!(served_models_at(&free, None).unwrap_err().contains("no provider answers"));
+        assert!(served_models_at("evil.example:9464", Some("t")).unwrap_err().contains("loopback"));
+    }
     use std::io::{Read, Write};
 
     /// Adversarial review 29 Nov: `localhost` is never looked up (DNS could send the token off the
@@ -1721,9 +2379,32 @@ fn main() {
     // loads or generates the identity key. Best-effort; never fails startup.
     openhydra_agent::harden_process();
     if let Err(e) = run() {
+        // An engine started for a provider that then failed (it never answered, say) isn't left behind.
+        stop_engines_we_started();
         eprintln!("openhydra-agent: {e}");
-        std::process::exit(1);
+        // Another program holds an address it needs: said in a way the app reads without the
+        // system's wording (see `openhydra_agent::addr_in_use`).
+        // Or its engine needs the person first (a stopped system service, Linux): said the same way
+        // (see `openhydra_agent::engine_service::NotStarted`), so the app shows why on its Share screen.
+        let (marker, code) = failure_exit(openhydra_agent::addr_in_use::noted().or_else(openhydra_network::transport::address_taken), openhydra_agent::engine_service::noted());
+        if let Some(line) = marker {
+            eprintln!("{line}");
+        }
+        std::process::exit(code);
     }
+}
+
+/// How a failed run ends: the marker line the app reads (if any) and the exit status. A taken
+/// address comes first (it is what the run failed on: nothing else ran after it), then an engine
+/// that needs the person, else 1.
+fn failure_exit(addr_in_use: Option<&str>, not_started: Option<&openhydra_agent::engine_service::NotStarted>) -> (Option<String>, i32) {
+    if let Some(addr) = addr_in_use {
+        return (Some(format!("{}{addr}", openhydra_agent::addr_in_use::MARKER)), openhydra_agent::addr_in_use::EXIT_CODE);
+    }
+    if let Some(why) = not_started {
+        return (Some(why.line()), openhydra_agent::engine_service::EXIT_CODE);
+    }
+    (None, 1)
 }
 
 /// If `OH_PROFILE_SECS` is set (and built with `--features profiling`), sample the whole
@@ -1770,7 +2451,11 @@ fn run() -> Result<(), String> {
     // with `--features otel` + `OTEL_EXPORTER_OTLP_ENDPOINT`, export request spans over OTLP.
     openhydra_agent::telemetry::init();
     start_profiler_if_requested();
-    let cli = Cli::parse();
+    run_cli(Cli::parse())
+}
+
+/// [`run`] for parsed arguments (tests run command lines through it).
+fn run_cli(cli: Cli) -> Result<(), String> {
     // Roles that need no swarm are handled (and returned) before starting the network:
     //  • `peer-id` (#7) resolves the identity's libp2p PeerId so the desktop can wire
     //    `serve --self-provider <id>` for the self-serve credit skip.
@@ -1779,8 +2464,11 @@ fn run() -> Result<(), String> {
     let role = match cli.role {
         Role::Announce(args) => return control(args, "announce", "127.0.0.1:9464"),
         Role::Refresh(args) => return control(args, "refresh", "127.0.0.1:9465"),
+        Role::Pause(args) => return pause(args),
+        Role::Schedule(args) => return schedule_cmd(args),
+        Role::Resume(args) => return control(args, "resume", "127.0.0.1:9464"),
         Role::PeerId => {
-            let config = cli.node.into_config();
+            let config = cli.node.into_config(false);
             let id = openhydra_network::identity::Identity::load_or_create(&config.identity_path)
                 .map_err(|e| format!("load identity: {e}"))?;
             println!("{}", id.libp2p_peer_id);
@@ -1791,6 +2479,7 @@ fn run() -> Result<(), String> {
         Role::Disconnect(args) => return connect_cli::run_disconnect(args),
         Role::Refbuild(args) => return refbuild::run(args),
         Role::Registry(args) => return registry_cli::run(args),
+        Role::CheckBootstraps(args) => return check_bootstraps(args, cli.node.private_network_key_file.as_deref()),
         Role::NetworkKey(args) => {
             let fingerprint = write_network_key(&args.out)?;
             println!("private network key written to {} (fingerprint {fingerprint})", args.out.display());
@@ -1798,8 +2487,8 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
         Role::Card(args) => {
-            // `card export` / `card verify`. No swarm.
-            let config = cli.node.into_config();
+            // `card export` / `card verify`. No swarm, no node.
+            let config = cli.node.into_config(false);
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
@@ -1817,7 +2506,34 @@ fn run() -> Result<(), String> {
                         #[cfg(not(all(feature = "mlx-swift", target_os = "macos", target_arch = "aarch64")))]
                         Some(_) => return Err("--model-dir is for the built-in Mac engine, which this build doesn't include".into()),
                     };
-                    let out = openhydra_agent::cards::run_export(
+                    // The built-in engine runs inside its provider, where nothing can detect it: the
+                    // card's name is checked against what that provider says it serves (12 Dec 2026).
+                    if !built_in.is_empty() {
+                        let base = a.status_url.clone().unwrap_or_else(|| "127.0.0.1:9464".to_string());
+                        let served = served_models_at(&base, std::env::var("OPENHYDRA_STATUS_TOKEN").ok().as_deref());
+                        for m in &built_in {
+                            openhydra_agent::cards::check_built_in_served(m, &served)?;
+                        }
+                    }
+                    let rate = match (&a.rate_in, &a.rate_out) {
+                        (Some(i), Some(o)) => Some(openhydra_agent::prices::Price {
+                            in_micros: openhydra_agent::prices::parse_usdc(i).map_err(|e| format!("--rate-in: {e}"))?,
+                            out_micros: openhydra_agent::prices::parse_usdc(o).map_err(|e| format!("--rate-out: {e}"))?,
+                        }),
+                        _ => None,
+                    };
+                    let holder = a.holder.then(|| {
+                        let made_cards = a.made_cards_file.clone().unwrap_or_else(default_made_cards_file);
+                        let links_key = a.card_links_key.clone().unwrap_or_else(|| openhydra_agent::made_cards::links_key_path(&made_cards));
+                        openhydra_agent::cards::HolderExport { made_cards, links_key }
+                    });
+                    let source = match (&a.source, a.no_source) {
+                        (Some(l), _) => openhydra_agent::cards::SourceArg::Given(l.trim().to_string()),
+                        (None, true) => openhydra_agent::cards::SourceArg::Omit,
+                        // A typed link wins; else the one found on this computer (never a guess).
+                        (None, false) => openhydra_agent::cards::SourceArg::PolicyOrFound(openhydra_agent::model_source::found_link(&a.model, a.engine_kind.as_deref())),
+                    };
+                    let out = openhydra_agent::cards::run_export_card(
                         &a.model,
                         a.share_policy_file,
                         a.ttl_secs,
@@ -1828,11 +2544,18 @@ fn run() -> Result<(), String> {
                         a.swarm,
                         a.swarms_dir,
                         built_in,
+                        rate,
+                        holder,
+                        source,
                     )?;
                     if let Some(path) = &a.out {
-                        let written = openhydra_agent::cards::write_card_file(path, &out.card, a.force, now_ms)?;
+                        let link = openhydra_network::card::CardLink::from_magnet(&out.magnet).map_err(|e| e.to_string())?;
+                        let written = openhydra_agent::cards::write_card_link_file(path, &link, a.force, now_ms)?;
                         eprintln!("openhydra-agent: card saved to {}", written.display());
                         println!("{}", out.magnet);
+                        if let Some(s) = &out.summary {
+                            println!("{s}");
+                        }
                     } else {
                         println!(
                             "{}",
@@ -1854,10 +2577,15 @@ fn run() -> Result<(), String> {
                             s
                         }
                     };
-                    let v = openhydra_agent::cards::parse_and_verify(&input, now_ms)?;
+                    let (v, key) = openhydra_agent::cards::parse_link_and_verify(&input, now_ms)?;
                     println!(
-                        "OK: model {:?} served by {} (openhydra id {}), expires {}",
-                        v.card.model_id, v.card.libp2p_peer_id, v.card.openhydra_peer_id, v.card.expires_at
+                        "OK: model {:?} served by {} (openhydra id {}), expires {}{}{}",
+                        v.card.model_id,
+                        v.card.libp2p_peer_id,
+                        v.card.openhydra_peer_id,
+                        v.card.expires_at,
+                        openhydra_agent::cards::stated_price_words(&v.card),
+                        openhydra_agent::cards::card_reach_words(&v.card, key)
                     );
                 }
                 CardAction::Fallback(a) => {
@@ -1875,6 +2603,42 @@ fn run() -> Result<(), String> {
                     }
                     eprintln!("openhydra-agent: {} saved choice(s) in {}", prefs.fallback.len(), openhydra_agent::cards::prefs_path(&path).display());
                 }
+                CardAction::Link(a) => {
+                    let made_cards = a.made_cards_file.unwrap_or_else(default_made_cards_file);
+                    let links_key = a.card_links_key.unwrap_or_else(|| openhydra_agent::made_cards::links_key_path(&made_cards));
+                    let link = openhydra_agent::made_cards::holder_link(&made_cards, &links_key, &a.id, None, now_ms)?;
+                    eprintln!("openhydra-agent: this link is a key: anyone who has it can use {:?} until the card expires or you cancel it", link.card.model_id);
+                    println!("{}", link.to_magnet().map_err(|e| e.to_string())?);
+                }
+                CardAction::Summary(a) => {
+                    let input = match (a.magnet, a.file) {
+                        (Some(m), _) => m,
+                        (None, Some(f)) => std::fs::read_to_string(&f).map_err(|e| format!("read {}: {e}", f.display()))?,
+                        (None, None) => return Err("give the card with --file or --magnet".into()),
+                    };
+                    // Never trust a card for this: it must check out, whatever its expiry.
+                    let link = openhydra_network::card::CardLink::parse(&input).map_err(|e| e.to_string())?;
+                    openhydra_network::card::verify_card(&link.card, link.card.expires_at.saturating_sub(1)).map_err(|e| e.to_string())?;
+                    let id = openhydra_network::identity::Identity::load_or_create(&config.identity_path).map_err(|e| format!("load identity: {e}"))?;
+                    let summary = match a.maker {
+                        Some(m) => {
+                            if !openhydra_network::card_summary::maker_ok(m.trim()) {
+                                return Err("--maker must be a Hugging Face organisation name (letters, digits, '.', '_', '-'; at most 64)".into());
+                            }
+                            if id.keypair.public().try_into_ed25519().map(|k| hex::encode(k.to_bytes())).ok().as_deref() != Some(link.card.public_key.as_str()) {
+                                return Err("This card wasn't made with this computer's key, so it can't have a preview.".into());
+                            }
+                            openhydra_network::card_summary::sign_summary(&link.card, m.trim(), &id.keypair).map_err(|e| e.to_string())?
+                        }
+                        None => openhydra_agent::cards::make_summary(&link.card, &id)?,
+                    };
+                    println!("{summary}");
+                }
+                CardAction::Cancel(a) => {
+                    let made_cards = a.made_cards_file.unwrap_or_else(default_made_cards_file);
+                    let (_, model) = openhydra_agent::made_cards::cancel(&made_cards, &a.id, None, now_ms)?;
+                    println!("Cancelled card {} for {model:?}. Anyone using it is refused from now on.", a.id.trim().chars().take(8).collect::<String>().to_ascii_lowercase());
+                }
                 CardAction::Import(a) => {
                     let input = match (a.magnet, a.file) {
                         (Some(m), _) => m,
@@ -1889,13 +2653,20 @@ fn run() -> Result<(), String> {
                             s
                         }
                     };
-                    let v = openhydra_agent::cards::parse_and_verify(&input, now_ms)?;
+                    let link = openhydra_network::card::CardLink::parse(&input).map_err(|e| e.to_string())?;
                     let path = a.cards_file.unwrap_or_else(default_cards_file);
                     if let Some(parent) = path.parent() {
                         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
                     }
-                    openhydra_agent::cards::add_card(&path, &v.card)?;
-                    let private = if v.card.swarm_public_key.is_empty() { "" } else { " (private: needs a credential for its swarm)" };
+                    openhydra_agent::cards::add_card_link(&path, &link, now_ms)?;
+                    let v = openhydra_network::card::VerifiedCard { card: link.card.clone() };
+                    let private = if v.card.is_holder() {
+                        " (works as a key: its key is kept beside the cards file, readable by you only)"
+                    } else if v.card.swarm_public_key.is_empty() {
+                        ""
+                    } else {
+                        " (private: needs a credential for its swarm)"
+                    };
                     println!(
                         "imported model {:?} served by {} into {}{private}",
                         v.card.model_id,
@@ -1919,8 +2690,10 @@ fn run() -> Result<(), String> {
                 })
             };
             // Keep the whole config: most swarm actions are offline (identity only), but `remote-scope`
-            // needs the bootstrap peers to start a live node and dial the rig.
-            let config = cli.node.into_config();
+            // needs the bootstrap peers to start a live node and dial the rig (the only one that uses
+            // the signed bootstrap list).
+            let starts_node = matches!(args.action, SwarmAction::RemoteScope(_));
+            let config = cli.node.into_config(starts_node);
             let identity_path = config.identity_path.clone();
             match args.action {
                 SwarmAction::Create(a) => {
@@ -1942,6 +2715,49 @@ fn run() -> Result<(), String> {
                     // in the magnet.
                     println!("{}", out.magnet);
                 }
+                SwarmAction::RequestBundle(a) => {
+                    let (bundle, code) = request_bundle_from(&a, now_ms)?;
+                    eprintln!("openhydra-agent: device code {code} (read it out to the owner)");
+                    println!("{bundle}");
+                }
+                SwarmAction::Approve(a) if openhydra_agent::swarms::is_request_bundle(&a.request) => {
+                    // Fix plan H (H3): a bundled request code: each key within its role and the grant;
+                    // one pass code printed back.
+                    use openhydra_network::membership::{CAP_CONTROL, CAP_PROVIDE, CAP_SERVE};
+                    let mask = match a.grant.trim().to_lowercase().as_str() {
+                        "serve" | "consume" => CAP_SERVE,
+                        "member" | "" => CAP_SERVE | CAP_PROVIDE,
+                        "provide" => CAP_PROVIDE,
+                        "control" => CAP_CONTROL,
+                        "both" => CAP_SERVE | CAP_CONTROL,
+                        "all" => CAP_SERVE | CAP_PROVIDE | CAP_CONTROL,
+                        other => return Err(format!("invalid --grant '{other}' (expected member|consume|provide|control|both|all)")),
+                    };
+                    // Third review (L4): the code and roles shown first, checked against the one the
+                    // member read out, or confirmed at a terminal.
+                    let pv = openhydra_agent::swarms::preview_request_code(a.request.trim())?;
+                    eprintln!("openhydra-agent: request code from {:?}: roles {}", pv.label, pv.roles.join(", "));
+                    eprintln!("openhydra-agent: device code: {}", pv.code);
+                    match a.expect_code.as_deref() {
+                        Some(want) if !openhydra_agent::swarms::codes_match(want, &pv.code) => {
+                            return Err(format!("the device code is {}, not {want}: not approved", pv.code));
+                        }
+                        Some(_) => {}
+                        None if std::io::IsTerminal::is_terminal(&std::io::stdin()) => {
+                            eprint!("Approve only if it matches the code they read to you. Approve? [y/N] ");
+                            let mut answer = String::new();
+                            std::io::stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
+                            if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+                                return Err("not approved".into());
+                            }
+                        }
+                        None => eprintln!("openhydra-agent: warning: approving without checking the device code (pass --expect-code \"<code>\")"),
+                    }
+                    let out = openhydra_agent::swarms::approve_request_bundle(&resolve_dir(a.dir.swarms_dir), a.swarm.trim(), a.request.trim(), a.label.trim(), a.ttl_secs, mask, None, now_ms)?;
+                    let roles: Vec<&str> = out.passes.iter().map(|(r, _)| r.as_str()).collect();
+                    eprintln!("openhydra-agent: issued passes for {}", roles.join(", "));
+                    println!("{}", out.bundle);
+                }
                 SwarmAction::Approve(a) => {
                     use openhydra_network::membership::{CAP_CONTROL, CAP_SERVE};
                     // Map the grant to a single capability — control credentials are CONTROL-only (bound
@@ -1962,17 +2778,37 @@ fn run() -> Result<(), String> {
                             return Err(format!("invalid --grant '{other}' (expected member|consume|provide|control)"))
                         }
                     };
-                    let out = openhydra_agent::swarms::approve_member_with_caps(
+                    // Third review (L2): a bare code gets a bundle's checks (removed key, turned down,
+                    // too old, dated ahead).
+                    let out = openhydra_agent::swarms::approve_request_codes(
                         &resolve_dir(a.dir.swarms_dir),
                         a.swarm.trim(),
-                        a.request.trim(),
+                        &[(a.request.trim().to_string(), caps)],
                         a.label.trim(),
                         a.ttl_secs,
-                        caps,
+                        None,
                         now_ms,
-                    )?;
+                    )?
+                    .remove(0);
                     eprintln!("openhydra-agent: issued a {kind} credential");
                     println!("{}", out.magnet);
+                }
+                SwarmAction::Accept(a) if openhydra_agent::swarms::is_pass_bundle(&a.credential) => {
+                    // Fix plan H (H3): a pass bundle: this node has one identity, so it takes the
+                    // pass bound to it (each pass binds its own key; the others are for other keys).
+                    let id = openhydra_network::identity::Identity::load_or_create(&identity_path).map_err(|e| format!("load identity: {e}"))?;
+                    let mine = openhydra_network::membership::keypair_public_hex(&id.keypair).map_err(|e| e.to_string())?;
+                    let b = openhydra_network::swarm_enroll::PassBundle::from_magnet(a.credential.trim()).map_err(|e| e.to_string())?;
+                    let code = b
+                        .single_codes()
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .zip(&b.passes)
+                        .find(|(_, p)| p.credential.member_public_key.eq_ignore_ascii_case(&mine))
+                        .map(|((_, c), _)| c)
+                        .ok_or("no pass in this code is for this node's key")?;
+                    let v = openhydra_agent::swarms::accept_credential_at(&resolve_dir(a.dir.swarms_dir), &identity_path, &code, a.label.trim(), now_ms)?;
+                    println!("{}", serde_json::to_string(&v).map_err(|e| format!("serialize: {e}"))?);
                 }
                 SwarmAction::Accept(a) => {
                     let v = openhydra_agent::swarms::accept_credential_at(
@@ -2222,7 +3058,8 @@ fn run() -> Result<(), String> {
         other => other, // Provide | Serve | Probe — need the swarm
     };
     let status_bind = cli.node.status_bind.clone();
-    let mut config = cli.node.into_config();
+    let exit_with_parent = exit_with_parent_from_env();
+    let mut config = cli.node.into_config(true);
     // The probe checks that every relay grants a reservation.
     if matches!(role, Role::Probe(_)) {
         config.reserve_relays = openhydra_network::relay::ReservePolicy::AllRelays;
@@ -2249,13 +3086,26 @@ fn run() -> Result<(), String> {
         net.libp2p_peer_id(),
         net.openhydra_peer_id(),
     );
-    // #19: stopped with SIGTERM or SIGINT (Ctrl-C), it tells the network it is leaving first.
-    spawn_departure_on_signal(net.departure_handle());
-
     // P0 introspection: shared transfer counters + the optional read-only status endpoint.
     // The provider role writes the counters; the gateway's transfers stay zero for now
     // (its request metrics live on the Prometheus surface, #33).
     let stats = std::sync::Arc::new(TransferStats::default());
+    // #19: stopped with SIGTERM or SIGINT (Ctrl-C), it tells the network it is leaving first. A
+    // provider finishes the answers it is giving before that (sharing scheduler, stage 1); the
+    // status API's stop does the same, for a gateway too (11 Dec 2026, second change).
+    let leaving = match role {
+        Role::Provide(_) => Some(Leaving { stats: std::sync::Arc::clone(&stats), gateway: false }),
+        Role::Serve(_) => Some(Leaving { stats: std::sync::Arc::clone(&stats), gateway: true }),
+        _ => None,
+    };
+    if let Some(l) = &leaving {
+        spawn_exit_when_stopped(l.clone(), net.departure_handle());
+    }
+    spawn_departure_on_signal(net.departure_handle(), leaving.clone());
+    if let Some(app) = exit_with_parent {
+        spawn_exit_with_parent(app, leaving);
+    }
+
     // Give-to-get economy (M2.2 reputation + M2.3 credit): the running role publishes a
     // fresh snapshot into this on a short interval; the status server reads it under /status.
     let economy = std::sync::Arc::new(EconomyStats::default());
@@ -2488,6 +3338,15 @@ fn run_single_engine<A: EngineAdapter + Send + Sync + 'static>(
     economy: std::sync::Arc<EconomyStats>,
 ) -> Result<(), String> {
     ensure_engine_if_requested(&args, &url, &adapter)?;
+    // Not answering, and its system service is stopped: say so the way the app reads (exit 78), with
+    // autostart on or off (with it on, `ensure_engine_if_requested` has said so already).
+    let answers = || openhydra_agent::http::probing(|| adapter.detect_models().is_ok());
+    if let Some(why) = chosen_engine_service_stopped(adapter.engine_name(), &url, answers, openhydra_agent::engine_service::probe) {
+        // Returned, not printed here: `main` prints the error once (13 Dec: L10 saw it twice).
+        let message = why.message();
+        openhydra_agent::engine_service::note(why);
+        return Err(message);
+    }
     run_provider(adapter, url, args, net, stats, economy)
 }
 
@@ -2508,14 +3367,21 @@ fn provide_auto(
     }
 
     let mut engines = openhydra_agent::detect::detect_engines();
+    let mut not_started = None;
     if engines.is_empty() && args.engine_autostart {
         eprintln!("openhydra-agent: no engine detected — --engine-autostart: attempting to start one");
-        if autostart_when_none_detected() {
-            engines = openhydra_agent::detect::detect_engines();
+        match autostart_when_none_detected() {
+            Ok(()) => engines = openhydra_agent::detect::detect_engines(),
+            Err(why) => not_started = why,
         }
     }
     if engines.is_empty() {
-        return Err(no_engine_message(args.engine_autostart));
+        let (why, message) = no_engine_failure(args.engine_autostart, not_started, ollama_service_stopped);
+        // Only now, when it is why this run fails (not when LM Studio came up instead).
+        if let Some(why) = why {
+            openhydra_agent::engine_service::note(why);
+        }
+        return Err(message);
     }
 
     let summary = engines
@@ -2566,12 +3432,65 @@ fn side_scorer(args: &ProvideArgs) -> Result<Option<std::sync::Arc<openhydra_age
     live_side_scorer(gguf, mlx).map(Some)
 }
 
-/// The fail-fast message when auto mode finds no engine (§5 of the autostart plan).
-fn no_engine_message(autostart_tried: bool) -> String {
+/// Auto mode found no engine: why (for the app), and the message the run fails with. `from_autostart`:
+/// the reason autostart gave, if it ran and left an engine alone; otherwise `service` is asked (the
+/// default Ollama's system service stopped), whether or not autostart is on (12 Dec 2026: with
+/// "Start engines automatically" off, a stopped service gave the app no reason).
+fn no_engine_failure(
+    autostart: bool,
+    from_autostart: Option<openhydra_agent::engine_service::NotStarted>,
+    service: impl FnOnce() -> Option<openhydra_agent::engine_service::NotStarted>,
+) -> (Option<openhydra_agent::engine_service::NotStarted>, String) {
+    let why = from_autostart.or_else(service);
+    let message = no_engine_message(autostart, why.as_ref().map(openhydra_agent::engine_service::NotStarted::message).as_deref());
+    (why, message)
+}
+
+/// The default Ollama (`127.0.0.1:11434`) doesn't answer and its system service is installed and
+/// stopped (Linux; never elsewhere).
+fn ollama_service_stopped() -> Option<openhydra_agent::engine_service::NotStarted> {
+    let a = openhydra_agent::live_ollama(DEFAULT_OLLAMA_URL).ok()?;
+    openhydra_agent::engine_service::stopped_service_blocks(
+        openhydra_agent::engine_service::OLLAMA_UNIT,
+        || openhydra_agent::http::probing(|| a.detect_models().is_ok()),
+        openhydra_agent::engine_service::probe,
+    )
+}
+
+/// A single chosen engine (Settings' engine, `--engine-kind ollama`) on this computer that doesn't
+/// answer and whose system service is stopped: why, whether or not autostart is on (autostart says
+/// it itself, before this is asked). `None` for an engine with no known service, or one at an
+/// address off this computer (its service here isn't what serves it).
+fn chosen_engine_service_stopped(
+    engine_name: &str,
+    engine_url: &str,
+    answers: impl FnOnce() -> bool,
+    service: impl FnOnce(&str) -> openhydra_agent::engine_service::SystemService,
+) -> Option<openhydra_agent::engine_service::NotStarted> {
+    let unit = openhydra_agent::engine_service::unit_of_engine(engine_name)?;
+    if !on_this_computer(engine_url) {
+        return None;
+    }
+    openhydra_agent::engine_service::stopped_service_blocks(unit, answers, service)
+}
+
+/// Whether `url`'s host is this computer (a loopback name or address).
+fn on_this_computer(url: &str) -> bool {
+    reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).is_some_and(|h| {
+        h == "localhost" || h.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+/// The fail-fast message when auto mode finds no engine (§5 of the autostart plan). `service_note`:
+/// an engine installed as a stopped system service, which autostart leaves alone (Linux, 12 Dec
+/// 2026): that is said first, since it is the one thing to do.
+fn no_engine_message(autostart_tried: bool, service_note: Option<&str>) -> String {
     let base = "no local engine detected on the standard ports (ollama :11434, llama.cpp :8080, \
         LM Studio :1234, vLLM :8000, Exo :52415). Start your engine's server, or pass \
         --engine-kind/--engine to target one";
-    if autostart_tried {
+    if let Some(note) = service_note {
+        format!("{note}. ({base})")
+    } else if autostart_tried {
         format!("{base}. (--engine-autostart could not start one — is Ollama or LM Studio installed?)")
     } else {
         format!("{base}. Tip: pass --engine-autostart to have OpenHydra start Ollama / LM Studio for you")
@@ -2579,29 +3498,47 @@ fn no_engine_message(autostart_tried: bool) -> String {
 }
 
 /// Auto-mode autostart (real impl): with nothing detected, try to start a known headless-ish
-/// engine — Ollama first (pure daemon), then LM Studio. Returns whether one came up.
+/// engine — Ollama first (pure daemon), then LM Studio. `Ok` when one came up; otherwise why an
+/// engine was left alone because its system service is stopped (Linux), if one was.
 #[cfg(feature = "engine-autostart")]
-fn autostart_when_none_detected() -> bool {
-    use openhydra_agent::autostart::{ensure_running, LaunchSpec};
+fn autostart_when_none_detected() -> Result<(), Option<openhydra_agent::engine_service::NotStarted>> {
+    use openhydra_agent::autostart::{ensure_running, LaunchSpec, StartError};
+    let mut service_note = None;
     if let (Ok(a), Some(spec)) = (live_ollama(DEFAULT_OLLAMA_URL), LaunchSpec::for_engine("ollama")) {
-        if ensure_running(DEFAULT_OLLAMA_URL, &spec, || a.detect_models().is_ok()).is_ok() {
-            return true;
+        match ensure_running(DEFAULT_OLLAMA_URL, &spec, || a.detect_models().is_ok()) {
+            Ok(()) => return Ok(()),
+            Err(StartError::ServiceStopped(_)) => service_note = stopped_service(&spec),
+            Err(StartError::Failed(_)) => {}
         }
     }
     if let (Ok(a), Some(spec)) =
         (live_openai(DEFAULT_LM_STUDIO_URL, "lm-studio"), LaunchSpec::for_engine("lm-studio"))
     {
         if ensure_running(DEFAULT_LM_STUDIO_URL, &spec, || a.detect_models().is_ok()).is_ok() {
-            return true;
+            return Ok(());
         }
     }
-    false
+    Err(service_note)
 }
 
 /// Auto-mode autostart (feature disabled): nothing to start.
 #[cfg(not(feature = "engine-autostart"))]
-fn autostart_when_none_detected() -> bool {
-    false
+fn autostart_when_none_detected() -> Result<(), Option<openhydra_agent::engine_service::NotStarted>> {
+    Err(None)
+}
+
+/// Why `spec`'s engine wasn't started when its system service is stopped, for the app.
+#[cfg(feature = "engine-autostart")]
+fn stopped_service(spec: &openhydra_agent::autostart::LaunchSpec) -> Option<openhydra_agent::engine_service::NotStarted> {
+    spec.service().map(|unit| openhydra_agent::engine_service::NotStarted::ServiceStopped { unit: unit.to_string() })
+}
+
+/// Sharing stops (this agent exits, however it was asked): on Linux, stop the engines it started
+/// itself, never one it didn't ([`openhydra_agent::autostart::stop_engines_we_started`]). A no-op
+/// on macOS and Windows, and in a build without autostart.
+fn stop_engines_we_started() {
+    #[cfg(feature = "engine-autostart")]
+    openhydra_agent::autostart::stop_engines_we_started();
 }
 
 /// Autostart hook (real impl): when `--engine-autostart` is set, ensure the engine's server
@@ -2620,6 +3557,16 @@ fn ensure_engine_if_requested<A: EngineAdapter>(
     match LaunchSpec::for_engine(adapter.engine_name()) {
         Some(spec) => openhydra_agent::autostart::ensure_running(engine_url, &spec, || {
             adapter.detect_models().is_ok()
+        })
+        .map_err(|e| {
+            // The engine chosen in Settings is a stopped system service: the run fails on it, and
+            // the app is told why (`main`).
+            if matches!(e, openhydra_agent::autostart::StartError::ServiceStopped(_)) {
+                if let Some(why) = stopped_service(&spec) {
+                    openhydra_agent::engine_service::note(why);
+                }
+            }
+            String::from(e)
         }),
         None => {
             // vLLM / llama.cpp / Exo need a model or cluster arg we can't invent; leave them
@@ -2739,10 +3686,50 @@ fn run_provider<A: EngineAdapter + Send + Sync + 'static>(
         .with_address(args.host, args.port)
         .with_store(store)
         .with_aup(aup)
-        .with_stats(stats)
+        .with_stats(std::sync::Arc::clone(&stats))
         .with_settlement_peg(settlement_peg)
         .with_settlement_chain(settlement_chain.map(|c| c.domain))
         .with_self_consumer(args.self_consumer.clone());
+    if let Some(path) = args.prices_file.clone() {
+        provider = provider.with_prices(openhydra_agent::prices::Prices::start(path.clone())?);
+        eprintln!("openhydra-agent: prices from {} (re-read on change; nothing is charged)", path.display());
+    }
+    // Payment channels: this provider sells its priced answers for payment after each one.
+    if let Some((rpc, wallet, state, network, asset)) = args.channels.settings()? {
+        let usdc = |text: &str, flag: &str| openhydra_agent::prices::parse_usdc(text).map_err(|e| format!("{flag}: {e}"));
+        let pay_to = match &args.channel_pay_to {
+            Some(a) => Some(openhydra_agent::paychan::svm::Address::parse(a).map_err(|_| "--channel-pay-to isn't a Solana address")?),
+            None => None,
+        };
+        let offer = openhydra_agent::paychan::seller::Offer {
+            network: network.clone(),
+            asset,
+            pay_to,
+            withdraw_delay: args.channel_grace_secs,
+            min_deposit: usdc(&args.channel_min_deposit, "--channel-min-deposit")?,
+            claim_at: usdc(&args.channel_claim_at, "--channel-claim-at")?,
+        };
+        let seller = openhydra_agent::paychan::seller::Seller::new(offer, wallet, rpc, Some(state.clone()))?;
+        eprintln!(
+            "openhydra-agent: payment channels on {network}: wallet {}, paid to {}, counts saved to {}",
+            seller.wallet(),
+            seller.requirements().pay_to,
+            state.display()
+        );
+        provider = provider.with_payment_channels(seller);
+    }
+    // The timetable and rules, worked out before the first announce (a provider started in an Off
+    // hour, on battery or while its computer is in use announces nothing).
+    if let Some(path) = args.schedule_file.clone() {
+        let scheduler = openhydra_agent::schedule::Scheduler::start(path.clone(), Box::new(openhydra_agent::power::System))?;
+        provider = provider.with_scheduler(scheduler);
+        eprintln!("openhydra-agent: schedule from {} (re-read on change)", path.display());
+    }
+    // Paused from the start: before the first announce, so nothing is announced and then withdrawn.
+    if let Some(until) = start_paused(args.paused_until_ms, openhydra_agent::swarms::now_unix_ms()) {
+        stats.gate.pause(until);
+        eprintln!("openhydra-agent: starting paused ({})", if until.is_some() { "until the time given" } else { "until resumed" });
+    }
     // A hot-reloadable policy file (the desktop path) takes precedence over the static
     // `--share-models` list. Only one governs sharing, so we never mix the two.
     if let Some(path) = args.share_policy_file.clone() {
@@ -2760,6 +3747,26 @@ fn run_provider<A: EngineAdapter + Send + Sync + 'static>(
                 args.share_models.join(", ")
             );
         }
+    }
+    // Holder cards made here (cards-access §2.5): the list read-only, the use counts ours.
+    if let Some(path) = args.made_cards_file.clone() {
+        let uses = args.card_uses_file.clone().unwrap_or_else(|| path.with_file_name("card-uses.json"));
+        eprintln!("openhydra-agent: holder cards from {} (read only)", path.display());
+        provider = provider.with_made_cards_file(path, uses);
+    }
+    // Source links found on this computer: found now and every 10 minutes, on their own thread (the
+    // engines are asked where their files came from; nothing leaves this computer).
+    if let Some(path) = args.model_sources_file.clone() {
+        provider = provider.with_found_sources_file(path.clone());
+        std::thread::Builder::new()
+            .name("model-sources".into())
+            .spawn(move || loop {
+                if let Err(e) = openhydra_agent::model_source::refresh_file(&path) {
+                    eprintln!("openhydra-agent: {e}");
+                }
+                std::thread::sleep(std::time::Duration::from_secs(600));
+            })
+            .map_err(|e| format!("start the source-link thread: {e}"))?;
     }
     // Phase 0 device attestation (opt-in). The operator asked for it explicitly, so a missing Secure
     // Enclave is a startup error rather than a silent downgrade.
@@ -2811,10 +3818,44 @@ fn run_provider<A: EngineAdapter + Send + Sync + 'static>(
     }
 
     let provider = std::sync::Arc::new(provider);
+    // Holder cards' use counts: written at most once a minute while counting, and at a stop (D13).
+    if args.made_cards_file.is_some() {
+        let p = std::sync::Arc::clone(&provider);
+        let gate_stats = std::sync::Arc::clone(&stats);
+        std::thread::Builder::new()
+            .name("card-uses".into())
+            .spawn(move || {
+                let mut last = std::time::Instant::now();
+                loop {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if gate_stats.gate.stopping() {
+                        p.flush_card_uses();
+                        return;
+                    }
+                    if last.elapsed() >= Duration::from_secs(60) {
+                        p.flush_card_uses();
+                        last = std::time::Instant::now();
+                    }
+                }
+            })
+            .map_err(|e| format!("start the card-uses thread: {e}"))?;
+    }
+    // Payment channels: claim what is owed, close what buyers close, take rent back, every minute.
+    if provider.takes_channel_payments() {
+        let p = std::sync::Arc::clone(&provider);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            p.look_after_channels();
+        });
+    }
     // Private swarms v2: this provider's adverts to its swarms, their lists, its own credentials.
     if let (Some(dir), Some(id)) = (args.swarms_dir.clone(), node_identity()) {
         let p = std::sync::Arc::clone(&provider);
         let models: std::sync::Arc<dyn Fn(&str, bool) -> Vec<String> + Send + Sync> = std::sync::Arc::new(move |s, owned| p.swarm_models(s, owned));
+        let p2 = std::sync::Arc::clone(&provider);
+        let sources: openhydra_agent::swarm_sync::SourcesFn = std::sync::Arc::new(move |s, owned| p2.swarm_sources(s, owned));
+        let p3 = std::sync::Arc::clone(&provider);
+        let holder_reach: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = std::sync::Arc::new(move || p3.has_active_holder_cards());
         if let Some(inbox) = enroll_inbox.take() {
             openhydra_agent::swarm_sync::spawn_enroll_handler(dir.clone(), id.libp2p_peer_id.to_string(), inbox);
         }
@@ -2822,10 +3863,35 @@ fn run_provider<A: EngineAdapter + Send + Sync + 'static>(
             dir,
             swarm_client,
             swarm_directory,
-            openhydra_agent::swarm_sync::SyncRole { consumer: None, provider: Some((id, models)) },
+            openhydra_agent::swarm_sync::SyncRole { consumer: None, provider: Some((id, models)), sources: Some(sources), holder_reach: Some(holder_reach) },
         );
+    } else if args.made_cards_file.is_some() {
+        // No swarms: this thread is then the only writer of reach (§2.5): a relay reservation while
+        // a holder card is active, so its holders can reach this node behind NAT.
+        let p = std::sync::Arc::clone(&provider);
+        let net = swarm_client;
+        std::thread::Builder::new()
+            .name("holder-reach".into())
+            .spawn(move || {
+                let mut reach: Option<usize> = None;
+                loop {
+                    let want = usize::from(p.has_active_holder_cards());
+                    if reach != Some(want) && net.set_swarm_reach(want).is_ok() {
+                        reach = Some(want);
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                }
+            })
+            .map_err(|e| format!("start the holder-reach thread: {e}"))?;
     }
-    if args.warm_up_secs > 0 {
+    // The timetable and the rules, before anything is warmed or announced. Opening within two
+    // minutes: warmed now, announced on the hour.
+    if provider.schedule_pass() {
+        provider.warm_for_gate();
+    }
+    // Shut from the start (paused, an Off hour, held by a rule): the engine is left alone until
+    // sharing opens, which warms it then.
+    if args.warm_up_secs > 0 && !provider.gate().shut(openhydra_agent::swarms::now_unix_ms()) {
         // On its own thread so the wait is bounded: a cold engine can't be interrupted mid-request.
         let warm = std::sync::Arc::clone(&provider);
         let deadline = std::time::Instant::now() + Duration::from_secs(args.warm_up_secs);
@@ -2867,25 +3933,8 @@ fn run_provider<A: EngineAdapter + Send + Sync + 'static>(
         }
     };
     let shared = provider.shared_model_count();
-    if announced == 0 && shared > 0 {
-        // Its models are all Private or Device: served, just never announced (review 11 Nov: the
-        // warning below said "serving nothing" for such a provider).
-        eprintln!(
-            "openhydra-agent: serving {shared} model(s) from {engine_url}, none announced to the network \
-             (Private or Device models, and Global ones without a recorded consent, are not announced)"
-        );
-    } else if announced == 0 {
-        // Not fatal — the operator may load models later — but the node serves nothing
-        // until something is advertised, so make the silence visible. No restart needed:
-        // the serve loop re-detects and re-announces on every interval below.
-        eprintln!(
-            "openhydra-agent: WARNING — engine {engine_url} reported 0 models; serving nothing \
-             until a model is loaded — the node re-detects automatically every {}s (no restart needed)",
-            args.reannounce_secs,
-        );
-    } else {
-        eprintln!("openhydra-agent: announced {announced} model(s) from {engine_url}");
-    }
+    let shut = provider.gate().shut(openhydra_agent::swarms::now_unix_ms());
+    eprintln!("{}", first_announce_line(announced, shared, shut, &engine_url, args.reannounce_secs));
 
     eprintln!(
         "openhydra-agent: serving inbound requests, re-announcing every {}s (Ctrl-C to stop)",
@@ -2910,10 +3959,12 @@ fn run_provider<A: EngineAdapter + Send + Sync + 'static>(
 /// departure, so its peers drop it at once instead of listing it until its records time out (#19:
 /// none was ever sent, so a stopped provider stayed listed for up to 300 s), and exit. It exits
 /// within [`DEPARTURE_WAIT`], and at once on a second signal, with the status the signal would have
-/// given (128 + its number). `_exit`, not `exit`: like the signal's default action, it runs no
-/// destructors or exit handlers, which an in-process engine's (MLX) could block or crash on while a
-/// generation runs (review 19 Nov).
-fn spawn_departure_on_signal(depart: openhydra_network::handle::DepartureHandle) {
+/// given (128 + its number). A provider first stops taking requests and finishes the answers it is
+/// giving, however long they take; a gateway leaves at once (its requests in flight are cut); either
+/// way [`spawn_exit_when_stopped`] does the leaving. A second signal still exits at once. `_exit`, not
+/// `exit`: like the signal's default action, it runs no destructors or exit handlers, which an
+/// in-process engine's (MLX) could block or crash on while a generation runs (review 19 Nov).
+fn spawn_departure_on_signal(depart: openhydra_network::handle::DepartureHandle, leaving: Option<Leaving>) {
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build() else { return };
         rt.block_on(async move {
@@ -2955,23 +4006,240 @@ fn spawn_departure_on_signal(depart: openhydra_network::handle::DepartureHandle)
                     let _ = tokio::signal::ctrl_c().await;
                 }))
             };
-            eprintln!("openhydra-agent: {name}: telling the network this node is leaving");
+            STOP_BEGUN.store(true, std::sync::atomic::Ordering::SeqCst);
+            // A provider stops taking requests, a gateway leaves now; `spawn_exit_when_stopped`
+            // waits for what it must, tells the network and exits with this signal's status. Here
+            // only a second signal is waited for.
+            if let Some(l) = leaving {
+                l.begin(code);
+                let (n, _) = l.stats.gate.in_flight();
+                if n > 0 && !l.gateway {
+                    say(&format!("openhydra-agent: {name}: finishing {n} answer(s) first; signal again to exit now"));
+                } else {
+                    say(&format!("openhydra-agent: {name}: stopping"));
+                }
+                again.await;
+                say("openhydra-agent: signalled again: exiting at once");
+                exit_now(code);
+            }
+            say(&format!("openhydra-agent: {name}: telling the network this node is leaving"));
             let leaving = tokio::task::spawn_blocking(move || depart.depart(DEPARTURE_WAIT));
             tokio::select! {
                 r = leaving => {
                     if let Ok(Err(e)) = r {
-                        eprintln!("openhydra-agent: departure not sent: {e}");
+                        say(&format!("openhydra-agent: departure not sent: {e}"));
                     }
                 }
-                _ = &mut again => eprintln!("openhydra-agent: signalled again: exiting at once"),
+                _ = &mut again => say("openhydra-agent: signalled again: exiting at once"),
             }
             exit_now(code);
         });
     });
 }
 
+/// What the provider says after its first announcement.
+///
+/// While sharing is shut (paused, held by a rule, off at this hour, or warming up) the engine is
+/// not asked for its models, so "the engine reported 0 models" would be untrue (live test, 7 Dec:
+/// a first share held by "not while I'm using this computer" logged that warning beside
+/// "auto-detected 1 engine(s): ollama(1 model)").
+fn first_announce_line(announced: usize, shared: usize, shut: bool, engine_url: &str, reannounce_secs: u64) -> String {
+    if announced > 0 {
+        format!("openhydra-agent: announced {announced} model(s) from {engine_url}")
+    } else if shut {
+        "openhydra-agent: sharing is closed for now (paused, held by a rule, or off at this hour): \
+         nothing is announced until it opens"
+            .to_string()
+    } else if shared > 0 {
+        // Its models are all Private or Device: served, just never announced (review 11 Nov: the
+        // warning below said "serving nothing" for such a provider).
+        format!(
+            "openhydra-agent: serving {shared} model(s) from {engine_url}, none announced to the network \
+             (Private or Device models, and Global ones without a recorded consent, are not announced)"
+        )
+    } else {
+        // Not fatal — the operator may load models later — but the node serves nothing
+        // until something is advertised, so make the silence visible. No restart needed:
+        // the serve loop re-detects and re-announces on every interval.
+        format!(
+            "openhydra-agent: WARNING — engine {engine_url} reported 0 models; serving nothing \
+             until a model is loaded — the node re-detects automatically every {reannounce_secs}s (no restart needed)"
+        )
+    }
+}
+
+/// What `--paused-until-ms` asks for at `now_ms`: `None` = not paused (not given, or already past),
+/// `Some(None)` = until resumed (0), `Some(Some(t))` = until `t`.
+fn start_paused(flag: Option<u64>, now_ms: u64) -> Option<Option<u64>> {
+    match flag? {
+        0 => Some(None),
+        t if t > now_ms => Some(Some(t)),
+        _ => None,
+    }
+}
+
+/// How a provider or a gateway leaves, however it was asked: a stop signal, the status API's
+/// `POST /control/stop[?now=1]`, or finding its app gone.
+#[derive(Clone)]
+struct Leaving {
+    stats: std::sync::Arc<TransferStats>,
+    /// A gateway: its requests are counted as they start and end (the provider's serve loop reports
+    /// its answers instead), and a signal makes it leave at once.
+    gateway: bool,
+}
+
+impl Leaving {
+    /// Begin the stop a first stop signal (or the app gone) asks for, exiting with `code`: a provider
+    /// stops taking requests and finishes what it runs; a gateway leaves at once, as it always did on
+    /// a signal (its requests in flight are cut).
+    fn begin(&self, code: i32) {
+        STOP_EXIT_CODE.store(code, std::sync::atomic::Ordering::SeqCst);
+        if self.gateway {
+            self.stats.gate.stop_now();
+        } else {
+            self.stats.gate.stop();
+        }
+    }
+    /// One look of the wait for what runs (see [`openhydra_agent::gate::Gate::drained`]).
+    fn drained(&self) -> bool {
+        let now = openhydra_agent::swarms::now_unix_ms();
+        if self.gateway { self.stats.gate.requests_drained(now) } else { self.stats.gate.drained(now) }
+    }
+}
+
+/// A first stop signal has been taken. A probe's parent watch then sends none of its own: a second
+/// signal means "exit at once", which cut the departure (and a provider's answers) short when an app
+/// that had just signalled its helpers died (11 Dec 2026).
+static STOP_BEGUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What a stopping agent exits with: 0 for the status API's stop, a signal's status (128 + its
+/// number) when a signal asked.
+static STOP_EXIT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// A provider's or a gateway's stop, however it was asked (the status API's `POST /control/stop`,
+/// which the desktop app uses so a stop never cuts an answer short and works where no signal can be
+/// sent, a first SIGTERM / SIGINT, or its app gone): once the gate is stopping, wait for what it must
+/// ([`Leaving::drained`]), tell the network this node is leaving, and exit.
+fn spawn_exit_when_stopped(leaving: Leaving, depart: openhydra_network::handle::DepartureHandle) {
+    std::thread::spawn(move || {
+        while !leaving.stats.gate.stopping() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        while !leaving.drained() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // A provider's withdrawals go out first: the departure closes the node to more commands
+        // (12 Dec 2026, Linux run L6 finding 6). At most one serve-loop pass, bounded all the same.
+        if !leaving.gateway {
+            let until = std::time::Instant::now() + WITHDRAW_WAIT;
+            while !leaving.stats.gate.withdrawn(openhydra_agent::swarms::now_unix_ms()) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        leaving.stats.gate.depart_begins();
+        say("openhydra-agent: stopped: telling the network this node is leaving");
+        if let Err(e) = depart.depart(DEPARTURE_WAIT) {
+            say(&format!("openhydra-agent: departure not sent: {e}"));
+        }
+        exit_now(STOP_EXIT_CODE.load(std::sync::atomic::Ordering::SeqCst));
+    });
+}
+
+/// Write one line to standard error, ignoring a failure. The exit paths use this, not `eprintln!`,
+/// which panics when the write fails: the desktop app pipes its helpers' output to itself, and once
+/// the app is gone that pipe has no reader, so a write fails with a broken pipe. In the signal thread
+/// that panic ended the thread before it exited, and the helper then ignored every SIGTERM (live
+/// run 11 Dec: a gateway lived on for 35 minutes, holding the next app's ports).
+fn say(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+/// The variable the desktop app sets on the helpers it starts: its own process id. When the app is
+/// no longer the helper's parent (it quit, crashed or was killed), the helper leaves the network and
+/// exits by itself, so it never lives on holding the app's ports (live run 11 Dec). A variable, not
+/// a flag: an agent from another build ignores it instead of refusing to start.
+const EXIT_WITH_PARENT_ENV: &str = "OPENHYDRA_EXIT_WITH_PARENT";
+
+fn exit_with_parent_from_env() -> Option<u32> {
+    std::env::var(EXIT_WITH_PARENT_ENV).ok()?.trim().parse().ok().filter(|p| *p > 1)
+}
+
+/// How often a helper started with [`EXIT_WITH_PARENT_ENV`] checks that its app is still its parent.
+#[cfg(unix)]
+const PARENT_CHECK: Duration = Duration::from_secs(1);
+
+/// The longest a helper whose app is gone gives its stop (a provider's answers in flight, a gateway's
+/// requests when a stop that finishes them was under way) before it leaves now.
+#[cfg(unix)]
+const ORPHAN_GRACE: Duration = Duration::from_secs(10);
+
+/// After [`ORPHAN_GRACE`], how long the stop thread has to leave now ([`spawn_exit_when_stopped`]
+/// notices within 50 ms; a provider's withdrawal pass takes at most [`WITHDRAW_WAIT`], its departure
+/// at most [`DEPARTURE_WAIT`]) before the helper exits anyway. So a helper whose app is gone exits at
+/// most 13.5 s after it notices, which is at most [`PARENT_CHECK`] after the app's death (11 Dec
+/// 2026, third change; 12 Dec: the withdrawal pass added).
+#[cfg(unix)]
+const ORPHAN_LEAVE_NOW: Duration = Duration::from_millis(WITHDRAW_WAIT.as_millis() as u64 + DEPARTURE_WAIT.as_millis() as u64 + 500);
+
+/// [`EXIT_WITH_PARENT_ENV`]: whether this process's parent is no longer `app`. A pid is compared, not
+/// probed, so a reused pid can't make a dead app look alive: once the app is gone the helper's
+/// parent becomes init or a subreaper, never the app's pid again.
+#[cfg(unix)]
+fn parent_gone(app: u32) -> bool {
+    (unsafe { libc::getppid() }) as u32 != app
+}
+
+/// [`EXIT_WITH_PARENT_ENV`]: when the app that started this helper is gone, stop the way a SIGTERM
+/// stops it (tell the network, a provider finishes its answers). Unix only: on Windows the app's job
+/// object ends its helpers with it.
+///
+/// A provider or a gateway begins that stop itself rather than by signalling itself (11 Dec 2026,
+/// second change): a SIGTERM that comes later, from the next app's start-up sweep, is then its first
+/// signal, not a second one that "exits at once" and cuts the departure.
+///
+/// If that stop (or one already under way that finishes what runs) hasn't ended after
+/// [`ORPHAN_GRACE`], it leaves now: what runs is cut, the departure goes out and the helper exits,
+/// with [`ORPHAN_LEAVE_NOW`] as the backstop (11 Dec 2026, third change: before, it exited at the
+/// limit without a departure, so its peers kept it listed; Linux run L5, k8).
+fn spawn_exit_with_parent(app: u32, leaving: Option<Leaving>) {
+    #[cfg(unix)]
+    std::thread::spawn(move || {
+        while !parent_gone(app) {
+            std::thread::sleep(PARENT_CHECK);
+        }
+        say("openhydra-agent: the app that started this helper is gone: stopping");
+        match &leaving {
+            // A stop already under way (a signal, the status API) goes on as it is.
+            Some(l) => {
+                if !l.stats.gate.stopping() {
+                    l.begin(128 + libc::SIGTERM);
+                }
+            }
+            // Not when a stop is already under way: that would be a second signal, "exit at once".
+            None => {
+                if !STOP_BEGUN.load(std::sync::atomic::Ordering::SeqCst) {
+                    unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+                }
+            }
+        }
+        std::thread::sleep(ORPHAN_GRACE);
+        if let Some(l) = &leaving {
+            say("openhydra-agent: the app that started this helper is gone and the stop is taking too long: leaving now");
+            // `spawn_exit_when_stopped` sees "now" at its next look, departs and exits.
+            l.stats.gate.stop_now();
+            std::thread::sleep(ORPHAN_LEAVE_NOW);
+        }
+        exit_now(128 + libc::SIGTERM);
+    });
+    #[cfg(not(unix))]
+    let _ = (app, leaving);
+}
+
 /// Exit with `code` at once: no destructors, no exit handlers (see [`spawn_departure_on_signal`]).
+/// An engine this agent started itself is stopped first (Linux; [`stop_engines_we_started`]).
 fn exit_now(code: i32) -> ! {
+    stop_engines_we_started();
     #[cfg(unix)]
     unsafe {
         libc::_exit(code)
@@ -2982,6 +4250,11 @@ fn exit_now(code: i32) -> ! {
 
 /// The most a stopping agent waits for its departure to go out.
 const DEPARTURE_WAIT: Duration = Duration::from_secs(2);
+
+/// The most a stopping provider waits for its serve loop's withdrawal pass before it departs
+/// ([`openhydra_agent::gate::Gate::withdrawn`]). The serve loop polls in 500 ms slices, so the pass
+/// normally comes well within this.
+const WITHDRAW_WAIT: Duration = Duration::from_millis(1000);
 
 /// Consumer role: run the HTTP/SSE gateway until the process exits.
 fn serve(
@@ -3063,7 +4336,7 @@ fn serve(
             dir,
             net.swarm_client(),
             directory,
-            openhydra_agent::swarm_sync::SyncRole { consumer: Some(id), provider: None },
+            openhydra_agent::swarm_sync::SyncRole { consumer: Some(id), provider: None, sources: None, holder_reach: None },
         );
     }
     // M4-base: present a held swarm credential so a private provider serves us.
@@ -3164,6 +4437,343 @@ fn serve(
             if args.assurance == "gate" { "enforced" } else { "reported, not enforced" }
         );
     }
-    serve_http(net, economy, stats, &args.bind, api_key, store, aup, rate_limit, trusted_proxy, byok, embeddings, args.self_provider.clone(), cards, seeds, creds, provider_attest, logprob_refs, logprob_registry, hf_tokenizers, args.audit_replay == "on", assurance)
+    // Payment channels: this node pays providers from channels opened from its wallet.
+    let buyer = match args.channels.settings()? {
+        Some((rpc, wallet, state, network, asset)) => {
+            let me: [u8; 32] = net.public_key_bytes()?.try_into().map_err(|_| "the node key isn't an Ed25519 key")?;
+            let buyer = openhydra_agent::paychan::buyer::Buyer::new(wallet, openhydra_agent::paychan::svm::Address(me), rpc, Some(state.clone()), network.clone(), asset)?;
+            eprintln!("openhydra-agent: payment channels on {network}: wallet {}, counts saved to {}", buyer.wallet(), state.display());
+            Some(buyer)
+        }
+        None => None,
+    };
+    serve_http(net, economy, stats, &args.bind, api_key, store, aup, rate_limit, trusted_proxy, byok, embeddings, args.self_provider.clone(), cards, seeds, creds, provider_attest, logprob_refs, logprob_registry, hf_tokenizers, args.audit_replay == "on", assurance, buyer)
         .map_err(|e| format!("gateway on {}: {e}", args.bind))
+}
+
+/// Phase 3 (7 Dec 2026): whether a node fetches the signed bootstrap list.
+#[cfg(test)]
+mod first_announce_line_tests {
+    use super::first_announce_line;
+
+    #[test]
+    fn a_paused_start_does_not_blame_the_engine() {
+        // Shut: the engine was never asked, so nothing may say it "reported 0 models".
+        let shut = first_announce_line(0, 0, true, "auto", 120);
+        assert!(shut.contains("sharing is closed for now"), "{shut}");
+        assert!(!shut.contains("reported 0 models") && !shut.contains("WARNING"), "{shut}");
+        // Open with nothing to share: the warning stays.
+        let empty = first_announce_line(0, 0, false, "auto", 120);
+        assert!(empty.contains("WARNING") && empty.contains("reported 0 models") && empty.contains("every 120s"), "{empty}");
+        // Open with only private models, and the usual case.
+        assert!(first_announce_line(0, 2, false, "auto", 120).contains("serving 2 model(s) from auto, none announced"));
+        assert_eq!(first_announce_line(3, 3, false, "auto", 120), "openhydra-agent: announced 3 model(s) from auto");
+    }
+
+    /// 12 Dec 2026, after the Linux run: a run that failed because the engine's system service is
+    /// stopped ends with its own status and a marker line the app reads; a taken address still
+    /// comes first; anything else is status 1 with no marker.
+    #[test]
+    fn a_stopped_service_failure_exits_with_its_own_status_and_marker() {
+        use super::failure_exit;
+        use openhydra_agent::engine_service::{NotStarted, EXIT_CODE};
+        let why = NotStarted::ServiceStopped { unit: "ollama".into() };
+        let (line, code) = failure_exit(None, Some(&why));
+        assert_eq!(code, EXIT_CODE);
+        let line = line.expect("a marker line");
+        assert_eq!(NotStarted::in_lines([line.as_str()]), Some(why.clone()));
+        let (line, code) = failure_exit(Some("127.0.0.1:16527"), Some(&why));
+        assert_eq!(code, openhydra_agent::addr_in_use::EXIT_CODE);
+        assert_eq!(line.as_deref(), Some("openhydra-agent: address in use: 127.0.0.1:16527"));
+        assert_eq!(failure_exit(None, None), (None, 1));
+    }
+
+    /// 12 Dec 2026 (Linux): when the only engine is a stopped system service, the helper's failure
+    /// says that first, with the command, instead of "is Ollama installed?".
+    #[test]
+    fn no_engine_says_a_stopped_service_first() {
+        use super::no_engine_message;
+        let note = openhydra_agent::engine_service::stopped_message("Ollama", "ollama");
+        let m = no_engine_message(true, Some(&note));
+        assert!(m.starts_with(&note), "{m}");
+        assert!(!m.contains("is Ollama or LM Studio installed"), "{m}");
+        assert!(no_engine_message(true, None).contains("is Ollama or LM Studio installed"));
+        assert!(no_engine_message(false, None).contains("Tip: pass --engine-autostart"));
+    }
+
+    /// 12 Dec 2026 (after the Linux runs): with "Start engines automatically" off, auto mode that
+    /// finds no engine still asks whether Ollama's system service is stopped, and if so that is why
+    /// the run fails (the app shows it: exit 78 + marker). Without a service, unchanged. With
+    /// autostart's own reason, that one, and the service isn't asked again.
+    #[test]
+    fn with_autostart_off_a_stopped_service_is_still_why_auto_mode_found_nothing() {
+        use super::no_engine_failure;
+        use openhydra_agent::engine_service::NotStarted;
+        let stopped = || Some(NotStarted::ServiceStopped { unit: "ollama".into() });
+        let (why, m) = no_engine_failure(false, None, stopped);
+        assert_eq!(why, stopped());
+        assert!(m.starts_with(&stopped().unwrap().message()), "{m}");
+        // No service (macOS, Windows, a Linux without the unit): as before.
+        let (why, m) = no_engine_failure(false, None, || None);
+        assert_eq!(why, None);
+        assert_eq!(m, super::no_engine_message(false, None));
+        // Autostart left the engine alone itself: its reason, the service not asked again.
+        let (why, _) = no_engine_failure(true, stopped(), || panic!("asked again"));
+        assert_eq!(why, stopped());
+        // Autostart ran and found no such reason (no service, or it couldn't start one): asked.
+        assert_eq!(no_engine_failure(true, None, stopped).0, stopped());
+    }
+
+    /// The same for an engine chosen in Settings (`--engine-kind ollama`), on this computer: not
+    /// answering + its service stopped → why; answering, no service, a running service, another
+    /// engine, or an address off this computer → nothing (as before).
+    #[test]
+    fn with_autostart_off_a_chosen_engines_stopped_service_is_why() {
+        use super::chosen_engine_service_stopped as why;
+        use openhydra_agent::engine_service::{NotStarted, SystemService::*};
+        let local = "http://127.0.0.1:11434";
+        let stopped = Some(NotStarted::ServiceStopped { unit: "ollama".into() });
+        assert_eq!(why("ollama", local, || false, |_| Stopped), stopped);
+        assert_eq!(why("ollama", "http://localhost:11434", || false, |_| Stopped), stopped);
+        assert_eq!(why("ollama", "http://[::1]:11434", || false, |_| Stopped), stopped);
+        assert_eq!(why("ollama", local, || false, |_| Running), None);
+        assert_eq!(why("ollama", local, || false, |_| Absent), None);
+        assert_eq!(why("ollama", local, || true, |_| panic!("an engine that answers isn't asked about")), None);
+        assert_eq!(why("ollama", "http://192.168.1.20:11434", || false, |_| Stopped), None, "another computer's Ollama");
+        assert_eq!(why("ollama", "http://gpu-box:11434", || false, |_| Stopped), None);
+        assert_eq!(why("llama.cpp", "http://127.0.0.1:8080", || false, |_| Stopped), None, "no service known");
+    }
+}
+
+/// Live run 10 Dec, defect 4: commands that start no node make no network request (here: they never
+/// start fetching OpenHydra's signed bootstrap list). Each runs as typed, on the public network (no
+/// `--bootstrap-list-url off`), with fetching made to panic on this thread.
+/// Live run 10 Dec, defect 6: the `--no-openhydra-relays` line says what is true: with a bootstrap
+/// of your own listed, its relay can still reach this node.
+/// Live run 10 Dec, A7: the group commands' help says what they do.
+#[cfg(test)]
+mod swarm_help_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn help(path: &[&str]) -> String {
+        let mut c = Cli::command();
+        for p in path {
+            c = c.find_subcommand(p).unwrap_or_else(|| panic!("{p}")).clone();
+        }
+        c.render_long_help().to_string()
+    }
+
+    #[test]
+    fn group_command_help_matches_what_they_do() {
+        // `deny` takes no grant and no validity: they mean nothing there.
+        let deny = help(&["swarm", "deny"]);
+        assert!(!deny.contains("--grant") && !deny.contains("--ttl-secs"), "{deny}");
+        assert!(Cli::try_parse_from(["openhydra-agent", "swarm", "deny", "--swarm", "a", "--member", "b", "--grant", "member"]).is_err());
+        // `approve` says a removed key can't come back, where a bundled request code comes from, and
+        // what each key of a bundle gets under the default grant.
+        let approve = help(&["swarm", "approve"]);
+        assert!(approve.contains("can never be approved again"), "{approve}");
+        assert!(approve.contains("swarm request-bundle"), "{approve}");
+        assert!(approve.contains("each key gets at most what its role allows"), "{approve}");
+        // And the command that makes the bundle exists.
+        assert!(help(&["swarm", "request-bundle"]).contains("openhydra:enroll-bundle:"));
+    }
+
+    /// The bundle the CLI makes is approved by `approve --request` (and its roles keep their caps).
+    #[test]
+    fn a_cli_request_bundle_is_approved_from_the_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
+        let swarms = p("swarms");
+        let owner = openhydra_agent::swarms::create_swarm(std::path::Path::new(&swarms), "team", now_ms()).unwrap();
+        let (bundle, code) = request_bundle_from(&SwarmRequestBundleArgs {
+            label: "laptop".into(),
+            swarm: Some(owner.swarm_public_key.clone()),
+            consume_key: Some(p("consumer.key").into()),
+            provide_key: Some(p("provider.key").into()),
+            control_key: None,
+        }, now_ms())
+        .unwrap();
+        assert!(bundle.starts_with("openhydra:enroll-bundle:") && !code.is_empty());
+        run_cli(Cli::try_parse_from(["openhydra-agent", "--identity", &p("owner.key"), "swarm", "approve", "--swarm", &owner.swarm_public_key, "--request", &bundle, "--expect-code", &code, "--swarms-dir", &swarms]).unwrap()).unwrap();
+    }
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+    }
+}
+
+#[cfg(test)]
+mod no_relays_line_tests {
+    #[test]
+    fn the_line_says_whether_a_relay_of_your_own_can_reach_this_node() {
+        let none = super::no_openhydra_relays_line(&[]);
+        assert!(none.ends_with("reachable from outside only directly, or from the same network"), "{none}");
+        let ours = openhydra_network::relay::bootstrap_relay_peer_ids().into_iter().next().map(|p| format!("/ip4/45.79.190.172/tcp/4001/p2p/{p}")).unwrap();
+        assert_eq!(super::no_openhydra_relays_line(&[ours]), none, "OpenHydra's own bootstrap isn't a relay of yours");
+        let own = "/ip4/203.0.113.7/tcp/4001/p2p/12D3KooWNBoxWMQhqXeqYhDFNg5JbdUB6kUcbGRu3jZ4vZ2Qn5bA".to_string();
+        let with = super::no_openhydra_relays_line(&[own]);
+        assert!(with.contains("directly, or through a relay of your own (1 bootstrap you gave"), "{with}");
+        assert!(!with.contains("only directly"), "{with}");
+    }
+}
+
+#[cfg(test)]
+mod offline_commands_tests {
+    use super::*;
+
+    fn run(args: &[&str]) -> Result<(), String> {
+        openhydra_agent::bootstrap_list::forbid_network_on_this_thread();
+        run_cli(Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}")))
+    }
+
+    #[test]
+    fn offline_commands_never_fetch_the_bootstrap_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = dir.path().join("id.key");
+        let id = id.to_str().unwrap();
+        let swarms = dir.path().join("swarms");
+        let swarms = swarms.to_str().unwrap();
+        let cards = dir.path().join("cards.json");
+        let cards = cards.to_str().unwrap();
+        // Each may succeed or fail on its own terms; none may reach for the network.
+        let _ = run(&["openhydra-agent", "--identity", id, "peer-id"]);
+        let _ = run(&["openhydra-agent", "--identity", id, "card", "verify", "--magnet", "openhydra:card:AAAA"]);
+        let _ = run(&["openhydra-agent", "--identity", id, "card", "summary", "--magnet", "openhydra:card:AAAA"]);
+        let _ = run(&["openhydra-agent", "--identity", id, "card", "import", "--magnet", "openhydra:card:AAAA", "--cards-file", cards]);
+        run(&["openhydra-agent", "--identity", id, "swarm", "create", "--label", "team", "--swarms-dir", swarms]).unwrap();
+        run(&["openhydra-agent", "--identity", id, "swarm", "list", "--swarms-dir", swarms]).unwrap();
+        let _ = run(&["openhydra-agent", "--identity", id, "swarm", "request", "--label", "me", "--swarms-dir", swarms]);
+        let _ = run(&["openhydra-agent", "--identity", id, "check-bootstraps", "not-an-address"]);
+    }
+}
+
+#[cfg(test)]
+mod bootstrap_list_url_tests {
+    use super::Cli;
+    use clap::Parser;
+
+    use openhydra_network::bootstrap_list::{Bootstrap, BootstrapList, FORMAT};
+
+    fn node(args: &[&str]) -> super::NodeArgs {
+        let mut argv = vec!["openhydra-agent"];
+        argv.extend_from_slice(args);
+        argv.push("peer-id");
+        Cli::try_parse_from(argv).unwrap().node
+    }
+
+    fn url(args: &[&str]) -> Option<String> {
+        node(args).bootstrap_list_url(None)
+    }
+
+    /// `--no-openhydra-relays` is its own switch: off by default, and it keeps the node on the public
+    /// network (it still starts from the signed bootstrap list), unlike `--public-relays off`.
+    #[test]
+    fn no_openhydra_relays_keeps_the_public_network() {
+        assert!(!node(&[]).no_openhydra_relays);
+        assert!(node(&["--no-openhydra-relays"]).no_openhydra_relays);
+        assert_eq!(url(&["--no-openhydra-relays"]), url(&[]));
+        assert!(url(&["--no-openhydra-relays"]).is_some());
+        assert!(url(&["--public-relays", "off"]).is_none());
+    }
+
+    /// A list naming one bootstrap that isn't built into this release (a test peer id per test: the
+    /// lists set here are process-wide).
+    fn list_with(peer: &str, ip: &str) -> BootstrapList {
+        BootstrapList {
+            format: FORMAT,
+            sequence: 7,
+            issued_ms: 1,
+            bootstraps: vec![Bootstrap { peer_id: peer.into(), addrs: vec![format!("/ip4/{ip}/tcp/4001/p2p/{peer}")], region: "eu".into(), label: String::new() }],
+        }
+    }
+
+    fn test_key() -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[11; 32])
+    }
+
+    fn test_pinned() -> String {
+        hex::encode(test_key().verifying_key().to_bytes())
+    }
+
+    #[test]
+    fn only_the_public_network_fetches_the_bootstrap_list() {
+        let default = Some(openhydra_agent::bootstrap_list::DEFAULT_URL.to_string());
+        let us = "/ip4/45.79.190.172/tcp/4001/p2p/12D3KooWEL5wEL3foSWUk1E1rXHLbveqTahoHKhAsEYhDsLUkyWb";
+        let own = "/ip4/203.0.113.7/tcp/4001/p2p/12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE";
+        assert_eq!(url(&[]), default, "no --bootstrap: OpenHydra's public network");
+        assert_eq!(url(&["--bootstrap", us]), default, "one of OpenHydra's bootstraps");
+        assert_eq!(url(&["--bootstrap", own]), None, "a private deployment's own bootstraps only");
+        assert_eq!(url(&["--bootstrap", own, "--public-relays", "on"]), default);
+        assert_eq!(url(&["--public-relays", "off"]), None);
+        assert_eq!(url(&["--bootstrap-list-url", "off"]), None);
+        assert_eq!(url(&["--bootstrap-list-url", "http://127.0.0.1:8080/b.json"]).as_deref(), Some("http://127.0.0.1:8080/b.json"));
+        assert_eq!(url(&["--allow-swarm-peers"]), None, "a fenced node");
+        // Review 7 Dec (A2): the other fences, with OpenHydra's own bootstrap too.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f").display().to_string();
+        assert_eq!(url(&["--allow-peers-file", &file]), None, "a peer allowlist");
+        assert_eq!(url(&["--allow-peers-file", &file, "--bootstrap", us]), None);
+        assert_eq!(url(&["--private-network-key-file", &file]), None, "a private network key");
+        assert_eq!(url(&["--private-network-key-file", &file, "--bootstrap", us, "--public-relays", "on"]), None);
+        // Review 7 Dec (A2): a --bootstrap naming only a bootstrap the kept list added since this
+        // release: the public network once the kept list is counted, not a private deployment.
+        let added = "12D3KooWCexakn992Rk1Gh1jx9SvzZVsjzt6KMuvRjMapx34GwGd";
+        let kept = list_with(added, "81.2.69.144");
+        let only_added = format!("/ip4/81.2.69.144/tcp/4001/p2p/{added}");
+        assert_eq!(url(&["--bootstrap", &only_added]), None, "no list kept: it is nobody we know");
+        assert_eq!(node(&["--bootstrap", &only_added]).bootstrap_list_url(Some(&kept)), default, "in the kept list: OpenHydra's");
+        assert_eq!(node(&["--bootstrap", own]).bootstrap_list_url(Some(&kept)), None, "the kept list doesn't make others' public");
+        assert_eq!(node(&["--bootstrap", &only_added, "--allow-swarm-peers"]).bootstrap_list_url(Some(&kept)), None, "fenced all the same");
+        assert_eq!(node(&["--bootstrap", &only_added, "--public-relays", "off"]).bootstrap_list_url(Some(&kept)), None);
+    }
+
+    /// Review 7 Dec (A2): a node given only a bootstrap that the kept list added starts from that
+    /// list, so the network layer then counts it as OpenHydra's too: public network id, the
+    /// production relays, and its bootstraps replaced by the list's. Nothing fetched at start (a
+    /// list is kept; the refresher's first check is a minute away, at a local URL).
+    #[test]
+    fn a_node_given_a_bootstrap_only_the_kept_list_names_is_on_the_public_network_throughout() {
+        let added = "12D3KooWCX7zUBD7qq9YzWWj5Yo6QoxMFgTgyEYHJv2GiBwrnGdD";
+        let list = list_with(added, "81.2.69.142");
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("bootstrap-list.json");
+        std::fs::write(&cache, openhydra_network::bootstrap_list::sign(&list, &test_key()).unwrap()).unwrap();
+        let addr = format!("/ip4/81.2.69.142/tcp/4001/p2p/{added}");
+        let local = "http://127.0.0.1:9/bootstrap-list.json";
+        let n = node(&["--bootstrap", &addr, "--bootstrap-list-url", local]);
+        assert_eq!(n.apply_bootstrap_list(cache, &test_pinned()).as_deref(), Some(local));
+        assert_eq!(openhydra_network::bootstrap_list::signed(), Some(&list));
+        let pid = openhydra_network::fence::peer_id_in(&addr).unwrap();
+        let peers = vec![(pid, addr.parse().unwrap())];
+        let auto = openhydra_network::relay::PublicRelays::Auto;
+        assert!(openhydra_network::relay::uses_public_network(&peers, auto));
+        assert_eq!(openhydra_network::relay::network_id(&peers, true), "public");
+        assert!(openhydra_network::relay::bootstrap_relay_peer_ids().contains(&pid), "what node.rs replaces with the list's");
+        assert!(openhydra_network::relay::relay_addrs(&peers, auto).iter().any(|a| a.to_string() == addr));
+    }
+
+    /// Review 7 Dec (A3): a private deployment never starts from the signed list or fetches it, but
+    /// keeps away from every bootstrap the kept list names, built in or not.
+    #[test]
+    fn a_private_node_fences_off_the_kept_lists_bootstraps_without_using_them() {
+        let added = "12D3KooWCb3HcUg8S8Sn8bmEWr81hgj7VqfteJE6sKgvmZzTXbwv";
+        let list = list_with(added, "81.2.69.143");
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("bootstrap-list.json");
+        std::fs::write(&cache, openhydra_network::bootstrap_list::sign(&list, &test_key()).unwrap()).unwrap();
+        let addr = format!("/ip4/81.2.69.143/tcp/4001/p2p/{added}");
+        assert!(!openhydra_agent::is_openhydra_bootstrap(&addr), "not built in");
+        let own = "/ip4/203.0.113.7/tcp/4001/p2p/12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE";
+        let n = node(&["--bootstrap", own, "--bootstrap", &addr, "--public-relays", "off", "--bootstrap-list-url", "http://127.0.0.1:9/b.json"]);
+        assert_eq!(n.apply_bootstrap_list(cache, &test_pinned()), None, "not fetched, not started from");
+        assert_eq!(openhydra_network::bootstrap_list::fence_only(), Some(&list));
+        assert!(openhydra_network::bootstrap_list::signed().is_none_or(|s| !s.peer_ids().contains(&added.parse().unwrap())), "never set_signed");
+        assert!(openhydra_agent::is_openhydra_bootstrap(&addr), "now kept away from");
+        let pid = openhydra_network::fence::peer_id_in(&addr).unwrap();
+        let (kept, dropped) = openhydra_network::relay::without_public_bootstraps(vec![(pid, addr.parse().unwrap())]);
+        assert!(kept.is_empty() && dropped.len() == 1, "dropped from a private deployment's bootstraps");
+        assert!(!openhydra_network::relay::uses_public_network(&[(pid, addr.parse().unwrap())], openhydra_network::relay::PublicRelays::Auto), "still not the public network");
+    }
 }

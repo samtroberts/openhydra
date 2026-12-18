@@ -70,8 +70,37 @@ pub fn default_bootstraps(public: PublicRelays) -> Vec<String> {
     if public == PublicRelays::Off {
         Vec::new()
     } else {
-        BOOTSTRAP_RELAYS.iter().map(|s| s.to_string()).collect()
+        openhydra_bootstrap_addrs()
     }
+}
+
+/// OpenHydra's bootstraps now, each `/…/p2p/<id>`: the signed list's when this process has one
+/// ([`crate::bootstrap_list::set_signed`]: added and removed ones take effect without a release),
+/// else the ones built into this release ([`BOOTSTRAP_RELAYS`]).
+pub fn openhydra_bootstrap_addrs() -> Vec<String> {
+    match crate::bootstrap_list::signed() {
+        Some(list) => list.addrs(),
+        None => BOOTSTRAP_RELAYS.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+/// The IP addresses of OpenHydra's bootstraps: the built-in ones ([`BOOTSTRAP_RELAY_IPS`]), those
+/// of the signed list in use, and those of a list known only to keep away from
+/// ([`crate::bootstrap_list::set_fence_only`]). A bootstrap the list dropped still counts as
+/// OpenHydra's here: what this decides (a private deployment never contacts one; a connection
+/// through one isn't direct) should err that way.
+pub fn openhydra_bootstrap_ips() -> Vec<std::net::IpAddr> {
+    bootstrap_ips_from(&[crate::bootstrap_list::signed_ips(), crate::bootstrap_list::fence_only_ips()])
+}
+
+/// [`openhydra_bootstrap_ips`] with the lists' IP sets given (tests give their own).
+pub(crate) fn bootstrap_ips_from(lists: &[Option<&std::collections::HashSet<std::net::IpAddr>>]) -> Vec<std::net::IpAddr> {
+    let mut out: Vec<std::net::IpAddr> = BOOTSTRAP_RELAY_IPS.iter().filter_map(|ip| ip.parse().ok()).collect();
+    let mut extra: Vec<std::net::IpAddr> = lists.iter().flatten().flat_map(|set| set.iter().copied()).filter(|ip| !out.contains(ip)).collect();
+    extra.sort();
+    extra.dedup();
+    out.extend(extra);
+    out
 }
 
 /// IP addresses of the production bootstrap relay servers.
@@ -116,6 +145,35 @@ impl PublicRelays {
     }
 }
 
+static NO_OPENHYDRA_RELAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Never use OpenHydra's own relays as a circuit relay hop, for every node this process starts from
+/// now on (`--no-openhydra-relays`): no reservation on them, no dial through them. Unlike
+/// `--public-relays off` the node stays on the public network: it still dials OpenHydra's bootstraps
+/// directly, finds peers and announces through them. Process-wide, like [`crate::node::disable_mdns`].
+pub fn disable_openhydra_relays() {
+    NO_OPENHYDRA_RELAYS.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether [`disable_openhydra_relays`] was called.
+pub fn openhydra_relays_disabled() -> bool {
+    NO_OPENHYDRA_RELAYS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether `addr` goes through one of `relays` as its circuit relay hop (`…/p2p/<relay>/p2p-circuit…`).
+/// A direct address of the relay itself (no `/p2p-circuit` after its id) doesn't.
+pub fn relay_hop_in(addr: &Multiaddr, relays: &[PeerId]) -> bool {
+    let mut last: Option<PeerId> = None;
+    for p in addr.iter() {
+        match p {
+            libp2p::multiaddr::Protocol::P2p(id) => last = Some(id),
+            libp2p::multiaddr::Protocol::P2pCircuit if last.is_some_and(|id| relays.contains(&id)) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Which relays a node holds a reservation on (bootstrap scaling plan, phase 2: "policy B").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReservePolicy {
@@ -146,7 +204,7 @@ impl ReservePolicy {
 pub fn relay_addrs(bootstraps: &[(PeerId, Multiaddr)], public: PublicRelays) -> Vec<Multiaddr> {
     let mut out: Vec<Multiaddr> = Vec::new();
     if uses_public_network(bootstraps, public) {
-        out.extend(BOOTSTRAP_RELAYS.iter().filter_map(|s| s.parse::<Multiaddr>().ok()));
+        out.extend(openhydra_bootstrap_addrs().iter().filter_map(|s| s.parse::<Multiaddr>().ok()));
     }
     for (pid, addr) in bootstraps {
         let with_id = if addr.iter().any(|p| matches!(p, libp2p::multiaddr::Protocol::P2p(_))) {
@@ -179,7 +237,14 @@ pub fn uses_public_network(bootstraps: &[(PeerId, Multiaddr)], public: PublicRel
 /// (by peer id), which it must not contact (review 2026-10-14, M1: a user who once added
 /// bootstrap-us by hand kept joining through it). Returns those kept and those dropped.
 pub fn without_public_bootstraps(bootstraps: Vec<(PeerId, Multiaddr)>) -> (Vec<(PeerId, Multiaddr)>, Vec<(PeerId, Multiaddr)>) {
-    let production = bootstrap_relay_peer_ids();
+    without_bootstraps_in(bootstraps, &openhydra_bootstrap_peer_ids_to_avoid())
+}
+
+/// Bootstrap peers with their addresses.
+type PeerAddrs = Vec<(PeerId, Multiaddr)>;
+
+/// [`without_public_bootstraps`] against a given set of OpenHydra's peer ids (tests give their own).
+pub(crate) fn without_bootstraps_in(bootstraps: PeerAddrs, production: &[PeerId]) -> (PeerAddrs, PeerAddrs) {
     bootstraps.into_iter().partition(|(pid, _)| !production.contains(pid))
 }
 
@@ -195,15 +260,39 @@ pub fn relay_peer_ids(relays: &[Multiaddr]) -> Vec<PeerId> {
 }
 
 /// Check if an IP string matches a known bootstrap relay server.
+/// The built-in ones, the signed list's and a fence-only list's
+/// ([`crate::bootstrap_list::set_fence_only`]); the lists' IPs are worked out once, when each is set.
 pub fn is_bootstrap_relay_ip(ip: &str) -> bool {
+    ip_in_lists(ip, &[crate::bootstrap_list::signed_ips(), crate::bootstrap_list::fence_only_ips()])
+}
+
+/// [`is_bootstrap_relay_ip`] with the lists' IP sets given (tests give their own).
+pub(crate) fn ip_in_lists(ip: &str, lists: &[Option<&std::collections::HashSet<std::net::IpAddr>>]) -> bool {
     BOOTSTRAP_RELAY_IPS.contains(&ip)
+        || (lists.iter().any(Option::is_some) && ip.parse::<std::net::IpAddr>().is_ok_and(|ip| lists.iter().flatten().any(|set| set.contains(&ip))))
 }
 
 /// The relay peer ids embedded in `BOOTSTRAP_RELAYS` — the always-trusted relay
-/// hops, regardless of runtime `--bootstrap` config (D-S5).
+/// hops, regardless of runtime `--bootstrap` config (D-S5) — and those of the signed bootstrap
+/// list in use ([`crate::bootstrap_list`]). A built-in one the list dropped still counts as
+/// OpenHydra's here (fenced out of a private deployment, never a private network's identity).
 pub fn bootstrap_relay_peer_ids() -> Vec<PeerId> {
+    bootstrap_peer_ids_from(&[crate::bootstrap_list::signed()])
+}
+
+/// [`bootstrap_relay_peer_ids`] and the peer ids of a list known only to keep away from
+/// ([`crate::bootstrap_list::set_fence_only`]): what the fence, and the bootstraps a private
+/// deployment drops, go by. Not what decides whether a node is on the public network or which relays
+/// are production ones ([`uses_public_network`] and the like keep [`bootstrap_relay_peer_ids`]): a
+/// private deployment only knows these to keep away from them.
+pub fn openhydra_bootstrap_peer_ids_to_avoid() -> Vec<PeerId> {
+    bootstrap_peer_ids_from(&[crate::bootstrap_list::signed(), crate::bootstrap_list::fence_only()])
+}
+
+/// The built-in bootstraps' peer ids and those of `lists` (tests give their own).
+pub(crate) fn bootstrap_peer_ids_from(lists: &[Option<&crate::bootstrap_list::BootstrapList>]) -> Vec<PeerId> {
     use libp2p::multiaddr::Protocol;
-    BOOTSTRAP_RELAYS
+    let mut out: Vec<PeerId> = BOOTSTRAP_RELAYS
         .iter()
         .filter_map(|s| s.parse::<Multiaddr>().ok())
         .filter_map(|ma| {
@@ -212,7 +301,15 @@ pub fn bootstrap_relay_peer_ids() -> Vec<PeerId> {
                 _ => None,
             })
         })
-        .collect()
+        .collect();
+    for list in lists.iter().flatten() {
+        for pid in list.peer_ids() {
+            if !out.contains(&pid) {
+                out.push(pid);
+            }
+        }
+    }
+    out
 }
 
 /// Which network a node is on, as it tells its peers in identify (`net=…` in its agent version):
@@ -259,7 +356,8 @@ pub fn set_network_name(name: &str) -> Result<(), String> {
     }
 }
 
-fn valid_network_name(name: &str) -> bool {
+/// A private network's name as [`set_network_name`] accepts it: 1–64 letters, digits, `.`, `_`, `-`.
+pub fn valid_network_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
@@ -1024,6 +1122,61 @@ mod tests {
     }
 
     use super::*;
+
+    /// A list naming one built-in bootstrap and one only it knows, at 1.2.3.4.
+    fn extra_list() -> (crate::bootstrap_list::BootstrapList, PeerId) {
+        let us = "12D3KooWEL5wEL3foSWUk1E1rXHLbveqTahoHKhAsEYhDsLUkyWb";
+        let extra = PeerId::random();
+        let b = |pid: String, a: String| crate::bootstrap_list::Bootstrap { peer_id: pid, addrs: vec![a], region: "eu".into(), label: String::new() };
+        let list = crate::bootstrap_list::BootstrapList {
+            format: crate::bootstrap_list::FORMAT,
+            sequence: 1,
+            issued_ms: 1,
+            bootstraps: vec![
+                b(us.to_string(), format!("/ip4/45.79.190.172/tcp/4001/p2p/{us}")),
+                b(extra.to_string(), format!("/ip4/1.2.3.4/tcp/4001/p2p/{extra}")),
+            ],
+        };
+        (list, extra)
+    }
+
+    /// Review 7 Dec (B2): the unions with a signed list, and with a list known only to keep away
+    /// from, each counting the list's peers and IPs (the process-wide lists aren't set in tests).
+    #[test]
+    fn a_lists_bootstraps_count_as_openhydras() {
+        let (list, extra) = extra_list();
+        let ips = crate::bootstrap_list::list_ips(&list);
+        let extra_ip: std::net::IpAddr = "1.2.3.4".parse().unwrap();
+        // Peer ids.
+        let builtin = bootstrap_peer_ids_from(&[None]);
+        assert_eq!(builtin, bootstrap_relay_peer_ids());
+        assert!(!builtin.contains(&extra));
+        let with = bootstrap_peer_ids_from(&[Some(&list)]);
+        assert!(with.contains(&extra) && with.len() == builtin.len() + 1, "a signed list's, once");
+        assert!(bootstrap_peer_ids_from(&[None, Some(&list)]).contains(&extra), "a fence-only list's");
+        // IPs.
+        let builtin_ips = bootstrap_ips_from(&[None, None]);
+        assert_eq!(builtin_ips, openhydra_bootstrap_ips());
+        assert!(!builtin_ips.contains(&extra_ip));
+        let with_ips = bootstrap_ips_from(&[Some(&ips), None]);
+        assert!(with_ips.contains(&extra_ip) && with_ips.len() == builtin_ips.len() + 1);
+        assert!(bootstrap_ips_from(&[None, Some(&ips)]).contains(&extra_ip));
+        // Is this a relay's IP.
+        assert!(ip_in_lists("45.79.190.172", &[None, None]));
+        assert!(!ip_in_lists("1.2.3.4", &[None, None]));
+        assert!(ip_in_lists("1.2.3.4", &[Some(&ips), None]));
+        assert!(ip_in_lists("1.2.3.4", &[None, Some(&ips)]));
+        assert!(!ip_in_lists("1.2.3.5", &[Some(&ips), Some(&ips)]));
+        assert!(!ip_in_lists("not an ip", &[Some(&ips), None]));
+        // A private deployment drops a fence-only list's bootstrap, and keeps its own.
+        let own = (PeerId::random(), "/ip4/10.0.0.2/tcp/4001".parse::<Multiaddr>().unwrap());
+        let theirs = (extra, "/ip4/1.2.3.4/tcp/4001".parse::<Multiaddr>().unwrap());
+        let (kept, dropped) = without_bootstraps_in(vec![own.clone(), theirs.clone()], &bootstrap_peer_ids_from(&[None, Some(&list)]));
+        assert_eq!((kept, dropped), (vec![own.clone()], vec![theirs.clone()]));
+        let (kept, _) = without_bootstraps_in(vec![own.clone(), theirs.clone()], &bootstrap_peer_ids_from(&[None, None]));
+        assert_eq!(kept.len(), 2, "without the list it isn't known");
+        assert_eq!(openhydra_bootstrap_peer_ids_to_avoid(), bootstrap_relay_peer_ids(), "no list set: the built-in ones");
+    }
 
     #[test]
     fn relays_follow_the_bootstraps_and_production_only_on_the_public_network() {

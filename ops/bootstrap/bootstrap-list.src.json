@@ -1,0 +1,43 @@
+{
+  "format": 1,
+  "sequence": 1,
+  "issued_ms": 1796598908794,
+  "bootstraps": [
+    {
+      "peer_id": "12D3KooWEL5wEL3foSWUk1E1rXHLbveqTahoHKhAsEYhDsLUkyWb",
+      "addrs": [
+        "/ip4/45.79.190.172/tcp/4001/p2p/12D3KooWEL5wEL3foSWUk1E1rXHLbveqTahoHKhAsEYhDsLUkyWb",
+        "/ip6/2600:3c03::2000:68ff:fe81:55b0/tcp/4001/p2p/12D3KooWEL5wEL3foSWUk1E1rXHLbveqTahoHKhAsEYhDsLUkyWb"
+      ],
+      "region": "us",
+      "label": "bootstrap-us, Dallas"
+    },
+    {
+      "peer_id": "12D3KooWEzegXr4qcj37EWF2aQo9vp121MGrCaCwYcJF2oTkW3WT",
+      "addrs": [
+        "/ip4/172.105.69.49/tcp/4001/p2p/12D3KooWEzegXr4qcj37EWF2aQo9vp121MGrCaCwYcJF2oTkW3WT",
+        "/ip6/2a01:7e01::2000:84ff:fec5:4520/tcp/4001/p2p/12D3KooWEzegXr4qcj37EWF2aQo9vp121MGrCaCwYcJF2oTkW3WT"
+      ],
+      "region": "eu",
+      "label": "bootstrap-eu, London"
+    },
+    {
+      "peer_id": "12D3KooWPgqZBgLZ1f94AQ7sbeyEz5UJ4jiT4d3zuQp2t61VLPZo",
+      "addrs": [
+        "/ip4/172.104.164.98/tcp/4001/p2p/12D3KooWPgqZBgLZ1f94AQ7sbeyEz5UJ4jiT4d3zuQp2t61VLPZo",
+        "/ip6/2400:8901::2000:86ff:fe58:6d39/tcp/4001/p2p/12D3KooWPgqZBgLZ1f94AQ7sbeyEz5UJ4jiT4d3zuQp2t61VLPZo"
+      ],
+      "region": "ap",
+      "label": "bootstrap-ap, Singapore"
+    },
+    {
+      "peer_id": "12D3KooWHNQ9nMedT3ZaMjj4xX7Mf4dxmTZ3cAX3tnJfyERV9Bua",
+      "addrs": [
+        "/ip4/85.209.48.209/tcp/4001/p2p/12D3KooWHNQ9nMedT3ZaMjj4xX7Mf4dxmTZ3cAX3tnJfyERV9Bua",
+        "/ip6/2a03:4000:41:ed1:384a:c3ff:fef1:2c58/tcp/4001/p2p/12D3KooWHNQ9nMedT3ZaMjj4xX7Mf4dxmTZ3cAX3tnJfyERV9Bua"
+      ],
+      "region": "eu",
+      "label": "bootstrap-de, netcup"
+    }
+  ]
+}

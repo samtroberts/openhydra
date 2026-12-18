@@ -47,6 +47,13 @@ struct TagEntry {
     name: String,
     #[serde(default)]
     size: u64,
+    /// The manifest's digest: changes when the model is replaced under the same name.
+    #[serde(default)]
+    digest: String,
+    /// Recent Ollama lists each model's capabilities here too (`server/model_list.go`, the same
+    /// `publicCapabilities` as `/api/show`), when the model can be loaded.
+    #[serde(default)]
+    capabilities: Option<Vec<String>>,
     #[serde(default)]
     details: TagDetails,
 }
@@ -69,8 +76,13 @@ struct ShowResponse {
     /// We read `"thinking"` to decide whether it's safe to forward the top-level `think`
     /// switch — Ollama `/api/chat` returns a 400 (`"… does not support thinking"`) if `think`
     /// is sent to a model without the capability.
+    /// `None` from an Ollama that doesn't report capabilities (or a reply that wasn't read).
     #[serde(default)]
-    capabilities: Vec<String>,
+    capabilities: Option<Vec<String>>,
+    /// Set once the reply was read (a failed `/api/show` leaves it `false`): tells "the engine reports
+    /// nothing" apart from "couldn't ask" for tool-calling evidence.
+    #[serde(skip)]
+    read: bool,
     /// The model's Modelfile; its `FROM` line names the weights blob (`…/blobs/sha256-<hex>`).
     #[serde(default)]
     modelfile: String,
@@ -282,6 +294,33 @@ fn detected_from(entry: &TagEntry, show: &ShowResponse) -> DetectedModel {
         // The weights blob's digest (not the manifest's, which changes with the template or system
         // prompt): what log-prob references are matched against, and the card's weight_hash (2c).
         weight_digest: weights_digest_from_modelfile(&show.modelfile),
+        tool_calling: tool_evidence(show),
+        decision: crate::adapter::DecisionReport { only: decision_of(entry, show), listed_as: entry.digest.clone() },
+    }
+}
+
+/// Whether Ollama says the model is a decision model only. Ollama 0.35+ lists a decision model's
+/// `capabilities` as `["decision"]` (plus `vision` or `audio`), without `completion`, and refuses
+/// chat for it (`server/images.go` `publicCapabilities`, `server/routes.go` "does not support
+/// chat"). From the `/api/show` reply detection already fetched, else from `/api/tags`' own list;
+/// a reply read without capabilities (an older Ollama) says no; `None` when neither was read.
+fn decision_of(entry: &TagEntry, show: &ShowResponse) -> Option<bool> {
+    if show.read {
+        return Some(show.capabilities.as_deref().is_some_and(crate::adapter::decision_only));
+    }
+    entry.capabilities.as_deref().filter(|c| !c.is_empty()).map(crate::adapter::decision_only)
+}
+
+/// Tool-calling as Ollama reports it in `/api/show` `capabilities`: listed → supported; a list without
+/// it → not supported (Ollama then refuses `tools` for the model); no list → not reported; a reply
+/// that couldn't be read → unknown.
+fn tool_evidence(show: &ShowResponse) -> crate::adapter::ToolEvidence {
+    use crate::adapter::ToolEvidence;
+    match (&show.capabilities, show.read) {
+        (_, false) => ToolEvidence::Unknown,
+        (Some(c), true) if c.iter().any(|x| x == "tools") => ToolEvidence::Supported,
+        (Some(c), true) if !c.is_empty() => ToolEvidence::NotSupported,
+        _ => ToolEvidence::NotReported,
     }
 }
 
@@ -306,9 +345,21 @@ impl<H: HttpClient> OllamaAdapter<H> {
     fn fetch_show(&self, model_name: &str) -> ShowResponse {
         let body = serde_json::json!({ "name": model_name }).to_string();
         match self.http.post_json(&format!("{}/api/show", self.base_url), &body) {
-            Ok(json) => serde_json::from_str::<ShowResponse>(&json).unwrap_or_default(),
+            Ok(json) => serde_json::from_str::<ShowResponse>(&json).map(|s| ShowResponse { read: true, ..s }).unwrap_or_default(),
             Err(_) => ShowResponse::default(),
         }
+    }
+
+    /// Delete `model_name` from this Ollama (`DELETE /api/delete`): its files are removed from the
+    /// computer and can't be brought back except by downloading it again. The caller decides whether
+    /// it may (the desktop refuses a shared model and asks the user first); this only does it.
+    pub fn delete_model(&self, model_name: &str) -> Result<(), AdapterError> {
+        if model_name.trim().is_empty() {
+            return Err(AdapterError::Unsupported("no model named".into()));
+        }
+        // `model` is the current field; `name` the older one (kept for older Ollama versions).
+        let body = serde_json::json!({ "model": model_name, "name": model_name }).to_string();
+        self.http.delete_json(&format!("{}/api/delete", self.base_url), &body).map(|_| ())
     }
 
     /// Best-effort check (via `/api/show` `capabilities`) of whether `model_name` supports
@@ -322,7 +373,7 @@ impl<H: HttpClient> OllamaAdapter<H> {
         let body = serde_json::json!({ "name": model_name }).to_string();
         match self.http.post_json(&format!("{}/api/show", self.base_url), &body) {
             Ok(json) => serde_json::from_str::<ShowResponse>(&json)
-                .map(|s| s.capabilities.iter().any(|c| c == "thinking"))
+                .map(|s| s.capabilities.unwrap_or_default().iter().any(|c| c == "thinking"))
                 .unwrap_or(false),
             Err(_) => false,
         }
@@ -332,6 +383,13 @@ impl<H: HttpClient> OllamaAdapter<H> {
 impl<H: HttpClient> EngineAdapter for OllamaAdapter<H> {
     fn engine_name(&self) -> &'static str {
         "ollama"
+    }
+
+    /// `GET /api/ps`: the loaded models only partly on the graphics card (18 Dec 2026). One request,
+    /// with the same client and timeout as detection; any failure is "not reported".
+    fn memory_report(&self) -> Option<crate::engine_memory::EngineMemory> {
+        let json = crate::http::probing(|| self.http.get(&format!("{}/api/ps", self.base_url))).ok()?;
+        crate::engine_memory::ollama_partly_on_processor(&json)
     }
 
     /// The model's blob file, from `/api/show`'s Modelfile, when it exists on this machine (Ollama
@@ -575,6 +633,55 @@ mod tests {
         }
     }
 
+    /// Share models › Delete (8 Dec): the delete is `DELETE /api/delete` naming the model, sent by
+    /// the real transport (checked against a fake Ollama on a local port, never a real engine); an
+    /// error status is an error; a transport without DELETE (every mock) deletes nothing.
+    #[test]
+    fn delete_model_sends_one_delete_to_the_engine() {
+        use std::io::{Read, Write};
+        let fake = |status: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let seen = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read the head, then the body by its Content-Length.
+                loop {
+                    let n = s.read(&mut chunk).unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let len = text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                        if buf.len() >= head_end + 4 + len || n == 0 {
+                            break;
+                        }
+                    }
+                }
+                s.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).unwrap();
+                String::from_utf8_lossy(&buf).to_string()
+            });
+            (url, seen)
+        };
+        let (url, seen) = fake("200 OK");
+        let a = OllamaAdapter::new(url, crate::http::ReqwestClient::new().unwrap());
+        a.delete_model("qwen2.5:0.5b").unwrap();
+        let req = seen.join().unwrap();
+        assert!(req.starts_with("DELETE /api/delete HTTP/1.1"), "{req}");
+        let body = &req[req.find("\r\n\r\n").unwrap() + 4..];
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["model"], "qwen2.5:0.5b");
+        // Ollama answers 404 for a model it doesn't have: an error, not a silent success.
+        let (url, seen) = fake("404 Not Found");
+        let a = OllamaAdapter::new(url, crate::http::ReqwestClient::new().unwrap());
+        assert!(a.delete_model("gone:1b").is_err());
+        seen.join().unwrap();
+        // A transport without DELETE can't delete; an empty name is refused before any call.
+        assert!(adapter("{}", "{}").delete_model("qwen2.5:0.5b").is_err());
+        assert!(adapter("{}", "{}").delete_model(" ").is_err());
+    }
+
     fn adapter(tags: &str, show: &str) -> OllamaAdapter<MockHttp> {
         OllamaAdapter::new(
             DEFAULT_OLLAMA_URL,
@@ -656,6 +763,69 @@ mod tests {
     fn empty_model_list_is_ok() {
         let models = adapter(r#"{"models": []}"#, SHOW_FIXTURE).detect_models().unwrap();
         assert!(models.is_empty());
+    }
+
+    #[test]
+    fn item8_tool_calling_is_what_api_show_capabilities_reports() {
+        use crate::adapter::ToolEvidence;
+        let tc = |show: &str| adapter(TAGS_FIXTURE, show).detect_models().unwrap()[0].tool_calling;
+        assert_eq!(tc(r#"{"template":"t","capabilities":["completion","tools"]}"#), ToolEvidence::Supported);
+        assert_eq!(tc(r#"{"template":"t","capabilities":["completion","vision"]}"#), ToolEvidence::NotSupported);
+        // An Ollama that reports no capabilities: nothing reliable, not "not supported".
+        assert_eq!(tc(SHOW_FIXTURE), ToolEvidence::NotReported);
+        assert_eq!(tc(r#"{"template":"t","capabilities":[]}"#), ToolEvidence::NotReported);
+        // A reply that can't be read: couldn't ask.
+        assert_eq!(tc("not json"), ToolEvidence::Unknown);
+    }
+
+    /// Decision models (18 Dec 2026): Ollama 0.35+ `/api/show` for one says `"capabilities":
+    /// ["decision"]` (plus `vision`/`audio` it declares) and leaves `completion` out
+    /// (`server/images.go` `publicCapabilities`); only that marks a model, read from the reply
+    /// detection already fetched. A reply read says yes or no; one that wasn't read says nothing.
+    #[test]
+    fn a_decision_model_is_what_api_show_capabilities_says_and_nothing_else() {
+        let dec = |show: &str| adapter(TAGS_FIXTURE, show).detect_models().unwrap()[0].decision.only;
+        // Ollama's own shapes for a decision model, with the fields it sends beside them.
+        assert_eq!(dec(r#"{"license":"","modelfile":"FROM /x/blobs/sha256-ab","template":"","details":{"format":"gguf","family":"kev"},"model_info":{},"capabilities":["decision"],"modified_at":"2026-12-14T10:00:00Z"}"#), Some(true));
+        assert_eq!(dec(r#"{"template":"","capabilities":["decision","vision"]}"#), Some(true));
+        // A chat model, an embedding model, and one that both decides and chats: read, not decision only.
+        assert_eq!(dec(r#"{"template":"t","capabilities":["completion","tools","thinking"]}"#), Some(false));
+        assert_eq!(dec(r#"{"template":"","capabilities":["embedding"]}"#), Some(false));
+        assert_eq!(dec(r#"{"template":"t","capabilities":["completion","decision"]}"#), Some(false));
+        // An older Ollama (no capabilities) and an empty list were read: no.
+        assert_eq!(dec(SHOW_FIXTURE), Some(false));
+        assert_eq!(dec(r#"{"template":"t","capabilities":[]}"#), Some(false));
+        // A reply that can't be read: not read.
+        assert_eq!(dec("not json"), None);
+        // A name is never evidence, whatever it says.
+        let named = r#"{"models":[{"name":"nemotron-3.5-decision:latest","size":1,"details":{"family":"nemotron"}}]}"#;
+        assert!(!adapter(named, SHOW_FIXTURE).detect_models().unwrap()[0].decision_only());
+    }
+
+    /// A failed `/api/show` (the engine refused or timed out) reads nothing: `None`, unless
+    /// `/api/tags` itself lists the model's capabilities (recent Ollama, `server/model_list.go`).
+    /// The manifest digest from `/api/tags` is kept either way.
+    #[test]
+    fn a_failed_api_show_reads_nothing_unless_api_tags_says() {
+        struct NoShow(&'static str);
+        impl HttpClient for NoShow {
+            fn get(&self, _url: &str) -> Result<String, AdapterError> {
+                Ok(self.0.into())
+            }
+            fn post_json(&self, _url: &str, _body: &str) -> Result<String, AdapterError> {
+                Err(AdapterError::Http("ollama: 500 Internal Server Error".into()))
+            }
+            fn post_stream(&self, _u: &str, _b: &str) -> Result<Box<dyn Iterator<Item = Result<String, AdapterError>>>, AdapterError> {
+                Err(AdapterError::Http("unused".into()))
+            }
+        }
+        let models = OllamaAdapter::new("http://x", NoShow(TAGS_FIXTURE)).detect_models().unwrap();
+        assert_eq!(models.len(), 2);
+        assert!(models.iter().all(|m| m.decision.only.is_none() && !m.decision_only()));
+        let tags = r#"{"models":[{"name":"d3:latest","model":"d3:latest","size":1500000000,"digest":"9a1f00","capabilities":["decision"],"details":{"family":"d3"}},{"name":"qwen3:0.6b","digest":"77aa","capabilities":["completion","tools"],"details":{}},{"name":"old:1b","digest":"55bb","details":{}}]}"#;
+        let models = OllamaAdapter::new("http://x", NoShow(tags)).detect_models().unwrap();
+        let got: Vec<_> = models.iter().map(|m| (m.engine_ref.as_str(), m.decision.only, m.decision.listed_as.as_str())).collect();
+        assert_eq!(got, [("d3:latest", Some(true), "9a1f00"), ("qwen3:0.6b", Some(false), "77aa"), ("old:1b", None, "55bb")]);
     }
 
     #[test]
@@ -1041,5 +1211,24 @@ mod tests {
         let outcome = agent.serve_stream(&req, &mut |d| out.push_str(d)).unwrap();
         assert!(!out.is_empty(), "engine streamed no text");
         assert!(outcome.tokens > 0);
+    }
+
+    // ── engine memory (18 Dec 2026) ──
+
+    #[test]
+    fn memory_is_read_from_api_ps() {
+        let answer = r#"{"models":[{"name":"qwen3:32b","model":"qwen3:32b","size":21474836480,"digest":"2ae6","details":{"format":"gguf"},"expires_at":"2026-12-18T14:38:31Z","size_vram":10737418240,"context_length":4096},
+            {"name":"mistral:latest","model":"mistral:latest","size":5137025024,"digest":"2ae6","details":{},"expires_at":"2026-12-18T14:38:31Z","size_vram":5137025024}]}"#;
+        let adapter = OllamaAdapter::new(DEFAULT_OLLAMA_URL, crate::engine_memory::OneAnswer::new("/api/ps", Ok(answer.into())));
+        assert_eq!(adapter.memory_report().unwrap().partly_on_processor, ["qwen3:32b"]);
+        assert_eq!(adapter.http.calls(), 1, "one request");
+    }
+
+    #[test]
+    fn memory_not_reported_on_a_failure_or_an_unreadable_answer() {
+        for answer in [Err(AdapterError::Http("timed out".into())), Ok("nope".into()), Ok(r#"{"models":"x"}"#.into())] {
+            let adapter = OllamaAdapter::new(DEFAULT_OLLAMA_URL, crate::engine_memory::OneAnswer::new("/api/ps", answer));
+            assert_eq!(adapter.memory_report(), None);
+        }
     }
 }

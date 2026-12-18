@@ -13,7 +13,7 @@ import { noteSnapshot } from "./sticky.js";
 const STICKY_MS = 180000;
 const IDLE_MS = 130000;  // seen within this = "live"; IDLE_MS..STICKY_MS = "idle" (dimmed).
 const seenModels = {};   // model -> last-seen ms
-export const seenCount = {};    // model -> last-known provider count
+export const seenCount = Object.create(null);   // no prototype: a model may be named "constructor"    // model -> last-known provider count
 export function noteSeen() {
   const now = Date.now();
   // Seen now; and a model the network says just left goes at once, not after the sticky timer.
@@ -54,6 +54,23 @@ export function localSharedModels() {
   const announced = new Set(sv.announced_models || []);
   return all.filter((m) => announced.has(m)).map(publicName);
 }
+// A model of this computer that its engine reports as a decision model only (18 Dec 2026): it answers
+// yes or no, picks a label or gives a score, and doesn't chat. Shown on Share models, never shared
+// or offered for chat. Only what the engine says (`engines[].decision`), never from the name. A
+// model whose description the engine didn't give this time (`engines[].unread`) keeps what was
+// known of it, as the provider does, so its row doesn't flicker.
+const knownDecision = new Set();
+let readFrom = null;
+export function isDecisionModel(m) {
+  if (readFrom !== engines) {
+    readFrom = engines;
+    for (const e of engines) for (const x of e.models || []) {
+      if ((e.decision || []).includes(x)) knownDecision.add(x);
+      else if (!(e.unread || []).includes(x)) knownDecision.delete(x);
+    }
+  }
+  return knownDecision.has(m);
+}
 // The name the local provider announces engine model `m` under (the engine id unless renamed).
 export function publicName(m) {
   const renamed = snap?.share?.public_ids;
@@ -72,7 +89,16 @@ export function netModels() {
   // Plus what our gateway can serve that the network doesn't announce: this machine's own Private and
   // Device models and imported cards' models (the gateway's `/v1/models`, in the snapshot).
   const viaGateway = Array.isArray(snap?.gateway_models) ? snap.gateway_models : [];
-  return [...new Set([...net, ...localSharedModels(), ...viaGateway])].filter((m) => !looksLikeAuto(m)).sort();
+  const decision = decisionNames();
+  return [...new Set([...net, ...localSharedModels(), ...viaGateway])].filter((m) => !looksLikeAuto(m) && !decision.has(m)).sort();
+}
+// The names of this computer's decision models (engine and network names): this computer's gateway
+// refuses a chat naming one, wherever it is offered, so the pickers drop it as soon as the engine says
+// so, not when the network's list catches up (live test 18 Dec 2026: 4.5 minutes).
+function decisionNames() {
+  const out = new Set();
+  for (const e of engines) for (const m of e.models || []) if (isDecisionModel(m)) { out.add(m); out.add(publicName(m)); }
+  return out;
 }
 // Human-readable model name. Path-addressed engines (llama.cpp) report the model as an absolute
 // path (`/home/alice/models/Qwen3.5-9B-Q4_K_M.gguf`); show the GGUF file name so the operator's
@@ -114,6 +140,7 @@ export function renderModels() {
 }
 // Live network model ids for the selector (sticky-smoothed; may be empty before the first snapshot).
 export function liveModels() {
+  const decision = decisionNames();
   return [...new Set([...(snap?.network?.known_models || []), ...Object.keys(seenModels || {})])]
-    .filter(Boolean).sort();
+    .filter((m) => m && !decision.has(m)).sort();
 }

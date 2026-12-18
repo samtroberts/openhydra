@@ -1,0 +1,143 @@
+/* Styles only s-models.js needs. */
+/* Models › Shared now list: in a narrow panel (the default window) the cells sit closer and a long name is cut
+   with "…", so the row fits without sideways scrolling when advanced details are off. */
+.tw.mlist{container-type:inline-size}
+.tw.mlist .mname{display:inline-block;max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
+@container (max-width:860px){
+  .tw.mlist td,.tw.mlist th{padding-left:7px;padding-right:7px}
+  .tw.mlist td:first-child,.tw.mlist th:first-child{padding-left:14px}
+  .tw.mlist td:last-child,.tw.mlist th:last-child{padding-right:12px}
+  .tw.mlist .mname{max-width:140px}
+  /* "or $0.02 / $0.04 from 1 of 2" under a price may take two lines here (the price itself stays whole). */
+  .tw.mlist td.n div.xs{white-space:normal !important}
+}
+/* With advanced details on, the long header splits over two lines in a narrow panel. */
+@container (max-width:860px){.tw.mlist th{white-space:normal}}
+/* What sits after a name (shared by you, via card, idle, pinned) goes on the next line when the row is
+   narrow; the mark and the name stay together. */
+.tw.mlist .mrow{flex-wrap:wrap;row-gap:3px}
+/* A wide panel: longer names, and the name's column takes the room the others don't need (they fit on
+   one line from this width). */
+@container (min-width:1200px){.tw.mlist .mname{max-width:340px}}
+@container (min-width:1400px){.tw.mlist th:first-child{width:100%}.tw.mlist td:not(:first-child),.tw.mlist th:not(:first-child){white-space:nowrap}}
+/* "Use" and its menu of tools, joined as one control. */
+.usebtn{display:inline-flex;vertical-align:middle}
+.usebtn>.btn:first-child{border-top-right-radius:0;border-bottom-right-radius:0}
+.usebtn>.btn.chev{border-top-left-radius:0;border-bottom-left-radius:0;border-left-width:0;padding:0 6px}
+.pop .mi.useoff{opacity:.62;cursor:not-allowed}
+.pop .usenote{padding:4px 10px;white-space:normal}
+/* A model tile in Tiles view: the upper part is a button that opens the details; the foot has the
+   model's marks and the same "Use ▾" as a list row, kept to the right (it wraps under long marks). */
+.mtile{gap:8px;cursor:pointer}
+.mtile:hover{border-color:var(--line2)}
+.mtileb{display:flex;flex-direction:column;gap:8px;width:100%;min-width:0;padding:0;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.mtft{row-gap:6px}
+.mtuse{margin-left:auto;cursor:default}
+/* "Published file" in Model details: a thin bar while this computer's copy is read; the file table
+   under advanced details (fingerprints shortened, the whole value on hover). */
+.wbar{height:4px;border-radius:2px;background:var(--line);margin:5px 0 2px;max-width:220px;overflow:hidden}
+.wbar>i{display:block;height:100%;background:var(--brand)}
+.wfp{overflow-wrap:anywhere;font-size:11.5px}
+/* The file table fits the drawer (430 px, or 92% of a narrow window) without scrolling sideways: fixed
+   columns, tighter cells, headers that may wrap, the file name cut with "…" (whole on hover). */
+.wfiles{table-layout:fixed;width:100%}
+.wfiles th,.wfiles td{padding:6px 6px;vertical-align:top}
+.wfiles th{white-space:normal}
+.wfiles th:nth-child(2){width:62px}
+.wfiles th:nth-child(3),.wfiles th:nth-child(4){width:80px}
+.wfiles th:nth-child(5){width:22px}
+.wfiles td:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wfiles td .mono{font-size:11.5px}
+/* A command shown in a sentence (the Ollama group advice): selected whole with one click, to copy. */
+.selall{-webkit-user-select:all;user-select:all}
+/* Pirate Face (contract pirateface): the repositories a lookup found, and the closed sections with a
+   command to copy (seed, run it yourself). Used in Model details and on cards. */
+.pfrepos{margin:4px 0 0;padding-left:16px;display:flex;flex-direction:column;gap:3px}
+.pfrepos .mono{overflow-wrap:anywhere}
+.pfterms{margin-top:2px;color:var(--warn,var(--ink2))}
+.pfsec{display:flex;flex-direction:column;gap:6px;margin-top:4px}
+.pftoggle{align-self:flex-start;display:inline-flex;align-items:center;gap:4px}
+.pftoggle[aria-expanded="true"] svg{transform:rotate(180deg)}
+.pfbody p{margin:0}
+.pflist{margin:0;padding-left:18px}
+/* Models › Discover (s-discover.js; look: docs/plans-2026-12-11/discover-mockup). */
+.dcfind{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.dcfind .srch{flex:1 1 220px}
+.dcfind .inp{height:36px;font-size:14px}
+.dcsrc{height:36px;border-radius:9px;gap:8px;color:var(--ink)}
+.dcsrc .sw{pointer-events:none;transform:scale(.82);margin-right:-4px}
+.dcp2p{font-family:var(--mono);font-size:10px;padding:1px 5px;border-radius:4px;background:var(--info-soft);color:var(--info)}
+.dct td{padding-block:11px}
+.dct .org{display:block;color:var(--ink3);font-size:12px}
+.dct .mname{overflow-wrap:anywhere}
+.tw.dclist{container-type:inline-size}
+.dct td:nth-child(3),.dct .org{white-space:nowrap}
+/* The default window's panel and narrower: cells closer, long headers on two lines, so the row fits
+   without sideways scrolling; the name wraps. */
+@container (max-width:860px){
+  .dct td,.dct th{padding-left:7px;padding-right:7px}
+  .dct td:first-child,.dct th:first-child{padding-left:14px}
+  .dct td:last-child,.dct th:last-child{padding-right:8px}
+  .dct th{white-space:normal}
+  .dct td:first-child .org{white-space:normal}
+}
+.dcmag{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--brand-line);background:var(--brand-soft);color:var(--brand-text);font-weight:600;font-size:13px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.dcmag:hover{border-color:var(--brand)}
+.dcmag0{margin-right:7px;color:var(--brand-text)}
+.dcmag0 svg{vertical-align:-3px}
+.dcfacts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.dcfacts div{background:var(--sunk);border-radius:10px;padding:9px 12px}
+.dcfacts b{display:block;font-size:16px;font-weight:600;letter-spacing:-.01em}
+.dcfacts span{font-size:12px;color:var(--ink2)}
+/* A repository can have twenty versions: the list scrolls, the facts below stay in view. */
+.dcvers{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:10px;max-height:236px;overflow-y:auto;flex:none}
+.dcvers button{display:flex;align-items:center;gap:10px;padding:8px 12px;border:0;border-bottom:1px solid var(--line);background:transparent;text-align:left;font:inherit;font-size:13px;color:var(--ink);flex:none}
+.dcvers button:last-child{border-bottom:0}
+.dcvers button:hover{background:var(--hover)}
+.dcvers button[aria-checked="true"]{background:var(--brand-soft)}
+.dcvers .mono{overflow-wrap:anywhere}
+.dcvers i{width:15px;height:15px;border-radius:50%;border:1.5px solid var(--line2);flex:none}
+.dcvers [aria-checked="true"] i{border:5px solid var(--brand)}
+.dcline{display:flex;align-items:center;gap:12px;font-size:13px}
+.dcline>div{flex:1}
+.dcline small{display:block;color:var(--ink2);font-size:12.5px}
+.dcline .sw:disabled{opacity:.45;cursor:default}
+.dcpct{font-size:20px}
+/* What a screen reader hears of the download dialog's state; not seen. */
+.dclive{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.dceye{display:flex;gap:8px}
+.dceye svg{flex:none;margin-top:2px}
+.dcbar{height:10px;border-radius:6px;background:var(--hover);display:flex;overflow:hidden;flex:none}
+.dcbar i{display:block;background:var(--brand)}
+.dcsteps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.dcsteps li{display:flex;gap:12px;align-items:center;border:1px solid var(--line);border-radius:12px;padding:11px 13px;font-size:13px}
+.dcsteps li>div{flex:1}
+.dcsteps small{display:block;color:var(--ink2);font-size:12.5px}
+.dcsteps .n{width:22px;height:22px;border-radius:50%;background:var(--hover);display:grid;place-items:center;font-size:12px;font-weight:600;flex:none}
+.dcsteps .ok .n{background:var(--brand);color:var(--brand-ink)}
+/* Step 1 with several engines: one line each, the first with the step's number. */
+.dcsteps li.dceng{flex-direction:column;align-items:stretch;gap:9px}
+.dceng .dcrow{display:flex;gap:12px;align-items:center}
+.dceng .dcrow>div{flex:1;min-width:0}
+.dceng .dcrow+.dcrow,.dceng .note+.dcrow{border-top:1px solid var(--line);padding-top:9px}
+.dceng .n0{width:22px;flex:none}
+.dceng .codew{margin-top:6px}
+.dceng .codew>.code{white-space:nowrap;overflow-wrap:normal;overflow-x:auto;margin-right:36px;padding-right:11px}
+.dceng .dcmore{align-self:flex-start;margin-left:34px;color:var(--ink2);font-weight:400}
+
+/* Discover: which engines run a model (18 Dec 2026). A mark is the engine's logo; dimmed when the engine isn't on this computer. */
+.mlogo.xs{width:16px;height:16px;border-radius:4px;font-size:7px}
+.mlogo.xs:not(.img),.dcruns .mlogo.sm:not(.img){background-color:var(--ink3)}
+.mlogo.off{opacity:.38;filter:grayscale(1)}
+.dcengs{display:flex;gap:3px;margin-top:4px}
+.dcengf{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.chip.eng{padding-left:6px;gap:5px}
+.chip.eng .mlogo.off{opacity:.55}
+.dcruns{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;margin-top:-2px}
+.dcengw{display:inline-flex;align-items:center;gap:5px;font-size:13px}
+.dcneeds{flex-basis:100%}
+.dccount{margin-top:-4px}
+/* Discover before anyone types: Hugging Face's popular list, under its heading (18 Dec 2026). */
+.dcpop{display:flex;flex-direction:column;gap:2px}
+.dcpop h3{margin:0}
+.dcpop p{margin:0}

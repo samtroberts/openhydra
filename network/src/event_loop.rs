@@ -102,6 +102,15 @@ struct PeerConnectionInfo {
     direct_ips: HashMap<libp2p::swarm::ConnectionId, String>,
 }
 
+/// Whether a new connection's remote IP goes in the peer's `direct_ips`: a direct connection's, and
+/// also one to an OpenHydra relay's own address that is counted as relayed (`reclassified`): the
+/// address is still the server's own, and without it the app couldn't place its bootstraps (live
+/// test 7 Dec, D4). A real relay circuit's is never recorded: its address is the relay's, not the
+/// peer's.
+fn records_direct_ip(transport: TransportType, reclassified: bool) -> bool {
+    transport != TransportType::TcpRelay || reclassified
+}
+
 impl PeerConnectionInfo {
     fn has_direct(&self) -> bool {
         self.quic_direct_v4 > 0 || self.quic_direct_v6 > 0 || self.tcp_direct > 0
@@ -109,6 +118,20 @@ impl PeerConnectionInfo {
 
     fn direct_count(&self) -> u32 {
         self.quic_direct_v4 + self.quic_direct_v6 + self.tcp_direct
+    }
+}
+
+/// How requests to a peer with these connections travel now: `direct` when it has a direct
+/// connection (a request goes on one whenever there is one), `relayed` when it has only relayed
+/// ones, `None` when it has none.
+fn path_now(info: Option<&PeerConnectionInfo>) -> Option<&'static str> {
+    let info = info?;
+    if info.direct_count() > 0 {
+        Some("direct")
+    } else if info.tcp_relay > 0 {
+        Some("relayed")
+    } else {
+        None
     }
 }
 
@@ -467,6 +490,12 @@ pub enum SwarmCommand {
     NatStatus {
         reply: oneshot::Sender<NatInfo>,
     },
+    /// How requests to one peer travel now ([`path_now`]): cheaper than a whole status snapshot,
+    /// asked once per answer.
+    PeerPath {
+        peer: String,
+        reply: oneshot::Sender<Option<&'static str>>,
+    },
     /// Fix plan G: the swarm tags to read at each catalogue pull (an idle gateway's light touch).
     SwarmWatch {
         tags: Vec<String>,
@@ -480,6 +509,23 @@ pub enum SwarmCommand {
     /// and stay connected (not idle) while it does.
     SetSwarmReach {
         relays: usize,
+        reply: oneshot::Sender<()>,
+    },
+    /// Phase 3 (7 Dec 2026): where a private swarm's provider says it is now (its signed locator,
+    /// checked by the agent): kept for our own dials to it ([`swarm_ops::provider_addrs`]) until
+    /// the locator's `expires_at_ms` (unix ms; `None`: the longest a provider locator lives,
+    /// [`crate::swarm_blob::PROVIDER_LOCATOR_MAX_LIFE_MS`]), and in place of those its previous
+    /// locator gave. Replies with how many addresses were kept.
+    SwarmProviderAddrs {
+        peer: PeerId,
+        addrs: Vec<Multiaddr>,
+        expires_at_ms: Option<u64>,
+        reply: oneshot::Sender<usize>,
+    },
+    /// Review 7 Dec (C2): a swarm provider left (no longer a provider of any swarm this node is in):
+    /// the addresses its locators gave go (those learned another way stay).
+    SwarmProviderGone {
+        peer: PeerId,
         reply: oneshot::Sender<()>,
     },
     /// P0 introspection: one read-only snapshot of the node's live network state
@@ -656,6 +702,12 @@ pub enum SwarmCommand {
     /// addresses back (A4), which is what opens our own router's firewall to it.
     ServeAccepted {
         peer_id: PeerId,
+    },
+    /// Close every connection with `peer` now (the app's "Disconnect"). Nothing stops either side
+    /// connecting again; answers with whether there was a connection to close.
+    DisconnectPeer {
+        peer: PeerId,
+        reply: oneshot::Sender<bool>,
     },
     /// Phase 2b: read the model list from a bootstrap now (the `refresh` command and the app's
     /// Refresh button); answers with how many models the list has.
@@ -933,6 +985,9 @@ struct LoopState {
     dcutr_failures: u64,
     /// Tier-2 connection reversal (off unless `NodeConfig.enable_connection_reversal`).
     enable_connection_reversal: bool,
+    /// `--no-openhydra-relays` ([`crate::relay::disable_openhydra_relays`]): never reserve on
+    /// OpenHydra's relays (the transport refuses it anyway; this keeps them out of the choice).
+    no_openhydra_relays: bool,
     /// Per-peer reversal dial back-off (mirrors `quic_holepunch_attempts`).
     reversal_attempts: HashMap<PeerId, u32>,
     /// Peers we've reverse-dialed, awaiting a direct connection (the success signal).
@@ -1057,9 +1112,16 @@ struct LoopState {
     home_file: Option<std::path::PathBuf>,
     bootstrap_up_since: HashMap<PeerId, std::time::Instant>,
     relayed_via: HashMap<libp2p::swarm::ConnectionId, PeerId>,
+    /// What each connected peer's identify says it sees this node at: for the app's map only
+    /// (`StatusSnapshot::observed_addr`), never an address of ours ([`crate::observed`]).
+    observed: crate::observed::Observations,
     hold_swept_at: Option<std::time::Instant>,
     hold_relay_dial_at: Option<std::time::Instant>,
     hold_home_missing: Option<std::time::Instant>,
+    /// Phase 3 re-measure (7 Dec 2026): when the next one starts, and when the running one's dials
+    /// went out ([`drive_remeasure`]).
+    hold_remeasure_at: Option<std::time::Instant>,
+    hold_remeasure_probe: Option<std::time::Instant>,
     /// When a bootstrap joining our topic last made us re-announce ([`reannounce_for_bootstrap`]).
     reannounced_for_bootstrap_at: Option<std::time::Instant>,
     /// How far this machine's clock is from its bootstrap's, and when to check next (`clock_skew`).
@@ -1540,6 +1602,7 @@ impl LoopState {
             dcutr_successes: 0,
             dcutr_failures: 0,
             enable_connection_reversal: false,
+            no_openhydra_relays: false,
             reversal_attempts: HashMap::new(),
             reversal_pending: std::collections::HashSet::new(),
             reversal_dials: 0,
@@ -1588,9 +1651,12 @@ impl LoopState {
             home_file: None,
             bootstrap_up_since: HashMap::new(),
             relayed_via: HashMap::new(),
+            observed: Default::default(),
             hold_swept_at: None,
             hold_relay_dial_at: None,
             hold_home_missing: None,
+            hold_remeasure_at: None,
+            hold_remeasure_probe: None,
             reannounced_for_bootstrap_at: None,
             clock_skew: Default::default(),
             unconfirmed: Default::default(),
@@ -1696,6 +1762,7 @@ pub async fn run_event_loop(
     state.quic_close = quic_close;
     state.local_libp2p = swarm.local_peer_id().to_base58();
     state.enable_connection_reversal = enable_connection_reversal;
+    state.no_openhydra_relays = crate::relay::openhydra_relays_disabled();
     state.peer_relay_leech = peer_relay_leech; // WS-F F-4
     // #42: retain the bootstrap list + share the generation counter so
     // `rebootstrap()` can re-dial and signal the provider on a network change.
@@ -1707,7 +1774,16 @@ pub async fn run_event_loop(
     let remembered = state.home_file.as_deref().and_then(|p| crate::bootstrap_hold::load_home(p, now_unix_ms() / 1000));
     let hold_on = crate::on_demand::distinct_bootstraps(&bootstrap_peers).len() >= 2;
     state.hold = crate::bootstrap_hold::BootstrapHold::new(hold_on, remembered);
-    state.hold.start_epoch(std::time::Instant::now(), &[]);
+    // Spreading (7 Dec 2026): the signed bootstrap list's regions, for the bootstraps this node has.
+    let regions: std::collections::HashMap<PeerId, String> = crate::on_demand::distinct_bootstraps(&bootstrap_peers)
+        .into_iter()
+        .filter_map(|b| Some((b, crate::bootstrap_list::region_of(&b)?)))
+        .collect();
+    if hold_on && !regions.is_empty() {
+        info!(n = regions.len(), "phase 3: spreading over the bootstraps of the nearest region");
+        state.hold.set_spread(*swarm.local_peer_id(), regions);
+    }
+    new_hold_race(&mut state, std::time::Instant::now(), &[]);
     if hold_on {
         info!(?remembered, "phase 3: holding the nearest bootstrap");
     }
@@ -1961,9 +2037,11 @@ pub async fn run_event_loop(
                 }
                 match cmd {
                     Some(SwarmCommand::Announce { record, reply }) => {
+                        own_announce_here(&mut state, &record.model_id);
                         handle_announce(&mut swarm, &record, reply, &mut state, &keypair);
                     }
                     Some(SwarmCommand::WithdrawModel { model_id, reply }) => {
+                        withdraw_own_here(&mut state, &swarm.local_peer_id().to_base58(), &model_id, std::time::Instant::now());
                         handle_withdraw_model(&mut swarm, &model_id, reply);
                     }
                     Some(SwarmCommand::Discover { model_id, reply }) => {
@@ -2008,6 +2086,14 @@ pub async fn run_event_loop(
                         set_swarm_reach(&mut swarm, &mut state, relays);
                         let _ = reply.send(());
                     }
+                    Some(SwarmCommand::SwarmProviderAddrs { peer, addrs, expires_at_ms, reply }) => {
+                        let until = swarm_ops::locator_until(expires_at_ms, now_unix_ms(), std::time::Instant::now());
+                        let _ = reply.send(swarm_ops::provider_addrs(&mut swarm, &state, peer, addrs, until));
+                    }
+                    Some(SwarmCommand::SwarmProviderGone { peer, reply }) => {
+                        swarm.behaviour_mut().address_book.forget_locator(&peer);
+                        let _ = reply.send(());
+                    }
                     Some(SwarmCommand::EnableEnroll { inbox, reply }) => {
                         state.swarm_net.enroll_inbox = Some(inbox);
                         let _ = reply.send(());
@@ -2020,6 +2106,10 @@ pub async fn run_event_loop(
                     }
                     Some(SwarmCommand::NatStatus { reply }) => {
                         let _ = reply.send(state.nat_info.clone());
+                    }
+                    Some(SwarmCommand::PeerPath { peer, reply }) => {
+                        let path = peer.parse::<PeerId>().ok().and_then(|p| path_now(state.peer_connections.get(&p)));
+                        let _ = reply.send(path);
                     }
                     Some(SwarmCommand::Status { reply }) => {
                         // P0 introspection: assemble the read-only snapshot from state the
@@ -2047,6 +2137,17 @@ pub async fn run_event_loop(
                                         .get(pid)
                                         .copied()
                                         .unwrap_or(0),
+                                    rtt_ms: state.peer_rtts.get(&pid.to_base58()).map(|d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX)),
+                                    addrs: swarm
+                                        .behaviour()
+                                        .address_book
+                                        .addresses(pid)
+                                        .iter()
+                                        .filter(|a| !a.iter().any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit)))
+                                        .take(4)
+                                        .map(|a| a.to_string())
+                                        .collect(),
+                                    relayed_via: relays_of(&info.relay_conn_ids, &state.relayed_via),
                                     path: match (direct, relayed) {
                                         (true, true) => "mixed",
                                         (true, false) => "direct",
@@ -2067,6 +2168,8 @@ pub async fn run_event_loop(
                                 openhydra_peer_id: r.peer_id.clone(),
                                 libp2p_peer_id: r.libp2p_peer_id.clone(),
                                 public_key: r.public_key.clone(),
+                                updated_unix_ms: r.updated_unix_ms,
+                                source: crate::source_link::from_record_value(&r.runtime_model_id).map(|l| l.to_link()).unwrap_or_default(),
                             })
                             .collect();
                         let kad_routing_peers = swarm
@@ -2084,7 +2187,17 @@ pub async fn run_event_loop(
                             .collect();
                         let gossip_mesh_peers: Vec<String> = gossip.mesh_peers(&topic).map(|p| p.to_base58()).collect();
                         let recently_withdrawn = recently_withdrawn(&mut state.withdrawn_models, &state.known_peers, std::time::Instant::now());
+                        // OpenHydra's own servers, while on the public network (a private
+                        // deployment never uses them), and every server this node uses: whose word
+                        // on this node's observed address counts as a server's.
+                        let openhydra_servers: Vec<PeerId> = if on_public_network(&state) { crate::relay::bootstrap_relay_peer_ids() } else { Vec::new() };
+                        let mut server_ids: Vec<PeerId> = crate::on_demand::distinct_bootstraps(&state.bootstrap_peers);
+                        server_ids.extend(crate::relay::relay_peer_ids(&state.relays));
+                        server_ids.extend(openhydra_servers.iter().copied());
+                        let observed_addr = state.observed.pick(&server_ids);
                         let snapshot = StatusSnapshot {
+                            openhydra_servers: openhydra_servers.iter().map(|p| p.to_base58()).collect(),
+                            observed_addr,
                             on_demand: crate::types::OnDemandStatus {
                                 mode: format!("{:?}", state.consumer_mode).to_lowercase(),
                                 idle: state.idle_gate.is_idle(),
@@ -2174,6 +2287,8 @@ pub async fn run_event_loop(
                                 openhydra_peer_id: r.peer_id.clone(),
                                 libp2p_peer_id: r.libp2p_peer_id.clone(),
                                 public_key: r.public_key.clone(),
+                                updated_unix_ms: r.updated_unix_ms,
+                                source: crate::source_link::from_record_value(&r.runtime_model_id).map(|l| l.to_link()).unwrap_or_default(),
                             })
                             .collect();
                         providers.sort_by(|a, b| (&a.model_id, &a.libp2p_peer_id).cmp(&(&b.model_id, &b.libp2p_peer_id)));
@@ -2405,6 +2520,9 @@ pub async fn run_event_loop(
                     }
                     Some(SwarmCommand::TriggerRepunch { peer_id }) => {
                         handle_trigger_repunch(&mut swarm, peer_id, &mut state);
+                    }
+                    Some(SwarmCommand::DisconnectPeer { peer, reply }) => {
+                        let _ = reply.send(swarm.disconnect_peer_id(peer).is_ok());
                     }
                     Some(SwarmCommand::RefreshModels { reply }) => {
                         state.refresh_waiters.push(reply);
@@ -2923,6 +3041,22 @@ fn publish_provider_pex(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, record: &
 /// entry. Best-effort — an `InsufficientPeers` publish error before the mesh forms is
 /// swallowed (the model still expires on the discover-record TTL), matching the
 /// [`publish_provider_pex`] contract.
+/// This node withdraws its own `model`: what it knows of the network says so at once, as it would for
+/// another provider's withdrawal it heard (gossip never brings a node its own message back). Its own
+/// record of the model is forgotten, and the model is "recently withdrawn" unless another provider
+/// serves it, so this computer's status (the app's model list) drops it now rather than when the
+/// record would have lapsed (18 Dec 2026: a model found to be a decision model stayed in the app's
+/// chat picker for minutes).
+fn withdraw_own_here(state: &mut LoopState, me: &str, model: &str, now: std::time::Instant) {
+    evict_withdrawn_model(&mut state.known_peers, me, model);
+    note_withdrawn_model(&mut state.withdrawn_models, &state.known_peers, &mut state.model_seen, model, me, now);
+}
+
+/// This node announces `model`: served here (again), so not "recently withdrawn".
+fn own_announce_here(state: &mut LoopState, model: &str) {
+    state.withdrawn_models.remove(model);
+}
+
 fn handle_withdraw_model(
     swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
     model_id: &str,
@@ -3493,6 +3627,14 @@ fn private_relay_hint(relays: &[Multiaddr], circuit: &Multiaddr, reason: &str) -
 }
 
 /// The relay a circuit address goes through: the peer id just before `/p2p-circuit`.
+/// The relays (peer ids, sorted, once each) that a peer's relayed connections run through.
+fn relays_of(relay_conns: &[libp2p::swarm::ConnectionId], relayed_via: &HashMap<libp2p::swarm::ConnectionId, PeerId>) -> Vec<String> {
+    let mut out: Vec<String> = relay_conns.iter().filter_map(|c| relayed_via.get(c)).map(|p| p.to_base58()).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn circuit_relay(addr: &Multiaddr) -> Option<PeerId> {
     let mut last = None;
     for p in addr.iter() {
@@ -3565,7 +3707,7 @@ fn request_reservation(
     circuit: Multiaddr,
     why: &'static str,
 ) -> bool {
-    if relay_has_listener(state, relay) {
+    if not_reserved_on(state, relay) || relay_has_listener(state, relay) {
         return false;
     }
     let circuit = reservation_family(state, relay, circuit);
@@ -3581,6 +3723,11 @@ fn request_reservation(
             false
         }
     }
+}
+
+/// `--no-openhydra-relays`: `relay` is one of OpenHydra's, never reserved on (nor retried).
+fn not_reserved_on(state: &LoopState, relay: PeerId) -> bool {
+    state.no_openhydra_relays && crate::relay::bootstrap_relay_peer_ids().contains(&relay)
 }
 
 /// Phase 2: how many relays a sharing node reserves on. One left a provider unreachable for about
@@ -3750,6 +3897,7 @@ fn named_relay_lost(state: &mut LoopState, relay: PeerId, now: std::time::Instan
 }
 
 /// Every relay in `state.relays` with no listener of ours on it, once, at its first listed address.
+/// With `--no-openhydra-relays`, OpenHydra's own relays aren't among them.
 fn every_relay_to_reserve(state: &LoopState) -> Vec<(PeerId, Multiaddr)> {
     let mut out: Vec<(PeerId, Multiaddr)> = Vec::new();
     for relay_multiaddr in &state.relays {
@@ -3759,7 +3907,7 @@ fn every_relay_to_reserve(state: &LoopState) -> Vec<(PeerId, Multiaddr)> {
         }) else {
             continue;
         };
-        if relay_has_listener(state, relay) || out.iter().any(|(r, _)| *r == relay) {
+        if not_reserved_on(state, relay) || relay_has_listener(state, relay) || out.iter().any(|(r, _)| *r == relay) {
             continue;
         }
         out.push((relay, relay_multiaddr.clone().with(libp2p::multiaddr::Protocol::P2pCircuit)));
@@ -5817,6 +5965,7 @@ fn drive_bootstrap_hold(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &m
             dial_held_bootstrap(swarm, state, b);
         }
     }
+    drive_remeasure(swarm, state, now, &configured);
     // Close the extras.
     if state.hold_swept_at.is_some_and(|t| now.duration_since(t) < HOLD_SWEEP_EVERY) {
         return;
@@ -5842,6 +5991,70 @@ fn drive_bootstrap_hold(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &m
             state.idle_closed.insert(id);
             swarm.close_connection(id);
         }
+    }
+}
+
+/// Phase 3: a new race for the nearest bootstrap (start-up, a network change). The race dialled
+/// every bootstrap, so it is a re-measure's probe already: [`crate::bootstrap_hold::REMEASURE_SETTLE`]
+/// on, [`drive_remeasure`] reads the first pings (no dials) and the in-region choice is made from
+/// round trips, as every later re-measure makes it (review 7 Dec, A1: start-up judged it from connect
+/// times, and the re-measure moved the node after every start). The next scheduled re-measure is a
+/// first one again.
+fn new_hold_race(state: &mut LoopState, now: std::time::Instant, still_connected: &[PeerId]) {
+    state.hold.start_epoch(now, still_connected);
+    state.hold_remeasure_at = None;
+    state.hold_remeasure_probe = Some(now);
+}
+
+/// Phase 3 re-measure (7 Dec 2026): now and then ([`crate::bootstrap_hold::remeasure_delay`]), with
+/// a home and no move under way, dial the bootstraps not connected (as a sharing node's next relay is
+/// dialled), and [`crate::bootstrap_hold::REMEASURE_SETTLE`] later read the ping round trip to each
+/// one connected; [`crate::bootstrap_hold::BootstrapHold::remeasured`] decides whether to move. The
+/// connections it opened close as extras ([`crate::bootstrap_hold::EXTRA_HOLD`]) like any other.
+fn drive_remeasure(
+    swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
+    state: &mut LoopState,
+    now: std::time::Instant,
+    configured: &[PeerId],
+) {
+    if state.hold.home().is_none() || state.hold.moving_to.is_some() {
+        return;
+    }
+    let at = *state.hold_remeasure_at.get_or_insert_with(|| now + crate::bootstrap_hold::remeasure_delay(true));
+    match state.hold_remeasure_probe {
+        None if now >= at => {
+            state.hold_remeasure_probe = Some(now);
+            let to_dial: Vec<PeerId> =
+                configured.iter().copied().filter(|b| !live_connected(swarm, state, b) && !state.hold.avoided(b, now)).collect();
+            debug!(n = to_dial.len(), "phase 3: re-measuring the bootstraps");
+            for b in to_dial {
+                dial_held_bootstrap(swarm, state, b);
+            }
+        }
+        Some(started) if now.saturating_duration_since(started) >= crate::bootstrap_hold::REMEASURE_SETTLE => {
+            state.hold_remeasure_probe = None;
+            // A scheduled re-measure sets the next some hours on; the race's read ([`new_hold_race`])
+            // leaves the first one where it is.
+            if at <= started {
+                state.hold_remeasure_at = Some(now + crate::bootstrap_hold::remeasure_delay(false));
+            }
+            let rtts: Vec<(PeerId, std::time::Duration)> = configured
+                .iter()
+                .filter(|b| live_connected(swarm, state, b))
+                .filter_map(|b| Some((*b, state.peer_rtts.get(&b.to_base58())?)))
+                .collect();
+            let from = state.hold.home();
+            if let Some(b) = state.hold.remeasured(&rtts, now) {
+                info!(%b, ?from, "phase 3: re-measure: moving home to a nearer bootstrap or back to this node's pick");
+                state.clock_skew.check_soon(now);
+                if let Some(path) = state.home_file.clone() {
+                    crate::bootstrap_hold::save_home(&path, &b, now_unix_ms() / 1000);
+                }
+            } else {
+                debug!(measured = rtts.len(), "phase 3: re-measure: staying");
+            }
+        }
+        _ => {}
     }
 }
 
@@ -6068,7 +6281,7 @@ fn rebootstrap(
     // dialled on the old one get a fresh chance; `start_epoch`). The ones still connected on this
     // network keep their places, the home among them.
     let still = fresh_bootstrap_connections(state);
-    state.hold.start_epoch(std::time::Instant::now(), &still);
+    new_hold_race(state, std::time::Instant::now(), &still);
     // And the other back-offs earned on the old network (review 1 Dec): relays that refused us
     // (`RELAY_AVOID`, 5 min), and the model-list pull's failure back-off (up to 5 min): pulled again
     // within a few seconds (spread, so a whole office roaming together doesn't pull at once).
@@ -6450,6 +6663,9 @@ fn handle_swarm_event(
                 // positive per-address verdict promotes us (see the
                 // AutonatV2Client handler).
                 debug!(addr = %info.observed_addr, "identify observed addr (AutoNAT candidate; not auto-confirmed)");
+                // Kept only to place this node on the app's map (the local status), never as an
+                // address of ours: see `crate::observed`.
+                state.observed.note(peer_id, &info.observed_addr);
 
                 // Fix 2/4: cache QUIC IPv6 addresses and auto-dial for hole-punch.
                 // F-9: on a host with no working IPv6, never collect (and thus
@@ -7191,6 +7407,7 @@ fn handle_swarm_event(
 
             // Reclassify: if the IP is a bootstrap relay but no /p2p-circuit/,
             // treat as relay (fixes false direct classification).
+            let reclassified = is_relay_ip && transport != TransportType::TcpRelay;
             let transport = if is_relay_ip && transport != TransportType::TcpRelay {
                 TransportType::TcpRelay
             } else {
@@ -7221,7 +7438,7 @@ fn handle_swarm_event(
 
             let is_our_relay = crate::relay::relay_peer_ids(&state.relays).contains(&peer_id);
             let info = state.peer_connections.entry(peer_id).or_default();
-            if transport != TransportType::TcpRelay {
+            if records_direct_ip(transport, reclassified) {
                 if let Some(ip) = &endpoint_ip {
                     info.direct_ips.insert(connection_id, ip.clone());
                 }
@@ -7362,6 +7579,9 @@ fn handle_swarm_event(
                     && closed_as_idle_by_peer(cause.as_ref(), state.kad_idle_code_peers.contains(&peer_id)));
             state.relay_ping_failures.remove(&connection_id);
             state.relayed_via.remove(&connection_id);
+            if !swarm.is_connected(&peer_id) {
+                state.observed.forget(&peer_id);
+            }
             // Phase 3: a bootstrap's last connection gone; the home's means moving to the next.
             if !swarm.is_connected(&peer_id) && state.bootstrap_peers.iter().any(|(b, _)| *b == peer_id) {
                 let now = std::time::Instant::now();
@@ -8318,6 +8538,11 @@ fn record_to_discovered(r: &PeerRecord) -> DiscoveredPeer {
         connected: false,
         // A public (DHT) discovery is never a private-swarm route.
         swarm_public_key: String::new(),
+        // Nor a holder-card route.
+        holder_key: String::new(),
+        // The link the record states, when this build reads it (a value without `source:` never is).
+        source: crate::source_link::from_record_value(&r.runtime_model_id).map(|l| l.to_link()).unwrap_or_default(),
+        announced_ms: r.updated_unix_ms,
     }
 }
 
@@ -8505,23 +8730,47 @@ fn extract_ip_from_multiaddr(addr: &Multiaddr) -> Option<String> {
     None
 }
 
-/// An address on this machine or a private network: loopback, unspecified, RFC 1918, CGNAT
-/// (100.64/10), link-local, IPv6 unique-local.
+/// An address that isn't a host's on the public internet: on this machine or a private network
+/// (loopback, unspecified, RFC 1918, CGNAT 100.64/10, link-local, IPv6 unique-local), or one the
+/// special-purpose registries mark as not globally reachable (review 7 Dec, C1: a provider's signed
+/// locator could make members send QUIC packets to a multicast group on their own network): IPv4
+/// 0/8, 192.0.0/24, the documentation ranges (192.0.2/24, 198.51.100/24, 203.0.113/24), 198.18/15,
+/// multicast 224/4 and 240/4 (broadcast with it); IPv6 multicast ff00::/8, documentation
+/// 2001:db8::/32 and 3fff::/20, discard-only 100::/64, local-use NAT64 64:ff9b:1::/48; and NAT64
+/// 64:ff9b::/96, 6to4 2002::/16 and IPv4-mapped addresses judged by the IPv4 address they carry.
 pub(crate) fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || o[0] == 0
+                || (o[0], o[1], o[2]) == (192, 0, 0)
+                || (o[0], o[1], o[2]) == (192, 0, 2)
+                || (o[0], o[1], o[2]) == (198, 51, 100)
+                || (o[0], o[1], o[2]) == (203, 0, 113)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || v4.is_multicast()
+                || o[0] >= 240
         }
         std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let carried = |hi: u16, lo: u16| std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
             v6.is_loopback()
                 || v6.is_unspecified()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xff00) == 0xff00
+                || (s[0], s[1]) == (0x2001, 0x0db8)
+                || (s[0] & 0xfff0) == 0x3ff0
+                || s[..4] == [0x0100, 0, 0, 0]
+                || s[..3] == [0x0064, 0xff9b, 0x0001]
+                || (s[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] && is_non_global_ip(carried(s[6], s[7]).into()))
+                || (s[0] == 0x2002 && is_non_global_ip(carried(s[1], s[2]).into()))
                 || v6.to_ipv4_mapped().is_some_and(|v4| is_non_global_ip(v4.into()))
         }
     }
@@ -8634,9 +8883,10 @@ fn closed_by_peer(cause: Option<&libp2p::swarm::ConnectionError>) -> bool {
     let mut source = inner.source();
     while let Some(err) = source {
         if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            // Windows reports a TCP peer's close as "connection aborted" (10053; Windows run 10 Dec).
             return matches!(
                 io.kind(),
-                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::UnexpectedEof
             );
         }
         source = err.source();
@@ -10428,11 +10678,32 @@ mod tests {
         assert_eq!(debounced_v6_targets(&mut state, peer, t0 + std::time::Duration::from_secs(1)).len(), 1, "so a punch can go out at once");
     }
 
+    /// Review 7 Dec (C1): what the special-purpose registries mark as not globally reachable isn't
+    /// global; NAT64 and 6to4 are judged by the IPv4 address they carry.
+    #[test]
+    fn special_purpose_addresses_are_not_global() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        for not_global in [
+            "0.1.2.3", "100.64.0.1", "100.127.255.254", "169.254.1.1", "192.0.0.9", "192.0.2.1", "198.51.100.1", "203.0.113.1",
+            "198.18.0.1", "198.19.255.254", "224.0.0.251", "239.255.255.250", "240.0.0.1", "255.255.255.255",
+            "ff02::fb", "ff05::1:3", "2001:db8::1", "3fff::1", "100::1", "64:ff9b:1::1",
+            "64:ff9b::c0a8:101", "64:ff9b::efff:fffa", "2002:c0a8:101::1", "2002:e000:fb::1", "::ffff:224.0.0.251",
+        ] {
+            assert!(is_non_global_ip(ip(not_global)), "{not_global} is not global");
+        }
+        for global in [
+            "1.2.3.4", "8.8.8.8", "45.79.190.172", "100.128.0.1", "198.17.255.1", "198.20.0.1", "192.0.1.1", "223.255.255.1",
+            "2a01:4f8::1", "2600:3c03::2000:68ff:fe81:55b0", "64:ff9b::808:808", "2002:808:808::1", "::ffff:8.8.8.8", "2001:db9::1",
+        ] {
+            assert!(!is_non_global_ip(ip(global)), "{global} is global");
+        }
+    }
+
     #[test]
     fn identify_addresses_cannot_point_other_nodes_at_their_own_network() {
         let a = |s: &str| s.parse::<Multiaddr>().unwrap();
         // Public addresses always pass; a relay circuit too.
-        assert!(identify_addr_admissible(&a("/ip4/203.0.113.7/tcp/4001"), false));
+        assert!(identify_addr_admissible(&a("/ip4/1.2.3.7/tcp/4001"), false));
         assert!(identify_addr_admissible(&a("/ip4/45.79.190.172/tcp/4001/p2p/12D3KooWEL5wEL3foSWUk1E1rXHLbveqTahoHKhAsEYhDsLUkyWb/p2p-circuit"), false));
         assert!(identify_addr_admissible(&a("/dns4/example.org/tcp/4001"), false));
         // Loopback / private / CGNAT / link-local / ULA: only from a peer reached that way.
@@ -10623,6 +10894,18 @@ mod tests {
         assert!(left.contains(&("P", "b")), "announced after what the bootstraps saw: alive");
         assert!(left.contains(&("P", "legacy2")), "an undated record received after the reports began");
         assert!(left.contains(&("Q", "a")), "another provider of the same model");
+    }
+
+    #[test]
+    fn a_peers_path_now_is_direct_whenever_it_has_a_direct_connection() {
+        assert_eq!(path_now(None), None, "not connected");
+        assert_eq!(path_now(Some(&PeerConnectionInfo::default())), None);
+        let relay = PeerConnectionInfo { tcp_relay: 1, ..Default::default() };
+        assert_eq!(path_now(Some(&relay)), Some("relayed"));
+        let both = PeerConnectionInfo { tcp_relay: 1, quic_direct_v6: 1, ..Default::default() };
+        assert_eq!(path_now(Some(&both)), Some("direct"), "a request goes on the direct one");
+        let tcp = PeerConnectionInfo { tcp_direct: 2, ..Default::default() };
+        assert_eq!(path_now(Some(&tcp)), Some("direct"));
     }
 
     #[test]
@@ -11296,6 +11579,16 @@ mod tests {
         );
     }
 
+    /// D4 (live test 7 Dec): a link to a relay's own address, counted as relayed, keeps its
+    /// address; a relayed circuit's never does.
+    #[test]
+    fn a_reclassified_relay_link_keeps_its_address() {
+        assert!(records_direct_ip(TransportType::QuicDirect, false));
+        assert!(records_direct_ip(TransportType::TcpDirect, false));
+        assert!(records_direct_ip(TransportType::TcpRelay, true), "reclassified: the server's own address");
+        assert!(!records_direct_ip(TransportType::TcpRelay, false), "a circuit: the relay's address, not the peer's");
+    }
+
     #[test]
     fn test_classify_transport_relay_ip_without_circuit() {
         // Without /p2p-circuit/ in the string, even relay IP classifies as TcpDirect.
@@ -11360,6 +11653,23 @@ mod tests {
             !should_pursue_v6_upgrade(Some(&info)),
             "once we hold a v6 QUIC direct we're done — don't churn"
         );
+    }
+
+    #[test]
+    fn a_peers_relays_are_those_its_relayed_connections_run_through() {
+        use libp2p::swarm::ConnectionId;
+        let (r1, r2) = (PeerId::random(), PeerId::random());
+        let mut via = HashMap::new();
+        via.insert(ConnectionId::new_unchecked(1), r1);
+        via.insert(ConnectionId::new_unchecked(2), r2);
+        via.insert(ConnectionId::new_unchecked(3), r1);
+        // Connection 4 is a direct one to a relay's own address counted as relayed: it has no relay hop.
+        let ids = [ConnectionId::new_unchecked(3), ConnectionId::new_unchecked(1), ConnectionId::new_unchecked(4)];
+        assert_eq!(relays_of(&ids, &via), vec![r1.to_base58()], "once each, and only real circuits");
+        let mut both = vec![r1.to_base58(), r2.to_base58()];
+        both.sort();
+        assert_eq!(relays_of(&[ConnectionId::new_unchecked(2), ConnectionId::new_unchecked(1)], &via), both);
+        assert!(relays_of(&[], &via).is_empty(), "a direct-only peer has none");
     }
 
     #[test]
@@ -11794,6 +12104,32 @@ mod tests {
         assert!(!close_is_idle(true, None), "our own close is not the peer's idle close");
     }
 
+    /// Windows run 10 Dec (D9): on Windows a TCP peer's close reaches yamux as "connection aborted"
+    /// (WSAECONNABORTED, 10053) where macOS and Linux see a reset or an end of stream: the same close
+    /// by the peer, so the same answer (an idle relayed connection closed by the peer is no loss).
+    #[test]
+    fn a_peers_close_seen_as_aborted_on_windows_is_a_close_by_the_peer() {
+        use libp2p::swarm::ConnectionError;
+        #[derive(Debug)]
+        struct Muxer(std::io::Error);
+        impl std::fmt::Display for Muxer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "i/o error: {}", self.0)
+            }
+        }
+        impl std::error::Error for Muxer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let seen = |kind| ConnectionError::IO(std::io::Error::other(Muxer(std::io::Error::from(kind))));
+        for kind in [std::io::ErrorKind::ConnectionAborted, std::io::ErrorKind::ConnectionReset, std::io::ErrorKind::UnexpectedEof] {
+            assert!(closed_by_peer(Some(&seen(kind))), "{kind:?}");
+            assert!(close_is_idle(true, Some(&seen(kind))), "{kind:?}");
+        }
+        assert!(!closed_by_peer(Some(&seen(std::io::ErrorKind::TimedOut))), "a timeout is a loss");
+    }
+
     #[tokio::test]
     async fn a_close_the_peer_meant_is_told_from_a_crash() {
         for listen in ["/ip4/127.0.0.1/udp/0/quic-v1", "/ip4/127.0.0.1/tcp/0"] {
@@ -11999,6 +12335,35 @@ mod tests {
         state.reserve_policy = crate::relay::ReservePolicy::AllRelays;
         state.reserving = false;
         assert_eq!(relays_to_reserve(&state).len(), 4);
+    }
+
+    /// `--no-openhydra-relays`: OpenHydra's relays stay this node's relays as far as the public
+    /// network goes (still dialled as bootstraps, still "the public network"), but none is ever
+    /// picked for a reservation, under either policy; the node's own bootstrap still is.
+    #[test]
+    fn no_openhydra_relays_reserves_only_on_its_own_bootstraps() {
+        let own = PeerId::random();
+        let own_addr: Multiaddr = format!("/ip4/198.51.100.7/tcp/4001/p2p/{own}").parse().unwrap();
+        let mut state = LoopState::new();
+        state.relays = crate::relay::relay_addrs(&[(own, own_addr)], crate::relay::PublicRelays::On);
+        let production = crate::relay::bootstrap_relay_peer_ids();
+        assert!(crate::relay::relay_peer_ids(&state.relays).iter().any(|r| production.contains(r)));
+        let now = std::time::Instant::now();
+        for r in crate::relay::relay_peer_ids(&state.relays) {
+            state.relay_connected_at.insert(r, now);
+        }
+        state.reserve_policy = crate::relay::ReservePolicy::AllRelays;
+        assert!(relays_to_reserve(&state).len() > 1, "without the switch: OpenHydra's relays too");
+        state.no_openhydra_relays = true;
+        let picks: Vec<PeerId> = relays_to_reserve(&state).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(picks, vec![own]);
+        state.reserve_policy = crate::relay::ReservePolicy::WhenSharing;
+        state.reserving = true;
+        let picks: Vec<PeerId> = relays_to_reserve(&state).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(picks, vec![own]);
+        assert!(production.iter().all(|r| not_reserved_on(&state, *r)) && !not_reserved_on(&state, own));
+        // Still on the public network: the relays (bootstraps) it dials and trusts are unchanged.
+        assert!(on_public_network(&state));
     }
 
     /// Phase 2: a lost relay's backed-off retry isn't made once two relays are held again (it was
@@ -12444,6 +12809,40 @@ mod scaling_review_tests {
         let a = crate::on_demand::Activity { sharing: sharing(&state), busy: false, catalogue_supported: true };
         let t0 = std::time::Instant::now();
         assert!(!crate::on_demand::should_go_idle(crate::on_demand::ConsumerConnection::OnDemand, a, t0, t0 + crate::on_demand::IDLE_AFTER));
+    }
+
+    /// 18 Dec 2026 (L14 defect 6): a model this node withdraws (switched off, a decision model) leaves
+    /// its own list at once, the catalogue's copy too, and is "recently withdrawn" (the app's list drops
+    /// it); announced again, it is back. Another provider serving it keeps it listed.
+    #[test]
+    fn a_model_this_node_withdraws_leaves_its_own_list_at_once() {
+        let mut state = LoopState::new();
+        let now = std::time::Instant::now();
+        let me = PeerId::random();
+        state.catalogue.replace(
+            vec![
+                crate::registry_proto::CatalogueEntry { model_id: "m".into(), providers: 1 },
+                crate::registry_proto::CatalogueEntry { model_id: "k".into(), providers: 1 },
+            ],
+            Some("t".into()),
+            now,
+        );
+        let mut own = record_naming(me, String::new());
+        own.model_id = "m".into();
+        state.known_peers.insert("own".into(), own);
+        assert_eq!(known_model_ids(&state), ["k", "m"]);
+        withdraw_own_here(&mut state, &me.to_base58(), "m", now);
+        assert_eq!(known_model_ids(&state), ["k"]);
+        assert_eq!(recently_withdrawn(&mut state.withdrawn_models, &state.known_peers, now), ["m"]);
+        own_announce_here(&mut state, "m");
+        assert_eq!(known_model_ids(&state), ["k", "m"], "announced again");
+        assert!(recently_withdrawn(&mut state.withdrawn_models, &state.known_peers, now).is_empty());
+        let mut other = record_naming(PeerId::random(), String::new());
+        other.model_id = "m".into();
+        state.known_peers.insert("other".into(), other);
+        withdraw_own_here(&mut state, &me.to_base58(), "m", now);
+        assert_eq!(known_model_ids(&state), ["k", "m"], "another computer serves it");
+        assert!(recently_withdrawn(&mut state.withdrawn_models, &state.known_peers, now).is_empty());
     }
 
     /// A model withdrawn lately leaves the list even while the catalogue pulled before still names it;
@@ -13091,5 +13490,82 @@ mod swarm_reach_tests {
         assert_eq!(reserve_on_count(&state), RESERVE_ON);
         set_swarm_reach(&mut swarm, &mut state, 0);
         assert!(state.reserving && sharing(&state));
+    }
+}
+
+/// Phase 3 re-measure (7 Dec 2026): the wiring on the event loop's tick.
+#[cfg(test)]
+mod remeasure_tests {
+    use super::*;
+
+    fn test_swarm() -> libp2p::Swarm<OpenHydraBehaviour> {
+        let dir = tempfile::tempdir().unwrap();
+        let id = crate::identity::Identity::generate(&dir.path().join("id.key")).unwrap();
+        let opts = crate::swarm::SwarmOptions { listen_addrs: Vec::new(), enable_mdns: false, ..Default::default() };
+        crate::swarm::build_swarm(&id, opts).unwrap().0
+    }
+
+    /// Not before its time; then it dials every bootstrap not connected, and once they've had
+    /// REMEASURE_SETTLE it reads what it can (nothing here: none answers), stays, and sets the next
+    /// one some hours on. A network change makes the next one a first one again.
+    #[tokio::test]
+    async fn a_remeasure_dials_the_others_then_decides_and_reschedules() {
+        let mut swarm = test_swarm();
+        let mut state = LoopState::new();
+        let b: Vec<PeerId> = (0..3).map(|_| PeerId::random()).collect();
+        // Closed ports on loopback: each dial fails at once, none connects.
+        state.bootstrap_peers = b.iter().enumerate().map(|(i, p)| (*p, format!("/ip4/127.0.0.1/tcp/{}", 9 + i).parse().unwrap())).collect();
+        let t0 = std::time::Instant::now();
+        state.hold = crate::bootstrap_hold::BootstrapHold::new(true, None);
+        state.hold.start_epoch(t0, &[]);
+        state.hold.connected(b[0], t0);
+        let configured = crate::on_demand::distinct_bootstraps(&state.bootstrap_peers);
+
+        drive_remeasure(&mut swarm, &mut state, t0, &configured);
+        let at = state.hold_remeasure_at.expect("scheduled");
+        assert!(at >= t0 + crate::bootstrap_hold::REMEASURE_FIRST / 2 && at <= t0 + crate::bootstrap_hold::REMEASURE_FIRST);
+        assert!(state.hold_remeasure_probe.is_none() && state.dials_in_flight.is_empty(), "not yet");
+
+        drive_remeasure(&mut swarm, &mut state, at, &configured);
+        assert_eq!(state.hold_remeasure_probe, Some(at));
+        for p in &b {
+            assert!(state.dials_in_flight.contains_key(p), "dialled {p}");
+        }
+
+        let read = at + crate::bootstrap_hold::REMEASURE_SETTLE;
+        drive_remeasure(&mut swarm, &mut state, read, &configured);
+        assert!(state.hold_remeasure_probe.is_none());
+        assert_eq!(state.hold.home(), Some(b[0]), "nothing measured: stays");
+        let next = state.hold_remeasure_at.unwrap();
+        assert!(next >= read + crate::bootstrap_hold::REMEASURE_EVERY.mul_f64(0.8));
+
+        // No home (a move under way): nothing.
+        let mut idle = LoopState::new();
+        drive_remeasure(&mut swarm, &mut idle, t0, &configured);
+        assert!(idle.hold_remeasure_at.is_none());
+    }
+
+    /// Review 7 Dec (A1): the race is a probe already. REMEASURE_SETTLE after it the first pings
+    /// are read (no dials), and the first scheduled re-measure stays 15-30 minutes on.
+    #[tokio::test]
+    async fn the_race_is_read_once_its_first_pings_are_in() {
+        let mut swarm = test_swarm();
+        let mut state = LoopState::new();
+        let b: Vec<PeerId> = (0..3).map(|_| PeerId::random()).collect();
+        state.bootstrap_peers = b.iter().enumerate().map(|(i, p)| (*p, format!("/ip4/127.0.0.1/tcp/{}", 9 + i).parse().unwrap())).collect();
+        let t0 = std::time::Instant::now();
+        state.hold = crate::bootstrap_hold::BootstrapHold::new(true, None);
+        new_hold_race(&mut state, t0, &[]);
+        state.hold.connected(b[0], t0);
+        let configured = crate::on_demand::distinct_bootstraps(&state.bootstrap_peers);
+
+        drive_remeasure(&mut swarm, &mut state, t0, &configured);
+        assert_eq!(state.hold_remeasure_probe, Some(t0), "not read yet");
+        let read = t0 + crate::bootstrap_hold::REMEASURE_SETTLE;
+        drive_remeasure(&mut swarm, &mut state, read, &configured);
+        assert!(state.hold_remeasure_probe.is_none(), "read");
+        assert!(state.dials_in_flight.is_empty(), "the race dialled them already");
+        let at = state.hold_remeasure_at.unwrap();
+        assert!(at >= t0 + crate::bootstrap_hold::REMEASURE_FIRST / 2 && at <= t0 + crate::bootstrap_hold::REMEASURE_FIRST, "the first re-measure stays");
     }
 }

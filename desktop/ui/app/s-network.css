@@ -1,0 +1,23 @@
+/* Styles only s-network.js needs. */
+
+/* The map's lines from "you": thin, low contrast, under the marks, each a shallow curve. Solid for a
+   direct connection, dotted for computers reached through a relay. A faint pulse travels along each
+   line from "you" only when the app's motion setting is on; without it the pulse isn't drawn. */
+.nm .nm-ln,.nm-legend .nm-ln{fill:none;stroke:var(--ink3);stroke-width:1;stroke-linecap:round;opacity:.5;vector-effect:non-scaling-stroke}
+.nm .nm-via,.nm-legend .nm-via{stroke-dasharray:1.5 4;opacity:.65}
+.nm .nm-pulse{display:none;fill:none;stroke:var(--c2);stroke-width:1.6;stroke-linecap:round;vector-effect:non-scaling-stroke;stroke-dasharray:5 95;stroke-dashoffset:5;opacity:0}
+:root[data-motion="on"] .nm .nm-pulse{display:inline;animation:nmpulse 4.5s ease-in-out infinite}
+:root[data-motion="on"] .nm .nm-lines .nm-pulse:nth-of-type(4n){animation-delay:-1.4s}
+:root[data-motion="on"] .nm .nm-lines .nm-pulse:nth-of-type(6n){animation-delay:-2.9s}
+@keyframes nmpulse{0%{stroke-dashoffset:5;opacity:0}15%{opacity:.55}85%{opacity:.55}100%{stroke-dashoffset:-100;opacity:0}}
+/* The map has the page's width (owner, 18 Dec 2026), within reason on a wide window. */
+.chart.nm{width:100%;max-height:min(62vh,560px)}
+.nm-brief{align-items:baseline;gap:6px 14px;flex-wrap:wrap}
+.nm-more{display:inline-flex;align-items:center;gap:2px;white-space:nowrap}
+.nm-more[aria-expanded="true"] svg{transform:rotate(180deg)}
+.nm-about{margin:0;max-width:92ch}
+.nm-listen{margin-top:6px;font-size:12px}
+.nm-legend{flex-wrap:wrap;gap:4px 14px}
+.nm-legend svg{flex:none}
+/* The land's dots: each cell of the map is 2.67 units wide, a dot 1.7, so the shapes read and the grid still shows. */
+.nm .nm-land{fill:none;stroke:var(--line2);stroke-width:1.7;stroke-linecap:round}

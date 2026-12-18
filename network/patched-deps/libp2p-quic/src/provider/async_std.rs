@@ -62,7 +62,7 @@ impl super::Provider for Provider {
         target: std::net::SocketAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
-            async_std::net::UdpSocket::from(udp_socket.try_clone()?)
+            async_std::net::UdpSocket::from(super::copy_socket(udp_socket)?)
                 .send_to(buf, target)
                 .await
         })

@@ -1,0 +1,32 @@
+/* Styles only s-share.js needs. */
+/* The scheduler's paint modes beyond Full and Light (app.css has .cell.F and .cell.L): private only, and off. */
+.cell.P{background:var(--info-soft);border-color:var(--info)}
+.cell.O{background:transparent}
+.sched .cell{cursor:crosshair;touch-action:none}
+/* Example values in Planned blocks that sit beside real figures: marked on the value itself. */
+.exv{display:inline-block;font-size:10.5px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--plan);border:1px dashed var(--plan);border-radius:5px;padding:0 4px;line-height:15px;vertical-align:middle}
+.exrow,.exrow .v,.exrow td{font-style:italic;color:var(--ink3)}
+/* Share › Models: the table keeps to its panel; when it can't, it scrolls sideways with a visible bar. */
+.tw.shtab{container-type:inline-size}
+.tw.shtab td,.tw.shtab th{padding-left:7px;padding-right:7px}
+.tw.shtab td:first-child,.tw.shtab th:first-child{padding-left:14px}
+.tw.shtab td:last-child,.tw.shtab th:last-child{padding-right:12px}
+.tw.shtab .mname{display:inline-block;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
+.tw.shtab .mpick{padding-left:8px;padding-right:6px;gap:4px}
+/* In a narrow panel the Card button keeps its icon and tooltip and drops its word, and the cells sit closer. */
+@container (max-width:860px){.tw.shtab .cardlbl{display:none}.tw.shtab .mname{max-width:140px}
+  .tw.shtab td,.tw.shtab th{padding-left:5px;padding-right:5px}
+  .tw.shtab td:first-child,.tw.shtab th:first-child{padding-left:14px}
+  .tw.shtab td:last-child,.tw.shtab th:last-child{padding-right:12px}}
+/* "Who can use it": two-line rows (a name and a line under it) keep both lines inside the highlight. */
+.mi.reach{align-items:flex-start;height:auto;min-height:0;line-height:1.35;padding-top:7px;padding-bottom:7px}
+.mi.reach>svg,.mi.reach>.ic{flex:none;margin-top:1px}
+.mi.reach .col{gap:1px;white-space:normal}
+/* The week grid stops at 1000 px so its hours stay small squares, not long bars, in a wide window. */
+.sched{max-width:1000px}
+/* In a wide panel a model's name gets more room before it is cut. */
+@container (min-width:1100px){.tw.shtab .mname{max-width:280px}}
+/* The "matches the published file" mark beside a model's name (a check, or a warning sign). */
+.wmark{display:inline-flex;align-items:center;flex:none}
+.wmark.ok{color:var(--ok)}
+.wmark.warn{color:var(--warn)}

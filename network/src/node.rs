@@ -172,6 +172,20 @@ pub fn start_node(
         // node would sit there with no clear reason why.
         info!("peer allowlist set and no --bootstrap given: not using OpenHydra's public bootstraps (a fenced node only reaches the peers it is given; pass --bootstrap)");
     }
+    // Phase 3 (7 Dec 2026): with a signed bootstrap list (`bootstrap_list::set_signed`, which the
+    // agent does only on the public network), OpenHydra's bootstraps are the list's, however they were
+    // given: one the list dropped is no longer used and one it added is, without a release. The desktop
+    // passes the ones built into it as `--bootstrap`, so they are replaced here; the user's own stay.
+    if public_relays != crate::relay::PublicRelays::Off {
+        if let Some(list) = crate::bootstrap_list::signed() {
+            let production = crate::relay::bootstrap_relay_peer_ids();
+            if bootstrap_peers.iter().any(|(p, _)| production.contains(p)) {
+                bootstrap_peers.retain(|(p, _)| !production.contains(p));
+                bootstrap_peers.extend(parse_bootstrap_peers(&list.addrs())?);
+                info!(sequence = list.sequence, n = list.bootstraps.len(), "using the signed bootstrap list for OpenHydra's bootstraps");
+            }
+        }
+    }
     // SL5: given none (a fresh CLI install), start from OpenHydra's own on the public network.
     if bootstrap_peers.is_empty() {
         let defaults = crate::relay::default_bootstraps(public_relays);
@@ -275,6 +289,7 @@ pub fn start_node(
                     protocol_version: "openhydra/0.1.0".into(),
                     enable_peer_relay,
                     fence_openhydra,
+                    no_openhydra_relay_hops: crate::relay::openhydra_relays_disabled(),
                     public_network,
                     enable_mdns: mdns_enabled(),
                     network_id,
@@ -325,11 +340,24 @@ pub fn is_openhydra_bootstrap(addr: &str) -> bool {
         libp2p::multiaddr::Protocol::P2p(pid) => Some(pid),
         _ => None,
     });
-    pid.is_some_and(|pid| crate::relay::bootstrap_relay_peer_ids().contains(&pid))
+    pid.is_some_and(|pid| crate::relay::openhydra_bootstrap_peer_ids_to_avoid().contains(&pid))
 }
 
 pub fn check_bootstrap_addr(addr: &str) -> Result<(), String> {
     parse_bootstrap_peers(&[addr.to_string()]).map(|_| ())
+}
+
+/// A listen address as the desktop app offers it (Settings › Network › Listen on):
+/// `/ip4|ip6/<address>/tcp/<port>` or `/ip4|ip6/<address>/udp/<port>/quic-v1`, nothing more.
+/// Returns its port.
+pub fn check_listen_addr(addr: &str) -> Result<u16, String> {
+    use libp2p::multiaddr::Protocol;
+    let ma: Multiaddr = addr.parse().map_err(|e| format!("{e}"))?;
+    match ma.iter().collect::<Vec<_>>().as_slice() {
+        [Protocol::Ip4(_) | Protocol::Ip6(_), Protocol::Tcp(port)] => Ok(*port),
+        [Protocol::Ip4(_) | Protocol::Ip6(_), Protocol::Udp(port), Protocol::QuicV1] => Ok(*port),
+        _ => Err("expected /ip4|ip6/<address>/tcp/<port> or /ip4|ip6/<address>/udp/<port>/quic-v1".into()),
+    }
 }
 
 /// Whether a node with `config` joins the public network ([`crate::relay::uses_public_network`]):
@@ -485,12 +513,20 @@ mod tests {
         net.status().unwrap();
         assert!(t.elapsed() < crate::handle::STATUS_TIMEOUT);
         let leaving = net.departure_handle();
-        let departed = std::thread::spawn(move || leaving.depart(std::time::Duration::from_secs(5)));
-        // Into the flush (800 ms), then a status.
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let t = std::time::Instant::now();
-        let e = net.status().unwrap_err();
-        assert!(t.elapsed() < std::time::Duration::from_millis(300), "{e} after {:?}: it waited for the flush", t.elapsed());
+        let departed = std::thread::spawn(move || leaving.depart(std::time::Duration::from_secs(30)));
+        // Asked again and again until the departure has begun (not after a fixed sleep: on a busy
+        // computer the node may take longer than that to read the departure, 18 Dec 2026). The first
+        // status that fails was asked at most a moment after the flush (800 ms) began: it must fail at
+        // once. A node that answered only after the flush would make it wait the flush out.
+        let e = loop {
+            assert!(!departed.is_finished(), "the departure ended before a status was refused during it");
+            let t = std::time::Instant::now();
+            match net.status() {
+                Ok(_) => continue,
+                Err(e) => break (e, t.elapsed()),
+            }
+        };
+        assert!(e.1 < std::time::Duration::from_millis(400), "{} after {:?}: it waited for the flush", e.0, e.1);
         departed.join().unwrap().unwrap();
         assert!(net.status().is_err());
     }

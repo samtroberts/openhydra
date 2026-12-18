@@ -40,6 +40,9 @@ struct Entry {
     format: String,
     #[serde(rename = "type", default)]
     kind: String,
+    /// The names of its versions, when it has several.
+    #[serde(default)]
+    variants: Vec<String>,
 }
 
 /// Parse `lms ls --json` against the models folder `root` (LLMs only).
@@ -57,7 +60,7 @@ fn home() -> Option<PathBuf> {
 }
 
 /// LM Studio's models folder: `downloadsFolder` from its settings, else `~/.lmstudio/models`.
-fn models_root() -> Option<PathBuf> {
+pub fn models_root() -> Option<PathBuf> {
     let lms = home()?.join(".lmstudio");
     let configured = std::fs::read_to_string(lms.join("settings.json"))
         .ok()
@@ -67,7 +70,7 @@ fn models_root() -> Option<PathBuf> {
 }
 
 /// The `lms` CLI: `~/.lmstudio/bin/lms`, else on `PATH`.
-fn lms_binary() -> Option<PathBuf> {
+pub fn lms_binary() -> Option<PathBuf> {
     let name = if cfg!(windows) { "lms.exe" } else { "lms" };
     let bundled = home()?.join(".lmstudio").join("bin").join(name);
     if bundled.is_file() {
@@ -76,20 +79,50 @@ fn lms_binary() -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(name)).find(|c| c.is_file()))
 }
 
+static CACHE: Mutex<Option<(Instant, Vec<LmsModel>)>> = Mutex::new(None);
+
+/// Ask LM Studio again at the next [`models`] (a model was just added).
+pub fn forget_listing() {
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// What `lms` lists now, with its models folder `root`; `None` when it didn't answer. With `of`, the
+/// versions of that model (several files of one repository are one model there, with versions).
+pub(crate) fn list_now(lms: &Path, root: &Path, of: Option<&str>) -> Option<Listing> {
+    list_now_within(lms, root, of, LIST_NOW_TIMEOUT)
+}
+
+fn list_now_within(lms: &Path, root: &Path, of: Option<&str>, timeout: Duration) -> Option<Listing> {
+    let args: Vec<&str> = ["ls"].into_iter().chain(of).chain(["--json"]).collect();
+    let stdout = run_with_timeout(lms, &args, timeout)?;
+    let json = String::from_utf8_lossy(&stdout);
+    // Not a list: it didn't answer, which isn't "no models".
+    let all: Vec<Entry> = serde_json::from_str(&json).ok()?;
+    let several = all.iter().filter(|e| !e.variants.is_empty()).map(|e| e.key.clone()).collect();
+    let names = all.iter().flat_map(|e| std::iter::once(&e.key).chain(&e.variants)).filter(|k| !k.is_empty()).cloned().collect();
+    Some(Listing { models: parse_listing(&json, root), names, several })
+}
+
+/// [`list_now`]'s answer.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Listing {
+    /// The language models.
+    pub models: Vec<LmsModel>,
+    /// Every name a model here may go by: of every kind, versions included.
+    pub names: std::collections::BTreeSet<String>,
+    /// The names that stand for a model with several versions, whichever file is listed with them.
+    pub several: std::collections::BTreeSet<String>,
+}
+
 /// The models LM Studio has on disk (empty if `lms` isn't available), cached for [`CACHE_FOR`].
 pub fn models() -> Vec<LmsModel> {
-    static CACHE: Mutex<Option<(Instant, Vec<LmsModel>)>> = Mutex::new(None);
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, list)) = c.as_ref() {
         if at.elapsed() < CACHE_FOR {
             return list.clone();
         }
     }
-    let list = (|| {
-        let stdout = run_with_timeout(&lms_binary()?, &["ls", "--json"], LMS_TIMEOUT)?;
-        Some(parse_listing(&String::from_utf8_lossy(&stdout), &models_root()?))
-    })()
-    .unwrap_or_default();
+    let list = (|| list_now_within(&lms_binary()?, &models_root()?, None, LMS_TIMEOUT))().unwrap_or_default().models;
     *c = Some((Instant::now(), list.clone()));
     list
 }
@@ -97,11 +130,14 @@ pub fn models() -> Vec<LmsModel> {
 /// How long `lms ls` may take. It runs under the cache lock that announces and challenges wait on,
 /// and `lms` can hang (e.g. while it wakes the LM Studio service).
 const LMS_TIMEOUT: Duration = Duration::from_secs(15);
+/// The same when the person asked for something and waits: the first call after a start took 16 s on
+/// a busy computer (Windows run 17 Dec 2026).
+const LIST_NOW_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// `program args`' stdout if it exits successfully within `timeout`; else it is killed and `None`.
 fn run_with_timeout(program: &Path, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
     use std::io::Read;
-    let mut child = std::process::Command::new(program)
+    let mut child = crate::proc::command(program)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

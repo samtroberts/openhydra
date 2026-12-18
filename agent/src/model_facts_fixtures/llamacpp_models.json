@@ -1,0 +1,53 @@
+{
+ "models": [
+  {
+   "name": "/home/user/.ollama/models/blobs/sha256-c5396e06af294bd101b30dce59131a76d2b773e76950acc870eda801d3ab0515",
+   "model": "/home/user/.ollama/models/blobs/sha256-c5396e06af294bd101b30dce59131a76d2b773e76950acc870eda801d3ab0515",
+   "modified_at": "",
+   "size": "",
+   "digest": "",
+   "type": "model",
+   "description": "",
+   "tags": [
+    ""
+   ],
+   "capabilities": [
+    "completion"
+   ],
+   "parameters": "",
+   "details": {
+    "parent_model": "",
+    "format": "gguf",
+    "family": "",
+    "families": [
+     ""
+    ],
+    "parameter_size": "",
+    "quantization_level": ""
+   }
+  }
+ ],
+ "object": "list",
+ "data": [
+  {
+   "id": "/home/user/.ollama/models/blobs/sha256-c5396e06af294bd101b30dce59131a76d2b773e76950acc870eda801d3ab0515",
+   "aliases": [
+    "/home/user/.ollama/models/blobs/sha256-c5396e06af294bd101b30dce59131a76d2b773e76950acc870eda801d3ab0515"
+   ],
+   "tags": [],
+   "object": "model",
+   "created": 1796736443,
+   "owned_by": "llamacpp",
+   "meta": {
+    "vocab_type": 2,
+    "n_vocab": 151936,
+    "n_ctx": 2048,
+    "n_ctx_train": 32768,
+    "n_embd": 896,
+    "n_params": 494032768,
+    "size": 391859712,
+    "ftype": "Q4_K - Medium"
+   }
+  }
+ ]
+}

@@ -29,6 +29,33 @@
 //! - [`payout`] — payout-layer earn-gate: rail-specific (crypto rate-cap / fiat escrow) + 4% fee (PAYMENTS_PLAN_v1)
 //! - [`settlement`] — Solana settlement primitives: Ed25519 payout binding + voucher settlement claim (PAYMENTS_PLAN_v1 step 3)
 
+pub mod quiet_out;
+// Printing never panics in this crate (see `protocol/src/quiet_out.rs`): these shadow `std`'s print macros in every
+// module declared below. Keep them above the first `mod`; `quiet_out_guard` checks it. Not in test
+// builds, so the test harness still captures what tests print.
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! print {
+    ($($arg:tt)*) => { $crate::quiet_out::out(::std::format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! println {
+    () => { $crate::quiet_out::out_line(::std::format_args!("")) };
+    ($($arg:tt)*) => { $crate::quiet_out::out_line(::std::format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! eprint {
+    ($($arg:tt)*) => { $crate::quiet_out::err(::std::format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! eprintln {
+    () => { $crate::quiet_out::err_line(::std::format_args!("")) };
+    ($($arg:tt)*) => { $crate::quiet_out::err_line(::std::format_args!($($arg)*)) };
+}
+
 pub mod attest;
 pub mod award;
 pub mod credit;

@@ -18,7 +18,12 @@ const cap = JSON.parse(readFileSync(join(tauriDir, "capabilities", "default.json
 const registered = mainRs.match(/generate_handler!\[([\s\S]*?)\]/)[1].split(",").map((s) => s.trim()).filter(Boolean);
 const manifest = [...buildRs.matchAll(/^\s*"([a-z_]+)",$/gm)].map((m) => m[1]);
 const called = new Set();
-for (const f of readdirSync(uiDir).filter((n) => n.endsWith(".js") && n !== "bridge.js")) {
+// The interface's modules: ui/*.js and the screens in ui/app/*.js.
+const uiFiles = [
+  ...readdirSync(uiDir).filter((n) => n.endsWith(".js") && n !== "bridge.js"),
+  ...readdirSync(join(uiDir, "app")).filter((n) => n.endsWith(".js")).map((n) => "app/" + n),
+];
+for (const f of uiFiles) {
   for (const m of readFileSync(join(uiDir, f), "utf8").matchAll(/call\(\s*"([a-z_]+)"/g)) called.add(m[1]);
 }
 const kebab = (c) => "allow-" + c.replace(/_/g, "-");
@@ -34,7 +39,9 @@ test("the capability grants exactly the commands the UI calls", () => {
 });
 
 test("commands only Rust uses are not reachable from the page", () => {
-  for (const c of ["connector_preview", "uninstall_cli", "web_search"]) {
+  // (uninstall_cli is granted since the app's Connect screen offers Remove: the command itself asks
+  // in a native dialog first, so page script alone can't remove anything.)
+  for (const c of ["connector_preview", "web_search"]) {
     assert.ok(!appGrants.includes(kebab(c)), `${c} must not be granted`);
   }
 });

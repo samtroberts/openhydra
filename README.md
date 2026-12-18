@@ -22,7 +22,7 @@
 
 **The app.** Download it from [openhydra.co/downloads](https://openhydra.co/downloads) or the
 [latest release](https://github.com/samtroberts/openhydra/releases/latest): `.dmg` (macOS,
-Apple Silicon), `-setup.exe` / `.msi` (Windows x64), `.AppImage` / `.deb` / `.rpm` (Linux x86-64).
+Apple Silicon), `.msi` (Windows x64), `.AppImage` / `.deb` / `.rpm` (Linux x86-64).
 
 **The command line** (macOS Apple Silicon, Linux x86-64 and Linux arm64):
 
@@ -69,6 +69,8 @@ don't serve, never a refusal). The repo also contains draft settlement contracts
 | `POST /v1/messages` | Anthropic Messages API (what Claude Code speaks) |
 | `POST /v1/responses` | OpenAI Responses API (what Codex speaks), streaming and non-streaming |
 | `POST /v1/embeddings` | OpenAI embeddings |
+| `POST /v1/images/generations` | OpenAI image generation: one picture from a model that makes pictures |
+| `POST /v1/audio/speech` | OpenAI speech: the sound itself, from a model that makes sound |
 | `GET /v1/models` | models found on the network, plus `openhydra/auto` |
 | `GET /health` | liveness, no key needed |
 | `GET /metrics` | Prometheus metrics, no key needed |
@@ -87,6 +89,40 @@ curl http://127.0.0.1:16527/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model": "openhydra/auto", "messages": [{"role": "user", "content": "Hello!"}], "stream": true}'
 ```
+
+**Pictures and sound.** The image and speech routes ask a model shared on the network the way the
+app's Create tab does, and return OpenAI's shapes. The kind of model is read from its name (Flux,
+SDXL, a Stable Diffusion checkpoint or a name with "image" makes pictures; a name with "audio",
+"music" or "ace-step" makes sound); leave `model` out, or send `openhydra/auto`, for the best one
+reachable (the SDKs require a model for speech: pass `openhydra/auto`). A model of another kind,
+OpenAI's own names among them (`tts-1` is a chat model by its name), is refused before anything is
+sent.
+
+```bash
+KEY=$(cat ~/.openhydra/gateway.key)
+curl http://127.0.0.1:16527/v1/images/generations -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' -d '{"prompt": "a llama in a server room"}' \
+  | python3 -c 'import sys,json,base64; open("llama.png","wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
+curl http://127.0.0.1:16527/v1/audio/speech -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' -d '{"input": "a calm piano piece", "voice": "alloy"}' -o sound.flac
+```
+
+With OpenAI's SDKs (Python shown; Node is the same with `new OpenAI({ baseURL, apiKey })`):
+
+```python
+client = OpenAI(base_url="http://127.0.0.1:16527/v1", api_key=open(os.path.expanduser("~/.openhydra/gateway.key")).read().strip())
+png = base64.b64decode(client.images.generate(model="openhydra/auto", prompt="a llama").data[0].b64_json)
+```
+
+What they can't do yet: one picture per request (`n` must be 1: a provider makes the same picture
+for the same words), no streaming, no `negative_prompt`, `speed` or conversion between formats (a
+format asked for that the model didn't make is an error; leave `output_format` /
+`response_format` out to get the model's own, which the reply's `output_format` or Content-Type
+says). `size`, `quality`, `style`, `voice` and `instructions` are accepted and not honoured: the
+provider's workflow decides them, the reply gives the picture's real `size`, and the
+`x-openhydra-ignored` response header names what was left out. Asked for `url`, the picture comes
+as a `data:` URL (the gateway hosts no files). Edits, variations, transcriptions and translations
+answer "not supported".
 
 ## Connect your tool
 
@@ -154,8 +190,9 @@ Sharing runs whenever the agent runs. It doesn't detect whether you're using the
   `same-version` (the default: another provider of the exact same version) or `never`.
   *Limit:* a model requested by name, without a card, is looked up on the public network.
 - **Private deployments.** `--public-relays off` (app: Settings → Network → "Use OpenHydra's
-  public network" off) uses only bootstrap peers you list, and refuses OpenHydra's own servers.
-  To keep outsiders off the network altogether:
+  public network" off) uses only bootstrap peers you list, and refuses OpenHydra's own network
+  servers. (The desktop app still checks dl.openhydra.co for updates unless you turn off
+  automatic checks in Settings → General.) To keep outsiders off the network altogether:
   - `openhydra network-key --out swarm.key`, then `--private-network-key-file swarm.key` on
     every node: TCP connections and relay circuits are encrypted with the shared key, so a node
     without it can't connect or relay. QUIC can't carry the key and is off unless you add
@@ -195,6 +232,12 @@ requests); and whether answers are good. A low-reputation provider is ranked low
   (the whole list, so it says nothing about your models) and, the first time you use a listed
   model, that model's tokenizer from huggingface.co, which tells Hugging Face that this gateway
   uses that model. `--no-tokenizer-downloads` (app: "Check billed token counts") turns that off.
+- **Finding and downloading models** (desktop app, Models › Discover). Opening the tab asks
+  huggingface.co for its most downloaded models, with no search words. Your search words go to
+  huggingface.co and pirateface.co, each with its own switch; a download comes from Hugging Face or,
+  while "Share pieces while it downloads" is on and Pirate Face has that version, from the people
+  sharing it, who then see your IP address and get pieces from you. Never in a private deployment.
+  Every request is listed in [PIRATEFACE.md](PIRATEFACE.md).
 - **Network metadata.** Bootstrap nodes and relays see your peer id and IP address; providers
   announce their model names on the DHT.
 - **No accounts and no telemetry.** Your identity is an ed25519 key in `~/.openhydra/` that
@@ -219,8 +262,8 @@ Full policy: [openhydra.co/privacy](https://openhydra.co/privacy).
 
 ## Downloads and signing
 
-- **Desktop app:** macOS (Apple Silicon) `.dmg`, Windows x64 `-setup.exe` and `.msi`, Linux
-  x86-64 `.AppImage`, `.deb` and `.rpm`. The macOS app is signed and notarized by Apple. The
+- **Desktop app:** macOS (Apple Silicon) `.dmg`, Windows x64 `.msi`, Linux x86-64 `.AppImage`,
+  `.deb` and `.rpm`. The macOS app is signed and notarized by Apple. The
   Windows build isn't code-signed yet, so SmartScreen may warn on first run. The app updates
   itself from `dl.openhydra.co`.
 - **CLI:** `openhydra-agent-<target>` for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`,
@@ -247,9 +290,7 @@ cargo build --release -p openhydra-agent
 
 - `agent/` — the `openhydra-agent` binary: engine adapters, provider, gateway, connectors.
 - `network/` — libp2p swarm (Kademlia, mDNS, relay, DCUtR, AutoNAT, UPnP) and the
-  `openhydra-bootstrap` binary. `network/patched-deps/` holds the libp2p crates we carry fixes
-  for; each one's changes from upstream are noted in its CHANGELOG.md (in the code, marked
-  "OpenHydra", for libp2p-quic).
+  `openhydra-bootstrap` binary.
 - `protocol/` — model ids, routing, receipts, verification, the redb ledger.
 - `desktop/` — the Tauri desktop app.
 - `engine-mlx/` — the built-in Mac engine (Apple MLX in-process; a build feature, not in the
@@ -257,6 +298,10 @@ cargo build --release -p openhydra-agent
 - `scorer/` — the log-prob scorer builds (patched llama.cpp and mistral.rs).
 - `ops/` — bootstrap deploy scripts. `onchain/` — draft contracts, not used.
 - `benchmarks/` — historical numbers from before the bring-your-own-engine design.
+
+## Say hello
+
+Running OpenHydra, or sharing a model on it? We'd love to hear from you: who you are, where you run it from, and what you share. Say hello on [Discord](https://discord.gg/vNn3fWxAqP) or in [GitHub Discussions](https://github.com/samtroberts/openhydra/discussions). It's entirely up to you: the network never records where you are.
 
 ## Security
 

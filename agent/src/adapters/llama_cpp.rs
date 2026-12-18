@@ -48,6 +48,22 @@ struct Props {
     /// [`quant_from_ftype`]).
     #[serde(default)]
     model_ftype: String,
+    /// What the loaded chat template can express, as `llama-server` reports it (recent builds).
+    #[serde(default)]
+    chat_template_caps: Option<serde_json::Value>,
+}
+
+/// Tool-calling as `llama-server` reports it: its template reports tool calls (`supports_tool_calls`
+/// or `supports_tools` true) → supported. Anything else is "not reported", never "not supported":
+/// llama.cpp still offers its generic tool-call format for a template without them.
+fn tool_evidence(props: &Props) -> crate::adapter::ToolEvidence {
+    let caps = props.chat_template_caps.as_ref();
+    let yes = |k: &str| caps.and_then(|c| c.get(k)).and_then(|v| v.as_bool()) == Some(true);
+    if yes("supports_tool_calls") || yes("supports_tools") {
+        crate::adapter::ToolEvidence::Supported
+    } else {
+        crate::adapter::ToolEvidence::NotReported
+    }
 }
 
 // ── /v1/models (the id(s) a consumer addresses when serving) ──
@@ -62,10 +78,29 @@ struct ModelsResponse {
 struct ModelEntry {
     #[serde(default)]
     id: String,
+    /// What the model reads and produces, as recent `llama-server` builds report it: a native
+    /// decision model has `"decisions"` in `output_modalities` (`["decisions"]` alone for one that
+    /// only decides, `["text", "decisions"]` for one that also chats; `tools/server/README.md`).
+    /// Absent on older builds.
+    #[serde(default)]
+    architecture: Option<Architecture>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Architecture {
+    #[serde(default)]
+    output_modalities: Vec<String>,
+}
+
+impl ModelEntry {
+    /// The server says it only decides ([`crate::adapter::decision_only`]).
+    fn decision_only(&self) -> bool {
+        self.architecture.as_ref().is_some_and(|a| crate::adapter::decision_only(&a.output_modalities))
+    }
 }
 
 /// Does `s` look like a GGUF quant tag (`Q4_K_M`, `Q8_0`, `IQ4_XS`, `F16`, `BF16`)?
-fn is_quant_token(s: &str) -> bool {
+pub(crate) fn is_quant_token(s: &str) -> bool {
     let u = s.to_ascii_uppercase();
     let b = u.as_bytes();
     (u.starts_with('Q') && b.len() >= 2 && b[1].is_ascii_digit())
@@ -103,7 +138,7 @@ fn parse_gguf_path(model_path: &str) -> (String, String) {
 /// `"IQ4_XS - 4.25 bpw"` → `IQ4_XS`, `"BF16"` → `BF16`. Returns `None` for an empty/unknown
 /// ftype so the caller falls back to the filename tag. More reliable than the filename because
 /// it comes from the loaded model itself.
-fn quant_from_ftype(ftype: &str) -> Option<String> {
+pub(crate) fn quant_from_ftype(ftype: &str) -> Option<String> {
     let t = ftype.trim().trim_start_matches("mostly ").trim();
     if t.is_empty() {
         return None;
@@ -430,8 +465,10 @@ impl<H: HttpClient> EngineAdapter for LlamaCppAdapter<H> {
         // basename collision (two GGUFs sharing a name in different dirs) with a log rather than
         // silently — a single-model server never hits either, they guard the rare multi-model case.
         let mut refs: Vec<String> = Vec::new();
+        // The engine refs `/v1/models` reports as decision models only (the same reply, no request more).
+        let mut deciding: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut seen = std::collections::HashSet::new();
-        for id in models.data.into_iter().map(|m| m.id) {
+        for (decision_only, id) in models.data.into_iter().map(|m| (m.decision_only(), m.id)) {
             if id.trim().is_empty() {
                 continue;
             }
@@ -447,6 +484,9 @@ impl<H: HttpClient> EngineAdapter for LlamaCppAdapter<H> {
                 );
                 continue;
             }
+            if decision_only {
+                deciding.insert(engine_ref.clone());
+            }
             refs.push(engine_ref);
         }
         // Fall back to the GGUF basename if /v1/models reported nothing addressable. This is
@@ -461,16 +501,20 @@ impl<H: HttpClient> EngineAdapter for LlamaCppAdapter<H> {
         // The weights file's sha256, when the GGUF is readable here and the server holds one model
         // (`/props` describes that one): what log-prob references are matched against.
         let weight_digest = if refs.len() == 1 { file_weights_digest(&props.model_path) } else { String::new() };
+        // `/props` describes the one model loaded; with several, it says nothing reliable for each.
+        let tool_calling = if refs.len() == 1 { tool_evidence(&props) } else { crate::adapter::ToolEvidence::NotReported };
         Ok(refs
             .into_iter()
             .map(|engine_ref| DetectedModel {
-                engine_ref,
                 canonical_id: canonical_id.clone(),
                 family: family.clone(),
                 params: params.clone(),
                 quant: quant.clone(),
                 size_bytes: 0,
                 weight_digest: weight_digest.clone(),
+                tool_calling,
+                decision: crate::adapter::DecisionReport::read(deciding.contains(&engine_ref)),
+                engine_ref,
             })
             .collect())
     }
@@ -544,6 +588,51 @@ mod tests {
                 self.stream_lines.iter().cloned().map(Ok).collect();
             Ok(Box::new(lines.into_iter()))
         }
+    }
+
+    #[test]
+    fn item8_tool_calling_is_what_props_chat_template_caps_reports() {
+        use crate::adapter::ToolEvidence;
+        let tc = |caps: serde_json::Value| {
+            let mut p: serde_json::Value = serde_json::from_str(&props_fixture()).unwrap();
+            if !caps.is_null() {
+                p["chat_template_caps"] = caps;
+            }
+            let a = LlamaCppAdapter::new("http://127.0.0.1:8080", MockHttp { props: p.to_string(), models: MODELS_FIXTURE.into(), ..Default::default() });
+            a.detect_models().unwrap()[0].tool_calling
+        };
+        assert_eq!(tc(serde_json::json!({"supports_tool_calls": true, "supports_tools": true})), ToolEvidence::Supported);
+        assert_eq!(tc(serde_json::json!({"supports_tools": true})), ToolEvidence::Supported);
+        // A template without the flag still gets llama.cpp's generic tool format: not "not supported".
+        assert_eq!(tc(serde_json::json!({"supports_tool_calls": false, "supports_tools": false})), ToolEvidence::NotReported);
+        assert_eq!(tc(serde_json::Value::Null), ToolEvidence::NotReported);
+        // The captured b10210 reply says yes.
+        let props: Props = serde_json::from_str(include_str!("../model_facts_fixtures/llamacpp_props.json")).unwrap();
+        assert_eq!(tool_evidence(&props), ToolEvidence::Supported);
+    }
+
+    /// Decision models (18 Dec 2026): `llama-server`'s `/v1/models` (and its router's `/models`)
+    /// says `"output_modalities": ["decisions"]` for a native decision model and `["text",
+    /// "decisions"]` for one that also chats (`tools/server/README.md`). Read from the reply
+    /// detection already fetches; no request more.
+    #[test]
+    fn a_decision_model_is_what_v1_models_output_modalities_says() {
+        let dec = |models: &str| {
+            let a = LlamaCppAdapter::new("http://127.0.0.1:8080", MockHttp { props: props_fixture(), models: models.into(), ..Default::default() });
+            a.detect_models().unwrap().into_iter().map(|m| (m.engine_ref.clone(), m.decision_only())).collect::<Vec<_>>()
+        };
+        let one = |out: &str| format!(r#"{{"object":"list","data":[{{"id":"clef-q8_0.gguf","object":"model","owned_by":"llamacpp","architecture":{{"input_modalities":["text"],"output_modalities":{out}}},"meta":null}}]}}"#);
+        assert_eq!(dec(&one(r#"["decisions"]"#)), vec![("clef-q8_0".into(), true)]);
+        // Decides and chats (granite-switch): an ordinary chat model.
+        assert_eq!(dec(&one(r#"["text","decisions"]"#)), vec![("clef-q8_0".into(), false)]);
+        assert_eq!(dec(&one(r#"["text"]"#)), vec![("clef-q8_0".into(), false)]);
+        // Speech only isn't a decision model either.
+        assert_eq!(dec(&one(r#"["audio"]"#))[0].1, false);
+        // An older server, without `architecture`: nothing changes.
+        assert_eq!(dec(MODELS_FIXTURE)[0].1, false);
+        // Several models: each as its own entry says.
+        let two = r#"{"object":"list","data":[{"id":"kev-4b","architecture":{"output_modalities":["decisions"]}},{"id":"qwen3-4b","architecture":{"output_modalities":["text"]}}]}"#;
+        assert_eq!(dec(two), vec![("kev-4b".into(), true), ("qwen3-4b".into(), false)]);
     }
 
     #[test]

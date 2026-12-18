@@ -29,12 +29,45 @@ use crate::adapter::{
     AdapterError, ChatMessage, EngineAdapter, EngineMetrics, InferenceRequest, ToolCall,
 };
 
-/// Per-request metrics carried on the terminal `Done` frame: the engine's own numbers
-/// plus the provider's serve-side wall time (so the consumer can separate network RTT
-/// from provider processing).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The input (prompt) tokens an answer's engine counted, from its metrics: None when the engine
+/// reports none (0). What an answer priced on input tokens is charged for (receipt v6).
+pub fn input_tokens(metrics: &ServeMetrics) -> Option<u64> {
+    Some(metrics.engine.prompt_eval_count).filter(|n| *n > 0)
+}
+
+/// The timing figures an answer carries, the same for every engine (12 Dec 2026). Computers must
+/// not say which engine they run, and the engines' own figures did: only Ollama reports a load time,
+/// its durations are its own timers while the OpenAI-compatible adapters measure theirs, and the
+/// hosted ones report none. So what is sent is the provider's own measurement of the serve, made the
+/// same way whatever the engine:
+///
+/// * `total_duration_ns`: the time inside the engine call (`total_ns`, as `provider_serve_ns`);
+/// * `prompt_eval_duration_ns`: from the start to the first piece of text (all of it when none came);
+/// * `eval_duration_ns`: the rest, from the first piece of text to the end;
+/// * `load_duration_ns`: always 0 (kept on the wire: older apps and gateways need the field);
+/// * `eval_count`: `tokens`, the serve's own count (the engine's where it reports one, else the
+///   pieces of text sent: [`crate::adapter::ServeOutcome::tokens`]);
+/// * `prompt_eval_count`: the input tokens the engine counted (0 when it counts none): billing for
+///   input tokens ([`input_tokens`], receipt v6) needs it, and it is a count, not a timing.
+pub fn uniform_engine_metrics(reported: &EngineMetrics, tokens: u64, total_ns: u64, first_text_ns: Option<u64>) -> EngineMetrics {
+    let prefill_ns = first_text_ns.map_or(total_ns, |t| t.min(total_ns));
+    EngineMetrics {
+        total_duration_ns: total_ns,
+        load_duration_ns: 0,
+        prompt_eval_count: reported.prompt_eval_count,
+        prompt_eval_duration_ns: prefill_ns,
+        eval_count: tokens,
+        eval_duration_ns: total_ns - prefill_ns,
+    }
+}
+
+/// Per-request metrics carried on the terminal `Done` frame: the serve's timing figures, the same
+/// for every engine ([`uniform_engine_metrics`]), plus the provider's serve-side wall time (so the
+/// consumer can separate network RTT from provider processing).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServeMetrics {
-    /// The engine's own per-request metrics (Ollama `eval_*`/`prompt_eval_*`/`load_*`).
+    /// The serve's timing figures and counts, measured the same way for every engine
+    /// ([`uniform_engine_metrics`]; before 12 Dec 2026, the engine's own, which told its kind).
     pub engine: EngineMetrics,
     /// Provider wall time inside `serve_stream` (engine HTTP call + reading its stream), ns.
     pub provider_serve_ns: u64,
@@ -59,6 +92,11 @@ pub struct ServeMetrics {
     /// providers. Absent from providers that predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<ProviderLoad>,
+    /// What the provider says, now, about the model that answered (cards contract, 11 Dec 2026 §5):
+    /// sent only to a consumer that lists [`ACCEPTS_STATEMENT`]. Absent otherwise, and from providers
+    /// that predate it (an older consumer ignores it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement: Option<crate::card_drift::ModelStatement>,
 }
 
 /// How busy a provider is, reported with each serve it finishes: what consumers use to pick the less
@@ -266,6 +304,9 @@ pub struct StreamTally {
     text: DeliveredText,
     tools: u64,
     done: Option<u64>,
+    /// The input (prompt) tokens the engine reported in the `Done` frame; None when it reported
+    /// none (an engine that doesn't count them says 0).
+    input: Option<u64>,
 }
 
 impl StreamTally {
@@ -280,8 +321,9 @@ impl StreamTally {
         match frame.first() {
             Some(&TAG_DELTA) => self.push_delta(&String::from_utf8_lossy(&frame[1..])),
             Some(&TAG_DONE) => {
-                if let Ok(ServeChunk::Done { tokens, .. }) = ServeChunk::decode(frame) {
+                if let Ok(ServeChunk::Done { tokens, metrics }) = ServeChunk::decode(frame) {
                     self.done = Some(tokens);
+                    self.input = input_tokens(&metrics);
                 }
             }
             Some(&TAG_TOOLCALLS) => {
@@ -291,6 +333,11 @@ impl StreamTally {
             }
             _ => {}
         }
+    }
+
+    /// The input tokens the engine counted, once the `Done` frame is in (see [`input_tokens`]).
+    pub fn input_tokens(&self) -> Option<u64> {
+        self.input
     }
 
     /// Count the tool calls a stream delivered (the consumer gets them decoded, not as a frame).
@@ -396,9 +443,86 @@ pub struct ServeRequest {
     /// answering each frame. Absent when false; an older provider ignores it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stream_whole: bool,
+    /// What this consumer understands beyond the basic replies (sharing scheduler, stage 1). A
+    /// consumer that lists [`ACCEPTS_CLOSED`] is told "closed" when the provider is paused, off by
+    /// schedule or no longer shares the model, and moves on at once; any other consumer is told
+    /// "busy" instead. Absent when empty; an older provider ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepts: Vec<String>,
+    /// A holder card's proof (cards-access §2.4): the card's key signed this request's provider,
+    /// consumer, model and nonce. Sent only to the card's own provider, never on a public route;
+    /// absent otherwise (so every other request is unchanged on the wire). An older provider
+    /// ignores it (it has no holder models).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_proof: Option<CardProof>,
+}
+
+/// A holder card's proof for one request: the card's `holder_key` (64 hex) and its Ed25519
+/// signature (base64url, 64 bytes) over [`openhydra_network::card::holder_proof_message`] for this
+/// request. Useless for any other request, provider, consumer or model, so it is safe to log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardProof {
+    pub holder_key: String,
+    pub sig: String,
+}
+
+impl CardProof {
+    /// The proof for `req` (its model and nonce as sent) to `provider` from `consumer`, signed with
+    /// `secret`. `None` when a field holds a newline.
+    pub fn sign(secret: &openhydra_network::card::HolderSecret, provider: &str, consumer: &str, model_ref: &str, nonce: &[u8; 16]) -> Option<CardProof> {
+        use base64::Engine;
+        let holder_key = secret.public_key_hex();
+        let msg = openhydra_network::card::holder_proof_message(provider, consumer, model_ref, &hex::encode(nonce), &holder_key)?;
+        Some(CardProof { holder_key, sig: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret.sign(&msg)) })
+    }
+
+    /// The signature's bytes (64), or `None` when it isn't base64url of 64 bytes.
+    pub fn sig_bytes(&self) -> Option<[u8; 64]> {
+        use base64::Engine;
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(self.sig.trim_end_matches('=')).ok()?;
+        raw.as_slice().try_into().ok()
+    }
+}
+
+/// In [`ServeRequest::accepts`]: this consumer understands the "closed" reply.
+pub const ACCEPTS_CLOSED: &str = "closed";
+/// In [`ServeRequest::accepts`]: this consumer holds a card from this provider for the model and
+/// asks what the provider now says about it ([`ServeMetrics::statement`]).
+pub const ACCEPTS_STATEMENT: &str = "model_statement";
+/// A "closed" reply is an error frame whose text starts with this, then a short reason. It stands as
+/// one only as the first frame of a reply (a refusal at admission); later it is an ordinary failure.
+pub const CLOSED_PREFIX: &str = "closed: ";
+/// The busy reply: this provider can't take the request now (its workers are all taken), try again
+/// or elsewhere. Costs the provider nothing. Also what a consumer that doesn't understand "closed"
+/// is told in its place.
+pub const BUSY_REPLY: &str = "provider overloaded, retry";
+
+/// The text of a "closed" reply for `reason`.
+pub fn closed_reply(reason: &str) -> String {
+    format!("{CLOSED_PREFIX}{reason}")
+}
+/// The reason of a "closed" reply, when `msg` is one.
+pub fn closed_reason(msg: &str) -> Option<&str> {
+    msg.strip_prefix(CLOSED_PREFIX)
 }
 
 impl ServeRequest {
+    /// Does this consumer understand the "closed" reply?
+    pub fn accepts_closed(&self) -> bool {
+        self.accepts.iter().any(|a| a == ACCEPTS_CLOSED)
+    }
+
+    /// Does this consumer ask for the provider's statement about the model ([`ACCEPTS_STATEMENT`])?
+    pub fn wants_statement(&self) -> bool {
+        self.accepts.iter().any(|a| a == ACCEPTS_STATEMENT)
+    }
+
+    /// The reply that refuses this request at admission for `reason`, at no cost to the provider:
+    /// "closed" to a consumer that understands it, "busy" to any other.
+    pub fn refusal(&self, reason: &str) -> ServeChunk {
+        ServeChunk::Error(if self.accepts_closed() { closed_reply(reason) } else { BUSY_REPLY.to_string() })
+    }
+
     /// This request, marked as taken whole (or not, #3); a whole one asks for the shorter hold
     /// `whole_hold_ms` (when it asked for holds at all).
     pub fn taken_whole_with(mut self, whole: bool, whole_hold_ms: u32) -> Self {
@@ -569,6 +693,39 @@ pub struct ServeSummary {
     /// Gateway-side: `openhydra/auto`'s earlier choices that failed before answering, as
     /// (model, reason), when a later choice answered. Empty otherwise.
     pub auto_skipped: Vec<(String, String)>,
+    /// Consumer-side: facts about this one answer for the person who asked (the app's "About this
+    /// answer"). Default provider-side.
+    pub facts: AnswerFacts,
+    /// Provider-side: it failed because the engine serving the model is gone
+    /// ([`AdapterError::engine_gone`]): the provider looks at its engines again (18 Dec 2026).
+    pub engine_gone: bool,
+}
+
+/// Facts about one answer, as the consumer saw it, reported to its own client (the gateway's
+/// `openhydra` block). Nothing here goes on the network.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AnswerFacts {
+    /// How this consumer was connected to the provider when the answer finished: `this_computer`
+    /// (its own provider), `direct` or `relayed`; `None` when not known.
+    pub route: Option<&'static str>,
+    /// The receipt number this answer settles under, when a receipt is asked for.
+    pub receipt_nonce: Option<[u8; 16]>,
+    /// The question (and the start of the answer) is kept for a while and may be sent again to other
+    /// providers of the model to check this one (audit replay).
+    pub audit_copy: bool,
+    /// Tokens a second as this consumer received the answer, first delta to last, in tenths; `None`
+    /// when it came at once or had fewer than 2 tokens.
+    pub measured_tps_tenths: Option<u32>,
+}
+
+/// The rate, in tenths of a token a second, of `tokens` received over `span`: `None` under 2 tokens or
+/// 50 ms (a reply that arrived at once says nothing about speed).
+pub fn measured_tps_tenths(tokens: u64, span: std::time::Duration) -> Option<u32> {
+    if tokens < 2 || span < std::time::Duration::from_millis(50) {
+        return None;
+    }
+    let tps = tokens as f64 / span.as_secs_f64();
+    u32::try_from((tps * 10.0).round() as u64).ok()
 }
 
 /// Where a reply was served, as a person would put it: on this machine, in a private swarm, inside
@@ -673,6 +830,8 @@ pub fn handle_serve_request(
                 card_fallback: None,
                 served_on: Default::default(),
                 auto_skipped: Vec::new(),
+                facts: Default::default(),
+                engine_gone: false,
             };
         }
     };
@@ -729,6 +888,7 @@ pub fn handle_serve_request_watched(
         Some(d) => (Some(0.0), Some(d.seed)),
         None => (req.temperature, None),
     };
+    let asked = clean_remote_text(&req.model_ref);
     let infer = InferenceRequest {
         model_ref: req.model_ref,
         messages: req.messages,
@@ -749,8 +909,11 @@ pub fn handle_serve_request_watched(
     // receives the same way).
     let mut delivered = DeliveredText::default();
     let mut fragments = 0u64;
+    // When the first piece of text came: the uniform timing figures split the serve there.
+    let mut first_text: Option<std::time::Instant> = None;
     let outcome = {
         let mut on_delta = |d: &str| {
+            first_text.get_or_insert_with(std::time::Instant::now);
             delivered.push(d);
             fragments += 1;
             send_chunk(&ServeChunk::Delta(d.to_string()).encode());
@@ -796,16 +959,18 @@ pub fn handle_serve_request_watched(
         o
     });
     let provider_serve_ns = serve_start.elapsed().as_nanos() as u64;
+    let first_text_ns = first_text.map(|t| t.duration_since(serve_start).as_nanos() as u64);
 
     match outcome {
         Ok(o) => {
             let metrics = ServeMetrics {
-                engine: o.engine,
+                engine: uniform_engine_metrics(&o.engine, o.tokens, provider_serve_ns, first_text_ns),
                 provider_serve_ns,
                 billing: BILLING_VERSION,
                 stopped: stop.is_set(),
                 hit_token_limit: o.hit_token_limit && !stop.is_set(),
                 load: None,
+                statement: None,
             };
             // Tool calls (terminal, structured) go in their own frame just before `Done`, so
             // the consumer sees text deltas → tool_calls → done in order.
@@ -813,10 +978,10 @@ pub fn handle_serve_request_watched(
                 send_chunk(&ServeChunk::ToolCalls(o.tool_calls.clone()).encode());
             }
             // Reported and committed to (and so paid) is the billable count, not the engine's:
-            // the engine's own count stays in `metrics.engine`.
+            // the serve's own count stays in `metrics.engine` (`eval_count`).
             let tokens =
                 billable_tokens(o.tokens, max_tokens, delivered.units() + tool_call_units(&o.tool_calls, &offered));
-            send_chunk(&ServeChunk::Done { tokens, metrics }.encode());
+            send_chunk(&ServeChunk::Done { tokens, metrics: metrics.clone() }.encode());
             ServeSummary {
                 tokens,
                 ok: true,
@@ -833,10 +998,14 @@ pub fn handle_serve_request_watched(
                 card_fallback: None,
                 served_on: Default::default(),
                 auto_skipped: Vec::new(),
+                facts: Default::default(),
+                engine_gone: false,
             }
         }
         Err(e) => {
-            send_chunk(&ServeChunk::Error(e.to_string()).encode());
+            // The engine's words stay here.
+            eprintln!("openhydra-agent: {} couldn't be answered: {}", asked, clean_remote_text(&e.to_string()));
+            send_chunk(&ServeChunk::Error(e.for_others().into()).encode());
             ServeSummary {
                 tokens: 0,
                 ok: false,
@@ -856,6 +1025,8 @@ pub fn handle_serve_request_watched(
                 card_fallback: None,
                 served_on: Default::default(),
                 auto_skipped: Vec::new(),
+                facts: Default::default(),
+                engine_gone: e.engine_gone(),
             }
         }
     }
@@ -1065,6 +1236,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_measured_rate_needs_two_tokens_over_a_real_span() {
+        use std::time::Duration;
+        assert_eq!(measured_tps_tenths(42, Duration::from_secs(2)), Some(210));
+        assert_eq!(measured_tps_tenths(1, Duration::from_secs(2)), None);
+        assert_eq!(measured_tps_tenths(500, Duration::from_millis(10)), None, "all at once says nothing");
+    }
+
+    #[test]
     fn a_held_chunks_reply_reads_back_and_says_how_long_it_was_held() {
         let r = FetchChunksResponse::Chunks { framed: vec![1, 2, 3], next_offset: 9, done: true };
         let held = r.encode_held(4_321);
@@ -1183,7 +1362,7 @@ mod tests {
             settlement_peg: None,
             settlement_domain: None,
             settlement_wallet: None,
-            stream_hold_ms: None, stream_whole: false,
+            stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
         }
     }
 
@@ -1214,6 +1393,101 @@ mod tests {
             }
             Ok(ServeOutcome { tokens: self.tokens, done: true, engine: Default::default(), tool_calls: Vec::new(), hit_token_limit: false })
         }
+    }
+
+    // ── uniform timing figures (12 Dec 2026) ──
+
+    /// An engine that reports figures of its own (`reported`), waits `before_first` before its first
+    /// piece of text, then sends three pieces `gap` apart.
+    struct TimedStub {
+        reported: EngineMetrics,
+        before_first: std::time::Duration,
+        gap: std::time::Duration,
+        texts: usize,
+    }
+    impl EngineAdapter for TimedStub {
+        fn engine_name(&self) -> &'static str {
+            "stub"
+        }
+        fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
+            Ok(vec![])
+        }
+        fn serve_stream(&self, _r: &InferenceRequest, on_delta: &mut dyn FnMut(&str)) -> Result<ServeOutcome, AdapterError> {
+            std::thread::sleep(self.before_first);
+            for i in 0..self.texts {
+                if i > 0 {
+                    std::thread::sleep(self.gap);
+                }
+                on_delta("x");
+            }
+            Ok(ServeOutcome { tokens: 9, done: true, engine: self.reported, tool_calls: Vec::new(), hit_token_limit: false })
+        }
+    }
+
+    /// Ollama's figures (its own timers, a load time), an OpenAI-compatible server's (measured, no
+    /// load), a hosted engine's (counts only).
+    fn engines_reported() -> [(&'static str, EngineMetrics); 3] {
+        [
+            ("ollama", EngineMetrics { total_duration_ns: 7_400_000_000, load_duration_ns: 7_000_000_000, prompt_eval_count: 17, prompt_eval_duration_ns: 123_456, eval_count: 4242, eval_duration_ns: 999 }),
+            ("openai", EngineMetrics { total_duration_ns: 31_000_000, prompt_eval_count: 17, prompt_eval_duration_ns: 11_000_000, eval_count: 9, eval_duration_ns: 20_000_000, ..Default::default() }),
+            ("hosted", EngineMetrics { prompt_eval_count: 17, eval_count: 9, ..Default::default() }),
+        ]
+    }
+
+    fn served_metrics(reported: EngineMetrics, texts: usize) -> ServeMetrics {
+        let ms = std::time::Duration::from_millis;
+        let adapter = TimedStub { reported, before_first: ms(30), gap: ms(15), texts };
+        let (frames, _) = collect_chunks(&req("c").encode(), &adapter);
+        match frames.last() {
+            Some(ServeChunk::Done { metrics, .. }) => metrics.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Every engine's answer carries the same figures, filled the same way: the provider's own
+    /// measurement, never the engine's (no load time from Ollama alone).
+    #[test]
+    fn an_answer_carries_the_same_timing_figures_whatever_the_engine() {
+        for (engine, reported) in engines_reported() {
+            let m = served_metrics(reported, 3);
+            let e = m.engine;
+            assert_eq!(e.load_duration_ns, 0, "{engine}: no engine's load time is sent");
+            assert_eq!(e.total_duration_ns, m.provider_serve_ns, "{engine}: the provider's own measurement");
+            assert!(e.prompt_eval_duration_ns >= 30_000_000, "{engine}: time to the first text: {e:?}");
+            assert!(e.eval_duration_ns >= 30_000_000, "{engine}: first text to the end: {e:?}");
+            assert_eq!(e.prompt_eval_duration_ns + e.eval_duration_ns, e.total_duration_ns, "{engine}");
+            assert_eq!(e.eval_count, 9, "{engine}: the serve's own count");
+            assert_eq!(e.prompt_eval_count, 17, "{engine}: the input count billing needs");
+        }
+    }
+
+    /// The figures themselves, without the clock: the engine's are dropped, the measured ones kept.
+    #[test]
+    fn the_uniform_figures_come_from_the_provider_measurement_alone() {
+        for (engine, reported) in engines_reported() {
+            assert_eq!(
+                uniform_engine_metrics(&reported, 9, 1_000, Some(250)),
+                EngineMetrics { total_duration_ns: 1_000, load_duration_ns: 0, prompt_eval_count: 17, prompt_eval_duration_ns: 250, eval_count: 9, eval_duration_ns: 750 },
+                "{engine}"
+            );
+            // No text at all (tool calls only): all of it is before the first text.
+            let none = uniform_engine_metrics(&reported, 0, 1_000, None);
+            assert_eq!((none.prompt_eval_duration_ns, none.eval_duration_ns), (1_000, 0), "{engine}");
+            // A first text after the end (clock skew) can't make a negative decode time.
+            assert_eq!(uniform_engine_metrics(&reported, 9, 1_000, Some(5_000)).eval_duration_ns, 0, "{engine}");
+        }
+    }
+
+    /// The wire keeps every field (an older gateway or app reads all six), so an answer from this
+    /// provider still decodes there.
+    #[test]
+    fn the_uniform_figures_keep_every_wire_field() {
+        let m = served_metrics(engines_reported()[0].1, 2);
+        let v = serde_json::to_value(&m).unwrap();
+        for f in ["total_duration_ns", "load_duration_ns", "prompt_eval_count", "prompt_eval_duration_ns", "eval_count", "eval_duration_ns"] {
+            assert!(v["engine"].get(f).is_some(), "{f} missing: {v}");
+        }
+        assert_eq!(v["engine"]["load_duration_ns"], 0);
     }
 
     fn collect_chunks(request: &[u8], adapter: &dyn EngineAdapter) -> (Vec<ServeChunk>, ServeSummary) {
@@ -1534,6 +1808,7 @@ mod tests {
                     stopped: true,
                     hit_token_limit: true,
                     load: Some(ProviderLoad { in_flight: 2, capacity: 4, decode_tok_s: 87 }),
+                    statement: Some(crate::card_drift::ModelStatement { canonical_id: "qwen2/0.5b/q4_k_m/abc".into(), tool_calling: crate::adapter::ToolEvidence::Supported, ..Default::default() }),
                 },
             },
             ServeChunk::Error("boom".into()),
@@ -1821,5 +2096,22 @@ mod tests {
             let _ = parse_response(bytes);
             let _ = ServeChunk::frame_is_terminal(bytes);
         }
+    }
+
+    #[test]
+    fn a_stream_tally_keeps_the_engines_input_count_from_the_done_frame() {
+        let done = |prompt: u64| {
+            let metrics = ServeMetrics { engine: EngineMetrics { prompt_eval_count: prompt, eval_count: 2, ..Default::default() }, ..Default::default() };
+            ServeChunk::Done { tokens: 2, metrics }.encode()
+        };
+        let mut tally = StreamTally::default();
+        tally.push_encoded(&ServeChunk::Delta("hi".into()).encode());
+        assert_eq!(tally.input_tokens(), None, "not before the end");
+        tally.push_encoded(&done(1_234));
+        assert_eq!(tally.input_tokens(), Some(1_234));
+        let mut silent = StreamTally::default();
+        silent.push_encoded(&done(0));
+        assert_eq!(silent.input_tokens(), None, "an engine that doesn't count them says 0");
+        assert_eq!(input_tokens(&ServeMetrics::default()), None);
     }
 }

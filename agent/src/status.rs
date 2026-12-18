@@ -111,6 +111,9 @@ pub struct TransferStats {
     /// transaction, so kept out of `tokens_served` and the per-model served totals.
     pub tokens_local: AtomicU64,
     per_model: Mutex<HashMap<String, ModelStats>>,
+    /// The provider's serve gate (sharing scheduler): set by the status API's pause / resume / stop
+    /// and by the scheduler, asked by the provider on every request and announce.
+    pub gate: crate::gate::Gate,
     /// Fix plan J (J6), provider-side: what each private swarm's members used, by the quota class
     /// their credential names (`(swarm, class)`). Metering only: the receipt is unchanged.
     swarm_usage: Mutex<HashMap<(String, String), SwarmUsage>>,
@@ -122,9 +125,67 @@ pub struct TransferStats {
     /// by the provider on each announce and read by the `/status/share` endpoint. Empty for the
     /// consumer/gateway role, which announces nothing.
     share: Mutex<crate::share_policy::ShareStatusView>,
+    /// Consumer-side: the source link picked for each model name (model-source-link §4), for the
+    /// app's lists and logos. Display only.
+    model_sources: Mutex<std::collections::BTreeMap<String, crate::source_pick::SourcePick>>,
+    /// Consumer-side: held cards whose computer now describes their model differently (cards contract,
+    /// 11 Dec 2026 §5), for the app's card details. Display only.
+    card_drift: Mutex<Vec<crate::card_drift::CardDrift>>,
+    /// Consumer-side: the models this gateway's groups list, each with the groups listing it (they
+    /// are pinned to those groups as a group card pins its model), for the app's card check.
+    group_models: Mutex<std::collections::BTreeMap<String, Vec<String>>>,
     /// Provider-side: "Announce now" requests and when the provider last announced, shared by the
     /// status endpoint (which takes the requests) and the provider's serve loop (which runs them).
     pub announce_requests: AnnounceRequests,
+    /// Consumer-side: what happened to each recent answer's receipt, by its number (newest first,
+    /// at most [`ANSWER_RECEIPTS_CAP`]), for the app's "About this answer".
+    answers: Mutex<VecDeque<AnswerReceipt>>,
+    /// Consumer-side: the speed this consumer measured from each provider of each model.
+    provider_speeds: Mutex<HashMap<(String, String), SpeedTally>>,
+}
+
+/// How many answers' receipts a consumer remembers.
+pub const ANSWER_RECEIPTS_CAP: usize = 256;
+/// How many `(model, provider)` speeds a consumer remembers (the least recently used goes first).
+pub const PROVIDER_SPEEDS_CAP: usize = 256;
+
+/// What happened to one answer's receipt (consumer-side).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AnswerReceipt {
+    /// The receipt number, 32 hex characters.
+    pub nonce: String,
+    /// `pending`, `co_signed` (both signatures checked), `not_co_signed` or `paid` (settled through a
+    /// payment channel).
+    pub state: &'static str,
+    /// Why, for `not_co_signed`.
+    pub reason: Option<String>,
+    /// The provider's libp2p id.
+    pub provider: String,
+    pub model: String,
+    /// The tokens the receipt states.
+    pub tokens: u64,
+    /// The credits counted for it (`co_signed` only).
+    pub credits: Option<u64>,
+    pub at_ms: u64,
+}
+
+#[derive(Debug, Default, Clone)]
+struct SpeedTally {
+    answers: u64,
+    tps_sum: f64,
+    last_ms: u64,
+}
+
+/// One `(model, provider)` speed as this consumer measured it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProviderSpeed {
+    pub model: String,
+    /// The provider's libp2p id.
+    pub provider: String,
+    pub answers: u64,
+    /// The mean of the answers' rates, tokens a second as received here (one decimal).
+    pub tps: f64,
+    pub last_ms: u64,
 }
 
 /// The least time between an announce and one "Announce now" asks for. Each is a full announce of
@@ -148,7 +209,13 @@ struct AnnounceRequestState {
     requested: u64,
     /// When the provider last announced successfully (any reason).
     announced_at: Option<std::time::Instant>,
+    /// When a serve that found its engine gone last asked for a look ([`AnnounceRequests::look_soon`]).
+    gone_look_at: Option<std::time::Instant>,
 }
+
+/// How often a serve that found its engine gone asks for a look at the engines, at most: each request
+/// for the model fails the same way until the look is done (18 Dec 2026).
+pub const ENGINE_GONE_LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The answer to an "Announce now" request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +240,25 @@ impl AnnounceRequests {
         }
         s.requested += 1;
         AnnounceAnswer::Queued
+    }
+
+    /// The app started or added a model here: look at the engines, and announce, at the next tick.
+    /// Not held back by [`MANUAL_ANNOUNCE_MIN_INTERVAL`]: it comes once per model a person adds.
+    pub fn look(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).requested += 1;
+    }
+
+    /// A serve found the engine that had its model gone: [`Self::look`], unless one was asked for this
+    /// way within [`ENGINE_GONE_LOOK_EVERY`]. Not held back by an announce made a moment ago (the
+    /// engine may have stopped since). Whether it was asked for.
+    pub fn look_soon(&self, now: std::time::Instant) -> bool {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if s.gone_look_at.is_some_and(|at| now.saturating_duration_since(at) < ENGINE_GONE_LOOK_EVERY) {
+            return false;
+        }
+        s.gone_look_at = Some(now);
+        s.requested += 1;
+        true
     }
 
     /// How many requests have been taken.
@@ -312,6 +398,43 @@ impl TransferStats {
         }
     }
 
+    /// Publish the source link picked per model name (the gateway, every few seconds).
+    pub fn publish_model_sources(&self, picks: std::collections::BTreeMap<String, crate::source_pick::SourcePick>) {
+        if let Ok(mut g) = self.model_sources.lock() {
+            *g = picks;
+        }
+    }
+
+    /// Publish the held cards whose computer now describes their model differently
+    /// (`/status/card-drift`).
+    pub fn publish_card_drift(&self, drift: Vec<crate::card_drift::CardDrift>) {
+        if let Ok(mut g) = self.card_drift.lock() {
+            *g = drift;
+        }
+    }
+
+    /// The held cards whose computer now describes their model differently.
+    pub fn card_drift_snapshot(&self) -> Vec<crate::card_drift::CardDrift> {
+        self.card_drift.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Publish the models this gateway's groups list (`/status/group-models`).
+    pub fn publish_group_models(&self, models: std::collections::BTreeMap<String, Vec<String>>) {
+        if let Ok(mut g) = self.group_models.lock() {
+            *g = models;
+        }
+    }
+
+    /// The models this gateway's groups list, each with the groups listing it.
+    pub fn group_models_snapshot(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        self.group_models.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// The source link picked per model name (`/status/sources`).
+    pub fn model_sources_snapshot(&self) -> std::collections::BTreeMap<String, crate::source_pick::SourcePick> {
+        self.model_sources.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
     /// The most recently published share view (default/empty until the provider announces, and for
     /// the consumer/gateway role which never announces).
     pub fn share_snapshot(&self) -> crate::share_policy::ShareStatusView {
@@ -355,6 +478,80 @@ impl TransferStats {
         self.receipts_ledgered.store(served_count, Ordering::Relaxed);
     }
 
+    /// An answer's receipt is to be asked for under `nonce` (state `pending`).
+    pub fn note_answer_receipt(&self, nonce: &[u8; 16], provider: &str, model: &str, tokens: u64, at_ms: u64) {
+        let nonce = hex::encode(nonce);
+        let mut ring = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        ring.retain(|a| a.nonce != nonce);
+        ring.push_front(AnswerReceipt {
+            nonce,
+            state: "pending",
+            reason: None,
+            provider: provider.to_string(),
+            model: model.to_string(),
+            tokens,
+            credits: None,
+            at_ms,
+        });
+        ring.truncate(ANSWER_RECEIPTS_CAP);
+    }
+
+    /// What became of the receipt asked for under `nonce`: only an answer noted with
+    /// [`Self::note_answer_receipt`] is updated (a background check's receipt isn't an answer).
+    pub fn settle_answer_receipt(&self, nonce: &[u8; 16], state: &'static str, reason: Option<String>, tokens: u64, credits: Option<u64>) {
+        let nonce = hex::encode(nonce);
+        let mut ring = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = ring.iter_mut().find(|a| a.nonce == nonce) {
+            a.state = state;
+            a.reason = reason;
+            a.tokens = tokens;
+            a.credits = credits;
+        }
+    }
+
+    /// The receipt of the answer numbered `nonce` (hex), if this consumer still remembers it.
+    pub fn answer_receipt(&self, nonce_hex: &str) -> Option<AnswerReceipt> {
+        let want = nonce_hex.to_ascii_lowercase();
+        self.answers.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|a| a.nonce == want).cloned()
+    }
+
+    /// One answer from `provider` for `model` arrived at `tps` tokens a second.
+    pub fn record_provider_speed(&self, model: &str, provider: &str, tps: f64, now_ms: u64) {
+        if !tps.is_finite() || tps <= 0.0 {
+            return;
+        }
+        let key = (model.to_string(), provider.to_string());
+        let mut m = self.provider_speeds.lock().unwrap_or_else(|e| e.into_inner());
+        if !m.contains_key(&key) && m.len() >= PROVIDER_SPEEDS_CAP {
+            if let Some(old) = m.iter().min_by_key(|(_, t)| t.last_ms).map(|(k, _)| k.clone()) {
+                m.remove(&old);
+            }
+        }
+        let t = m.entry(key).or_default();
+        t.answers += 1;
+        t.tps_sum += tps;
+        t.last_ms = now_ms;
+    }
+
+    /// The speeds this consumer measured, the most recent first.
+    pub fn provider_speeds(&self) -> Vec<ProviderSpeed> {
+        let mut rows: Vec<ProviderSpeed> = self
+            .provider_speeds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|((model, provider), t)| ProviderSpeed {
+                model: model.clone(),
+                provider: provider.clone(),
+                answers: t.answers,
+                tps: (t.tps_sum / t.answers.max(1) as f64 * 10.0).round() / 10.0,
+                last_ms: t.last_ms,
+            })
+            .collect();
+        rows.sort_by(|a, b| b.last_ms.cmp(&a.last_ms).then_with(|| (&a.model, &a.provider).cmp(&(&b.model, &b.provider))));
+        rows
+    }
+
     fn snapshot(&self) -> TransfersView {
         TransfersView {
             requests_served: self.requests_served.load(Ordering::Relaxed),
@@ -375,6 +572,8 @@ impl TransferStats {
             swarm_usage: self.swarm_usage_rows(),
             consumed_per_model: self.consumed_per_model.lock().map(|m| m.clone()).unwrap_or_default(),
             recent: self.recent.lock().map(|r| r.iter().cloned().collect()).unwrap_or_default(),
+            answers: self.answers.lock().map(|r| r.iter().cloned().collect()).unwrap_or_default(),
+            provider_speeds: self.provider_speeds(),
         }
     }
 }
@@ -400,6 +599,10 @@ struct TransfersView {
     swarm_usage: Vec<SwarmUsageRow>,
     consumed_per_model: HashMap<String, ModelStats>,
     recent: Vec<LedgerRow>,
+    /// Consumer-side: recent answers' receipts.
+    answers: Vec<AnswerReceipt>,
+    /// Consumer-side: the speed measured from each provider of each model.
+    provider_speeds: Vec<ProviderSpeed>,
 }
 
 /// Fix plan J (J6): how many `(swarm, quota class)` rows the provider keeps.
@@ -558,7 +761,10 @@ impl StatusServer {
     /// Bind `addr` and serve forever on a background thread. Returns the actual bound
     /// address (useful with port 0).
     pub fn spawn(self, addr: &str) -> Result<std::net::SocketAddr, String> {
-        let listener = TcpListener::bind(addr).map_err(|e| format!("status bind {addr}: {e}"))?;
+        let listener = TcpListener::bind(addr).map_err(|e| {
+            crate::addr_in_use::note(addr, &e);
+            format!("status bind {addr}: {e}")
+        })?;
         let local = listener.local_addr().map_err(|e| e.to_string())?;
         let remote_control = std::env::var(REMOTE_CONTROL_ENV).is_ok_and(|v| v == "1");
         let control_refused = !local.ip().is_loopback() && !remote_control;
@@ -692,6 +898,71 @@ impl StatusServer {
                         &format!(r#"{{"ok":true,"announce":"recent","seconds_ago":{seconds_ago},"retry_in":{retry_in}}}"#),
                     ),
                 },
+                // A model was added or started on this computer: the app's chat reaches it through this
+                // process, which otherwise looks at its engines every two minutes (Windows run 17 Dec
+                // 2026: "Ready to chat with", and it wasn't for 100 s).
+                "/control/look" if self.role == "provider" => {
+                    self.stats.announce_requests.look();
+                    respond(&mut stream, 200, r#"{"ok":true}"#)
+                }
+                // The Network view's peer actions. Disconnect closes this agent's connections with
+                // a peer now (either side may connect again). Block refuses it from now on, on
+                // every transport, closes its connections, and stops this agent asking it for
+                // answers; it lasts while the agent runs (the app keeps the list and passes it at
+                // start, `--block-peers-file`).
+                "/control/disconnect" | "/control/block" | "/control/unblock" => {
+                    let Some(peer) = query_value(path, "peer").filter(|p| openhydra_network::fence::is_peer_id(p)) else {
+                        return respond(&mut stream, 400, r#"{"error":"peer must be a peer id (?peer=12D3Koo…)"}"#);
+                    };
+                    if peer == self.libp2p_peer_id {
+                        return respond(&mut stream, 400, r#"{"error":"that is this node itself"}"#);
+                    }
+                    let action = path.split('?').next().unwrap_or(path);
+                    let changed = match action {
+                        "/control/disconnect" => match control.disconnect(peer) {
+                            Ok(was) => was,
+                            Err(e) => return respond(&mut stream, 502, &json(&ErrBody { error: e })),
+                        },
+                        "/control/block" => peer.parse().is_ok_and(openhydra_network::fence::block_peer),
+                        _ => peer.parse().is_ok_and(|p| openhydra_network::fence::unblock_peer(&p)),
+                    };
+                    respond(&mut stream, 200, &format!(r#"{{"ok":true,"changed":{changed},"blocked":{}}}"#, json(&openhydra_network::fence::blocked_peers())))
+                }
+                // The sharing scheduler's manual controls (stage 1). A provider's only: a gateway
+                // shares nothing. Stop is the gateway's too (11 Dec 2026, second change): the desktop
+                // app stops it this way where no signal can be sent (Windows), and everywhere first.
+                "/control/pause" | "/control/resume" if self.role != "provider" => respond(
+                    &mut stream,
+                    404,
+                    &json(&ErrBody { error: format!("pause and resume are provider actions; this agent is a {}", self.role) }),
+                ),
+                // New requests are told "closed" (no penalty), the models are withdrawn, and what is
+                // being answered finishes. `until_ms` (unix ms) ends the pause by itself.
+                "/control/pause" => match pause_until(path, now_ms()) {
+                    Ok(until) => {
+                        self.stats.gate.pause(until);
+                        respond(&mut stream, 200, &json(&GateReply { ok: true, gate: self.stats.gate.view(now_ms()) }))
+                    }
+                    Err(e) => respond(&mut stream, 400, &json(&ErrBody { error: e })),
+                },
+                // Ends a manual pause; the rules and the timetable still apply. The engine is
+                // warmed before the models are announced again.
+                "/control/resume" => {
+                    self.stats.gate.resume();
+                    respond(&mut stream, 200, &json(&GateReply { ok: true, gate: self.stats.gate.view(now_ms()) }))
+                }
+                // Stop taking requests, finish what runs, then leave and exit (a provider: as a first
+                // SIGTERM; a gateway: its requests, which a SIGTERM cuts). `?now=1`: don't wait for
+                // what runs (the user chose "stop now", the app quits or restarts it); it still tells
+                // the network it is leaving. Not a signal: a SIGTERM after it is still a first one.
+                "/control/stop" => {
+                    if path.split_once('?').is_some_and(|(_, q)| q.split('&').any(|kv| kv == "now=1")) {
+                        self.stats.gate.stop_now();
+                    } else {
+                        self.stats.gate.stop();
+                    }
+                    respond(&mut stream, 200, &json(&GateReply { ok: true, gate: self.stats.gate.view(now_ms()) }))
+                }
                 "/control/refresh" => match control.refresh_models() {
                     Ok(n) => respond(&mut stream, 200, &format!(r#"{{"ok":true,"models":{n}}}"#)),
                     Err(e) => respond(&mut stream, 502, &json(&ErrBody { error: e })),
@@ -715,6 +986,8 @@ impl StatusServer {
                     transfers: self.stats.snapshot(),
                     economy: self.economy.snapshot(),
                     swarms: crate::swarm_sync::reconnect_state(),
+                    gate: (self.role == "provider").then(|| self.stats.gate.view(now_ms())),
+                    blocked_peers: openhydra_network::fence::blocked_peers(),
                 }),
                 Err(e) => return respond(&mut stream, 500, &json(&ErrBody { error: e })),
             },
@@ -744,6 +1017,15 @@ impl StatusServer {
             // Provider share view: policy mode + intended list + the real last-announced set. Empty
             // for the gateway role. The desktop polls this to render each model's true state.
             "/status/share" => json(&self.stats.share_snapshot()),
+            // The source link picked per model name (model-source-link §4): display only.
+            "/status/sources" => json(&self.stats.model_sources_snapshot()),
+            // Held cards whose computer now describes their model differently: display only.
+            "/status/card-drift" => json(&self.stats.card_drift_snapshot()),
+            // The models the gateway's groups list (pinned to the groups): the app's card check.
+            "/status/group-models" => json(&self.stats.group_models_snapshot()),
+            // The serve gate (sharing scheduler): open, paused, held by a rule, off by the
+            // timetable, stopping; and how many answers are finishing.
+            "/status/gate" if self.role == "provider" => json(&self.stats.gate.view(now_ms())),
             _ => return respond(&mut stream, 404, r#"{"error":"unknown path"}"#),
         };
         respond(&mut stream, 200, &body)
@@ -764,6 +1046,50 @@ struct FullStatus<'a> {
     /// Fix plan G: the private swarms read on demand now ("Reconnecting to your swarm…") and the
     /// last such read, for the app (never in an API response).
     swarms: crate::swarm_sync::ReconnectState,
+    /// A provider's serve gate (sharing scheduler); absent on a gateway.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate: Option<crate::gate::GateView>,
+    /// Peers this node refuses because its user blocked them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    blocked_peers: Vec<String>,
+}
+
+/// What pause, resume and stop answer: the gate as it is now.
+#[derive(Serialize)]
+struct GateReply {
+    ok: bool,
+    gate: crate::gate::GateView,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// The longest a timed pause lasts. A longer one is a mistake (seconds for milliseconds, a wrong
+/// year): pause without a time, or use the timetable.
+pub const MAX_PAUSE_MS: u64 = 31 * 24 * 3600 * 1000;
+
+/// The value of `key` in `path`'s query string, if it has one (no decoding: peer ids and numbers
+/// need none).
+fn query_value<'a>(path: &'a str, key: &str) -> Option<&'a str> {
+    let query = path.split_once('?')?.1;
+    query.split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
+}
+
+/// When `POST /control/pause[?until_ms=<unix ms>]` ends: `None` = until resumed. An `until_ms` that
+/// isn't a number, is already past, or is more than [`MAX_PAUSE_MS`] ahead is refused, so a slip
+/// never becomes an endless pause, or none.
+fn pause_until(path: &str, now_ms: u64) -> Result<Option<u64>, String> {
+    let Some(query) = path.split_once('?').map(|(_, q)| q) else { return Ok(None) };
+    let Some(v) = query.split('&').find_map(|kv| kv.strip_prefix("until_ms=")) else { return Ok(None) };
+    let until: u64 = v.parse().map_err(|_| format!("until_ms must be a unix time in milliseconds, got '{}'", v.chars().take(40).collect::<String>()))?;
+    if until <= now_ms {
+        return Err("until_ms is in the past".into());
+    }
+    if until - now_ms > MAX_PAUSE_MS {
+        return Err("until_ms is more than 31 days ahead; pause without a time instead".into());
+    }
+    Ok(Some(until))
 }
 
 /// Wall-clock seconds since `started_at_ms` (saturating; 0 if the clock went backwards).
@@ -876,6 +1202,59 @@ fn read_response(stream: &mut TcpStream) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The gateway's group-listed models reach the app at `/status/group-models` as published.
+    #[test]
+    fn group_listed_models_are_published_for_the_app() {
+        let s = TransferStats::default();
+        assert!(s.group_models_snapshot().is_empty());
+        s.publish_group_models(std::collections::BTreeMap::from([("m".to_string(), vec!["ab".to_string()])]));
+        assert_eq!(serde_json::to_value(s.group_models_snapshot()).unwrap(), serde_json::json!({ "m": ["ab"] }));
+        assert!(include_str!("status.rs").contains("\"/status/group-models\" => json(&self.stats.group_models_snapshot())"));
+    }
+
+    #[test]
+    fn an_answers_receipt_is_followed_by_its_number() {
+        let s = TransferStats::default();
+        let (a, b) = ([1u8; 16], [2u8; 16]);
+        s.note_answer_receipt(&a, "P", "m", 10, 5);
+        s.note_answer_receipt(&b, "Q", "m", 7, 6);
+        let hex_a = "01".repeat(16);
+        assert_eq!(s.answer_receipt(&hex_a).unwrap().state, "pending");
+        s.settle_answer_receipt(&a, "co_signed", None, 9, Some(22));
+        let r = s.answer_receipt(&hex_a.to_ascii_uppercase()).unwrap();
+        assert_eq!((r.state, r.tokens, r.credits, r.provider.as_str()), ("co_signed", 9, Some(22), "P"));
+        assert_eq!(s.answer_receipt(&"02".repeat(16)).unwrap().state, "pending", "each answer its own");
+        // A receipt that wasn't an answer's (a check) isn't added.
+        s.settle_answer_receipt(&[3u8; 16], "co_signed", None, 1, Some(2));
+        assert!(s.answer_receipt(&"03".repeat(16)).is_none());
+        for i in 0..(ANSWER_RECEIPTS_CAP as u32 + 5) {
+            let mut n = [0u8; 16];
+            n[..4].copy_from_slice(&i.to_le_bytes());
+            n[15] = 9;
+            s.note_answer_receipt(&n, "P", "m", 1, 7);
+        }
+        assert_eq!(s.snapshot().answers.len(), ANSWER_RECEIPTS_CAP, "bounded");
+        assert!(s.answer_receipt(&hex_a).is_none(), "the oldest went first");
+    }
+
+    #[test]
+    fn provider_speeds_average_per_model_and_provider_and_stay_bounded() {
+        let s = TransferStats::default();
+        s.record_provider_speed("m", "P", 10.0, 1);
+        s.record_provider_speed("m", "P", 20.0, 3);
+        s.record_provider_speed("m", "Q", 5.0, 2);
+        s.record_provider_speed("m", "Q", f64::NAN, 4);
+        let rows = s.provider_speeds();
+        assert_eq!(rows[0], ProviderSpeed { model: "m".into(), provider: "P".into(), answers: 2, tps: 15.0, last_ms: 3 });
+        assert_eq!((rows[1].provider.as_str(), rows[1].answers), ("Q", 1), "a rate that isn't one is ignored");
+        for i in 0..(PROVIDER_SPEEDS_CAP as u64 + 3) {
+            s.record_provider_speed("x", &format!("p{i}"), 1.0, 10 + i);
+        }
+        let rows = s.provider_speeds();
+        assert_eq!(rows.len(), PROVIDER_SPEEDS_CAP);
+        assert!(!rows.iter().any(|r| r.provider == "Q"), "the least recently used went");
+    }
 
     #[test]
     fn transfer_stats_aggregate_per_model() {
@@ -1158,6 +1537,176 @@ mod tests {
         assert!(r.contains(REMOTE_CONTROL_ENV), "names the opt-in: {r}");
         assert_eq!(net.network_generation(), before, "refused, no bump");
         assert!(post_to(refused, "GET", "/healthz", Some("s3cret")).starts_with("HTTP/1.1 200 OK\r\n"));
+
+        // A model was added here: taken although an announce was just made; a provider's only.
+        let before = stats.announce_requests.requested();
+        stats.announce_requests.announced(std::time::Instant::now());
+        assert!(send("POST", "/control/look", Some("s3cret")).starts_with("HTTP/1.1 200"));
+        assert_eq!(stats.announce_requests.requested(), before + 1);
+        assert!(post_to(gw, "POST", "/control/look", Some("s3cret")).starts_with("HTTP/1.1 404"));
+
+        // Sharing scheduler, stage 1: pause, resume and stop. A provider's, with the token, by POST.
+        let json_of = |r: &str| -> serde_json::Value { serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap_or_default() };
+        let gate_state = || json_of(&get("/status/gate", Some("s3cret")))["state"].as_str().unwrap_or("").to_string();
+        assert_eq!(gate_state(), "open");
+        assert_eq!(json_of(&get("/status", Some("s3cret")))["gate"]["state"], "open", "in the full status too");
+        for path in ["/control/pause", "/control/resume", "/control/stop"] {
+            assert!(send("POST", path, None).starts_with("HTTP/1.1 401"), "{path}: no token");
+            assert!(send("GET", path, Some("s3cret")).starts_with("HTTP/1.1 405"), "{path}: GET doesn't act");
+            if path != "/control/stop" {
+                // (A gateway's stop is its own: checked below, on a gateway of its own.)
+                let r = post_to(gw, "POST", path, Some("s3cret"));
+                assert!(r.starts_with("HTTP/1.1 404") && r.contains("provider actions"), "{path} on a gateway: {r}");
+            }
+            assert!(post_to(open, "POST", path, None).starts_with("HTTP/1.1 403"), "{path}: no token on the agent");
+            assert!(post_to(refused, "POST", path, Some("s3cret")).starts_with("HTTP/1.1 403"), "{path}: control refused");
+        }
+        assert_eq!(gate_state(), "open", "none of those acted");
+        assert!(json_of(&post_to(gw, "GET", "/status", Some("s3cret")))["gate"].is_null(), "a gateway has no gate");
+        assert!(post_to(gw, "GET", "/status/gate", Some("s3cret")).starts_with("HTTP/1.1 404"));
+        // Until resumed.
+        let r = send("POST", "/control/pause", Some("s3cret"));
+        assert!(r.starts_with("HTTP/1.1 200"), "got: {r}");
+        assert_eq!(json_of(&r)["gate"]["state"], "paused");
+        assert!(json_of(&r)["gate"]["paused_until_ms"].is_null(), "no time: until resumed");
+        assert!(stats.gate.shut(super::now_ms()));
+        // Until a time. A slip is refused and changes nothing.
+        let until = super::now_ms() + 3_600_000;
+        let r = send("POST", &format!("/control/pause?until_ms={until}"), Some("s3cret"));
+        assert_eq!(json_of(&r)["gate"]["paused_until_ms"], until, "got: {r}");
+        for bad in ["until_ms=soon", "until_ms=1", "until_ms=", &format!("until_ms={}", super::now_ms() + MAX_PAUSE_MS + 60_000)] {
+            let r = send("POST", &format!("/control/pause?{bad}"), Some("s3cret"));
+            assert!(r.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{bad}: {r}");
+        }
+        assert_eq!(json_of(&get("/status/gate", Some("s3cret")))["paused_until_ms"], until, "a refused pause changed nothing");
+        // Resume: not open until the engine has been warmed (the provider's serve loop does that).
+        let r = send("POST", "/control/resume", Some("s3cret"));
+        assert_eq!(json_of(&r)["gate"]["state"], "warming", "got: {r}");
+        assert!(stats.gate.tick(super::now_ms()), "the serve loop is told to warm the engine");
+        stats.gate.warmed();
+        assert_eq!(gate_state(), "open");
+        // Stop: for good.
+        let r = send("POST", "/control/stop", Some("s3cret"));
+        assert_eq!(json_of(&r)["gate"]["state"], "stopping", "got: {r}");
+        assert_eq!(json_of(&send("POST", "/control/resume", Some("s3cret")))["gate"]["state"], "stopping", "a resume doesn't undo a stop");
+
+        // 11 Dec 2026 (second change): a gateway is stopped the same way (the desktop app asks it so
+        // where no signal can be sent): the token, by POST, loopback; "now" doesn't wait.
+        for now in [false, true] {
+            let gw_stats = Arc::new(TransferStats::default());
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let gw2 = listener.local_addr().unwrap();
+            StatusServer { role: "gateway", stats: Arc::clone(&gw_stats), ..server("gateway", Some("s3cret")) }.serve(listener, false);
+            let path = if now { "/control/stop?now=1" } else { "/control/stop" };
+            assert!(post_to(gw2, "POST", path, None).starts_with("HTTP/1.1 401"), "no token");
+            assert!(post_to(gw2, "GET", path, Some("s3cret")).starts_with("HTTP/1.1 405"), "GET doesn't act");
+            assert!(!gw_stats.gate.stopping(), "neither acted");
+            assert!(gw_stats.gate.begin_request(), "a request in flight");
+            let r = post_to(gw2, "POST", path, Some("s3cret"));
+            assert!(r.starts_with("HTTP/1.1 200"), "got: {r}");
+            assert_eq!(json_of(&r)["gate"]["state"], "stopping");
+            assert!(gw_stats.gate.stopping() && !gw_stats.gate.begin_request(), "it takes nothing new");
+            assert_eq!(gw_stats.gate.requests_drained(super::now_ms()), now, "only \"now\" doesn't wait for the request in flight");
+        }
+        // Refused, as every control action, on a non-loopback bind without the opt-in.
+        let gw_stats = Arc::new(TransferStats::default());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gw3 = listener.local_addr().unwrap();
+        StatusServer { stats: Arc::clone(&gw_stats), ..server("gateway", Some("s3cret")) }.serve(listener, true);
+        assert!(post_to(gw3, "POST", "/control/stop?now=1", Some("s3cret")).starts_with("HTTP/1.1 403"));
+        assert!(!gw_stats.gate.stopping());
+    }
+
+    /// The Network view's peer actions over the status API: block and unblock change this
+    /// process's blocklist and say what it is now; a bad or missing peer id, or this node's own, is
+    /// refused; all need the token.
+    #[test]
+    fn peers_are_blocked_unblocked_and_disconnected_over_the_status_api() {
+        let dir = tempfile::tempdir().unwrap();
+        openhydra_network::node::disable_mdns();
+        let net = openhydra_network::handle::NetworkHandle::start(openhydra_network::node::NodeConfig {
+            identity_path: dir.path().join("id.key"),
+            listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".into()],
+            bootstrap_peers: vec![],
+            enable_peer_relay: false,
+            enable_connection_reversal: false,
+            pcp_gateway: None,
+            public_relays: openhydra_network::relay::PublicRelays::Off,
+            reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+            consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+            provides: false,
+        })
+        .unwrap();
+        let me = net.libp2p_peer_id().to_string();
+        let addr = StatusServer {
+            role: "gateway",
+            agent_version: "test",
+            libp2p_peer_id: me.clone(),
+            openhydra_peer_id: net.openhydra_peer_id().to_string(),
+            net: net.status_client(),
+            stats: Arc::new(TransferStats::default()),
+            economy: Arc::new(EconomyStats::default()),
+            started_at_ms: 0,
+            token: Some("s3cret".into()),
+            control: Some(net.control_client()),
+        }
+        .spawn("127.0.0.1:0")
+        .unwrap();
+        let send = |method: &str, path: &str, auth: Option<&str>| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let auth_line = auth.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+            write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\n{auth_line}\r\n", addr.port()).unwrap();
+            read_response(&mut s)
+        };
+        let json_of = |r: &str| -> serde_json::Value { serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap_or_default() };
+        let other = libp2p_identity_peer();
+        for action in ["disconnect", "block", "unblock"] {
+            assert!(send("POST", &format!("/control/{action}?peer={other}"), None).starts_with("HTTP/1.1 401"), "{action}: no token");
+            assert!(send("GET", &format!("/control/{action}?peer={other}"), Some("s3cret")).starts_with("HTTP/1.1 405"), "{action}: GET doesn't act");
+            for bad in ["", "?peer=", "?peer=not-a-peer-id", "?other=1", &format!("?peer={me}")] {
+                let r = send("POST", &format!("/control/{action}{bad}"), Some("s3cret"));
+                assert!(r.starts_with("HTTP/1.1 400 Bad Request"), "{action}{bad}: {r}");
+            }
+        }
+        assert!(!openhydra_network::fence::peer_blocked(&other));
+        let r = send("POST", &format!("/control/block?peer={other}"), Some("s3cret"));
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert_eq!(json_of(&r)["changed"], true);
+        assert!(json_of(&r)["blocked"].as_array().unwrap().iter().any(|p| p == other.as_str()));
+        assert!(openhydra_network::fence::peer_blocked(&other));
+        assert_eq!(json_of(&send("POST", &format!("/control/block?peer={other}"), Some("s3cret")))["changed"], false, "already blocked");
+        // The status lists it (a gateway too: blocking isn't a provider's alone).
+        let st = json_of(&send("GET", "/status", Some("s3cret")));
+        assert!(st["blocked_peers"].as_array().unwrap().iter().any(|p| p == other.as_str()), "{st}");
+        // Not connected: nothing to disconnect, and that is an answer, not an error.
+        let r = send("POST", &format!("/control/disconnect?peer={other}"), Some("s3cret"));
+        assert!(r.starts_with("HTTP/1.1 200") && json_of(&r)["changed"] == false, "{r}");
+        let r = send("POST", &format!("/control/unblock?peer={other}"), Some("s3cret"));
+        assert_eq!(json_of(&r)["changed"], true);
+        assert!(!openhydra_network::fence::peer_blocked(&other));
+        assert_eq!(query_value("/x?a=1&peer=P&b=2", "peer"), Some("P"));
+        assert_eq!(query_value("/x?peer", "peer"), None);
+        assert_eq!(query_value("/x", "peer"), None);
+    }
+
+    /// A fresh peer id (base58), for a peer that isn't this node.
+    fn libp2p_identity_peer() -> String {
+        let dir = tempfile::tempdir().unwrap();
+        openhydra_network::identity::Identity::load_or_create(&dir.path().join("k")).unwrap().libp2p_peer_id.to_string()
+    }
+
+    #[test]
+    fn a_pause_time_is_read_from_the_query_and_checked() {
+        let now = 1_000_000_000_000;
+        assert_eq!(pause_until("/control/pause", now), Ok(None));
+        assert_eq!(pause_until("/control/pause?", now), Ok(None));
+        assert_eq!(pause_until("/control/pause?x=1", now), Ok(None));
+        assert_eq!(pause_until(&format!("/control/pause?x=1&until_ms={}", now + 1), now), Ok(Some(now + 1)));
+        assert_eq!(pause_until(&format!("/control/pause?until_ms={}", now + MAX_PAUSE_MS), now), Ok(Some(now + MAX_PAUSE_MS)));
+        assert!(pause_until(&format!("/control/pause?until_ms={now}"), now).is_err(), "now is already past");
+        assert!(pause_until(&format!("/control/pause?until_ms={}", now + MAX_PAUSE_MS + 1), now).is_err());
+        assert!(pause_until("/control/pause?until_ms=-5", now).is_err());
+        assert!(pause_until("/control/pause?until_ms=1e12", now).is_err());
     }
 
     /// Adversarial review 29 Nov: "Announce now" is refused within MANUAL_ANNOUNCE_MIN_INTERVAL of

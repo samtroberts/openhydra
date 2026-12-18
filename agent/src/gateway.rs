@@ -45,6 +45,10 @@ use openhydra_network::handle::NetworkHandle;
 #[path = "gateway_responses.rs"]
 mod responses;
 
+/// The OpenAI image and speech routes (`POST /v1/images/generations`, `POST /v1/audio/speech`).
+#[path = "gateway_media.rs"]
+mod media_routes;
+
 /// Global backstop on concurrent generation workers (G3b), independent of the per-identity
 /// rate-limiter and always on. Each chat completion spawns a blocking OS thread that ties up
 /// a generation for seconds; without a ceiling a flood spread across many identities (each
@@ -155,6 +159,30 @@ struct OpenHydraOptions {
     /// (the [`FALLBACK_HEADER`] header says the same and wins).
     #[serde(default)]
     fallback: Option<String>,
+    /// Providers (libp2p peer ids) not to use for this request: the app's "try again on another
+    /// computer". At most [`MAX_AVOID`], each a peer id ([`parse_avoid`]).
+    #[serde(default)]
+    avoid: Vec<String>,
+    /// This computer only: the same as [`HERE_HEADER`] (the app's own chat sends this).
+    #[serde(default)]
+    here: bool,
+}
+
+/// The most providers one request may ask not to use.
+pub const MAX_AVOID: usize = 8;
+
+/// The request's `openhydra.avoid` list as a set, or `None` when it is too long or names something
+/// that isn't a peer id.
+pub fn parse_avoid(list: &[String]) -> Option<std::collections::HashSet<String>> {
+    if list.len() > MAX_AVOID {
+        return None;
+    }
+    list.iter()
+        .map(|p| {
+            let p = p.trim();
+            openhydra_network::handle::ed25519_pubkey_of_peer(p).ok().map(|_| p.to_string())
+        })
+        .collect()
 }
 
 /// The subset of OpenAI-compat `chat_template_kwargs` we read — the thinking toggle that
@@ -286,9 +314,40 @@ pub(crate) fn error_class(e: &crate::adapter::AdapterError) -> ErrorClass {
             (StatusCode::GATEWAY_TIMEOUT, "upstream_timeout")
         }
         AdapterError::Overloaded(_) => (StatusCode::SERVICE_UNAVAILABLE, "upstream_overloaded"),
+        // Every provider of the model said it isn't taking requests now (paused, outside its
+        // sharing hours, stopping). Nothing is wrong with them: a client should try later.
+        AdapterError::Closed(_) => (StatusCode::SERVICE_UNAVAILABLE, "provider_closed"),
         AdapterError::CardUnavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "card_provider_unavailable"),
+        // Nobody reached the provider (both behind routers and no relay, or it is off): a plain
+        // reason with a stable code (see `failure_text`).
+        AdapterError::Network(_) if unreachable_kind(e) == Some(false) => (StatusCode::SERVICE_UNAVAILABLE, "provider_unreachable"),
+        AdapterError::Network(_) if unreachable_kind(e) == Some(true) => (StatusCode::SERVICE_UNAVAILABLE, "relays_busy"),
         AdapterError::Network(_) => (StatusCode::BAD_GATEWAY, "upstream_error"),
         other => classify_error(&other.to_string()),
+    }
+}
+
+/// Whether a completion error is a provider no dial reached (`Some(false)`), or one the relays
+/// refused to dial for their limits (`Some(true)`); `None` for anything else.
+fn unreachable_kind(e: &crate::adapter::AdapterError) -> Option<bool> {
+    match e {
+        crate::adapter::AdapterError::Network(m) if m.contains(openhydra_network::event_loop::DIAL_FAILED_RELAY_LIMIT) => Some(true),
+        crate::adapter::AdapterError::Network(m) if m.contains(openhydra_network::event_loop::DIAL_FAILED_UNREACHABLE) => Some(false),
+        _ => None,
+    }
+}
+
+/// The text a completion error is answered with: for a provider that couldn't be reached, a plain
+/// sentence (live run 10 Dec, defect 5: the transport's own words reached people); else its text.
+fn failure_text(e: &crate::adapter::AdapterError, model: &str) -> String {
+    match unreachable_kind(e) {
+        Some(false) => format!(
+            "The computer that shares {model} couldn't be reached. It may be off or asleep, or both computers are behind routers and no relay could connect them. Try again later."
+        ),
+        Some(true) => format!(
+            "The computer that shares {model} couldn't be reached: the relays are turning away new connections from this computer for now. Try again in a minute."
+        ),
+        None => e.to_string(),
     }
 }
 
@@ -360,6 +419,10 @@ fn is_auto_model(model: &str) -> bool {
 struct AutoNeeds {
     /// The request offers tools (a coding agent): a model too small to call them reliably won't do.
     tools: bool,
+    /// The kind of media the request asks for (the image and speech routes), or `None` for a chat:
+    /// `auto` picks only among models of that kind by their names ([`crate::media::kind_of_model`]),
+    /// so a picture request never goes to a chat model, nor a chat to a picture model.
+    media: Option<crate::media::MediaKind>,
 }
 
 /// Which trusted source `openhydra/auto` took its model from (most trusted first).
@@ -647,6 +710,18 @@ fn without_own_machine(c: &crate::consumer::AutoCandidates) -> crate::consumer::
     c
 }
 
+/// `c` with only the models of the `media` kind, by their names (`None`: chat models, of no media
+/// kind): what `openhydra/auto` chooses among for a request of that kind.
+fn of_kind(c: &crate::consumer::AutoCandidates, media: Option<crate::media::MediaKind>) -> crate::consumer::AutoCandidates {
+    let keep = |m: &str| crate::media::kind_of_model(m) == media;
+    let mut c = c.clone();
+    c.providers.retain(|k| keep(&k.model_id));
+    c.card_models.retain(|m| keep(m));
+    c.swarm_card_models.retain(|m| keep(m));
+    c.card_providers.retain(|m, _| keep(m));
+    c
+}
+
 /// `c` without any of `models`: no provider, card or swarm card of them.
 fn without_models(c: &crate::consumer::AutoCandidates, models: &[String]) -> crate::consumer::AutoCandidates {
     let gone = |m: &String| models.contains(m);
@@ -782,7 +857,12 @@ impl Route {
             Route::Requested => "requested".into(),
             Route::Byok => "byok".into(),
             Route::SessionPin => "session-pin".into(),
-            Route::Auto(step, needs) => format!("auto:{}{}", step.label(), if needs.tools { "; tools" } else { "" }),
+            Route::Auto(step, needs) => format!(
+                "auto:{}{}{}",
+                step.label(),
+                if needs.tools { "; tools" } else { "" },
+                needs.media.map(|k| format!("; {}", k.word())).unwrap_or_default()
+            ),
         }
     }
 }
@@ -874,7 +954,8 @@ async fn resolve_model(
     let node = state.node.clone();
     let mut candidates = tokio::task::spawn_blocking(move || node.auto_candidates(min_authenticity))
         .await
-        .map_err(|_| "model resolution failed".to_string())??;
+        .map_err(|_| "model resolution failed".to_string())?
+        .map(|c| of_kind(&c, needs.media))?;
     // The pin follows the same rules as the operator's preferred model: in a private swarm it counts
     // only where the swarm reaches (this machine, the swarm's cards) and is served only by those
     // providers; elsewhere any provider, this machine's own first (audit 11 Nov, finding 5).
@@ -897,7 +978,8 @@ async fn resolve_model(
             node.auto_candidates(min_authenticity)
         })
         .await
-        .map_err(|_| "model resolution failed".to_string())??;
+        .map_err(|_| "model resolution failed".to_string())?
+        .map(|c| of_kind(&c, needs.media))?;
         picked = pick_auto(&candidates, preferred.as_deref(), needs);
     }
     match picked {
@@ -906,7 +988,10 @@ async fn resolve_model(
             let next = auto_alternates(&candidates, preferred.as_deref(), needs, &model, step, MAX_AUTO_ALTERNATES);
             Ok((model, Route::Auto(step, needs), only, next))
         }
-        Err(AutoMiss::Nothing) => Err(no_auto_model_message(&known)),
+        Err(AutoMiss::Nothing) => match needs.media {
+            Some(kind) => Err(media_routes::no_media_model_message(kind, &known)),
+            None => Err(no_auto_model_message(&known)),
+        },
         Err(AutoMiss::TooSmallForTools(small)) if candidates.swarm_credential_expired => {
             Err(format!("{}. {SWARM_CREDENTIAL_EXPIRED}", too_small_for_tools_message(&small)))
         }
@@ -992,6 +1077,99 @@ async fn list_pins(State(state): State<AppState>, headers: axum::http::HeaderMap
         .map(|(client, model, left)| json!({ "client": client, "model": model, "expires_in_secs": left }))
         .collect();
     Json(json!({ "pins": pins })).into_response()
+}
+
+/// What one model costs, from the providers that state a price.
+fn price_entry(offers: &[(String, crate::prices::Quoted)]) -> Value {
+    use crate::prices::format_usdc;
+    let offer = |(peer, q): &(String, crate::prices::Quoted)| {
+        json!({
+            "provider": peer,
+            "input_usdc_per_mtok": format_usdc(q.price.in_micros),
+            "output_usdc_per_mtok": format_usdc(q.price.out_micros),
+            "input_micros": q.price.in_micros,
+            "output_micros": q.price.out_micros,
+            "pay_to": q.pay_to,
+            // It takes payment from channels (x402 batch-settlement on Solana): the network, the
+            // token and the smallest deposit a channel opens with.
+            "channels": q.channel_offer.as_ref().map(|o| json!({ "network": o.network, "asset": o.asset, "min_deposit": o.extra.min_deposit, "pay_to": o.pay_to })),
+        })
+    };
+    json!({ "from": offers.first().map(offer), "offers": offers.iter().take(32).map(offer).collect::<Vec<_>>(), "priced_providers": offers.len() })
+}
+
+/// `GET /v1/openhydra/prices`: what the providers this gateway knows of say they charge, by model,
+/// cheapest first. Prices are each provider's own statement (an x402 v2 quote it answered with);
+/// `"settlement": "not-live"` says this version charges nothing for them. The call returns what is
+/// known now and, when some providers haven't been asked lately, starts asking them in the
+/// background (`"refreshing": true`): ask again in a few seconds for the rest.
+async fn list_prices(State(state): State<AppState>) -> Response {
+    let node = state.node.clone();
+    // Ask only when some provider's prices are unknown or old; say so, so the caller knows to ask
+    // again (and knows, when it is false, that this is all there is for now).
+    // (Counted off the async threads: it asks the network layer, which blocks.)
+    let counter = state.node.clone();
+    let due = tokio::task::spawn_blocking(move || counter.prices_due(crate::swarms::now_unix_ms())).await.unwrap_or(0) > 0;
+    if due && !node.prices_refreshing() {
+        let asker = state.node.clone();
+        tokio::task::spawn_blocking(move || asker.refresh_prices(crate::swarms::now_unix_ms()));
+    }
+    let models: serde_json::Map<String, Value> = node.price_list().iter().map(|(m, offers)| (m.clone(), price_entry(offers))).collect();
+    let live = node.channels().is_some();
+    Json(json!({ "unit": "usdc_per_mtok", "asset": "USDC", "network": crate::prices::NETWORK_BASE, "settlement": if live { "live" } else { "not-live" }, "refreshing": due || node.prices_refreshing(), "models": models })).into_response()
+}
+
+/// `GET /v1/openhydra/channels`: this node's payment channels (x402 `batch-settlement` on Solana),
+/// one per provider it pays from one: deposit, spent, remaining and what is at risk (signed but not
+/// yet confirmed). 404 when this node has no wallet for channels.
+async fn list_channels(State(state): State<AppState>) -> Response {
+    let node = state.node.clone();
+    match tokio::task::spawn_blocking(move || node.channels()).await.ok().flatten() {
+        Some(channels) => Json(json!({ "channels": channels })).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "this node has no wallet for payment channels" }))).into_response(),
+    }
+}
+
+/// Moving money from this node's wallet takes a gateway with an API key: on an open gateway any
+/// program on this computer could.
+fn money_needs_a_key(state: &AppState) -> Option<Response> {
+    state.api_key.is_none().then(|| (StatusCode::FORBIDDEN, Json(json!({ "error": "set an API key on this gateway to open or close payment channels through it" }))).into_response())
+}
+
+/// `POST /v1/openhydra/channels` `{"provider": "<libp2p id>", "amount": "5.00"}`: open a payment
+/// channel with that provider holding `amount` USDC from this node's wallet, or top up the one
+/// there is. The provider's quote must offer channels (see `/v1/openhydra/prices`). Answers with
+/// the channel once the deposit is on chain.
+async fn open_channel(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    if let Some(refused) = money_needs_a_key(&state) {
+        return refused;
+    }
+    let provider = body.get("provider").and_then(Value::as_str).unwrap_or("").to_string();
+    let amount = match body.get("amount").and_then(Value::as_str).map(crate::prices::parse_usdc) {
+        Some(Ok(a)) if a > 0 => a,
+        _ => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "amount must be plain USDC text, such as \"5.00\", above 0 and at most 1,000" }))).into_response(),
+    };
+    let node = state.node.clone();
+    match tokio::task::spawn_blocking(move || node.open_channel(&provider, amount)).await {
+        Ok(Ok(channel)) => Json(json!({ "channel": channel })).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "opening the channel stopped" }))).into_response(),
+    }
+}
+
+/// `POST /v1/openhydra/channels/close` `{"provider": "<libp2p id>"}`: ask that provider to close
+/// the channel now and return what is unspent to this node's wallet.
+async fn close_channel(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    if let Some(refused) = money_needs_a_key(&state) {
+        return refused;
+    }
+    let provider = body.get("provider").and_then(Value::as_str).unwrap_or("").to_string();
+    let node = state.node.clone();
+    match tokio::task::spawn_blocking(move || node.close_channel(&provider)).await {
+        Ok(Ok(())) => Json(json!({ "closed": true })).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "closing the channel stopped" }))).into_response(),
+    }
 }
 
 /// `POST /v1/openhydra/pins/clear` `{"client": "claude-cli"}`: drop the caller's `/model` choice for
@@ -1304,6 +1482,14 @@ fn openhydra_block(summary: &ServeSummary, wall: std::time::Duration, ttft: std:
         // shown under the reply, so a person always knows where their prompt went.
         "served_on": summary.served_on.key(),
         "served_on_text": summary.served_on.phrase(),
+        // About this one answer (the app's "About this answer"): who answered, how it got here, its
+        // receipt's number, whether its question may be replayed to check the answer, and the speed
+        // this gateway measured.
+        "provider": (!summary.provider.is_empty()).then(|| summary.provider.clone()),
+        "route": summary.facts.route,
+        "receipt": summary.facts.receipt_nonce.map(|n| json!({ "nonce": hex::encode(n) })),
+        "audit_copy": summary.facts.audit_copy,
+        "measured_tps": summary.facts.measured_tps_tenths.map(|t| t as f64 / 10.0),
         "engine": {
             "native_tps": rate(e.eval_count, e.eval_duration_ns),
             "prefill_tps": rate(e.prompt_eval_count, e.prompt_eval_duration_ns),
@@ -1456,8 +1642,11 @@ fn spawn_worker(
     min_authenticity: Option<openhydra_protocol::trust::AuthenticityTier>,
     fallback: Option<crate::cards::CardFallback>,
     whole: bool,
+    avoid: std::collections::HashSet<String>,
     gen_permit: OwnedSemaphorePermit,
     remember: Option<(Arc<SessionModels>, String)>,
+    // The request is for this computer only ([`HERE_HEADER`]).
+    here: bool,
 ) -> (
     EventRx,
     std::time::Instant,
@@ -1490,7 +1679,7 @@ fn spawn_worker(
                 delivered.set(true);
                 on_delta(d)
             };
-            let result = node.complete(&model, messages.clone(), max_tokens, temperature, tools.clone(), think, min_authenticity, only.as_ref(), fallback, whole, &cancel, &mut track);
+            let result = node.complete_avoiding(&model, messages.clone(), max_tokens, temperature, tools.clone(), think, min_authenticity, only.as_ref(), fallback, whole, &avoid, &cancel, &mut track);
             match result {
                 Ok(mut summary) => {
                     let (kept, dropped) = filter_tool_calls(std::mem::take(&mut summary.tool_calls), &offered);
@@ -1506,6 +1695,14 @@ fn spawn_worker(
                     return;
                 }
                 Err(e) => {
+                    // Held here, and this computer's own provider found the engine that had it gone
+                    // (stopped, here or outside the app): the request's own answer, from the first
+                    // send (18 Dec 2026: "that computer couldn't finish the answer" for about 75 s,
+                    // until the provider's list caught up). An error the engine gave stays an error.
+                    if here && !delivered.get() && matches!(&e, crate::adapter::AdapterError::Provider(m) if m == crate::adapter::NOT_RUNNING_THERE) {
+                        let _ = tx.blocking_send(GatewayEvent::Error(not_here_words(&model), (StatusCode::SERVICE_UNAVAILABLE, "not_here"), None));
+                        return;
+                    }
                     let e = if own_machine { own_machine_failure(&model, e) } else { e };
                     let cancelled = cancel() || matches!(e, crate::adapter::AdapterError::Cancelled(_));
                     if let Some((next_model, _, _)) = choices.peek().filter(|_| !delivered.get() && !cancelled) {
@@ -1519,10 +1716,10 @@ fn spawn_worker(
                     // Every choice failed: say what was tried before the last (review 11 Nov: only the
                     // last choice's error reached the client).
                     let text = if skipped.is_empty() {
-                        e.to_string()
+                        failure_text(&e, &model)
                     } else {
                         let before: Vec<String> = skipped.iter().map(|(m, why)| format!("`{m}` ({why})")).collect();
-                        format!("openhydra/auto tried {}, then `{model}`, and none could answer: {e}", before.join(", then "))
+                        format!("openhydra/auto tried {}, then `{model}`, and none could answer: {}", before.join(", then "), failure_text(&e, &model))
                     };
                     let _ = tx.blocking_send(GatewayEvent::Error(text, error_class(&e), error_details(&e)));
                     return;
@@ -1567,7 +1764,7 @@ fn own_machine_failure(model: &str, e: crate::adapter::AdapterError) -> crate::a
 
 async fn chat_completions(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
+    mut headers: axum::http::HeaderMap,
     body: Result<Json<ChatRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     // Malformed JSON / wrong content-type → 400, OpenAI-shaped (not axum's plain text).
@@ -1577,6 +1774,9 @@ async fn chat_completions(
             return openai_error(StatusCode::BAD_REQUEST, &rej.body_text(), "invalid_request_error")
         }
     };
+    if req.openhydra.as_ref().is_some_and(|o| o.here) {
+        headers.insert(HERE_HEADER, axum::http::HeaderValue::from_static("1"));
+    }
     state.metrics.incr_chat();
     if let Some(resp) = validate(&req) {
         return resp;
@@ -1611,8 +1811,10 @@ async fn chat_completions(
         req.temperature,
         req.tools,
         think,
-        req.openhydra.and_then(|o| o.fallback),
+        req.openhydra.as_ref().and_then(|o| o.fallback.clone()),
+        req.openhydra.map(|o| o.avoid).unwrap_or_default(),
         !stream,
+        None,
     )
     .await
     {
@@ -1644,7 +1846,32 @@ enum DispatchErr {
     /// The fallback choice ([`FALLBACK_HEADER`] or `openhydra.fallback`) isn't `ask`,
     /// `same-version` or `never`.
     BadFallback,
+    /// `openhydra.avoid` is too long or names something that isn't a peer id.
+    BadAvoid,
+    /// The request is for this computer only ([`HERE_HEADER`]) and it doesn't serve the model now.
+    NotHere(String),
+    /// The model is a decision model of this computer's engine: it doesn't chat (18 Dec 2026).
+    Decision(String),
 }
+
+/// The request header the app's own chat sets (`1`) for a model it shows as this computer's (17 Dec
+/// 2026): only this computer's own provider may answer it; when it doesn't serve the model, the
+/// request fails, and never goes to another computer that announces the same name.
+pub const HERE_HEADER: &str = "x-openhydra-here";
+
+/// What a chat naming a decision model of this computer is told (18 Dec 2026): what it is, and that
+/// OpenHydra can't ask it that way. True of every engine, and it names none.
+pub(crate) fn decision_words(model: &str) -> String {
+    format!("{model} is a decision model: it answers yes or no, picks a label or gives a score, and doesn't chat. OpenHydra can't ask it that way yet, so this request wasn't sent anywhere.")
+}
+
+/// What a request for this computer only is told when it doesn't serve the model now.
+fn not_here_words(model: &str) -> String {
+    format!("{model} isn't available on this computer now. Start the engine that has it, and make sure sharing is on, then try again. The chat wasn't sent anywhere else.")
+}
+
+/// What a request with a bad `openhydra.avoid` is told.
+pub const BAD_AVOID: &str = "openhydra.avoid must list at most 8 computer ids (libp2p peer ids)";
 
 /// The request header a client sets to require a minimum authenticity tier (`A0`–`A3`) for its
 /// request: providers below it aren't used, and a request no provider qualifies for fails saying so.
@@ -1682,8 +1909,12 @@ async fn spawn_dispatch(
     tools: Vec<Value>,
     think: Option<bool>,
     body_fallback: Option<String>,
+    // The request's `openhydra.avoid` (only the chat completions surface takes one).
+    avoid: Vec<String>,
     // Its client takes the reply whole, not streamed (#3).
     whole: bool,
+    // The kind of media asked for (the image and speech routes), `None` for a chat.
+    media: Option<crate::media::MediaKind>,
 ) -> Result<(String, Route, EventRx, std::time::Instant), DispatchErr>
 {
     // AUP floor: refuse a policy-violating request before spending a discovery/route on it.
@@ -1708,6 +1939,15 @@ async fn spawn_dispatch(
             None => return Err(DispatchErr::BadFallback),
         },
     };
+    let Some(avoid) = parse_avoid(&avoid) else { return Err(DispatchErr::BadAvoid) };
+    // A decision model on this computer doesn't chat: said plainly, and not looked for elsewhere.
+    if !is_auto_model(requested_model) {
+        let node = state.node.clone();
+        let m = requested_model.to_string();
+        if tokio::task::spawn_blocking(move || node.decision_here(&m)).await.unwrap_or(false) {
+            return Err(DispatchErr::Decision(requested_model.to_string()));
+        }
+    }
     // G3b: acquire the global generation slot BEFORE any (blocking) discovery work, so the backstop
     // bounds resolution too.
     let gen_permit = match state.gen_limiter.clone().try_acquire_owned() {
@@ -1719,10 +1959,27 @@ async fn spawn_dispatch(
     };
     // Resolve `openhydra/auto` (and, on the Anthropic surface, an unservable id) to a concrete
     // model. BYOK-mapped ids are recognised inside `resolve_model` so they're never rewritten.
-    let needs = AutoNeeds { tools: !tools.is_empty() };
+    let needs = AutoNeeds { tools: !tools.is_empty(), media };
     let (model, route, only, next) = resolve_model(state, requested_model, fallback_unservable, session_override, min_authenticity, needs)
         .await
         .map_err(DispatchErr::NoModels)?;
+    // The app's chat with a model of this computer: its own provider, or nobody (17 Dec 2026).
+    let here = headers.get(HERE_HEADER).is_some_and(|v| v.as_bytes() == b"1");
+    let (only, next) = if here {
+        let node = state.node.clone();
+        let m = model.clone();
+        let me = node.self_provider().map(str::to_string);
+        let serves = match &me {
+            Some(_) => tokio::task::spawn_blocking(move || node.serves_here(&m)).await.unwrap_or(false),
+            None => false,
+        };
+        match me.filter(|_| serves) {
+            Some(me) => (Some(std::collections::HashSet::from([me])), Vec::new()),
+            None => return Err(DispatchErr::NotHere(model)),
+        }
+    } else {
+        (only, next)
+    };
     // BYOK (#34): a mapped model is served by calling the hosted backend directly, bypassing the
     // swarm. The key is the caller's `X-Provider-Api-Key` if present, else the operator's.
     let (rx, started) = if let Some(provider) = state.byok.provider_for(&model) {
@@ -1747,7 +2004,7 @@ async fn spawn_dispatch(
         let remember = matches!(route, Route::Auto(..)).then(|| (state.last_auto.clone(), session_key(headers, state.api_key.as_deref().map(String::as_str))));
         let first = (model.clone(), only, own_machine);
         let next = next.into_iter().map(|(m, step, only)| (m, only, step == AutoStep::OwnMachine)).collect();
-        spawn_worker(state.node.clone(), first, next, messages, max_tokens, temperature, tools, think, min_authenticity, fallback, whole, gen_permit, remember)
+        spawn_worker(state.node.clone(), first, next, messages, max_tokens, temperature, tools, think, min_authenticity, fallback, whole, avoid, gen_permit, remember, here)
     };
     Ok((model, route, rx, started))
 }
@@ -1779,6 +2036,9 @@ fn dispatch_err_openai(e: DispatchErr) -> Response {
             &format!("{FALLBACK_HEADER} (or openhydra.fallback) must be one of ask, same-version, never"),
             "invalid_request_error",
         ),
+        DispatchErr::BadAvoid => openai_error(StatusCode::BAD_REQUEST, BAD_AVOID, "invalid_request_error"),
+        DispatchErr::NotHere(m) => openai_error(StatusCode::SERVICE_UNAVAILABLE, &not_here_words(&m), "not_here"),
+        DispatchErr::Decision(m) => openai_error(StatusCode::BAD_REQUEST, &decision_words(&m), "invalid_request_error"),
     }
 }
 
@@ -1856,6 +2116,7 @@ fn spawn_byok_worker(
                         stopped: false,
                         hit_token_limit: outcome.hit_token_limit,
                         load: None,
+                        statement: None,
                     },
                     discover_ns: 0,
                     proxy_roundtrip_ns: 0,
@@ -1869,6 +2130,8 @@ fn spawn_byok_worker(
                     card_fallback: None,
                     served_on: crate::serve::ServedOn::HostedApi(byok_display_name(provider).into()),
                     auto_skipped: Vec::new(),
+                    facts: Default::default(),
+                    engine_gone: false,
                 };
                 let _ = tx.blocking_send(GatewayEvent::Done(Box::new(summary)));
             }
@@ -2408,6 +2671,9 @@ fn dispatch_err_anthropic(e: DispatchErr) -> Response {
             &format!("{FALLBACK_HEADER} must be one of ask, same-version, never"),
             "invalid_request_error",
         ),
+        DispatchErr::BadAvoid => anthropic_error(StatusCode::BAD_REQUEST, BAD_AVOID, "invalid_request_error"),
+        DispatchErr::NotHere(m) => anthropic_error(StatusCode::SERVICE_UNAVAILABLE, &not_here_words(&m), "api_error"),
+        DispatchErr::Decision(m) => anthropic_error(StatusCode::BAD_REQUEST, &decision_words(&m), "invalid_request_error"),
     }
 }
 
@@ -2528,7 +2794,9 @@ async fn messages(
         None,
         // The Anthropic surface takes the fallback choice from the header only.
         None,
+        Vec::new(),
         !stream,
+        None,
     )
     .await
     {
@@ -2787,11 +3055,17 @@ async fn list_models(State(state): State<AppState>) -> Response {
     if !models.is_empty() {
         data.push(json!({ "id": AUTO_MODEL_ID, "object": "model", "created": 0, "owned_by": "openhydra" }));
     }
-    data.extend(
-        models
-            .iter()
-            .map(|m| json!({ "id": m, "object": "model", "created": 0, "owned_by": "openhydra" })),
-    );
+    // A model some provider states a price for carries the lowest one (per token, in USDC, as text,
+    // the way API catalogues write it). Only what is already known: listing models asks nobody.
+    let prices = state.node.price_list();
+    let per_token = |micros_per_mtok: u64| format!("{:.12}", micros_per_mtok as f64 / 1e12).trim_end_matches('0').trim_end_matches('.').to_string();
+    data.extend(models.iter().map(|m| {
+        let mut entry = json!({ "id": m, "object": "model", "created": 0, "owned_by": "openhydra" });
+        if let Some((_, q)) = prices.get(m).and_then(|o| o.first()) {
+            entry["pricing"] = json!({ "prompt": per_token(q.price.in_micros), "completion": per_token(q.price.out_micros), "currency": "USDC", "settlement": "not-live" });
+        }
+        entry
+    }));
     Json(json!({ "object": "list", "data": data })).into_response()
 }
 
@@ -3099,6 +3373,8 @@ pub fn router(
     hf_tokenizers: Option<Arc<crate::hf_tokenizer::HfTokenizers>>,
     audit_replay: bool,
     assurance: openhydra_protocol::trust::AssurancePolicy,
+    // Payment channels: this node's buyer desk (`--channel-wallet`), or None.
+    buyer: Option<crate::paychan::buyer::Buyer<crate::http::ReqwestClient>>,
 ) -> Router {
     let node = match store {
         Some(s) => {
@@ -3122,6 +3398,11 @@ pub fn router(
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
+    let node = match buyer {
+        Some(b) => node.with_payment_channels(b),
+        None => node,
+    };
+    let stopping = Arc::clone(&stats);
     let node = node
         .with_stats(stats)
         .with_self_provider(self_provider)
@@ -3164,6 +3445,14 @@ pub fn router(
             }
         });
     }
+    // The source link picked per model name, for the app (display only), every 10 s.
+    {
+        let node = Arc::clone(&node);
+        std::thread::spawn(move || loop {
+            node.publish_model_sources();
+            std::thread::sleep(Duration::from_secs(10));
+        });
+    }
     // Publish the consumer's give-to-get view (earned reputation of providers we've used +
     // give-side credit balances) to the status endpoint every 2s. A plain std thread: the
     // reads are sync mutex snapshots, so it never touches the tokio runtime.
@@ -3200,9 +3489,18 @@ pub fn router(
         .route("/v1/messages", post(messages))
         .route("/v1/responses", post(responses::responses))
         .route("/v1/embeddings", post(embeddings))
+        .route("/v1/images/generations", post(media_routes::images_generations))
+        .route("/v1/audio/speech", post(media_routes::audio_speech))
+        .route("/v1/images/edits", post(media_routes::not_supported))
+        .route("/v1/images/variations", post(media_routes::not_supported))
+        .route("/v1/audio/transcriptions", post(media_routes::not_supported))
+        .route("/v1/audio/translations", post(media_routes::not_supported))
         .route("/v1/models", get(list_models))
         .route("/v1/openhydra/pins", get(list_pins))
+        .route("/v1/openhydra/prices", get(list_prices))
         .route("/v1/openhydra/pins/clear", post(clear_pin))
+        .route("/v1/openhydra/channels", get(list_channels).post(open_channel))
+        .route("/v1/openhydra/channels/close", post(close_channel))
         .route_layer(middleware::from_fn_with_state(state.clone(), rate_limit))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_api_key));
     let metrics = Router::new()
@@ -3213,6 +3511,40 @@ pub fn router(
         .merge(metrics)
         .merge(v1)
         .with_state(state)
+        .layer(middleware::from_fn_with_state(stopping, stop_gate))
+}
+
+/// A stopping gateway (asked over its status API, `POST /control/stop`) takes no new request: each
+/// is told 503 "stopping". The ones it took are counted until their answer is in hand whole, or, for
+/// a streamed answer, until it has been sent whole or its caller went away, so the stop can wait for
+/// them (11 Dec 2026, second change).
+async fn stop_gate(State(stats): State<Arc<crate::status::TransferStats>>, req: Request, next: Next) -> Response {
+    use axum::body::HttpBody as _;
+    if !stats.gate.begin_request() {
+        let mut resp = openai_error(StatusCode::SERVICE_UNAVAILABLE, "this gateway is stopping", "stopping");
+        resp.headers_mut().insert(axum::http::header::CONNECTION, axum::http::HeaderValue::from_static("close"));
+        return resp;
+    }
+    struct Counted(Arc<crate::status::TransferStats>);
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.gate.end_request(unix_now_ms());
+        }
+    }
+    // Ends with this request even when the caller goes away before the answer (the future dropped).
+    let counted = Counted(stats);
+    let resp = next.run(req).await;
+    // An answer of a known size is whole already: nothing more to wait for.
+    if resp.body().size_hint().exact().is_some() {
+        drop(counted);
+        return resp;
+    }
+    let (parts, body) = resp.into_parts();
+    let guarded = body.into_data_stream().map(move |chunk| {
+        let _hold = &counted; // counted for the body's whole lifetime
+        chunk
+    });
+    Response::from_parts(parts, Body::from_stream(guarded))
 }
 
 /// Run the gateway, blocking. Builds its own multi-thread tokio runtime and serves until
@@ -3274,15 +3606,16 @@ pub fn serve_http(
     hf_tokenizers: Option<Arc<crate::hf_tokenizer::HfTokenizers>>,
     audit_replay: bool,
     assurance: openhydra_protocol::trust::AssurancePolicy,
+    buyer: Option<crate::paychan::buyer::Buyer<crate::http::ReqwestClient>>,
 ) -> std::io::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(bind).await?;
+        let listener = tokio::net::TcpListener::bind(bind).await.inspect_err(|e| crate::addr_in_use::note(bind, e))?;
         let local = listener.local_addr()?;
         if !local.ip().is_loopback() && self_provider.is_some() {
             tracing::warn!(%local, "this gateway is reachable from other machines: its own provider's Device and Private models are not listed or routed here (bind it to 127.0.0.1 to use them)");
         }
-        let mut app = router(net, economy, stats, api_key, store, aup, rate_limit_cfg, trusted_proxy, byok, embeddings_cfg, self_provider, local.ip().is_loopback(), cards, seeds, creds, provider_attest, logprob_refs, logprob_registry, hf_tokenizers, audit_replay, assurance);
+        let mut app = router(net, economy, stats, api_key, store, aup, rate_limit_cfg, trusted_proxy, byok, embeddings_cfg, self_provider, local.ip().is_loopback(), cards, seeds, creds, provider_attest, logprob_refs, logprob_registry, hf_tokenizers, audit_replay, assurance, buyer);
         // A loopback-only gateway answers only requests addressed to loopback (DNS rebinding:
         // a web page can point its own host name at 127.0.0.1, but not change the Host header the
         // browser sends). A gateway bound to a LAN/public address is reached by other names, so it
@@ -3301,6 +3634,30 @@ pub fn serve_http(
 mod tests {
     use super::*;
     use crate::adapter::EngineMetrics;
+
+    /// Live run 10 Dec, defect 5: two computers behind routers and no relay: the reply is a plain
+    /// sentence with a stable code, not the transport's text.
+    #[test]
+    fn live1210_an_unreachable_provider_is_said_plainly() {
+        use crate::adapter::AdapterError;
+        let e = AdapterError::Network(format!("proxy_forward: {}", openhydra_network::event_loop::DIAL_FAILED_UNREACHABLE));
+        assert_eq!(error_class(&e), (StatusCode::SERVICE_UNAVAILABLE, "provider_unreachable"));
+        let text = failure_text(&e, "qwen2.5:0.5b");
+        assert!(text.starts_with("The computer that shares qwen2.5:0.5b couldn't be reached."), "{text}");
+        assert!(!text.contains("proxy_forward") && !text.contains("dial") && !text.contains("network:"), "{text}");
+        let busy = AdapterError::Network(format!("proxy_forward: {}", openhydra_network::event_loop::DIAL_FAILED_RELAY_LIMIT));
+        assert_eq!(error_class(&busy), (StatusCode::SERVICE_UNAVAILABLE, "relays_busy"));
+        assert!(!failure_text(&busy, "m").contains("dial"));
+        // The completion worker answers with that text (not the error's own).
+        let src = include_str!("gateway.rs");
+        let site = &src[..src.find("#[cfg(test)]\nmod tests {").unwrap()];
+        assert!(site.contains("let text = if skipped.is_empty() {\n                        failure_text(&e, &model)"));
+        assert!(site.contains("none could answer: {}\", before.join(\", then \"), failure_text(&e, &model))"));
+        // Anything else keeps its own text and class.
+        let other = AdapterError::Network("stream stalled (no progress before deadline)".into());
+        assert_eq!(failure_text(&other, "m"), other.to_string());
+        assert_eq!(error_class(&other), (StatusCode::BAD_GATEWAY, "upstream_error"));
+    }
 
     #[test]
     fn the_min_authenticity_header_names_a_tier() {
@@ -3368,6 +3725,25 @@ mod tests {
         assert_eq!(auto_choice_text("qwen2.5-coder:1.5b", "on your machine"), "`qwen2.5-coder:1.5b` on your machine");
     }
 
+    #[test]
+    fn every_reply_says_who_answered_how_and_its_receipt() {
+        let one = std::time::Duration::from_secs(1);
+        let mut s = summary(3, 5);
+        let b = openhydra_block(&s, one, one);
+        for k in ["provider", "route", "receipt", "measured_tps"] {
+            assert!(b[k].is_null(), "{k}: nothing claimed when not known");
+        }
+        assert_eq!(b["audit_copy"], false);
+        s.provider = PEER.into();
+        s.facts = crate::serve::AnswerFacts { route: Some("relayed"), receipt_nonce: Some([0xab; 16]), audit_copy: true, measured_tps_tenths: Some(423) };
+        let b = openhydra_block(&s, one, one);
+        assert_eq!(b["provider"], PEER);
+        assert_eq!(b["route"], "relayed");
+        assert_eq!(b["receipt"]["nonce"], "ab".repeat(16));
+        assert_eq!(b["audit_copy"], true);
+        assert_eq!(b["measured_tps"], 42.3);
+    }
+
     fn summary(tokens: u64, prompt: u64) -> ServeSummary {
         ServeSummary {
             tokens,
@@ -3379,6 +3755,7 @@ mod tests {
                 stopped: false,
                 hit_token_limit: false,
                 load: None,
+                statement: None,
             },
             proxy_roundtrip_ns: 600_000_000,
             discover_ns: 1_000_000,
@@ -3392,6 +3769,8 @@ mod tests {
             card_fallback: None,
             served_on: Default::default(),
             auto_skipped: Vec::new(),
+            facts: Default::default(),
+            engine_gone: false,
         }
     }
 
@@ -3484,6 +3863,7 @@ mod tests {
             None,
             false,
             openhydra_protocol::trust::AssurancePolicy::OPEN,
+            None,
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -3509,6 +3889,60 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         out.lines().next().unwrap_or_default().to_string()
+    }
+
+    /// The prices route answers over HTTP on the real router (it counts who is still to be asked
+    /// through the network layer, which must not block an async thread), is behind the key like
+    /// every other route, and with no provider known says so: nothing listed, nothing being asked.
+    #[tokio::test]
+    async fn the_prices_route_answers_and_is_behind_the_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let key = format!("oh-{}", "ef".repeat(32));
+        let (port, _dir) = serve_test_gateway(Some(&key)).await;
+        assert!(get_status(port, "/v1/openhydra/prices", &[]).await.contains(" 401 "), "no key");
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(format!("GET /v1/openhydra/prices HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 200 "), "got: {out}");
+        let body: Value = serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap_or("")).expect("a JSON body");
+        assert_eq!(body["settlement"], "not-live", "it says nothing is charged");
+        assert_eq!(body["unit"], "usdc_per_mtok");
+        assert_eq!(body["network"], crate::prices::NETWORK_BASE);
+        assert_eq!(body["refreshing"], false, "nobody to ask");
+        assert!(body["models"].as_object().is_some_and(|m| m.is_empty()));
+        // The models list still answers too (its prices come from the same cache).
+        assert!(models_status(port, &[&format!("Authorization: Bearer {key}")]).await.contains(" 200 "));
+    }
+
+    /// The payment-channel routes: behind the key like the rest; a node with no wallet for channels
+    /// says so; and a gateway without a key moves no money (anything on this computer could ask it).
+    #[tokio::test]
+    async fn the_channel_routes_are_behind_the_key_and_move_no_money_without_one() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn send(port: u16, method: &str, path: &str, headers: &[&str], body: &str) -> String {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let extra: String = headers.iter().map(|h| format!("{h}\r\n")).collect();
+            s.write_all(format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        }
+        let key = format!("oh-{}", "ab".repeat(32));
+        let (port, _dir) = serve_test_gateway(Some(&key)).await;
+        let auth = format!("Authorization: Bearer {key}");
+        assert!(send(port, "GET", "/v1/openhydra/channels", &[], "").await.contains(" 401 "), "no key");
+        let listed = send(port, "GET", "/v1/openhydra/channels", &[&auth], "").await;
+        assert!(listed.contains(" 404 ") && listed.contains("no wallet for payment channels"), "{listed}");
+        let bad = send(port, "POST", "/v1/openhydra/channels", &[&auth], r#"{"provider":"p","amount":"lots"}"#).await;
+        assert!(bad.contains(" 400 "), "{bad}");
+        let open = send(port, "POST", "/v1/openhydra/channels", &[&auth], r#"{"provider":"p","amount":"5.00"}"#).await;
+        assert!(open.contains(" 502 ") && open.contains("no wallet"), "{open}");
+        // Open (no key at all): listing is fine, moving money isn't.
+        let (open_port, _dir2) = serve_test_gateway(None).await;
+        let refused = send(open_port, "POST", "/v1/openhydra/channels", &[], r#"{"provider":"p","amount":"5.00"}"#).await;
+        assert!(refused.contains(" 403 ") && refused.contains("set an API key"), "{refused}");
+        assert!(send(open_port, "POST", "/v1/openhydra/channels/close", &[], r#"{"provider":"p"}"#).await.contains(" 403 "));
     }
 
     /// Review 26 Nov: with our key in `x-api-key`, any Bearer at all gets in, and the rate limiter
@@ -3584,6 +4018,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_avoid_list_that_isnt_peer_ids_is_refused() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (port, _dir) = serve_test_gateway(None).await;
+        for avoid in [r#"["not-a-peer"]"#, &format!("[{}]", vec![format!("{:?}", PEER); 9].join(","))] {
+            let body = format!(r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"openhydra":{{"avoid":{avoid}}}}}"#);
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            assert!(out.lines().next().unwrap_or_default().contains(" 400 "), "{out}");
+            assert!(out.contains(BAD_AVOID), "{out}");
+        }
+    }
+
+    /// 18 Dec 2026 (E1, both systems): llama.cpp stopped while this computer's own provider still
+    /// listed its model. A chat held here is told at once that the model isn't available on this
+    /// computer (the designed words, with "Ask another computer"), not "that computer couldn't finish
+    /// the answer" for about 75 s; and the provider looks at its engines again. Not held here, the
+    /// provider's own words stand; an engine that answered with an error of its own stays an error.
+    #[test]
+    fn a_chat_held_here_whose_engine_was_stopped_is_told_not_here_at_once() {
+        use std::io::{Read, Write};
+        struct Stale(crate::adapters::llama_cpp::LlamaCppAdapter<crate::http::ReqwestClient>);
+        impl EngineAdapter for Stale {
+            fn engine_name(&self) -> &'static str {
+                "llama.cpp"
+            }
+            // Listed as detection last saw it: the engine was stopped since.
+            fn detect_models(&self) -> Result<Vec<crate::adapter::DetectedModel>, crate::adapter::AdapterError> {
+                Ok(vec![crate::adapter::DetectedModel { engine_ref: "m".into(), canonical_id: String::new(), family: String::new(), params: String::new(), quant: String::new(), size_bytes: 0, weight_digest: String::new(), tool_calling: Default::default(), decision: Default::default() }])
+            }
+            fn serve_stream(&self, r: &InferenceRequest, on: &mut dyn FnMut(&str)) -> Result<crate::adapter::ServeOutcome, crate::adapter::AdapterError> {
+                self.0.serve_stream(r, on)
+            }
+        }
+        openhydra_network::node::disable_mdns();
+        let start = |dir: &std::path::Path| {
+            NetworkHandle::start(openhydra_network::node::NodeConfig {
+                identity_path: dir.join("id.key"),
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".into()],
+                bootstrap_peers: vec![],
+                enable_peer_relay: false,
+                enable_connection_reversal: false,
+                pcp_gateway: None,
+                public_relays: openhydra_network::relay::PublicRelays::Off,
+                reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+                consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+                provides: false,
+            })
+            .unwrap()
+        };
+        // Engine addresses: nothing listening (stopped), and one that answers with its own error.
+        let stopped = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let failing = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(mut c) = c else { continue };
+                let mut b = [0u8; 8192];
+                let _ = c.read(&mut b);
+                let body = r#"{"error":{"message":"boom"}}"#;
+                let _ = c.write_all(format!("HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            }
+        });
+        for (port, here, words, etype) in [
+            (stopped, true, "m isn't available on this computer now", "not_here"),
+            (stopped, false, crate::adapter::NOT_RUNNING_THERE, "upstream_error"),
+            (failing, true, "couldn't finish the answer", "upstream_error"),
+        ] {
+            let (pdir, cdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let cnet = start(cdir.path());
+            let stats = Arc::new(crate::status::TransferStats::default());
+            let pnet = start(pdir.path());
+            let me = pnet.libp2p_peer_id().to_string();
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            let addr = loop {
+                match pnet.status().unwrap().listen_addrs.into_iter().find(|a| a.starts_with("/ip4/127.0.0.1/tcp/")) {
+                    Some(a) => break a,
+                    None => {
+                        assert!(std::time::Instant::now() < until, "no listen address");
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            };
+            let provider = Arc::new(
+                crate::provider::Provider::new(Stale(crate::live_llamacpp(&format!("http://127.0.0.1:{port}")).unwrap()), pnet)
+                    .with_shared_models(["m"])
+                    .with_self_consumer(Some(cnet.libp2p_peer_id().to_string()))
+                    .with_stats(Arc::clone(&stats)),
+            );
+            let _ = provider.announce_models();
+            {
+                let p = Arc::clone(&provider);
+                std::thread::spawn(move || p.run_inbound(Duration::from_millis(20), Duration::from_secs(3600), 2));
+            }
+            cnet.pin_peer_addrs(&me, &[addr]).unwrap();
+            let node = Arc::new(ConsumerNode::new(cnet).with_self_provider(Some(me.clone())));
+            assert!(node.serves_here("m"), "the provider still lists it");
+            let permit = Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned().unwrap();
+            let msgs = vec![ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }];
+            let only = Some(std::collections::HashSet::from([me.clone()]));
+            let t = std::time::Instant::now();
+            let (mut rx, _) = spawn_worker(node, ("m".into(), only, false), Vec::new(), msgs, Some(4), None, Vec::new(), None, None, None, false, Default::default(), permit, None, here);
+            let mut last = None;
+            while let Some(ev) = rx.blocking_recv() {
+                last = Some(ev);
+            }
+            let Some(GatewayEvent::Error(text, (_, kind), _)) = last else { panic!("{port} {here}: no error") };
+            assert!(text.contains(words) && kind == etype, "here {here}: {kind}: {text}");
+            assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+            // The provider looks at its engines again when the engine is gone, not for its own error
+            // (it notes that just after sending its answer).
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while stats.announce_requests.requested() == 0 && port == stopped && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(stats.announce_requests.requested(), u64::from(port == stopped), "here {here}");
+        }
+    }
+
+    /// The app's chat with a model of this computer (17 Dec 2026): when this computer doesn't serve
+    /// it, a plain refusal, never another computer; by the body's option or the header.
+    #[tokio::test]
+    async fn a_chat_for_this_computer_only_never_goes_elsewhere() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (port, _dir) = serve_test_gateway(None).await;
+        for (extra, header) in [(r#","openhydra":{"here":true}"#, ""), ("", "x-openhydra-here: 1\r\n")] {
+            let body = format!(r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}]{extra}}}"#);
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            assert!(out.lines().next().unwrap_or_default().contains(" 503 "), "{out}");
+            assert!(out.contains("isn't available on this computer now") && out.contains("not_here"), "{out}");
+        }
+    }
+
+    /// Decision models (18 Dec 2026): a chat naming a decision model of this computer gets a 400 that
+    /// says what it is, on both surfaces, naming no engine.
+    #[tokio::test]
+    async fn a_chat_naming_a_decision_model_here_is_told_what_it_is() {
+        for resp in [dispatch_err_openai(DispatchErr::Decision("d3:2b".into())), dispatch_err_anthropic(DispatchErr::Decision("d3:2b".into()))] {
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap();
+            let text = String::from_utf8_lossy(&body).to_string();
+            assert!(text.contains("d3:2b is a decision model") && text.contains("OpenHydra can't ask it that way yet") && text.contains("invalid_request_error"), "{text}");
+            assert!(!text.to_ascii_lowercase().contains("ollama") && !text.contains("llama.cpp") && !text.contains("LM Studio"));
+        }
+    }
+
+    /// A real (ed25519) libp2p peer id.
+    const PEER: &str = "12D3KooWEzegXr4qcj37EWF2aQo9vp121MGrCaCwYcJF2oTkW3WT";
+
+    #[test]
+    fn an_avoid_list_is_peer_ids_and_short() {
+        assert_eq!(parse_avoid(&[]), Some(Default::default()));
+        assert_eq!(parse_avoid(&[format!(" {PEER} ")]).unwrap().into_iter().collect::<Vec<_>>(), [PEER]);
+        assert!(parse_avoid(&["12D3Koo".into()]).is_none());
+        assert!(parse_avoid(&["../etc".into()]).is_none());
+        assert!(parse_avoid(&vec![PEER.to_string(); MAX_AVOID]).is_some());
+        assert!(parse_avoid(&vec![PEER.to_string(); MAX_AVOID + 1]).is_none());
+    }
+
+    #[tokio::test]
     async fn a_keyless_gateway_refuses_web_pages() {
         let (port, _dir) = serve_test_gateway(None).await;
         assert!(models_status(port, &[]).await.contains(" 200 "), "a local tool sends no Origin");
@@ -3654,6 +4253,8 @@ mod tests {
             openhydra_peer_id: oh.into(),
             libp2p_peer_id: lib.into(),
             public_key: String::new(),
+            updated_unix_ms: 0,
+            source: String::new(),
         }
     }
 
@@ -3667,7 +4268,7 @@ mod tests {
     #[test]
     fn auto_has_next_choices_by_the_same_rules() {
         use openhydra_protocol::trust::AuthenticityTier::*;
-        let tools = AutoNeeds { tools: true };
+        let tools = AutoNeeds { tools: true, ..Default::default() };
         // A member: this machine's small model, two swarm cards, and a public model it must not use.
         let mut c = cands(vec![
             kp("qwen2.5:0.5b", "me", "12D3Me"),
@@ -3736,7 +4337,7 @@ mod tests {
     /// all, never the public network (Sam, 11 Nov).
     #[test]
     fn a_tool_request_falls_back_from_a_tiny_own_model_to_the_swarm_never_to_the_public() {
-        let tools = AutoNeeds { tools: true };
+        let tools = AutoNeeds { tools: true, ..Default::default() };
         let pick = |c: &crate::consumer::AutoCandidates, n: AutoNeeds| pick_auto(c, None, n).map(|(m, s)| (m, s));
         let mut c = cands(vec![
             kp("qwen2.5:0.5b", "me", "12D3Me"),
@@ -3807,7 +4408,7 @@ mod tests {
     #[test]
     fn on_a_keyed_network_a_tool_request_uses_the_organisations_bigger_model() {
         use openhydra_protocol::trust::AuthenticityTier::*;
-        let tools = AutoNeeds { tools: true };
+        let tools = AutoNeeds { tools: true, ..Default::default() };
         let mut c = cands(vec![kp("qwen2.5:0.5b", "me", "12D3Me"), kp("qwen2.5-coder:32b", "org", "12D3Org")]);
         c.self_provider = Some("12D3Me".into());
         c.private_network = true;
@@ -3899,7 +4500,7 @@ mod tests {
 
     #[test]
     fn a_tool_request_skips_models_too_small_for_tools() {
-        let tools = AutoNeeds { tools: true };
+        let tools = AutoNeeds { tools: true, ..Default::default() };
         let mut c = cands(vec![kp("llama3.2:1b", "a", "12D3A"), kp("qwen3:8b", "b", "12D3B")]);
         c.earned.insert(("12D3A".into(), "llama3.2:1b".into()), 90.0);
         c.earned.insert(("12D3B".into(), "qwen3:8b".into()), 60.0);
@@ -3943,7 +4544,7 @@ mod tests {
         // With it, the seed's model — never the bigger one an unknown peer announces.
         c.seeds.insert(seed_key.clone());
         assert_eq!(pick_auto(&c, None, AutoNeeds::default()), Ok(("qwen3:8b".into(), AutoStep::Seed)));
-        assert_eq!(pick_auto(&c, None, AutoNeeds { tools: true }), Ok(("qwen3:8b".into(), AutoStep::Seed)));
+        assert_eq!(pick_auto(&c, None, AutoNeeds { tools: true, ..Default::default() }), Ok(("qwen3:8b".into(), AutoStep::Seed)));
         // A key announced in upper case still matches.
         c.providers[0].public_key = seed_key.to_uppercase();
         assert_eq!(pick_auto_model(&c, None).as_deref(), Some("qwen3:8b"));
@@ -3951,7 +4552,7 @@ mod tests {
         c.earned.insert(("12D3X".into(), "llama3.2:1b".into()), 70.0);
         assert_eq!(pick_auto(&c, None, AutoNeeds::default()), Ok(("llama3.2:1b".into(), AutoStep::Reputation)));
         // …unless it's too small for the request's tools: then the seed's model.
-        assert_eq!(pick_auto(&c, None, AutoNeeds { tools: true }), Ok(("qwen3:8b".into(), AutoStep::Seed)));
+        assert_eq!(pick_auto(&c, None, AutoNeeds { tools: true, ..Default::default() }), Ok(("qwen3:8b".into(), AutoStep::Seed)));
         // A seed below the request's authenticity floor is skipped like any provider.
         c.floor = Some(openhydra_protocol::trust::AuthenticityTier::ReputationRedundant);
         assert_eq!(pick_auto(&c, None, AutoNeeds::default()), Err(AutoMiss::Nothing));
@@ -4006,7 +4607,7 @@ mod tests {
         assert_eq!(Route::Byok.header_value(), "byok");
         assert_eq!(Route::SessionPin.header_value(), "session-pin");
         assert_eq!(Route::Auto(AutoStep::Seed, AutoNeeds::default()).header_value(), "auto:seed");
-        assert_eq!(Route::Auto(AutoStep::OwnMachine, AutoNeeds { tools: true }).header_value(), "auto:own-machine; tools");
+        assert_eq!(Route::Auto(AutoStep::OwnMachine, AutoNeeds { tools: true, ..Default::default() }).header_value(), "auto:own-machine; tools");
         let resp = with_route(StatusCode::OK.into_response(), "qwen3:8b", Route::Auto(AutoStep::Card, AutoNeeds::default()));
         assert_eq!(resp.headers()[ROUTE_HEADER], "auto:card");
         assert_eq!(resp.headers()[MODEL_HEADER], "qwen3:8b");
@@ -4408,6 +5009,8 @@ mod tests {
         use crate::adapter::AdapterError;
         assert_eq!(error_class(&AdapterError::Provider("no provider for you, timed out".into())), (StatusCode::BAD_GATEWAY, "upstream_error"));
         assert_eq!(error_class(&AdapterError::Route("no provider for model 'm'".into())).0, StatusCode::SERVICE_UNAVAILABLE);
+        // A closed provider is its own code, whatever its reason says.
+        assert_eq!(error_class(&AdapterError::Closed("no provider, timed out".into())), (StatusCode::SERVICE_UNAVAILABLE, "provider_closed"));
         assert_eq!(error_class(&AdapterError::Route("all providers failed for 'm'".into())).0, StatusCode::BAD_GATEWAY);
         assert_eq!(error_class(&AdapterError::Network("proxy_forward timed out after 45s".into())).0, StatusCode::GATEWAY_TIMEOUT);
         // Round 8 G8-4: libp2p's "Timeout", whatever its case.

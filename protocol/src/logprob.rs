@@ -215,7 +215,7 @@ impl ReferenceSet {
         }
         let mut prev = 0;
         for cp in &self.early_stop {
-            let pass_ok = cp.pass_below.map_or(true, |p| p.is_finite() && p > 0.0 && p <= self.cutoff);
+            let pass_ok = cp.pass_below.is_none_or(|p| p.is_finite() && p > 0.0 && p <= self.cutoff);
             let fail_ok = cp.fail_above.is_finite() && cp.fail_above >= self.cutoff;
             if cp.after <= prev || cp.after >= self.min_texts || !pass_ok || !fail_ok {
                 return Err(ReferenceError::BadParams);

@@ -10,7 +10,6 @@
 //! configs. Without it, any local process or web page that could reach `127.0.0.1:16527` could spend
 //! the user's credit and read their answers.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Generated keys: this prefix + 64 hex digits (32 random bytes).
@@ -51,30 +50,35 @@ pub fn load(path: &Path) -> Option<String> {
 /// The key at `path`, creating it (owner-only, 0600 on unix) when missing or invalid.
 pub fn load_or_create(path: &Path) -> std::io::Result<String> {
     if let Some(k) = load(path) {
+        // A key an older build wrote keeps the folder's permissions (Windows run 11 Dec, D5: on
+        // Windows the inherited access list): made this user's only here, as the identity keys are.
+        if let Err(e) = crate::file_access::restrict_to_user(path) {
+            eprintln!("openhydra: WARNING: {e}");
+        }
         return Ok(k);
     }
+    let key = generate();
+    write_key(path, &key)?;
+    // Another process may have won the race: use whatever is there now.
+    Ok(load(path).unwrap_or(key))
+}
+
+/// Replace the key at `path` with a new one (the app's "New key": whatever held the old one stops
+/// working). Returns the new key.
+pub fn replace(path: &Path) -> std::io::Result<String> {
+    let key = generate();
+    write_key(path, &key)?;
+    Ok(key)
+}
+
+/// Write `key` to `path` as this user's file only from the first byte (Unix: 0600; Windows: an
+/// access list with this user alone, Windows run 11 Dec D5), through a temp file renamed over: never
+/// a moment where the key sits in a file others can read, and a concurrent writer can't leave half a key.
+fn write_key(path: &Path, key: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let key = generate();
-    // Write to a temp file created owner-only, then rename over: never a moment where the key sits
-    // in a file others can read, and a concurrent creator can't leave half a key.
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(key.as_bytes())?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    // Another process may have won the race: use whatever is there now.
-    Ok(load(path).unwrap_or(key))
+    crate::file_access::write_private(path, key.as_bytes())
 }
 
 /// The key a tool should present to the local gateway: `OPENHYDRA_API_KEY` if set, else the stored
@@ -90,6 +94,23 @@ pub fn for_tools() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "New key" in the app: the file holds a different, valid, owner-only key afterwards.
+    #[test]
+    fn a_replaced_key_is_new_valid_and_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.key");
+        let first = load_or_create(&path).unwrap();
+        let second = replace(&path).unwrap();
+        assert!(is_generated(&second) && second != first);
+        assert_eq!(load(&path).as_deref(), Some(second.as_str()), "the file holds the new key");
+        assert_eq!(load_or_create(&path).unwrap(), second, "and it is kept");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
 
     #[test]
     fn a_created_key_is_random_owner_only_and_stable() {
@@ -107,6 +128,34 @@ mod tests {
         assert_ne!(load_or_create(&other.path().join("gateway.key")).unwrap(), k);
         // No temp file left behind.
         assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    /// Windows run 11 Dec, D5: a key an older build left readable by others (on Windows the
+    /// inherited access list; here 0644) is made this user's only when the app loads it, unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_key_is_made_owner_only_when_loaded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.key");
+        let k = load_or_create(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(load_or_create(&path).unwrap(), k, "the same key");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// Every write of the key goes through the shared owner-only writer (on Windows it cuts the
+    /// access list to this user before the first byte, as for the identity keys and settings).
+    #[test]
+    fn the_key_is_written_by_the_owner_only_writer() {
+        let src = include_str!("gateway_key.rs");
+        let body = &src[src.find("fn write_key(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("crate::file_access::write_private(path, key.as_bytes())"), "{body}");
+        assert!(!body.contains("OpenOptions"), "no writer of its own");
+        let code = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert_eq!(code.matches("write_key(path, &key)?").count(), 2, "create and replace");
+        assert!(!code.contains("fs::write(") && !code.contains("File::create("), "no other writer");
     }
 
     #[test]

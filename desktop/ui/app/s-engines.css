@@ -1,0 +1,14 @@
+/* Styles only s-engines.js needs. */
+/* A planned card fills its grid cell like the live ones. */
+.engrid>.planned{display:flex}
+.engrid>.planned>.panel{flex:1}
+/* An engine's model names: one line each, cut with an ellipsis. */
+.engm .mname{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* Install progress with no percentage known: a moving bar (a still, paler one without motion). */
+.prog.ind>i{width:100%;opacity:.45}
+:root[data-motion="on"] .prog.ind>i{width:36%;opacity:1;animation:engind 1.3s ease-in-out infinite}
+@keyframes engind{0%{transform:translateX(-100%)}100%{transform:translateX(280%)}}
+/* The engine cards: at least 290 px each; in a wide main area at least 340 px, so a card's
+   description has room instead of more, narrower cards. */
+.gauto.engrid{grid-template-columns:repeat(auto-fill,minmax(290px,1fr))}
+@container main (min-width:1180px){.gauto.engrid{grid-template-columns:repeat(auto-fill,minmax(340px,1fr))}}

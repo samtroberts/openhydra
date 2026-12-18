@@ -70,6 +70,14 @@ pub enum Scope {
     /// per-model [`SharePolicy::global_consent`] entry, or (for a default-Global model) the
     /// policy-level [`SharePolicy::default_global_consent`]. There is no un-consented global path.
     Global,
+    /// "Only people who hold a card" (cards-access design §2.6, 9 Dec 2026): this machine, the groups
+    /// the model is **explicitly** bound to in [`SharePolicy::swarms`] (an unbound holder model
+    /// serves no group; see [`HOLDER_NO_GROUP`]), and whoever presents a valid holder card's proof
+    /// (checked by the provider, step L4). Never announced anywhere. A model named as uncensored
+    /// needs [`SharePolicy::uncensored_consent`] for it, as for Global (decision D10). Can't be set
+    /// by remote control ([`Scope::from_remote`], decision D11). An older build reads `"holder"` as
+    /// [`Scope::Unknown`] (so as Private); the sentinel binding then keeps it from every group.
+    Holder,
     /// An unrecognised scope string from a forward/typo'd file. Deserialises here (via
     /// `#[serde(other)]`) instead of failing the *whole* policy closed, and is treated as **not
     /// globally announced** (safe) — so one stray character can't silently un-share everything.
@@ -82,15 +90,38 @@ fn default_version() -> u32 {
 }
 
 /// Rank a scope by how restrictive it is (higher = stricter): `Global` 0 < `Private`/`Unknown` 1 <
-/// `Device` 2. `Unknown` ranks with `Private` (fail-closed — an unrecognised scope is at least
-/// swarm-gated).
+/// `Holder` 2 < `Device` 3. `Unknown` ranks with `Private` (fail-closed — an unrecognised scope is at
+/// least swarm-gated). `Holder` is stricter than `Private`: an unrecognised name can never carry a
+/// valid holder proof for itself, and it reaches only explicitly bound groups.
 fn scope_rank(s: Scope) -> u8 {
     match s {
         Scope::Global => 0,
         Scope::Private | Scope::Unknown => 1,
-        Scope::Device => 2,
+        Scope::Holder => 2,
+        Scope::Device => 3,
     }
 }
+
+impl Scope {
+    /// The scope a remote-control command (`REMOTE_SCOPE_SET`) may set: `global`, `private` or
+    /// `device`. Anything else, `holder` included (decision D11: holder cards are made on the rig
+    /// itself), is `None` and refused.
+    pub fn from_remote(s: &str) -> Option<Scope> {
+        match s {
+            "global" => Some(Scope::Global),
+            "private" => Some(Scope::Private),
+            "device" => Some(Scope::Device),
+            _ => None,
+        }
+    }
+}
+
+/// The "no group" binding (64 zeros) written in [`SharePolicy::swarms`] for a holder model bound to
+/// no group (decision D23). An older build reads `"holder"` as Private and would otherwise serve the
+/// model to every group the rig owns; with this binding it serves nobody. This build never treats
+/// it as a group, and no real group key can be all zeros (those bytes are a small-order point,
+/// which no Ed25519 key pair's public half ever is).
+pub const HOLDER_NO_GROUP: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// The stricter of two scopes (used to fold a policy down to its most-restrictive reach).
 fn stricter(a: Scope, b: Scope) -> Scope {
@@ -192,6 +223,49 @@ pub struct SharePolicy {
     /// credential's signed `teams` claim); no entry, no team check.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub teams: BTreeMap<String, BTreeSet<String>>,
+    /// The operator's agreement (unix ms) to share a model whose name says it is uncensored or
+    /// abliterated ([`is_uncensored_name`]) with everyone. Without an entry such a model never
+    /// reaches everyone: [`Self::scope_of`] reads its Global scope as Device (this machine only), so
+    /// it is neither announced nor served to strangers, whatever the mode or the other consents
+    /// say. Kept when the model is unshared or re-scoped, so it is asked once per model. The desktop
+    /// records it only after its own native confirmation (`save_share_policy`). Keyed by handle.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub uncensored_consent: BTreeMap<String, u64>,
+    /// Source links the sharer typed for a model (model-source-link design §3.3, S11): engine
+    /// handle → link (`hf:org/repo@rev`, `ollama:ns/model@tag`, `hf-ollama:org/repo@tag`). Read
+    /// through [`Self::source_of`], which ignores anything that isn't a link this build reads. An
+    /// older app ignores the field (and drops it if it rewrites the file). Keyed by handle.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, String>,
+    /// While Discover adds a model to an engine that names it itself (LM Studio): the models this
+    /// computer had before. Any other is shared with nobody, so the new one can't be announced, by
+    /// "Share everything" or an old entry, before it is known and kept to this computer
+    /// ([`Self::hold_new_models`], [`Self::release_new_models`]). `None`: nothing is being added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_new: Option<BTreeSet<String>>,
+    /// Shared models their engine has named otherwise since: the name they were shared under → the
+    /// engine's name for them now. The network and cards go on using the first
+    /// ([`crate::provider::PublicNames`]); LM Studio, asked for it, would answer with any version of
+    /// the model (Windows run 17 Dec 2026). Written by [`Self::release_new_models`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub renamed: BTreeMap<String, String>,
+    /// The detected models the engine reports as decision models only
+    /// ([`crate::adapter::decision_only`], 18 Dec 2026): shared with nobody, whatever the mode or the
+    /// entries above say, until OpenHydra can ask them their way. Set by the running provider from
+    /// each detection ([`PolicyWatcher::set_decision_only`]); never read from or written to the
+    /// file, so the sharing choices saved for these models stay exactly as they were.
+    #[serde(skip)]
+    pub decision_only: BTreeSet<String>,
+}
+
+/// Whether a model's name says it is uncensored: it contains "abliterat" (abliterated,
+/// abliteration), "uncensor" or "decensor", in any case. Deliberately only what the name says: a
+/// model with its refusals removed under a name that hides it is not caught (nothing on this
+/// machine can tell), and a name that merely mentions the words is asked about too (the safe way to
+/// be wrong).
+pub fn is_uncensored_name(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    ["abliterat", "uncensor", "decensor"].iter().any(|w| l.contains(w))
 }
 
 /// Serde default for [`SharePolicy::allow_remote_publish`] — see that field.
@@ -222,6 +296,11 @@ impl SharePolicy {
             allow_remote_publish: default_allow_remote_publish(),
             swarms: BTreeMap::new(),
             teams: BTreeMap::new(),
+            uncensored_consent: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            hold_new: None,
+            renamed: BTreeMap::new(),
+            decision_only: BTreeSet::new(),
         }
     }
 
@@ -239,6 +318,11 @@ impl SharePolicy {
             allow_remote_publish: default_allow_remote_publish(),
             swarms: BTreeMap::new(),
             teams: BTreeMap::new(),
+            uncensored_consent: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            hold_new: None,
+            renamed: BTreeMap::new(),
+            decision_only: BTreeSet::new(),
         }
     }
 
@@ -259,6 +343,11 @@ impl SharePolicy {
             allow_remote_publish: default_allow_remote_publish(),
             swarms: BTreeMap::new(),
             teams: BTreeMap::new(),
+            uncensored_consent: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            hold_new: None,
+            renamed: BTreeMap::new(),
+            decision_only: BTreeSet::new(),
         }
     }
 
@@ -291,6 +380,11 @@ impl SharePolicy {
             allow_remote_publish: default_allow_remote_publish(),
             swarms: BTreeMap::new(),
             teams: BTreeMap::new(),
+            uncensored_consent: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            hold_new: None,
+            renamed: BTreeMap::new(),
+            decision_only: BTreeSet::new(),
             }
         }
     }
@@ -314,6 +408,13 @@ impl SharePolicy {
             self.global_consent =
                 self.global_consent.iter().map(|(k, v)| (migrate_key(k), *v)).collect();
         }
+        if !self.uncensored_consent.is_empty() {
+            self.uncensored_consent =
+                self.uncensored_consent.iter().map(|(k, v)| (migrate_key(k), *v)).collect();
+        }
+        if !self.sources.is_empty() {
+            self.sources = self.sources.iter().map(|(k, v)| (migrate_key(k), v.clone())).collect();
+        }
         if !self.swarms.is_empty() {
             self.swarms = self
                 .swarms
@@ -325,8 +426,40 @@ impl SharePolicy {
 
     /// The reach of `engine_ref`: its explicit [`Self::scopes`] entry, or [`Self::default_scope`].
     /// (Only meaningful for a shared model; the caller pairs this with [`Self::is_shared`].)
+    /// An uncensored model ([`is_uncensored_name`]) whose reach is Global without the operator's
+    /// [`Self::uncensored_consent`] reads as [`Scope::Device`]: not announced, not served to anyone
+    /// but this machine, until the operator agrees.
+    /// The same holds for [`Scope::Holder`] (decision D10: strangers holding a card can send it
+    /// anything).
     pub fn scope_of(&self, engine_ref: &str) -> Scope {
-        self.scopes.get(engine_ref).copied().unwrap_or(self.default_scope)
+        let s = self.written_scope(engine_ref);
+        if matches!(s, Scope::Global | Scope::Holder) && self.needs_uncensored_consent(engine_ref) {
+            Scope::Device
+        } else {
+            s
+        }
+    }
+
+    /// Whether `engine_ref` is shared, named as uncensored, set to reach strangers (Global or
+    /// Holder) and still lacks the operator's agreement: its scope reads Device until then, and a
+    /// name the gate doesn't recognise could be an alias for it.
+    pub fn unagreed_uncensored(&self, engine_ref: &str) -> bool {
+        self.is_shared(engine_ref)
+            && self.needs_uncensored_consent(engine_ref)
+            && matches!(self.written_scope(engine_ref), Scope::Global | Scope::Holder)
+    }
+
+    /// Whether `engine_ref` is named as uncensored and the operator hasn't agreed to share it with
+    /// everyone yet.
+    pub fn needs_uncensored_consent(&self, engine_ref: &str) -> bool {
+        self.named_uncensored(engine_ref) && !self.uncensored_consent.contains_key(engine_ref)
+    }
+
+    /// Whether `engine_ref` is named as uncensored ([`is_uncensored_name`]), by itself or by the
+    /// source kept for it (17 Dec 2026): an engine may name a model after its file, while only its
+    /// repository's name says it is uncensored.
+    pub fn named_uncensored(&self, engine_ref: &str) -> bool {
+        is_uncensored_name(engine_ref) || self.sources.get(engine_ref).is_some_and(|l| is_uncensored_name(l))
     }
 
     /// The STRICTEST reach across the whole policy — `default_scope` and every per-model entry.
@@ -339,21 +472,188 @@ impl SharePolicy {
     /// credential.
     pub fn strictest_scope(&self) -> Scope {
         let mut strictest = self.default_scope;
-        for s in self.scopes.values() {
-            strictest = stricter(strictest, *s);
+        for (m, s) in &self.scopes {
+            let s = if matches!(s, Scope::Global | Scope::Holder) && self.needs_uncensored_consent(m) { Scope::Device } else { *s };
+            strictest = stricter(strictest, s);
         }
         strictest
     }
 
     /// The swarms `engine_ref` is bound to, or `None` when it is open to every swarm this rig owns
-    /// (no entry, or an empty set). Only meaningful for a Private model.
-    pub fn swarms_of(&self, engine_ref: &str) -> Option<&BTreeSet<String>> {
-        self.swarms.get(engine_ref).filter(|s| !s.is_empty())
+    /// (no entry, or an empty set, for a Private model). The [`HOLDER_NO_GROUP`] binding is never a
+    /// swarm: a set holding it yields its real swarms only (possibly none). A [`Scope::Holder`]
+    /// model reaches only explicitly bound swarms, so it is never `None` (decision D6).
+    pub fn swarms_of(&self, engine_ref: &str) -> Option<BTreeSet<String>> {
+        let key = self.version_of(engine_ref).unwrap_or(engine_ref);
+        let raw = self.swarms.get(key).filter(|s| !s.is_empty());
+        let holder = self.written_scope(engine_ref) == Scope::Holder;
+        match raw {
+            Some(set) => Some(set.iter().filter(|k| k.as_str() != HOLDER_NO_GROUP).cloned().collect()),
+            None if holder => Some(BTreeSet::new()),
+            None => None,
+        }
+    }
+
+    /// The real groups a model is bound to (the [`HOLDER_NO_GROUP`] binding left out), for display.
+    pub fn bound_groups(&self, engine_ref: &str) -> BTreeSet<String> {
+        let key = self.version_of(engine_ref).unwrap_or(engine_ref);
+        self.swarms.get(key).map(|s| s.iter().filter(|k| k.as_str() != HOLDER_NO_GROUP).cloned().collect()).unwrap_or_default()
+    }
+
+    /// Keep the [`HOLDER_NO_GROUP`] binding where it belongs (decision D23): a holder model with no
+    /// real group gets it; any other model loses it (its real bindings stay). Call before writing a
+    /// policy whose scopes changed. Idempotent.
+    pub fn normalize_holder_bindings(&mut self) {
+        self.no_holder_default();
+        let holders: BTreeSet<String> = self.scopes.iter().filter(|(_, s)| **s == Scope::Holder).map(|(m, _)| m.clone()).collect();
+        for m in &holders {
+            if self.bound_groups(m).is_empty() {
+                self.swarms.insert(m.clone(), BTreeSet::from([HOLDER_NO_GROUP.to_string()]));
+            }
+        }
+        for (m, set) in self.swarms.iter_mut() {
+            if !holders.contains(m) || set.len() > 1 {
+                set.remove(HOLDER_NO_GROUP);
+            }
+        }
+        self.swarms.retain(|_, set| !set.is_empty());
+    }
+
+    /// Review 1 (L1): a `default_scope` of `holder` becomes `device` (fail closed): holder is chosen
+    /// per model, with its question and its "no group" binding, never for every model at once.
+    pub fn no_holder_default(&mut self) {
+        if self.default_scope == Scope::Holder {
+            self.default_scope = Scope::Device;
+        }
+    }
+
+    /// Review 1 (L3): whether a remote-control command moving a model from `current` to `target`
+    /// widens who may use it (then it needs the owner's `allow_remote_publish`): to Global, or to any
+    /// scope less strict than the current one (holder → private opens it to every owned group).
+    pub fn remote_change_widens(current: Scope, target: Scope) -> bool {
+        target == Scope::Global || scope_rank(target) < scope_rank(current)
+    }
+
+    /// The model a name `<base>@<version>` is a version of, when nothing was chosen for the name itself
+    /// and something was for `<base>` (its reach, groups or teams). LM Studio names a model's versions
+    /// so, and renames a model by itself when a second version arrives (Windows run 17 Dec 2026): the
+    /// versions then reach nobody beyond what was chosen for the base ([`Self::written_scope`],
+    /// [`Self::swarms_of`], [`Self::teams_of`], [`Self::announce_globally`]), until something is
+    /// chosen for them. Which of them holds the file the base was chosen for isn't known here.
+    pub fn version_of<'a>(&self, engine_ref: &'a str) -> Option<&'a str> {
+        let (base, version) = engine_ref.split_once('@')?;
+        let chosen = |m: &str| self.scopes.contains_key(m) || self.swarms.contains_key(m) || self.teams.contains_key(m);
+        let own = chosen(engine_ref) || self.models.contains(engine_ref) || self.global_consent.contains_key(engine_ref) || self.uncensored_consent.contains_key(engine_ref);
+        // A model renamed through [`Self::release_new_models`] has its base's choices moved to it.
+        let moved = self.renamed.values().any(|now| now == engine_ref);
+        (!base.is_empty() && !version.is_empty() && !own && !moved && chosen(base)).then_some(base)
+    }
+
+    /// The policy as the app's pages read it: each of `names` that is a version of a model something
+    /// was chosen for ([`Self::version_of`]) with what it has from that model written out as its own
+    /// entries, since the pages read a model's reach from those. Not for writing: a page's save goes
+    /// through [`Self::drop_shown_versions`].
+    pub fn with_versions_shown<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> SharePolicy {
+        let mut out = self.clone();
+        for n in names {
+            let Some((scope, swarms, teams)) = self.shown_version(n) else { continue };
+            if let Some(s) = scope {
+                out.scopes.insert(n.to_string(), s);
+            }
+            if let Some(g) = swarms {
+                out.swarms.insert(n.to_string(), g);
+            }
+            if let Some(t) = teams {
+                out.teams.insert(n.to_string(), t);
+            }
+        }
+        out
+    }
+
+    /// What [`Self::with_versions_shown`] writes out for `name`: its scope (when it isn't the
+    /// default), groups and teams.
+    #[allow(clippy::type_complexity)]
+    fn shown_version(&self, name: &str) -> Option<(Option<Scope>, Option<BTreeSet<String>>, Option<BTreeSet<String>>)> {
+        let base = self.version_of(name)?;
+        let s = self.written_scope(name);
+        let bound = matches!(s, Scope::Private | Scope::Holder);
+        Some(((s != self.default_scope).then_some(s), self.swarms.get(base).filter(|_| bound).cloned(), self.teams.get(base).filter(|_| bound).cloned()))
+    }
+
+    /// A page sent back what [`Self::with_versions_shown`] wrote out, unchanged: those entries go
+    /// again, so the versions go on following their base (`prev`, the file) until a choice is made for
+    /// them. One the page changed, or a version it shares by name or agrees about, is a choice: kept.
+    pub fn drop_shown_versions(&mut self, prev: &SharePolicy) {
+        let named: BTreeSet<String> = self.scopes.keys().chain(self.swarms.keys()).chain(self.teams.keys()).cloned().collect();
+        for n in named {
+            let Some((scope, swarms, teams)) = prev.shown_version(&n) else { continue };
+            let chosen = (self.mode == ShareMode::List && self.models.contains(&n)) || self.global_consent.contains_key(&n) || self.uncensored_consent.contains_key(&n);
+            if !chosen && self.scopes.get(&n).copied() == scope && self.swarms.get(&n) == swarms.as_ref() && self.teams.get(&n) == teams.as_ref() {
+                self.scopes.remove(&n);
+                self.swarms.remove(&n);
+                self.teams.remove(&n);
+            }
+        }
+    }
+
+    /// Of `names` (an engine's names now), those that are versions of a model something was chosen
+    /// for, or that was shared in a list, with nothing chosen for themselves: version → that model.
+    /// For the pages to say so: in a list such a version isn't shared.
+    pub fn versions_among<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> BTreeMap<String, String> {
+        names
+            .into_iter()
+            .filter_map(|n| {
+                let base = self.version_of(n).or_else(|| n.split_once('@').map(|(b, _)| b).filter(|b| self.mode == ShareMode::List && self.models.contains(*b) && !self.models.contains(n) && !self.scopes.contains_key(n)))?;
+                Some((n.to_string(), base.to_string()))
+            })
+            .collect()
+    }
+
+    /// The scope `engine_ref` has as written (its entry or the default), before the uncensored rule.
+    /// A version of a model something was chosen for ([`Self::version_of`]) has the stricter of the
+    /// default and the base's.
+    pub fn written_scope(&self, engine_ref: &str) -> Scope {
+        if let Some(base) = self.version_of(engine_ref) {
+            let default = if self.default_scope == Scope::Holder { Scope::Device } else { self.default_scope };
+            return stricter(default, self.written_scope(base));
+        }
+        let s = self.scopes.get(engine_ref).copied().unwrap_or(self.default_scope);
+        if s == Scope::Holder && !self.scopes.contains_key(engine_ref) {
+            Scope::Device
+        } else {
+            s
+        }
+    }
+
+    /// Read the policy at `path`, change it with `f`, and write it, holding the policy's lock file:
+    /// every writer that reads first (the provider's remote control, the app's source and share
+    /// saves) uses it, so none writes back a stale copy over another's change (review 1, M3).
+    pub fn update(path: &Path, f: impl FnOnce(&mut SharePolicy)) -> std::io::Result<Self> {
+        let _lock = PolicyLock::acquire(path)?;
+        let mut policy = Self::load(path)?;
+        f(&mut policy);
+        policy.normalize_holder_bindings();
+        policy.write_atomic(path)?;
+        Ok(policy)
+    }
+
+    /// Write `self` to `path` holding the policy's lock file (see [`Self::update`]).
+    pub fn write_locked(&self, path: &Path) -> std::io::Result<()> {
+        let _lock = PolicyLock::acquire(path)?;
+        self.write_atomic(path)
+    }
+
+    /// The source link the sharer typed for `engine_ref`, when it is one this build reads.
+    pub fn source_of(&self, engine_ref: &str) -> Option<&str> {
+        self.sources
+            .get(engine_ref)
+            .map(String::as_str)
+            .filter(|l| openhydra_network::source_link::parse(l).is_some())
     }
 
     /// The teams `engine_ref` is limited to, or `None` (no team check).
     pub fn teams_of(&self, engine_ref: &str) -> Option<&BTreeSet<String>> {
-        self.teams.get(engine_ref).filter(|t| !t.is_empty())
+        self.teams.get(self.version_of(engine_ref).unwrap_or(engine_ref)).filter(|t| !t.is_empty())
     }
 
     /// Whether any model is limited to teams (then a name the gate doesn't recognise is refused to a
@@ -386,6 +686,10 @@ impl SharePolicy {
         if !self.is_shared(engine_ref) || self.scope_of(engine_ref) != Scope::Global {
             return false;
         }
+        if let Some(base) = self.version_of(engine_ref) {
+            // A version reaches everyone only where its base would: the base's consent too.
+            return self.default_global_consent.is_some() && (!self.scopes.contains_key(base) || self.global_consent.contains_key(base));
+        }
         if self.scopes.contains_key(engine_ref) {
             // Explicit Global → needs a matching per-model consent.
             self.global_consent.contains_key(engine_ref)
@@ -402,7 +706,11 @@ impl SharePolicy {
     /// the announce filter and the serve gate consult.
     pub fn is_shared(&self, engine_ref: &str) -> bool {
         // An empty `engine_ref` is never a real model handle → never shared, in either mode.
-        if engine_ref.is_empty() {
+        if engine_ref.is_empty() || self.hold_new.as_ref().is_some_and(|known| !known.contains(engine_ref)) {
+            return false;
+        }
+        // A decision model doesn't chat, and every way out of this computer is a chat: not shared.
+        if self.decision_only.contains(engine_ref) {
             return false;
         }
         match self.mode {
@@ -416,11 +724,14 @@ impl SharePolicy {
     /// in-memory policy, so a bad write never silently opens up or shuts down sharing).
     pub fn load(path: &Path) -> std::io::Result<Self> {
         let raw = std::fs::read_to_string(path)?;
-        let mut policy: Self = serde_json::from_str(&raw)
+        let mut policy: Self = serde_json::from_str(crate::bom::strip(&raw))
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         // F5 migration: fold legacy path-keyed entries to clean handles so a model shared under an
         // old build's absolute-path id stays shared against the now-clean advertised handle.
         policy.normalize_models();
+        // Review 1 (L1): "holder" is never a default scope (it would skip the holder question and the
+        // D23 binding); it reads as the next more private scope, this machine only.
+        policy.no_holder_default();
         // Consent-hardening migration (v< CURRENT_VERSION): before hardening, a default-Global model
         // was announced globally with no consent record (the removed grandfather). announce_globally
         // now REQUIRES a record — so to preserve the exact announced set without silently
@@ -483,9 +794,8 @@ impl SharePolicy {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json.as_bytes())?;
-        std::fs::rename(&tmp, path)
+        // This user's only from the first byte (Linux confirm run 11 Dec).
+        crate::file_access::write_private(path, json.as_bytes())
     }
 
     /// M5: apply a single model's `scope` to the policy file at `path` (load → mutate → atomic
@@ -502,19 +812,244 @@ impl SharePolicy {
         scope: Scope,
         now_ms: u64,
     ) -> std::io::Result<Self> {
-        let mut policy = Self::load(path)?;
         let clean = migrate_key(model_id);
-        policy.scopes.insert(clean.clone(), scope);
-        match scope {
-            Scope::Global => {
-                policy.global_consent.insert(clean, now_ms);
+        // Under the lock: read, change one model, write (the "no group" binding follows the scope).
+        Self::update(path, |policy| {
+            policy.scopes.insert(clean.clone(), scope);
+            match scope {
+                Scope::Global => {
+                    policy.global_consent.insert(clean, now_ms);
+                }
+                _ => {
+                    policy.global_consent.remove(&clean);
+                }
             }
-            _ => {
-                policy.global_consent.remove(&clean);
+        })
+    }
+}
+
+impl SharePolicy {
+    /// Before a model is added to an engine that names it itself: from now on any model that isn't in
+    /// `known` is shared with nobody. Nothing to do without a policy file (nothing is shared then).
+    pub fn hold_new_models(path: &Path, known: BTreeSet<String>) -> std::io::Result<()> {
+        match Self::update(path, |p| p.hold_new = Some(known)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            r => r.map(|_| ()),
+        }
+    }
+
+    /// The end of [`Self::hold_new_models`], in one write: each of `new` is kept to this computer if
+    /// it would be shared, each of `renamed` (the old name, the new one) goes on as it was shared
+    /// before ([`Self::rename`]), then the hold goes. With a name the file would keep under another
+    /// one, an error, and the hold stays (the caller takes the model away again).
+    pub fn release_new_models(path: &Path, new: &[String], renamed: &[(String, String)]) -> std::io::Result<()> {
+        if let Some(m) = new.iter().chain(renamed.iter().map(|(_, to)| to)).find(|m| migrate_key(m) != **m) {
+            return Err(std::io::Error::other(format!("{m} can't be kept to this computer only")));
+        }
+        let r = Self::update(path, |p| {
+            p.hold_new = None;
+            for m in new.iter().filter(|m| !renamed.iter().any(|(_, to)| to == *m)) {
+                if p.is_shared(m) && p.written_scope(m) != Scope::Device {
+                    p.scopes.insert(m.clone(), Scope::Device);
+                    p.global_consent.remove(m);
+                }
+            }
+            for (from, to) in renamed {
+                p.rename(from, to);
+            }
+        });
+        match r {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            r => r.map(|_| ()),
+        }
+    }
+
+    /// An engine calls the model `from` `to` now: everything chosen for it goes with it, and others
+    /// go on finding it under the old name. Should the engine use the old name again, what it then
+    /// means isn't known here: that is kept to this computer.
+    fn rename(&mut self, from: &str, to: &str) {
+        // Told again (a third version; one removed and added back): what was chosen is under `to`
+        // already, and nothing has been chosen for `from` since but, at most, "only this computer",
+        // which this app writes itself. Moving that over would erase every choice (17 Dec 2026).
+        let has = |p: &Self, m: &str| {
+            p.models.contains(m) || p.scopes.contains_key(m) || p.swarms.contains_key(m) || p.teams.contains_key(m) || p.global_consent.contains_key(m) || p.uncensored_consent.contains_key(m) || p.sources.contains_key(m)
+        };
+        let chosen_since = (self.mode == ShareMode::List && self.models.contains(from))
+            || self.scopes.get(from).is_some_and(|s| *s != Scope::Device)
+            || [&self.swarms, &self.teams].iter().any(|m| m.contains_key(from))
+            || self.global_consent.contains_key(from)
+            || self.uncensored_consent.contains_key(from);
+        if !chosen_since && (self.renamed.get(from).is_some_and(|n| n == to) || has(self, to)) {
+            if self.sources.get(to).is_none() {
+                if let Some(l) = self.sources.remove(from) {
+                    self.sources.insert(to.to_string(), l);
+                }
+            }
+            return;
+        }
+        let others = self.is_shared(from) && self.written_scope(from) != Scope::Device;
+        fn moved<V>(map: &mut BTreeMap<String, V>, from: &str, to: &str) {
+            map.remove(to);
+            if let Some(v) = map.remove(from) {
+                map.insert(to.to_string(), v);
             }
         }
-        policy.write_atomic(path)?;
-        Ok(policy)
+        moved(&mut self.scopes, from, to);
+        moved(&mut self.global_consent, from, to);
+        moved(&mut self.uncensored_consent, from, to);
+        moved(&mut self.sources, from, to);
+        moved(&mut self.swarms, from, to);
+        moved(&mut self.teams, from, to);
+        self.models.remove(to);
+        if self.models.remove(from) {
+            self.models.insert(to.to_string());
+        }
+        if self.mode == ShareMode::All {
+            self.scopes.insert(from.to_string(), Scope::Device);
+        }
+        for now in self.renamed.values_mut().filter(|n| *n == from) {
+            *now = to.to_string();
+        }
+        self.renamed.remove(to);
+        if others {
+            self.renamed.insert(from.to_string(), to.to_string());
+        }
+    }
+
+    /// Each rename in [`Self::renamed`] applied to this policy again: what is chosen under an old name
+    /// (a copy from before the rename) goes to the model's name now. A policy whose choices moved
+    /// already is left as it is ([`Self::rename`]).
+    pub fn follow_renames(&mut self) {
+        let pairs: Vec<(String, String)> = self.renamed.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
+        for (from, to) in pairs {
+            self.rename(&from, &to);
+        }
+    }
+
+    /// The models of `detected` (an engine's names now) that are an old name of one that is also
+    /// there under its new name: LM Studio may list both.
+    pub fn old_names<'a>(&'a self, detected: &'a BTreeSet<String>) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
+        self.renamed.iter().filter(|(_, now)| detected.contains(*now)).map(|(old, now)| (old.as_str(), now.as_str()))
+    }
+}
+
+/// What the user chose in the one action that sends a whole share policy to be saved (12 Dec 2026:
+/// a model's audience never widens silently). A save may make a model reach **more** people only
+/// where this names that model with exactly the scope it gets (`models`), or, for "Share
+/// everything" with everyone, `all`. Narrowing, and changes that leave every audience as it was,
+/// need no choice. Absent (`None` / empty): the save may not widen anything.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ShareChoice {
+    /// Model handle → the scope the user chose for it in this action.
+    #[serde(default)]
+    pub models: BTreeMap<String, Scope>,
+    /// The user chose "Share everything" (every model, including later ones, at the default scope).
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// How far a model reaches under `p`: `None` when it isn't shared, else the scope as written (its
+/// entry or the default). The uncensored rule is left out: it only ever narrows.
+fn audience(p: &SharePolicy, m: &str) -> Option<Scope> {
+    p.is_shared(m).then(|| p.written_scope(m))
+}
+
+/// Whether going from `before` to `after` lets more people use a model: a model newly shared with
+/// everyone, or a shared model moved to a less strict scope (holder → private, private → global …).
+/// A model newly shared with a narrower scope is the user's own switch, and is asked about where it
+/// must be (card holders: the holder question).
+fn widens(before: Option<Scope>, after: Option<Scope>) -> bool {
+    match (before, after) {
+        (_, None) => false,
+        (None, Some(s)) => s == Scope::Global,
+        (Some(b), Some(a)) => a != b && (a == Scope::Global || scope_rank(a) < scope_rank(b)),
+    }
+}
+
+impl SharePolicy {
+    /// A page sends the whole policy; a model still shared whose explicit scope it left out keeps
+    /// the scope the file (`prev`) has for it, with its consent record, instead of falling back to
+    /// [`Self::default_scope`] (12 Dec 2026): leaving a field out is not choosing a wider audience.
+    /// Returns the models carried over.
+    pub fn carry_unchanged_scopes(&mut self, prev: &SharePolicy) -> Vec<String> {
+        let mut carried = Vec::new();
+        for (m, s) in &prev.scopes {
+            if self.scopes.contains_key(m) || !prev.is_shared(m) || !self.is_shared(m) {
+                continue;
+            }
+            self.scopes.insert(m.clone(), *s);
+            if *s == Scope::Global {
+                if let Some(t) = prev.global_consent.get(m) {
+                    self.global_consent.entry(m.clone()).or_insert(*t);
+                }
+            }
+            carried.push(m.clone());
+        }
+        carried
+    }
+
+    /// The models (and, for every model at once, `"*"`) that `self` lets more people use than
+    /// `prev` does, without `choice` naming that model with that scope (or `all`): a save that has
+    /// any is refused. See [`ShareChoice`].
+    pub fn unchosen_widening(&self, prev: &SharePolicy, choice: &ShareChoice) -> Vec<String> {
+        let mut out = Vec::new();
+        // Every model named in either policy, by its own entry.
+        let named: BTreeSet<&String> =
+            prev.models.iter().chain(&self.models).chain(prev.scopes.keys()).chain(self.scopes.keys()).collect();
+        for m in named {
+            let after = audience(self, m);
+            if widens(audience(prev, m), after) && choice.models.get(m.as_str()) != after.as_ref() {
+                out.push(m.clone());
+            }
+        }
+        // Every other model (one an engine reports later): shared only in "Share everything", at
+        // the default scope.
+        let rest = |p: &SharePolicy| (p.mode == ShareMode::All).then(|| p.default_scope);
+        if widens(rest(prev), rest(self)) && !choice.all {
+            out.push("*".into());
+        }
+        out
+    }
+}
+
+/// A lock file beside the share policy (`share-policy.json.lock`), held while a writer reads,
+/// changes and writes it. One older than 30 s is a writer that died holding it: taken over.
+pub struct PolicyLock(PathBuf);
+
+impl PolicyLock {
+    /// Wait (up to ~4 s) for the lock.
+    pub fn acquire(policy: &Path) -> std::io::Result<Self> {
+        let mut name = policy.file_name().unwrap_or_default().to_owned();
+        name.push(".lock");
+        let lock = policy.with_file_name(name);
+        if let Some(dir) = lock.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        for _ in 0..200 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+                Ok(_) => return Ok(PolicyLock(lock)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&lock)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > std::time::Duration::from_secs(30));
+                    if stale {
+                        let _ = std::fs::remove_file(&lock);
+                        continue;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "the share policy is being changed by another window; try again"))
+    }
+}
+
+impl Drop for PolicyLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -535,6 +1070,11 @@ pub struct ShareStatusView {
     /// public name. A model missing here is announced under its own engine id.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub public_ids: BTreeMap<String, String>,
+    /// The network name of every model the engine reports, shared or not, from the last pass that
+    /// asked it (12 Dec 2026): what `card export --model-dir` checks a card's name against, since
+    /// names come from the engine, never from the person. Always sent, so an older provider (no
+    /// field) can be told apart from one serving nothing.
+    pub served_models: Vec<String>,
 }
 
 /// The last-modified time of `path`, or `None` if it can't be stat'd (missing / permissions).
@@ -639,7 +1179,7 @@ impl PolicyWatcher {
     /// The swarms `engine_ref` is bound to under the current policy ([`SharePolicy::swarms_of`]).
     /// Fail-closed on a poisoned lock: an empty set, which no member's credential satisfies.
     pub fn swarms_of(&self, engine_ref: &str) -> Option<BTreeSet<String>> {
-        self.policy.read().map(|p| p.swarms_of(engine_ref).cloned()).unwrap_or_else(|_| Some(BTreeSet::new()))
+        self.policy.read().map(|p| p.swarms_of(engine_ref)).unwrap_or_else(|_| Some(BTreeSet::new()))
     }
 
     /// The teams `engine_ref` is limited to ([`SharePolicy::teams_of`]); fail-closed (an empty set,
@@ -656,6 +1196,19 @@ impl PolicyWatcher {
     /// Fail-closed to an empty set on a poisoned lock.
     pub fn strictest_swarms(&self) -> Option<BTreeSet<String>> {
         self.policy.read().map(|p| p.strictest_swarms()).unwrap_or_else(|_| Some(BTreeSet::new()))
+    }
+
+    /// The detected models their engine reports as decision models only, by engine handle
+    /// ([`SharePolicy::decision_only`]): from now on none of them is shared, by any way out. Kept
+    /// across reloads of the file; the file itself is never touched. Returns whether it changed.
+    pub fn set_decision_only(&self, models: BTreeSet<String>) -> bool {
+        match self.policy.write() {
+            Ok(mut p) if p.decision_only != models => {
+                p.decision_only = models;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// A clone of the current policy (for the status API).
@@ -693,7 +1246,9 @@ impl PolicyWatcher {
         match SharePolicy::load(path) {
             Ok(policy) => {
                 if let Ok(mut guard) = self.policy.write() {
-                    *guard = policy;
+                    // What detection found isn't in the file: it carries over.
+                    let decision_only = std::mem::take(&mut guard.decision_only);
+                    *guard = SharePolicy { decision_only, ..policy };
                 }
                 *self.last_mtime.lock().unwrap_or_else(|e| e.into_inner()) = current;
                 true
@@ -726,6 +1281,204 @@ impl PolicyWatcher {
 mod tests {
     use super::*;
 
+    /// 17 Dec 2026: LM Studio names a model itself, so its name isn't known before it appears.
+    #[test]
+    fn a_model_being_added_is_shared_with_nobody_until_it_is_kept_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("share-policy.json");
+        let known = || BTreeSet::from(["old".to_string()]);
+        // No policy: nothing is shared, nothing is written.
+        SharePolicy::hold_new_models(&path, known()).unwrap();
+        SharePolicy::release_new_models(&path, &["new".into()], &[]).unwrap();
+        assert!(!path.exists());
+
+        // "Share everything", and a list that still has the name from before it was deleted.
+        let mut listed = SharePolicy::share_list(["old", "new"]);
+        for m in ["old", "new"] {
+            listed.scopes.insert(m.into(), Scope::Global);
+            listed.global_consent.insert(m.into(), 5);
+        }
+        for before in [SharePolicy::share_all(), listed] {
+            before.write_atomic(&path).unwrap();
+            assert!(SharePolicy::load(&path).unwrap().announce_globally("new"), "what would happen without it");
+            SharePolicy::hold_new_models(&path, known()).unwrap();
+            let p = SharePolicy::load(&path).unwrap();
+            assert!(!p.is_shared("new") && !p.announce_globally("new"));
+            assert!(p.announce_globally("old"), "what was shared stays shared");
+            SharePolicy::release_new_models(&path, &["new".into()], &[]).unwrap();
+            let p = SharePolicy::load(&path).unwrap();
+            assert!(p.hold_new.is_none() && p.scope_of("new") == Scope::Device && !p.global_consent.contains_key("new"));
+            assert!(p.announce_globally("old"));
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("hold_new"));
+        }
+        // A model nobody shares gets no entry.
+        SharePolicy::share_nothing().write_atomic(&path).unwrap();
+        SharePolicy::hold_new_models(&path, known()).unwrap();
+        SharePolicy::release_new_models(&path, &["new".into()], &[]).unwrap();
+        assert_eq!(SharePolicy::load(&path).unwrap(), SharePolicy::share_nothing());
+        // A name the file keeps under another one: the hold stays.
+        SharePolicy::share_all().write_atomic(&path).unwrap();
+        SharePolicy::hold_new_models(&path, known()).unwrap();
+        assert!(SharePolicy::release_new_models(&path, &["x/new.gguf".into()], &[]).is_err());
+        assert!(!SharePolicy::load(&path).unwrap().is_shared("new"));
+    }
+
+    /// 17 Dec 2026: LM Studio renamed a shared model when a second version of it was added.
+    #[test]
+    fn a_renamed_model_keeps_its_choices_and_is_found_under_its_old_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("share-policy.json");
+        let names = || [("q".to_string(), "q@q4".to_string())];
+        let new = || ["q@q4".to_string(), "q@q2".to_string()];
+        let after = |before: SharePolicy| {
+            before.write_atomic(&path).unwrap();
+            SharePolicy::hold_new_models(&path, BTreeSet::from(["q".to_string()])).unwrap();
+            SharePolicy::release_new_models(&path, &new(), &names()).unwrap();
+            SharePolicy::load(&path).unwrap()
+        };
+        // To card holders, from a list.
+        let mut p = SharePolicy::share_list(["q"]);
+        p.scopes.insert("q".into(), Scope::Holder);
+        p.sources.insert("q".into(), "hf:o/r@main".into());
+        p.teams.insert("q".into(), BTreeSet::from(["t".to_string()]));
+        let p = after(p);
+        assert!(p.is_shared("q@q4") && p.scope_of("q@q4") == Scope::Holder && !p.is_shared("q") && !p.is_shared("q@q2"));
+        assert_eq!((p.source_of("q@q4"), p.source_of("q"), p.teams_of("q@q4").map(BTreeSet::len)), (Some("hf:o/r@main"), None, Some(1)));
+        assert_eq!(p.renamed, BTreeMap::from(names()));
+        let seen = BTreeSet::from(["q".to_string(), "q@q4".to_string()]);
+        assert_eq!(p.old_names(&seen).collect::<Vec<_>>(), [("q", "q@q4")]);
+        assert_eq!(p.old_names(&BTreeSet::from(["q".to_string()])).count(), 0, "it has its old name again");
+        // "Share everything": it stays shared with everyone, the other version and the old name don't.
+        let p = after(SharePolicy::share_all());
+        assert!(p.announce_globally("q@q4") && p.scope_of("q@q2") == Scope::Device && p.scope_of("q") == Scope::Device);
+        // Only on this computer: nobody else has its old name.
+        let mut p = SharePolicy::share_all();
+        p.scopes.insert("q".into(), Scope::Device);
+        let p = after(p);
+        assert!(p.renamed.is_empty() && p.scope_of("q@q4") == Scope::Device);
+        // Named otherwise once more.
+        let mut p = after(SharePolicy::share_all());
+        p.rename("q@q4", "o/q@q4");
+        assert_eq!(p.renamed.get("q").map(String::as_str), Some("o/q@q4"));
+        // A file without the field reads, and one without old names doesn't get it.
+        assert!(!serde_json::to_string(&SharePolicy::share_all()).unwrap().contains("renamed"));
+    }
+
+    /// 17 Dec 2026: LM Studio renames a model by itself when a second version is downloaded in it.
+    /// Under "Share everything" its versions reach nobody beyond what was chosen for it.
+    #[test]
+    fn a_version_of_a_model_kept_here_is_not_announced() {
+        let g = |k: &str| BTreeSet::from([k.to_string()]);
+        let mut p = SharePolicy::share_all();
+        p.scopes.insert("q".into(), Scope::Device);
+        for m in ["q@q4_k_m", "q@q8_0"] {
+            assert!(!p.announce_globally(m) && p.scope_of(m) == Scope::Device, "{m}");
+        }
+        // Card holders, with a group and a team: no wider, and the same groups and teams.
+        let mut p = SharePolicy::share_all();
+        p.scopes.insert("q".into(), Scope::Holder);
+        p.swarms.insert("q".into(), g("aa"));
+        p.teams.insert("q".into(), g("t"));
+        assert_eq!((p.scope_of("q@q4"), p.swarms_of("q@q4"), p.teams_of("q@q4").cloned()), (Scope::Holder, Some(g("aa")), Some(g("t"))));
+        assert!(!p.announce_globally("q@q4"));
+        // A group: its group only, never every group or everyone.
+        let mut p = SharePolicy::share_all();
+        p.scopes.insert("q".into(), Scope::Private);
+        p.swarms.insert("q".into(), g("aa"));
+        assert_eq!((p.scope_of("q@q4"), p.swarms_of("q@q4")), (Scope::Private, Some(g("aa"))));
+        // Everyone, without its consent: not announced either; with it, as the base.
+        let mut p = SharePolicy::share_all();
+        p.scopes.insert("q".into(), Scope::Global);
+        assert!(!p.announce_globally("q") && !p.announce_globally("q@q4"));
+        p.global_consent.insert("q".into(), 1);
+        assert!(p.announce_globally("q@q4"));
+        // Never wider than the default either: new models private by default stay so.
+        p.default_scope = Scope::Private;
+        assert_eq!(p.scope_of("q@q4"), Scope::Private);
+        // The person's own choice for the version wins once made.
+        let mut p = SharePolicy::share_all();
+        p.scopes.insert("q".into(), Scope::Device);
+        p.scopes.insert("q@q4".into(), Scope::Global);
+        p.global_consent.insert("q@q4".into(), 1);
+        assert!(p.announce_globally("q@q4") && !p.announce_globally("q@q8"));
+        // In a list a version isn't shared at all, and the pages are told what it is a version of.
+        let p = SharePolicy::share_list(["q"]);
+        assert!(!p.is_shared("q@q4"));
+        assert_eq!(p.versions_among(["q@q4", "r@x", "q"]), BTreeMap::from([("q@q4".to_string(), "q".to_string())]));
+        // Names without a version, or with nothing chosen for the base, are as before.
+        let p = SharePolicy::share_all();
+        assert!(p.announce_globally("q@q4") && p.version_of("q@q4").is_none());
+        // An uncensored version needs its own agreement.
+        let mut p = SharePolicy::share_all();
+        p.scopes.insert("x-abliterated".into(), Scope::Global);
+        p.global_consent.insert("x-abliterated".into(), 1);
+        p.uncensored_consent.insert("x-abliterated".into(), 1);
+        assert_eq!(p.scope_of("x-abliterated@q4"), Scope::Device);
+    }
+
+    /// The pages read a model's reach from its own entries: the versions' are written out for them,
+    /// and taken out again when a page sends them back unchanged.
+    #[test]
+    fn the_pages_see_a_versions_reach_and_a_save_keeps_it_following_its_base() {
+        let mut file = SharePolicy::share_all();
+        file.scopes.insert("q".into(), Scope::Holder);
+        file.swarms.insert("q".into(), BTreeSet::from(["aa".to_string()]));
+        let shown = file.with_versions_shown(["q@q4", "other"]);
+        assert_eq!((shown.scopes.get("q@q4"), shown.swarms.get("q@q4").map(BTreeSet::len)), (Some(&Scope::Holder), Some(1)));
+        assert!(!shown.scopes.contains_key("other"));
+        let mut back = shown.clone();
+        back.drop_shown_versions(&file);
+        assert_eq!(back, file);
+        // A change the page made is a choice.
+        let mut changed = shown;
+        changed.scopes.insert("q@q4".into(), Scope::Device);
+        changed.drop_shown_versions(&file);
+        assert_eq!(changed.scopes.get("q@q4"), Some(&Scope::Device));
+    }
+
+    /// 17 Dec 2026: a third version, or one removed and added again, told the rename once more, and
+    /// everything chosen for the first version was erased.
+    #[test]
+    fn a_third_version_leaves_the_first_ones_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.json");
+        for mut p in [SharePolicy::share_list(["q"]), SharePolicy::share_all()] {
+            p.scopes.insert("q".into(), Scope::Holder);
+            p.swarms.insert("q".into(), BTreeSet::from(["aa".to_string()]));
+            p.sources.insert("q".into(), "hf:o/r@main".into());
+            p.write_atomic(&path).unwrap();
+            for new in ["q@q2", "q@q8"] {
+                SharePolicy::release_new_models(&path, &[new.into()], &[("q".into(), "q@q4".into())]).unwrap();
+                let p = SharePolicy::load(&path).unwrap();
+                assert!(p.is_shared("q@q4") && p.scope_of("q@q4") == Scope::Holder, "after {new}");
+                assert_eq!((p.source_of("q@q4"), p.bound_groups("q@q4").len()), (Some("hf:o/r@main"), 1), "after {new}");
+            }
+        }
+        // Everyone by default: it stays with everyone.
+        SharePolicy::share_all().write_atomic(&path).unwrap();
+        for _ in 0..2 {
+            SharePolicy::release_new_models(&path, &["q@q2".into()], &[("q".into(), "q@q4".into())]).unwrap();
+            assert!(SharePolicy::load(&path).unwrap().announce_globally("q@q4"));
+        }
+        // Chosen for the old name since (it was the only version again): that choice moves.
+        let mut p = SharePolicy::load(&path).unwrap();
+        p.scopes.insert("q".into(), Scope::Private);
+        p.write_atomic(&path).unwrap();
+        SharePolicy::release_new_models(&path, &[], &[("q".into(), "q@q4".into())]).unwrap();
+        assert_eq!(SharePolicy::load(&path).unwrap().scope_of("q@q4"), Scope::Private);
+    }
+
+    /// 17 Dec 2026: llama.cpp and LM Studio may name a model after its file, and only its repository
+    /// says it is uncensored.
+    #[test]
+    fn a_source_named_as_uncensored_needs_the_agreement_too() {
+        let mut p = SharePolicy::share_all();
+        p.sources.insert("Qwen3.8-27B-Heretic-Q4_K_M".into(), "hf:o/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF@main".into());
+        assert!(p.named_uncensored("Qwen3.8-27B-Heretic-Q4_K_M") && !p.announce_globally("Qwen3.8-27B-Heretic-Q4_K_M"));
+        p.uncensored_consent.insert("Qwen3.8-27B-Heretic-Q4_K_M".into(), 1);
+        assert!(p.announce_globally("Qwen3.8-27B-Heretic-Q4_K_M"));
+    }
+
     #[test]
     fn allow_remote_publish_defaults_on_and_survives_a_pre_m5_file() {
         // A pre-M5 policy file (no `allow_remote_publish`) must read as `true` — remote publish is on
@@ -740,6 +1493,51 @@ mod tests {
         off.allow_remote_publish = false;
         let back: SharePolicy = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!back.allow_remote_publish);
+    }
+
+    /// Share models › uncensored consent (8 Dec): the name rule, and that without the agreement such
+    /// a model never reaches everyone (by its own Global scope, by "share everything", or as the
+    /// policy's strictest reach), while the agreement survives a save and a reload.
+    #[test]
+    fn an_uncensored_model_reaches_everyone_only_with_the_agreement() {
+        for yes in ["dolphin-mistral:7b-abliterated", "huihui_ai/Qwen3-ABLITERATED:8b", "llama3-uncensored", "x-Decensored-v2", "abliteration-test"] {
+            assert!(is_uncensored_name(yes), "{yes}");
+        }
+        for no in ["qwen3:8b", "dolphin-mistral:7b", "llama3.2:3b", "censorship-explainer"] {
+            assert!(!is_uncensored_name(no), "{no}");
+        }
+        let m = "dolphin-mistral:7b-abliterated";
+        // Explicit Global with the public consent, no uncensored agreement: kept to this machine.
+        let mut p = SharePolicy::share_list([m, "qwen3:8b"]);
+        p.scopes.insert(m.into(), Scope::Global);
+        p.global_consent.insert(m.into(), 1);
+        p.scopes.insert("qwen3:8b".into(), Scope::Global);
+        p.global_consent.insert("qwen3:8b".into(), 1);
+        assert_eq!(p.scope_of(m), Scope::Device);
+        assert!(!p.announce_globally(m));
+        assert!(p.announce_globally("qwen3:8b"), "an ordinary model is untouched");
+        assert_eq!(p.strictest_scope(), Scope::Device, "an alias could be it");
+        // "Share everything" with its policy-level consent: still not announced.
+        let mut all = SharePolicy::share_all();
+        assert!(all.announce_globally("qwen3:8b"));
+        assert!(!all.announce_globally(m));
+        all.uncensored_consent.insert(m.into(), 7);
+        assert!(all.announce_globally(m));
+        // A private reach needs no agreement.
+        let mut private = SharePolicy::share_list([m]);
+        private.scopes.insert(m.into(), Scope::Private);
+        assert_eq!(private.scope_of(m), Scope::Private);
+        // Agreed: public, and the record round-trips through the file.
+        p.uncensored_consent.insert(m.into(), 9);
+        assert_eq!(p.scope_of(m), Scope::Global);
+        assert!(p.announce_globally(m));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("share-policy.json");
+        p.write_atomic(&path).unwrap();
+        assert_eq!(SharePolicy::load(&path).unwrap().uncensored_consent.get(m), Some(&9));
+        // An older file (no field) reads as no agreement.
+        let old: SharePolicy = serde_json::from_str(r#"{"version":3,"mode":"all","models":[],"default_global_consent":1}"#).unwrap();
+        assert!(old.uncensored_consent.is_empty() && !old.announce_globally(m));
     }
 
     #[test]
@@ -1249,7 +2047,7 @@ mod tests {
         p.swarms.insert("coder".into(), BTreeSet::from([a.clone(), b.clone()]));
         p.swarms.insert("chat".into(), BTreeSet::from([a.clone()]));
         p.swarms.insert("open".into(), BTreeSet::new());
-        assert_eq!(p.swarms_of("chat"), Some(&BTreeSet::from([a.clone()])));
+        assert_eq!(p.swarms_of("chat"), Some(BTreeSet::from([a.clone()])));
         assert_eq!(p.swarms_of("open"), None, "an empty set means unbound");
         assert_eq!(p.swarms_of("other"), None);
         assert_eq!(p.strictest_swarms(), Some(BTreeSet::from([a.clone()])));
@@ -1262,6 +2060,321 @@ mod tests {
         let mut upper = SharePolicy::share_all();
         upper.swarms.insert("chat".into(), BTreeSet::from([a.to_ascii_uppercase()]));
         upper.normalize_models();
-        assert_eq!(upper.swarms_of("chat"), Some(&BTreeSet::from([a])));
+        assert_eq!(upper.swarms_of("chat"), Some(BTreeSet::from([a])));
+    }
+
+    // ── Holder-only scope and typed sources (cards-access L2, 9 Dec 2026) ──
+
+    #[test]
+    fn an_older_file_reads_the_same_and_holder_round_trips() {
+        let old = r#"{"version":3,"mode":"list","models":["a","b"],"scopes":{"a":"private","b":"global"},"default_scope":"private","global_consent":{"b":1},"swarms":{"a":["ab"]}}"#;
+        let p: SharePolicy = serde_json::from_str(old).unwrap();
+        assert_eq!((p.scope_of("a"), p.scope_of("b")), (Scope::Private, Scope::Global));
+        assert!(p.sources.is_empty());
+        let back = serde_json::to_string(&p).unwrap();
+        assert!(!back.contains("sources") && !back.contains("holder"), "nothing new is written for an old file: {back}");
+        // "holder" now reads as Holder (an older build reads it as Unknown) and writes back as "holder".
+        let h: SharePolicy = serde_json::from_str(r#"{"version":3,"mode":"list","models":["m"],"scopes":{"m":"holder"}}"#).unwrap();
+        assert_eq!(h.scope_of("m"), Scope::Holder);
+        assert!(serde_json::to_string(&h).unwrap().contains(r#""m":"holder""#));
+        assert!(!h.announce_globally("m"), "a holder model is never announced");
+        // An unknown future scope still fails closed.
+        let u: SharePolicy = serde_json::from_str(r#"{"version":3,"mode":"list","models":["m"],"scopes":{"m":"someday"}}"#).unwrap();
+        assert_eq!(u.scope_of("m"), Scope::Unknown);
+    }
+
+    #[test]
+    fn holder_ranks_between_private_and_device() {
+        let mut p = SharePolicy::share_list(["g", "p", "h", "d"]);
+        p.scopes.insert("g".into(), Scope::Global);
+        p.global_consent.insert("g".into(), 1);
+        p.default_scope = Scope::Global;
+        p.scopes.insert("p".into(), Scope::Private);
+        assert_eq!(p.strictest_scope(), Scope::Private);
+        p.scopes.insert("h".into(), Scope::Holder);
+        assert_eq!(p.strictest_scope(), Scope::Holder, "holder is stricter than private");
+        p.scopes.insert("d".into(), Scope::Device);
+        assert_eq!(p.strictest_scope(), Scope::Device, "device is stricter than holder");
+        assert_eq!(stricter(Scope::Unknown, Scope::Holder), Scope::Holder);
+        assert_eq!(stricter(Scope::Holder, Scope::Private), Scope::Holder);
+    }
+
+    #[test]
+    fn an_uncensored_holder_model_needs_the_agreement() {
+        let m = "llama3-uncensored:8b";
+        let mut p = SharePolicy::share_list([m]);
+        p.scopes.insert(m.into(), Scope::Holder);
+        assert_eq!(p.scope_of(m), Scope::Device, "without the agreement it stays on this computer");
+        assert!(p.unagreed_uncensored(m));
+        assert_eq!(p.strictest_scope(), Scope::Device);
+        p.uncensored_consent.insert(m.into(), 5);
+        assert_eq!(p.scope_of(m), Scope::Holder);
+        assert!(!p.unagreed_uncensored(m));
+        // An ordinary name needs nothing.
+        let mut q = SharePolicy::share_list(["qwen3:8b"]);
+        q.scopes.insert("qwen3:8b".into(), Scope::Holder);
+        assert_eq!(q.scope_of("qwen3:8b"), Scope::Holder);
+    }
+
+    #[test]
+    fn the_no_group_binding_never_matches_a_group_and_follows_the_scope() {
+        let g = "ab".repeat(32);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("share-policy.json");
+        let mut p = SharePolicy::share_list(["m", "n"]);
+        p.default_scope = Scope::Private;
+        p.write_atomic(&path).unwrap();
+        // Private, unbound: open to every owned group (None), as before.
+        assert_eq!(SharePolicy::load(&path).unwrap().swarms_of("m"), None);
+        // To holder with no group: the sentinel is written, and it is no group at all.
+        let p = SharePolicy::set_model_scope(&path, "m", Scope::Holder, 1).unwrap();
+        assert_eq!(p.swarms.get("m"), Some(&BTreeSet::from([HOLDER_NO_GROUP.to_string()])), "D23 sentinel");
+        assert_eq!(p.swarms_of("m"), Some(BTreeSet::new()), "no group may reach it");
+        assert!(p.bound_groups("m").is_empty());
+        assert!(p.strictest_swarms().is_some_and(|s| !s.contains(&g)), "an unknown name reaches no real group");
+        // The sentinel is a small-order point: no real key (a multiple of the base point) is one.
+        let mut zeros = [0u8; 32];
+        hex::decode_to_slice(HOLDER_NO_GROUP, &mut zeros).unwrap();
+        assert!(ed25519_dalek::VerifyingKey::from_bytes(&zeros).is_ok_and(|k| k.is_weak()));
+        // A holder model with a real group: that group only, the sentinel dropped.
+        let mut q = SharePolicy::load(&path).unwrap();
+        q.swarms.get_mut("m").unwrap().insert(g.clone());
+        q.normalize_holder_bindings();
+        assert_eq!(q.swarms.get("m"), Some(&BTreeSet::from([g.clone()])));
+        assert_eq!(q.swarms_of("m"), Some(BTreeSet::from([g.clone()])));
+        // A holder model with no entry at all (hand-edited) still reaches no group.
+        let mut r = SharePolicy::share_list(["x"]);
+        r.scopes.insert("x".into(), Scope::Holder);
+        assert_eq!(r.swarms_of("x"), Some(BTreeSet::new()));
+        // Leaving holder drops the sentinel: private again means every owned group.
+        let p = SharePolicy::set_model_scope(&path, "m", Scope::Private, 2).unwrap();
+        assert_eq!(p.swarms.get("m"), None);
+        assert_eq!(p.swarms_of("m"), None);
+        // A private model left with only the sentinel (a file from elsewhere) reaches no group: never all.
+        let mut s = SharePolicy::share_list(["y"]);
+        s.scopes.insert("y".into(), Scope::Private);
+        s.swarms.insert("y".into(), BTreeSet::from([HOLDER_NO_GROUP.to_string()]));
+        assert_eq!(s.swarms_of("y"), Some(BTreeSet::new()));
+    }
+
+    #[test]
+    fn remote_control_cannot_set_holder() {
+        assert_eq!(Scope::from_remote("global"), Some(Scope::Global));
+        assert_eq!(Scope::from_remote("private"), Some(Scope::Private));
+        assert_eq!(Scope::from_remote("device"), Some(Scope::Device));
+        for no in ["holder", "Holder", "unknown", ""] {
+            assert_eq!(Scope::from_remote(no), None, "{no:?}");
+        }
+    }
+
+    #[test]
+    fn typed_sources_round_trip_and_only_real_links_count() {
+        let mut p = SharePolicy::share_list(["m", "n", "/models/x.gguf"]);
+        p.sources.insert("m".into(), "hf:unsloth/gemma-3-4b-it-GGUF@main".into());
+        p.sources.insert("n".into(), "https://evil.example/x".into());
+        p.sources.insert("/models/x.gguf".into(), "ollama:library/qwen2.5@0.5b".into());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("share-policy.json");
+        p.write_atomic(&path).unwrap();
+        let back = SharePolicy::load(&path).unwrap();
+        assert_eq!(back.source_of("m"), Some("hf:unsloth/gemma-3-4b-it-GGUF@main"));
+        assert_eq!(back.source_of("n"), None, "not a link this version reads");
+        assert_eq!(back.source_of("x"), Some("ollama:library/qwen2.5@0.5b"), "keyed like the other maps (legacy .gguf key folded)");
+        assert_eq!(back.source_of("none"), None);
+    }
+
+    // ── Review 1 (9 Dec 2026) ──
+
+    /// L1: "holder" as the default scope would skip the holder question and the D23 binding (a
+    /// downgraded build would then serve every model to every owned group). It reads as Device, on
+    /// load and when a policy is normalised before it is saved.
+    #[test]
+    fn holder_is_never_a_default_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("share-policy.json");
+        std::fs::write(&path, r#"{"version":3,"mode":"all","models":[],"default_scope":"holder"}"#).unwrap();
+        let p = SharePolicy::load(&path).unwrap();
+        assert_eq!(p.default_scope, Scope::Device);
+        assert_eq!(p.scope_of("anything"), Scope::Device);
+        let mut q: SharePolicy = serde_json::from_str(r#"{"version":3,"mode":"all","models":[],"default_scope":"holder"}"#).unwrap();
+        assert_eq!(q.scope_of("anything"), Scope::Device, "even before it is normalised");
+        assert_eq!(q.swarms_of("anything"), None.or(q.swarms_of("anything")));
+        q.normalize_holder_bindings();
+        assert_eq!(q.default_scope, Scope::Device);
+        // A per-model holder scope is unchanged.
+        let r: SharePolicy = serde_json::from_str(r#"{"version":3,"mode":"list","models":["m"],"scopes":{"m":"holder"}}"#).unwrap();
+        assert_eq!(r.scope_of("m"), Scope::Holder);
+    }
+
+    /// L3: from holder, remote control may only go to this machine only; anything wider needs the
+    /// owner's publish permission.
+    #[test]
+    fn remote_control_may_only_narrow_a_holder_model() {
+        use Scope::*;
+        assert!(!SharePolicy::remote_change_widens(Holder, Device));
+        assert!(SharePolicy::remote_change_widens(Holder, Private), "holder → private opens it to every owned group");
+        assert!(SharePolicy::remote_change_widens(Holder, Global));
+        assert!(!SharePolicy::remote_change_widens(Private, Device));
+        assert!(SharePolicy::remote_change_widens(Device, Private));
+        assert!(SharePolicy::remote_change_widens(Private, Global));
+        assert!(!SharePolicy::remote_change_widens(Global, Private));
+    }
+
+    /// M3: a read-change-write holds the lock file, so two writers don't lose each other's change.
+    #[test]
+    fn updates_hold_the_policy_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("share-policy.json");
+        SharePolicy::share_list(["a", "b"]).write_atomic(&path).unwrap();
+        let held = PolicyLock::acquire(&path).unwrap();
+        let p2 = path.clone();
+        let t = std::thread::spawn(move || SharePolicy::update(&p2, |p| { p.sources.insert("a".into(), "hf:x/y@main".into()); }).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Meanwhile (holding the lock) another writer changes something else.
+        let mut q = SharePolicy::load(&path).unwrap();
+        q.models.remove("b");
+        q.write_atomic(&path).unwrap();
+        drop(held);
+        let after = t.join().unwrap();
+        assert!(!after.models.contains("b"), "the waiting update read after the other write");
+        assert_eq!(after.sources.get("a").map(String::as_str), Some("hf:x/y@main"));
+        assert!(!dir.path().join("share-policy.json.lock").exists());
+    }
+
+    // ── 12 Dec 2026: a model's audience never widens silently ──
+    fn pol(json: &str) -> SharePolicy {
+        serde_json::from_str(json).unwrap()
+    }
+    fn chose(pairs: &[(&str, Scope)]) -> ShareChoice {
+        ShareChoice { models: pairs.iter().map(|(m, s)| (m.to_string(), *s)).collect(), all: false }
+    }
+
+    /// The incident's shape: the file has a model for card holders; a save from a page copy that
+    /// says "everyone" for it, with no choice of that, is refused.
+    #[test]
+    fn a_holder_model_made_global_without_a_choice_is_refused() {
+        let prev = pol(r#"{"version":3,"mode":"list","models":["q"],"default_scope":"global","scopes":{"q":"holder"},"swarms":{"q":["0000000000000000000000000000000000000000000000000000000000000000"]}}"#);
+        let next = pol(r#"{"version":3,"mode":"list","models":["q"],"default_scope":"global","scopes":{"q":"global"},"global_consent":{"q":5}}"#);
+        assert_eq!(next.unchosen_widening(&prev, &ShareChoice::default()), ["q"]);
+        assert_eq!(next.unchosen_widening(&prev, &chose(&[("q", Scope::Private)])), ["q"], "a choice of another scope isn't this one");
+        assert_eq!(next.unchosen_widening(&prev, &chose(&[("other", Scope::Global)])), ["q"], "a choice for another model isn't this one");
+        assert!(next.unchosen_widening(&prev, &chose(&[("q", Scope::Global)])).is_empty(), "chosen: allowed");
+    }
+
+    #[test]
+    fn every_widening_step_needs_a_choice_and_narrowing_never_does() {
+        let at = |s: &str| pol(&format!(r#"{{"version":3,"mode":"list","models":["q"],"default_scope":"private","scopes":{{"q":"{s}"}}}}"#));
+        let order = ["device", "holder", "private", "global"];
+        for (i, from) in order.iter().enumerate() {
+            for (j, to) in order.iter().enumerate() {
+                let w = at(to).unchosen_widening(&at(from), &ShareChoice::default());
+                if j > i {
+                    assert_eq!(w, ["q"], "{from} -> {to} widens");
+                } else {
+                    assert!(w.is_empty(), "{from} -> {to} doesn't widen: {w:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_model_newly_shared_with_everyone_needs_a_choice_but_a_narrower_one_doesnt() {
+        let none = pol(r#"{"version":3,"mode":"list","models":[],"default_scope":"global"}"#);
+        // By default: no explicit scope, the default is global.
+        let by_default = pol(r#"{"version":3,"mode":"list","models":["n"],"default_scope":"global","default_global_consent":1}"#);
+        assert_eq!(by_default.unchosen_widening(&none, &ShareChoice::default()), ["n"]);
+        assert!(by_default.unchosen_widening(&none, &chose(&[("n", Scope::Global)])).is_empty());
+        let private = pol(r#"{"version":3,"mode":"list","models":["n"],"default_scope":"global","scopes":{"n":"private"}}"#);
+        assert!(private.unchosen_widening(&none, &ShareChoice::default()).is_empty(), "the Shared switch: private first");
+        // Unsharing is never refused.
+        assert!(none.unchosen_widening(&by_default, &ShareChoice::default()).is_empty());
+    }
+
+    #[test]
+    fn share_everything_with_everyone_needs_its_own_choice() {
+        let list = pol(r#"{"version":3,"mode":"list","models":["q"],"default_scope":"private","scopes":{"q":"holder"}}"#);
+        let all = pol(r#"{"version":3,"mode":"all","models":[],"default_scope":"global","default_global_consent":3,"scopes":{"q":"holder"}}"#);
+        assert_eq!(all.unchosen_widening(&list, &ShareChoice::default()), ["*"]);
+        assert!(all.unchosen_widening(&list, &ShareChoice { all: true, ..Default::default() }).is_empty(), "the holder model keeps its scope");
+        // Everything at "private": new models reach the groups, not everyone: no choice needed.
+        let all_private = pol(r#"{"version":3,"mode":"all","models":[],"default_scope":"private","scopes":{"q":"holder"}}"#);
+        assert!(all_private.unchosen_widening(&list, &ShareChoice::default()).is_empty());
+        // Already everything with everyone: a save that keeps it so needs nothing.
+        assert!(all.unchosen_widening(&all, &ShareChoice::default()).is_empty());
+        // Everything, then its default moved wider.
+        assert_eq!(all.unchosen_widening(&all_private, &ShareChoice::default()), ["*"]);
+    }
+
+    /// (c): a page that leaves a still-shared model's scope out keeps the file's (narrower) scope;
+    /// the default doesn't take over.
+    #[test]
+    fn a_scope_left_out_keeps_the_files_scope() {
+        let prev = pol(r#"{"version":3,"mode":"list","models":["q","g"],"default_scope":"global","scopes":{"q":"holder","g":"global"},"global_consent":{"g":7},"default_global_consent":1}"#);
+        let mut next = pol(r#"{"version":3,"mode":"list","models":["q","g"],"default_scope":"global","default_global_consent":1}"#);
+        let carried = next.carry_unchanged_scopes(&prev);
+        assert_eq!(carried, ["g", "q"]);
+        assert_eq!(next.scopes.get("q"), Some(&Scope::Holder));
+        assert_eq!(next.scopes.get("g"), Some(&Scope::Global));
+        assert_eq!(next.global_consent.get("g"), Some(&7), "its consent comes with it");
+        assert!(next.unchosen_widening(&prev, &ShareChoice::default()).is_empty());
+        // A model switched off isn't carried.
+        let mut off = pol(r#"{"version":3,"mode":"list","models":["g"],"default_scope":"global","scopes":{"g":"global"},"global_consent":{"g":7}}"#);
+        assert!(off.carry_unchanged_scopes(&prev).is_empty());
+        assert!(!off.scopes.contains_key("q"));
+        // An explicit entry the page sends wins.
+        let mut set = pol(r#"{"version":3,"mode":"list","models":["q"],"default_scope":"global","scopes":{"q":"device"}}"#);
+        assert!(set.carry_unchanged_scopes(&prev).is_empty());
+        assert_eq!(set.scopes.get("q"), Some(&Scope::Device));
+    }
+
+    #[test]
+    fn a_choice_reads_from_the_pages_json() {
+        let c: ShareChoice = serde_json::from_str(r#"{"models":{"q":"holder"}}"#).unwrap();
+        assert_eq!(c, chose(&[("q", Scope::Holder)]));
+        let a: ShareChoice = serde_json::from_str(r#"{"all":true}"#).unwrap();
+        assert!(a.all && a.models.is_empty());
+    }
+
+    /// Decision models (18 Dec 2026): one the engine reports as decision only is shared with
+    /// nobody, by "Share everything" (models that appear later too) or by its own entry, at every
+    /// reach; the file, and so the choice saved for it, is never changed, and a reload keeps what
+    /// detection found.
+    #[test]
+    fn a_decision_model_is_shared_with_nobody_and_its_saved_choice_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("share-policy.json");
+        let mut listed = SharePolicy::share_list(["d3:2b", "qwen3:4b"]);
+        listed.scopes.insert("d3:2b".into(), Scope::Global);
+        listed.global_consent.insert("d3:2b".into(), 1);
+        listed.default_global_consent = Some(1);
+        listed.write_atomic(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let w = PolicyWatcher::from_file(path.clone());
+        assert!(w.is_shared("d3:2b") && w.announce_globally("d3:2b"), "before it is known as one");
+        assert!(w.set_decision_only(BTreeSet::from(["d3:2b".to_string()])));
+        assert!(!w.set_decision_only(BTreeSet::from(["d3:2b".to_string()])), "no change, nothing to do");
+        assert!(!w.is_shared("d3:2b") && !w.announce_globally("d3:2b"));
+        assert!(!w.snapshot().is_shared("d3:2b"), "every snapshot says the same");
+        assert!(w.is_shared("qwen3:4b") && w.announce_globally("qwen3:4b"), "other models as before");
+        // The saved choice: the file isn't touched, and a policy written from a snapshot doesn't carry it.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        let other = dir.path().join("copy.json");
+        w.snapshot().write_atomic(&other).unwrap();
+        assert!(!std::fs::read_to_string(&other).unwrap().contains("decision"));
+        let back = SharePolicy::load(&other).unwrap();
+        assert!(back.models.contains("d3:2b") && back.scopes.get("d3:2b") == Some(&Scope::Global) && back.is_shared("d3:2b"));
+        // A reload of the file (the app changed something else) keeps what detection found.
+        tick();
+        let mut all = SharePolicy::share_all();
+        all.default_global_consent = Some(1);
+        all.write_atomic(&path).unwrap();
+        assert!(w.reload_if_changed());
+        assert!(!w.is_shared("d3:2b"), "Share everything doesn't reach it");
+        assert!(w.is_shared("kev:4b-new"), "a model that appears later is shared as before…");
+        assert!(w.set_decision_only(BTreeSet::from(["d3:2b".to_string(), "kev:4b-new".to_string()])));
+        assert!(!w.is_shared("kev:4b-new") && !w.announce_globally("kev:4b-new"), "…unless it is a decision model");
+        // No longer one (the engine says it chats now): shared as the file says, at once.
+        assert!(w.set_decision_only(BTreeSet::new()));
+        assert!(w.is_shared("d3:2b") && w.is_shared("kev:4b-new"));
     }
 }

@@ -20,18 +20,54 @@
 //! ids) separate from I/O: HTTP is injected via [`adapter::HttpClient`], so detection +
 //! mapping are unit-tested against fixtures with no live engine.
 
+// Printing never panics in this crate (see `protocol/src/quiet_out.rs`): these shadow `std`'s print macros in every
+// module declared below. Keep them above the first `mod`; `quiet_out_guard` checks it. Not in test
+// builds, so the test harness still captures what tests print.
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! print {
+    ($($arg:tt)*) => { ::openhydra_protocol::quiet_out::out(::std::format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! println {
+    () => { ::openhydra_protocol::quiet_out::out_line(::std::format_args!("")) };
+    ($($arg:tt)*) => { ::openhydra_protocol::quiet_out::out_line(::std::format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! eprint {
+    ($($arg:tt)*) => { ::openhydra_protocol::quiet_out::err(::std::format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! eprintln {
+    () => { ::openhydra_protocol::quiet_out::err_line(::std::format_args!("")) };
+    ($($arg:tt)*) => { ::openhydra_protocol::quiet_out::err_line(::std::format_args!($($arg)*)) };
+}
+
 pub mod adapter;
+#[cfg(test)]
+mod quiet_out_guard;
+/// A helper that can't listen because the address is taken: its exit status and marker line.
+pub mod addr_in_use;
 pub mod attest;
 pub mod audit_prompts;
 pub mod adapters;
 pub mod cards;
+pub mod card_drift;
 /// Opt-in engine autostart (starts LM Studio / Ollama when down). Feature-gated so the lean
 /// build carries no process-spawning code.
 #[cfg(feature = "engine-autostart")]
 pub mod autostart;
 pub mod aup;
+/// Whether an engine runs as a Linux system service (Ollama's `ollama.service`): then OpenHydra
+/// never starts a second copy of it, it says how to start the service.
+pub mod engine_service;
 /// Engine auto-detection (`--engine-kind auto`) + the multi-engine union adapter.
 pub mod detect;
+/// What a local engine says about memory, read for the desktop's Engines screen only (18 Dec 2026).
+pub mod engine_memory;
 pub mod byok;
 pub mod codex_catalog;
 pub mod connect;
@@ -43,6 +79,11 @@ pub mod hardening;
 pub mod hf_tokenizer;
 pub mod http;
 pub mod lmstudio;
+/// Discover's "Add it to LM Studio": a checked GGUF file, linked (or copied) into LM Studio.
+pub mod lmstudio_import;
+pub mod media;
+/// Create keeps what you make: pictures, sounds and clips kept on this computer only.
+pub mod created;
 pub mod metrics;
 pub mod probe;
 pub mod prompt_score;
@@ -51,6 +92,8 @@ pub mod ratelimit;
 pub mod receipt;
 pub mod registry_client;
 pub mod seed_list;
+pub mod bootstrap_list;
+pub mod bom;
 pub mod serve;
 pub mod settlement_config;
 pub mod share_policy;
@@ -60,6 +103,34 @@ pub mod slash;
 /// on top of the pure credential crypto in `openhydra_network::membership`.
 pub mod swarms;
 pub mod swarm_sync;
+/// Whether a string is a libp2p peer id (for callers that don't link the network crate themselves).
+pub use openhydra_network::fence::is_peer_id;
+pub mod gate;
+/// The desktop app's helpers an earlier run of it left behind, and the start-up sweep that stops
+/// them. Unix only: on Windows the app's job object ends its helpers with it.
+#[cfg(unix)]
+pub mod leftovers;
+pub mod made_cards;
+/// Holder cards on the provider: the accepted keys (read from the made-cards list) and use counts.
+pub mod holder_gate;
+/// Finding a model's source link on this computer (the only bridge to the weights check).
+pub mod model_source;
+/// The found source links file read by the sharing process and `card export`.
+pub mod source_links;
+/// One source link per model name, for the app's lists (display only).
+pub mod source_pick;
+pub mod model_logos;
+pub mod model_facts;
+pub mod power;
+pub mod proc;
+pub mod paychan;
+/// Models › Discover: searching Hugging Face and Pirate Face, magnet links, checking a downloaded file.
+pub mod discover;
+/// Adding a checked GGUF file to the Ollama on this computer.
+pub mod ollama_import;
+pub mod pirateface;
+pub mod prices;
+pub mod schedule;
 pub mod swarm_backup;
 pub mod file_access;
 /// P0 introspection: the `--status-bind` endpoint (network snapshot + transfer counters).
@@ -69,6 +140,8 @@ pub mod telemetry;
 pub mod token_count;
 pub mod tokenizer_index;
 pub mod weights;
+pub mod weights_check;
+pub mod web_search;
 pub mod workpool;
 
 pub use adapter::{
@@ -99,11 +172,23 @@ pub use cards::{build_card, CardExport};
 // M2: the signed `.openhydra` card type + crypto live in the network crate; re-export so the desktop
 // (which path-depends only on this crate) and the binary can use them without a direct network dep.
 /// Validate a bootstrap multiaddr exactly as the node parses it at startup.
-pub use openhydra_network::node::{check_bootstrap_addr, is_openhydra_bootstrap};
+pub use openhydra_network::node::{check_bootstrap_addr, check_listen_addr, is_openhydra_bootstrap};
+// Settings › Network in the desktop app checks what it will pass as `--network-id`,
+// `--private-network-key-file` and `--allow-peers-file` with the agent's own rules.
+pub use openhydra_network::relay::valid_network_name;
+pub use openhydra_network::fence::parse_allowlist;
+pub use openhydra_network::transport::{new_private_network_key_file, parse_private_network_key, private_network_fingerprint};
 pub use openhydra_network::card::{
     card_is_privacy_safe, sign_card, verify_card, AupFlags, Capability, Card, CardError, PricingMode,
     RateCard, VerifiedCard, CARD_SCHEMA_VERSION,
+    CardLink, HolderKeyState,
 };
+/// The source-link grammar, for the desktop (network-crate-free).
+pub use openhydra_network::source_link;
+/// A card's signed preview summary (the website's link previews), for the desktop.
+pub use openhydra_network::card_summary;
+/// A node identity (the desktop's tests sign holder cards with one).
+pub use openhydra_network::identity::Identity;
 // M3: swarm membership credential types — re-exported so the desktop (network-crate-free) can hold
 // the view/export shapes the swarm Tauri commands return.
 pub use openhydra_network::membership::{

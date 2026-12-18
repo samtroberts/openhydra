@@ -63,6 +63,7 @@ extern "system" {
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
     fn QueryFullProcessImageNameW(process: Handle, flags: u32, name: *mut u16, size: *mut u32) -> i32;
     fn TerminateProcess(process: Handle, code: u32) -> i32;
+    fn TerminateJobObject(job: Handle, code: u32) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
 }
 
@@ -92,24 +93,59 @@ pub fn kill_if_running(pid: u32, exe: &std::path::Path) -> bool {
     }
 }
 
-/// The app's job (created once, never closed: the handle closes when the app's process ends).
-fn job() -> Option<usize> {
-    static JOB: OnceLock<Option<usize>> = OnceLock::new();
-    *JOB.get_or_init(|| unsafe {
+/// A new job that ends what is in it when its last handle closes, with the limits `also`.
+fn new_job(also: u32) -> Option<usize> {
+    unsafe {
         let h = CreateJobObjectW(core::ptr::null_mut(), core::ptr::null());
         if h.is_null() {
             return None;
         }
         let mut info = ExtendedLimit::default();
-        info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | also;
         let ok = SetInformationJobObject(
             h,
             JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
             &info as *const ExtendedLimit as *const core::ffi::c_void,
             std::mem::size_of::<ExtendedLimit>() as u32,
         );
-        (ok != 0).then_some(h as usize)
-    })
+        if ok == 0 {
+            CloseHandle(h);
+            return None;
+        }
+        Some(h as usize)
+    }
+}
+
+/// The app's job (created once, never closed: the handle closes when the app's process ends).
+fn job() -> Option<usize> {
+    static JOB: OnceLock<Option<usize>> = OnceLock::new();
+    *JOB.get_or_init(|| new_job(JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK))
+}
+
+/// A job for one program and everything it starts (`proc::Tree`): nothing breaks away from it, and
+/// all of it ends with [`Group::end`], when this is dropped, and when the app ends, however it does.
+pub struct Group(usize);
+
+impl Group {
+    /// `child` in a job of its own; `None` when Windows refused.
+    pub fn of(child: &std::process::Child) -> Option<Group> {
+        let g = Group(new_job(0)?);
+        (unsafe { AssignProcessToJobObject(g.0 as Handle, child.as_raw_handle() as Handle) } != 0).then_some(g)
+    }
+
+    pub fn end(&self) {
+        unsafe {
+            TerminateJobObject(self.0 as Handle, 1);
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0 as Handle);
+        }
+    }
 }
 
 /// Put `child` in the app's job, so it ends with the app. Best effort: a failure leaves it as before
@@ -139,6 +175,16 @@ mod tests {
     fn a_pid_running_something_else_is_left_alone() {
         assert!(!super::kill_if_running(std::process::id(), std::path::Path::new(r"C:\nowhere\openhydra-agent.exe")));
         assert!(!super::kill_if_running(0, std::path::Path::new(r"C:\nowhere\openhydra-agent.exe")));
+    }
+
+    /// A program in a group of its own ends with it, and so does one it started.
+    #[test]
+    fn a_group_ends_with_everything_in_it() {
+        let mut child = crate::proc::command("cmd").args(["/C", "ping -n 60 127.0.0.1 >NUL"]).spawn().unwrap();
+        let g = super::Group::of(&child).expect("a job");
+        assert!(child.try_wait().unwrap().is_none());
+        g.end();
+        child.wait().unwrap();
     }
 
     /// The struct must match the Windows layout, or SetInformationJobObject refuses it.

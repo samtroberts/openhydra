@@ -1,0 +1,14 @@
+/* Styles only s-groups.js needs. */
+/* Members: the name gets the room; what the device holds, its code and its limits sit on short lines
+   under it, and the row's actions are Renew (when asked), a menu and Remove, so the table fits the
+   panel at the default window and at the 900-pixel minimum. */
+.tw.memtab{container-type:inline-size}
+.tw.memtab td,.tw.memtab th{padding-left:10px;padding-right:10px}
+.tw.memtab td:first-child,.tw.memtab th:first-child{padding-left:16px;min-width:200px}
+.tw.memtab td:last-child,.tw.memtab th:last-child{padding-right:14px}
+.tw.memtab .memcell{gap:1px;min-width:0}
+.tw.memtab .memname{white-space:nowrap}
+.tw.memtab .memcell .mono{white-space:nowrap}
+@container (max-width:640px){.tw.memtab td,.tw.memtab th{padding-left:6px;padding-right:6px}
+  .tw.memtab td:first-child,.tw.memtab th:first-child{padding-left:12px;min-width:170px}
+  .tw.memtab td:nth-child(3),.tw.memtab th:nth-child(3){display:none}}

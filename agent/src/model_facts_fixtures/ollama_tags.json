@@ -1,0 +1,27 @@
+{
+ "models": [
+  {
+   "name": "qwen2.5:0.5b",
+   "model": "qwen2.5:0.5b",
+   "modified_at": "2026-12-02T21:49:03.354781007+05:30",
+   "size": 397821319,
+   "digest": "a8b0c51577010a279d933d14c2a8ab4b268079d44c5c8830c0a93900f1827c67",
+   "details": {
+    "parent_model": "",
+    "format": "gguf",
+    "family": "qwen2",
+    "families": [
+     "qwen2"
+    ],
+    "parameter_size": "494.03M",
+    "quantization_level": "Q4_K_M",
+    "context_length": 32768,
+    "embedding_length": 896
+   },
+   "capabilities": [
+    "completion",
+    "tools"
+   ]
+  }
+ ]
+}

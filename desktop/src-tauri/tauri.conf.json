@@ -15,7 +15,7 @@
       {
         "title": "OpenHydra",
         "width": 1100,
-        "height": 720,
+        "height": 780,
         "minWidth": 900,
         "minHeight": 500,
         "titleBarStyle": "Overlay",
@@ -61,16 +61,34 @@
     "linux": {
       "deb": {
         "postInstallScript": "scripts/linux-postinstall.sh",
-        "preRemoveScript": "scripts/linux-preremove.sh"
+        "preRemoveScript": "scripts/linux-preremove.sh",
+        "desktopTemplate": "linux/openhydra.desktop.hbs",
+        "files": {
+          "/usr/share/mime/packages/openhydra.xml": "linux/openhydra-mime.xml"
+        }
       },
       "rpm": {
         "postInstallScript": "scripts/linux-postinstall.sh",
-        "preRemoveScript": "scripts/linux-preremove.sh"
+        "preRemoveScript": "scripts/linux-preremove.sh",
+        "desktopTemplate": "linux/openhydra.desktop.hbs",
+        "files": {
+          "/usr/share/mime/packages/openhydra.xml": "linux/openhydra-mime.xml"
+        }
       }
     },
     "windows": {
-      "nsis": {
-        "installerHooks": "scripts/windows-installer-hooks.nsh"
+      "wix": {
+        "upgradeCode": "1ac95039-7c46-5514-bc43-00e96c323f9e",
+        "template": "wix/main.wxs",
+        "fragmentPaths": ["wix/openhydra.wxs"],
+        "componentRefs": [
+          "OhCommandOnPath",
+          "OhSetupExeFileType",
+          "OhSetupExeLink",
+          "OhSetupExeCardType",
+          "OhSetupExeFolder",
+          "OhSetupExeSignIn"
+        ]
       }
     }
   },

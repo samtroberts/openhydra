@@ -77,6 +77,12 @@ fn probe_specs() -> Vec<ProbeSpec> {
     ]
 }
 
+/// The standard local address of the engine labelled `label` (as [`DetectedEngine::label`]), the
+/// one detection probes; `None` for a label detection doesn't use.
+pub fn engine_url(label: &str) -> Option<&'static str> {
+    probe_specs().into_iter().find(|s| s.label == label).map(|s| s.url)
+}
+
 fn probe_client() -> Result<ReqwestClient, AdapterError> {
     ReqwestClient::with_connect_timeout(PROBE_CONNECT_TIMEOUT)
 }
@@ -134,9 +140,28 @@ pub fn detect_engines_with(scoring: bool) -> Vec<DetectedEngine> {
     handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
 }
 
+/// As [`detect_engines`], with what each engine found says about memory (18 Dec 2026), for the
+/// desktop's Engines screen only: each engine's own probe thread asks, after its models, so one slow
+/// engine doesn't hold up the rest. The provider never calls this: its detection is unchanged, and the
+/// figures never reach an announcement, a card or a status endpoint ([`crate::engine_memory`]).
+pub fn detect_engines_with_memory() -> Vec<(DetectedEngine, Option<crate::engine_memory::EngineMemory>)> {
+    let handles: Vec<_> = probe_specs()
+        .into_iter()
+        .map(|spec| {
+            std::thread::spawn(move || {
+                let engine = probe_one(spec, false)?;
+                let memory = crate::http::probing(|| engine.adapter.memory_report());
+                Some((engine, memory))
+            })
+        })
+        .collect();
+    handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+}
+
 fn probe_one(spec: ProbeSpec, scoring: bool) -> Option<DetectedEngine> {
     let adapter = (spec.build)(spec.url, scoring).ok()?;
-    match adapter.detect_models() {
+    // Most ports have no engine: finding nothing there is logged at debug level, not as a warning.
+    match crate::http::probing(|| adapter.detect_models()) {
         Ok(models) => Some(DetectedEngine { label: spec.label, url: spec.url, adapter, models }),
         Err(_) => None, // connection refused / wrong service on the port → not this engine
     }
@@ -146,6 +171,8 @@ fn probe_one(spec: ProbeSpec, scoring: bool) -> Option<DetectedEngine> {
 /// id, and the de-duplicated union of models to announce.
 struct RouteTable {
     routes: HashMap<String, SharedAdapter>,
+    /// The detection label of the engine each model is routed to.
+    labels: HashMap<String, &'static str>,
     models: Vec<DetectedModel>,
 }
 
@@ -154,6 +181,7 @@ struct RouteTable {
 /// canonical engines — ollama, llama.cpp — take precedence over the generic OpenAI ones).
 fn build_routes(engines: &[DetectedEngine]) -> RouteTable {
     let mut routes: HashMap<String, SharedAdapter> = HashMap::new();
+    let mut labels: HashMap<String, &'static str> = HashMap::new();
     let mut models = Vec::new();
     for engine in engines {
         for model in &engine.models {
@@ -161,10 +189,11 @@ fn build_routes(engines: &[DetectedEngine]) -> RouteTable {
                 continue; // first engine to claim this model id keeps it
             }
             routes.insert(model.engine_ref.clone(), engine.adapter.clone());
+            labels.insert(model.engine_ref.clone(), engine.label);
             models.push(model.clone());
         }
     }
-    RouteTable { routes, models }
+    RouteTable { routes, labels, models }
 }
 
 /// A composite [`EngineAdapter`] over every locally-detected engine: announces the union of
@@ -175,12 +204,22 @@ pub struct MultiAdapter {
     table: RwLock<RouteTable>,
     /// Enable auto-identified prompt scoring on the OpenAI-compatible engines it detects.
     scoring: bool,
+    /// The engines the last detection found (`None` before the first), so an engine that appears
+    /// or stops answering is logged once, not on every scan.
+    seen: std::sync::Mutex<Option<Vec<&'static str>>>,
+}
+
+/// The engines that appeared and the ones that stopped answering between two detections.
+fn engine_changes(before: &[&'static str], now: &[&'static str]) -> (Vec<&'static str>, Vec<&'static str>) {
+    let appeared = now.iter().filter(|l| !before.contains(l)).copied().collect();
+    let gone = before.iter().filter(|l| !now.contains(l)).copied().collect();
+    (appeared, gone)
 }
 
 impl MultiAdapter {
     /// An empty multi-adapter; the first `detect_models` populates it by probing.
     pub fn new() -> Self {
-        Self { table: RwLock::new(RouteTable { routes: HashMap::new(), models: Vec::new() }), scoring: false }
+        Self { table: RwLock::new(RouteTable { routes: HashMap::new(), labels: HashMap::new(), models: Vec::new() }), scoring: false, seen: Default::default() }
     }
 
     /// Enable prompt scoring (`provide --engine-kind auto --prompt-scoring auto`): each detected
@@ -190,9 +229,28 @@ impl MultiAdapter {
         self
     }
 
+    /// Log once when an engine appears or stops answering (the first detection is summed up by the
+    /// provider's own "auto-detected" line). Plain lines, like the agent's other status lines, so
+    /// the default log filter keeps them.
+    fn note_engines(&self, engines: &[DetectedEngine]) {
+        let now: Vec<&'static str> = engines.iter().map(|e| e.label).collect();
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(before) = seen.as_deref() {
+            let (appeared, gone) = engine_changes(before, &now);
+            for label in appeared {
+                let url = engines.iter().find(|e| e.label == label).map_or("", |e| e.url);
+                eprintln!("openhydra-agent: engine {label} is answering at {url}");
+            }
+            for label in gone {
+                eprintln!("openhydra-agent: engine {label} stopped answering");
+            }
+        }
+        *seen = Some(now);
+    }
+
     #[cfg(test)]
     fn from_engines(engines: Vec<DetectedEngine>) -> Self {
-        Self { table: RwLock::new(build_routes(&engines)), scoring: false }
+        Self { table: RwLock::new(build_routes(&engines)), scoring: false, seen: Default::default() }
     }
 }
 
@@ -208,7 +266,9 @@ impl EngineAdapter for MultiAdapter {
     }
 
     fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
-        let table = build_routes(&detect_engines_with(self.scoring));
+        let engines = detect_engines_with(self.scoring);
+        self.note_engines(&engines);
+        let table = build_routes(&engines);
         let models = table.models.clone();
         // F-C6: recover from a poisoned lock instead of silently skipping the
         // update — otherwise we'd return (and announce) `models` while the route
@@ -246,6 +306,11 @@ impl EngineAdapter for MultiAdapter {
     fn weights_path(&self, model_ref: &str) -> Option<std::path::PathBuf> {
         let adapter = self.table.read().ok().and_then(|t| t.routes.get(model_ref).cloned());
         adapter.and_then(|a| a.weights_path(model_ref))
+    }
+
+    /// The engine (detection label) the route table sends `model_ref` to: the first that listed it.
+    fn serving_engine(&self, model_ref: &str) -> Option<&'static str> {
+        self.table.read().ok().and_then(|t| t.labels.get(model_ref).copied())
     }
 }
 
@@ -285,6 +350,8 @@ mod tests {
             quant: String::new(),
             size_bytes: 0,
             weight_digest: String::new(),
+            tool_calling: Default::default(),
+            decision: Default::default(),
         }
     }
 
@@ -319,6 +386,16 @@ mod tests {
         ids.sort();
         assert_eq!(ids, vec!["m1", "m2", "shared"]); // union, "shared" kept once
         assert_eq!(table.routes.len(), 3);
+    }
+
+    /// Live run 10 Dec, defect 2: in auto mode the engine serving a name is the first that listed
+    /// it, and that is the engine whose found source is stated.
+    #[test]
+    fn auto_mode_says_which_engine_serves_a_shared_name() {
+        let multi = MultiAdapter::from_engines(vec![engine("ollama", "A", &["shared", "m1"]), engine("llama.cpp", "B", &["shared", "m2"])]);
+        assert_eq!(multi.serving_engine("shared"), Some("ollama"));
+        assert_eq!(multi.serving_engine("m2"), Some("llama.cpp"));
+        assert_eq!(multi.serving_engine("none"), None);
     }
 
     #[test]
@@ -362,6 +439,19 @@ mod tests {
         assert_eq!(labels.len(), specs.len(), "duplicate engine label");
         assert_eq!(urls.len(), specs.len(), "two engines probed on the same port");
         assert!(specs.iter().any(|s| s.label == "moex" && s.url == DEFAULT_MOEX_URL));
+    }
+
+    /// Live test 7 Dec (report D defect 8): an engine that appears or goes is said once, by name.
+    #[test]
+    fn engine_changes_are_found_once() {
+        assert_eq!(engine_changes(&["ollama"], &["ollama", "lm-studio"]), (vec!["lm-studio"], vec![]));
+        assert_eq!(engine_changes(&["ollama", "vllm"], &["vllm"]), (vec![], vec!["ollama"]));
+        assert_eq!(engine_changes(&["ollama"], &["ollama"]), (vec![], vec![]));
+        let multi = MultiAdapter::new();
+        multi.note_engines(&[engine("ollama", "A", &[])]);
+        assert_eq!(multi.seen.lock().unwrap().as_deref(), Some(&["ollama"][..]));
+        multi.note_engines(&[]);
+        assert_eq!(multi.seen.lock().unwrap().as_deref(), Some(&[][..]));
     }
 
     #[test]

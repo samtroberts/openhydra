@@ -1,0 +1,11 @@
+/* Styles only s-cards.js needs. */
+/* The file chooser in "Add a card": a label styled as a button over a hidden file input. */
+.filebtn{cursor:pointer}
+.filebtn input{display:none}
+.keybox{user-select:all}
+/* The card's picture in the share sheet: a small preview of the PNG made on this computer. */
+.cardpicw{align-items:flex-start}
+.cardpic{display:block;width:min(260px,100%);height:auto;border-radius:12px}
+/* A card that arrived while a dialog is open: one line above the dimming, at the top, clear of the dialog's buttons. */
+.cardwait{position:absolute;top:5px;left:50%;transform:translateX(-50%);z-index:58;max-width:min(560px,70%);display:flex;align-items:center;gap:8px;padding:3px 4px 3px 11px;border-radius:9px;background:var(--surface);border:1px solid var(--line2);box-shadow:var(--pop);font-size:12.5px}
+.cardwait .grow{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

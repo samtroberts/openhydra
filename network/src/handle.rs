@@ -75,6 +75,36 @@ impl SwarmClient {
         Ok(crate::swarm_enroll::reach_addrs(&s.external_addrs, &s.relay_reservations, &s.listen_addrs, include_lan))
     }
 
+    /// Phase 3 (7 Dec 2026): where a swarm provider says it is now (its signed locator, already
+    /// checked: see `verify_provider_locator`), kept for this node's own dials to it by peer id and
+    /// never handed out. Addresses that don't parse, or that aren't through a relay this node trusts
+    /// or on a global IP, are dropped. Returns how many were kept.
+    ///
+    /// Kept for the longest a provider locator lives (an hour); [`Self::provider_addrs_until`] gives
+    /// the locator's own end. Either replaces the addresses the provider's previous locator gave.
+    pub fn provider_addrs(&self, provider_peer_id: &str, addrs: &[String]) -> Result<usize, String> {
+        self.provider_addrs_inner(provider_peer_id, addrs, None)
+    }
+
+    /// As [`Self::provider_addrs`], kept until the locator's `expires_at_ms` (unix ms; an hour on at
+    /// most) and dropped then (review 7 Dec, C2).
+    pub fn provider_addrs_until(&self, provider_peer_id: &str, addrs: &[String], expires_at_ms: u64) -> Result<usize, String> {
+        self.provider_addrs_inner(provider_peer_id, addrs, Some(expires_at_ms))
+    }
+
+    fn provider_addrs_inner(&self, provider_peer_id: &str, addrs: &[String], expires_at_ms: Option<u64>) -> Result<usize, String> {
+        let peer: libp2p::PeerId = provider_peer_id.parse().map_err(|e| format!("provider peer id: {e}"))?;
+        let addrs = addrs.iter().filter_map(|a| a.parse().ok()).collect();
+        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::SwarmProviderAddrs { peer, addrs, expires_at_ms, reply })
+    }
+
+    /// Review 7 Dec (C2): `provider_peer_id` is no longer a provider of any swarm this node is in:
+    /// the addresses its locators gave are dropped (those learned another way stay).
+    pub fn provider_gone(&self, provider_peer_id: &str) -> Result<(), String> {
+        let peer: libp2p::PeerId = provider_peer_id.parse().map_err(|e| format!("provider peer id: {e}"))?;
+        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::SwarmProviderGone { peer, reply })
+    }
+
     /// Fix plan I: the swarm blobs under `tags` from each bootstrap on its own, and from each of
     /// `peers`: one answer per source that answered (its peer id and blobs), so a caller can tell how
     /// many independent sources agree.
@@ -215,6 +245,13 @@ impl ControlClient {
     pub fn refresh_models(&self) -> Result<usize, String> {
         send_and_wait(&self.cmd_tx, |reply| SwarmCommand::RefreshModels { reply })?
     }
+
+    /// Close every connection with `peer` (a base58 peer id) now; whether there was one. Either
+    /// side may connect again: to keep a peer out, block it ([`crate::fence::block_peer`]).
+    pub fn disconnect(&self, peer: &str) -> Result<bool, String> {
+        let peer: libp2p::PeerId = peer.parse().map_err(|_| "not a peer id".to_string())?;
+        send_and_wait(&self.cmd_tx, |reply| SwarmCommand::DisconnectPeer { peer, reply })
+    }
 }
 
 /// A cloneable handle that can only stop the node: it tells the network it is leaving (#19).
@@ -310,6 +347,13 @@ impl NetworkHandle {
     /// round trip is dropped when its last connection closes).
     pub fn peer_rtt(&self, libp2p_peer_id: &str) -> Option<std::time::Duration> {
         self.peer_rtts.get(libp2p_peer_id)
+    }
+
+    /// How requests to `libp2p_peer_id` travel now: `direct`, `relayed`, or `None` when not connected
+    /// (or the event loop didn't say within `within`).
+    pub fn peer_path(&self, libp2p_peer_id: &str, within: Duration) -> Option<&'static str> {
+        let peer = libp2p_peer_id.to_string();
+        crate::node::send_and_wait_within(&self.cmd_tx, |reply| SwarmCommand::PeerPath { peer, reply }, within).ok().flatten()
     }
 
     /// #42: the current network generation. The event loop bumps this each time

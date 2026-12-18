@@ -201,6 +201,12 @@ pub fn check_record_content(record: &PeerRecord) -> Result<(), String> {
     if !is_valid_canonical_field(&record.canonical_model_id) {
         return Err("canonical model id has unsupported characters".into());
     }
+    // `runtime_model_id` carries a model's source link, prefixed `source:` (design
+    // model-source-link S4); such a value must be a well-formed link. Any other value is left as
+    // it always was (older nodes never read the field).
+    if !crate::source_link::record_value_ok(&record.runtime_model_id) {
+        return Err("source link has unsupported characters".into());
+    }
     if canonical_bytes(record).len() > MAX_RECORD_BYTES {
         return Err("record too large".into());
     }
@@ -568,5 +574,53 @@ mod record_age_tests {
         assert!(check_record_age(&rec(0), now).is_err(), "no signed time: refused since phase 4");
         assert!(check_record_age(&rec(now - MAX_RECORD_AGE_MS - 1), now).is_err(), "over an hour old");
         assert!(check_record_age(&rec(now + MAX_RECORD_FUTURE_MS + 1), now).is_err(), "from the future");
+    }
+
+    /// The record preimage is unchanged by the source link (frozen literal): older nodes sign and
+    /// verify the very same bytes, and the link rides the field they already sign.
+    #[test]
+    fn record_bytes_are_frozen_and_a_source_link_rides_the_signed_field() {
+        let r = PeerRecord {
+            sig_alg: 1,
+            peer_id: "fe812c12f3ab4ce6".into(),
+            model_id: "qwen2.5:0.5b".into(),
+            canonical_model_id: "qwen2/0.5b".into(),
+            host: "".into(),
+            port: 0,
+            libp2p_peer_id: "12D3KooWx".into(),
+            public_key: "ab".into(),
+            runtime_backend: "toy_cpu".into(),
+            runtime_model_id: String::new(),
+            updated_unix_ms: 1_765_000_000_000,
+            ..Default::default()
+        };
+        let frozen = "openhydra-peer-record-v3\nsig_alg=1\npeer_id=fe812c12f3ab4ce6\nmodel_id=qwen2.5:0.5b\ncanonical_model_id=qwen2/0.5b\nhost=\nhost_ipv6=\nport=0\nlibp2p_peer_id=12D3KooWx\npublic_key=ab\nrelay_address=\nrequires_relay=false\nnat_type=unknown\nregion=\nruntime_backend=toy_cpu\nruntime_model_id=\nlayer_start=0\nlayer_end=0\ntotal_layers=0\ncontext_length=0\nmax_output_tokens=0\nthroughput_tok_s=0\nqueue_depth=0\nload_pct=0\nhardware_class=\nupdated_unix_ms=1765000000000";
+        assert_eq!(String::from_utf8(canonical_bytes(&r)).unwrap(), frozen);
+        let mut with = r.clone();
+        with.runtime_model_id = "source:hf:unsloth/gemma-3-4b-it-GGUF@main".into();
+        assert_eq!(
+            String::from_utf8(canonical_bytes(&with)).unwrap(),
+            frozen.replace("runtime_model_id=\n", "runtime_model_id=source:hf:unsloth/gemma-3-4b-it-GGUF@main\n"),
+            "the link is in the already-signed field, nothing else moves"
+        );
+
+        // Signed with a link: verifies; a changed link doesn't; a malformed link is refused.
+        let kp = libp2p::identity::Keypair::generate_ed25519();
+        let base = PeerRecord { model_id: "gemma3:4b".into(), runtime_model_id: "source:hf:unsloth/gemma-3-4b-it-GGUF@main".into(), updated_unix_ms: 1, ..Default::default() };
+        let signed = sign_peer_record(&base, &kp).unwrap();
+        verify_peer_record(&signed).unwrap();
+        let mut t = signed.clone();
+        t.runtime_model_id = "source:hf:evilco/gemma-3-4b-it-GGUF@main".into();
+        assert!(verify_peer_record(&t).is_err(), "a rewritten link breaks the signature");
+        for bad in ["source:hf:a b@c", "source:hf:a/<b>@c", "source:", "source:https://x y"] {
+            let r = sign_peer_record(&PeerRecord { model_id: "m".into(), runtime_model_id: bad.into(), updated_unix_ms: 1, ..Default::default() }, &kp).unwrap();
+            assert!(check_record_content(&r).is_err(), "{bad:?}");
+            assert!(verify_peer_record(&r).is_err(), "{bad:?}");
+        }
+        // Old values without the prefix (a simulator's model id) and unknown kinds still pass.
+        for ok in ["", "qwen2.5:0.5b", "source:future:a/b@c"] {
+            let r = sign_peer_record(&PeerRecord { model_id: "m".into(), runtime_model_id: ok.into(), updated_unix_ms: 1, ..Default::default() }, &kp).unwrap();
+            verify_peer_record(&r).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+        }
     }
 }

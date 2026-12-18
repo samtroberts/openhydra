@@ -75,6 +75,14 @@ pub struct MemberRecord {
     /// F48): it doesn't move again for the same lapse.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lapse_rotated: bool,
+    /// Fix plan H (H17): when this key first asked to be renewed while the owner's automatic renewal
+    /// was off (0: it hasn't), for the owner to renew it by hand; cleared when renewed.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub renew_asked_at: u64,
+    /// Fix plan H (H17): the owner renewed this key by hand: its next renewal is granted though
+    /// automatic renewal is off (once).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub renew_once: bool,
 }
 
 /// A member's claims as the owner granted them (fix plan J): kept on its record, issued in every
@@ -281,6 +289,15 @@ pub struct SwarmRecord {
     /// phase 3: not "stranded", which is only for a member too far behind to renew).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub renew_refused_reason: String,
+    /// MEMBER (fix plan H, H10): since when renewals have been refused (the first refusal of a run;
+    /// 0: not refused). Written when it starts, not at each refusal.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub renew_refused_since: u64,
+    /// MEMBER (fix plan H, H10/H14): since when the owner's nodes haven't answered a join or a
+    /// renewal (0: the last try reached one). Written when it starts and when it ends, never at each
+    /// failed try.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub owner_unreachable_since: u64,
     /// MEMBER: this device's statement (fix plan G, D6), kept from its join: renewals carry it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_statement: Option<DeviceStatement>,
@@ -323,6 +340,11 @@ pub struct SwarmRecord {
     /// OWNER, restoring: who answered at the last attempt (shown while it waits).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_heard: Option<RestoreHeard>,
+    /// OWNER (fix plan I, I5): when this record was restored from a backup (0: never). A member
+    /// approved after that backup has no record here; its renewal is told so (only when its
+    /// credential is this swarm's and not revoked).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub restored_at: u64,
     /// Fix plan D (D2): the swarm's catalogue, signed by its root (the owner's own; a member's, the
     /// newest it has read). Only its names are pinned and routed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -420,6 +442,11 @@ pub struct PendingRequest {
     /// that invite expires, the request goes (fix plan J, F45).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub invite: String,
+    /// Fix plan H (H7): what its invite allowed (capabilities), copied in at join, since invites
+    /// are pruned when they expire: approving it by hand grants no more. None: a request saved
+    /// before this was kept (its invite is looked up while the owner still holds it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_caps: Option<u32>,
 }
 
 /// A credential approved and waiting for its member to collect it (kept a day).
@@ -509,6 +536,8 @@ impl SwarmRecord {
             pinned: BTreeMap::new(),
             renew_refused_at: 0,
             renew_refused_reason: String::new(),
+            renew_refused_since: 0,
+            owner_unreachable_since: 0,
             device_statement: None,
             declined_keys: Vec::new(),
             retry_now_at: 0,
@@ -518,6 +547,7 @@ impl SwarmRecord {
             restore_pending: false,
             restore_revoke: Vec::new(),
             restore_heard: None,
+            restored_at: 0,
             proposed: BTreeMap::new(),
             ignored_names: BTreeSet::new(),
             locator_key: None,
@@ -581,6 +611,24 @@ pub struct MemberView {
     pub revoked_at: Option<u64>,
     /// Every key of the device (one row per device, fix plan G).
     pub keys: Vec<String>,
+    /// Whether its pass renews by itself (false: a guest, until the pass expires).
+    pub renewable: bool,
+    /// Fix plan H (H6): the code to check with the member: its device's code (a hash of all its
+    /// keys, the same the joiner sees), or, for a member with no device statement (approved from a
+    /// pasted request, or from before devices), its key's fingerprint.
+    pub device_code: String,
+    /// Fix plan H (H18): the limits on what it may use: teams and models (empty: none).
+    pub teams: Vec<String>,
+    pub models: Vec<String>,
+    /// What its keys were granted together: "member" (use and serve), "consume" (use only),
+    /// "provide" (serve only), "" (neither: rig control only, or a record from before grants were
+    /// kept).
+    pub grant: String,
+    /// Fix plan H (H17): when the device first asked to be renewed while automatic renewal was off
+    /// (none: it hasn't, or it was renewed since); the owner renews it with `allow_renewal`.
+    pub renew_asked_at: Option<u64>,
+    /// The owner has renewed it by hand: its next renewal goes through.
+    pub renew_allowed: bool,
 }
 
 /// A redacted swarm view for the desktop — **guaranteed free of the group secret**. `list_swarms`
@@ -639,6 +687,33 @@ pub struct SwarmView {
     pub restore_heard: Option<RestoreHeard>,
     /// MEMBER: what the owner granted, when not everything asked ("approved to use, not to serve").
     pub grant_note: Option<String>,
+    /// MEMBER (fix plan H, H6): this device's code, from its own keys, to read out to the owner;
+    /// none for a member that joined by a pasted request (no device statement).
+    pub device_code: Option<String>,
+    /// MEMBER (fix plan H, H10): since when renewals have been refused (the reason is in
+    /// `renew_declined`); none while they aren't.
+    pub renew_failing_since: Option<u64>,
+    /// MEMBER (H10/H14): since when the owner's computer hasn't answered a join or a renewal; none
+    /// once one answered.
+    pub owner_unreachable_since: Option<u64>,
+    /// MEMBER (H10): how many steps behind the group's secret this device is (1 to 16: it catches up
+    /// by renewing); none when current, and when further behind (`stranded`).
+    pub secret_behind: Option<u32>,
+    /// MEMBER (H10): since when lookups of the group have found nothing this device can read; none
+    /// while they work.
+    pub lookup_failing_since: Option<u64>,
+    /// MEMBER (fix plan I, I5): the owner's group was restored from a backup made before this
+    /// device joined: it needs a new invite.
+    pub joined_after_backup: bool,
+    /// OWNER (fix plan H, H17): whether members' passes are renewed when they ask; none for a member.
+    pub auto_renew: Option<bool>,
+    /// MEMBER (review 8 Dec, #12): the join can't go on by itself (the owner refused it, its invite
+    /// expired, or it was made by an older OpenHydra): a new invite is needed. False while it asks.
+    pub join_ended: bool,
+    /// Fix plan H (H2): the models this computer's provider advertises to this group now (each
+    /// advert lasts 10 minutes). Filled in by the app from its provider's status; empty when nothing
+    /// is advertised or the provider isn't running.
+    pub advertised: Vec<String>,
     pub created_at: u64,
 }
 
@@ -652,10 +727,21 @@ pub struct PendingView {
     pub received_at: u64,
     /// Every key of the device waiting (one row per device, fix plan G).
     pub keys: Vec<String>,
+    /// Fix plan H (H6): the device's code to check with the joiner (its statement's keys), or the
+    /// key's fingerprint for a request without a device.
+    pub device_code: String,
+    /// Fix plan H (H7): what its invite allows: "member" (use and serve), "consume" (use only) or
+    /// "provide" (serve only); none when not known (a request from before invites were kept).
+    pub invite_allows: Option<String>,
+    /// What approving it grants (without a narrower choice): "member", "consume", "provide", or ""
+    /// (nothing: its invite allows none of what it asks).
+    pub grants: String,
+    /// Third review (M2): the device is in the group already: "guest" or "member"; none if not.
+    pub existing: Option<String>,
 }
 
 impl MemberView {
-    fn of(m: &MemberRecord) -> Self {
+    fn of(m: &MemberRecord, devices: &BTreeMap<String, DeviceStatement>) -> Self {
         MemberView {
             member_public_key: m.member_public_key.clone(),
             fingerprint: key_fingerprint(&m.member_public_key),
@@ -665,12 +751,56 @@ impl MemberView {
             expires_at: m.expires_at,
             revoked_at: (m.revoked_at != 0).then_some(m.revoked_at),
             keys: vec![m.member_public_key.clone()],
+            renewable: m.renewable,
+            device_code: code_of(devices, &m.device, &m.member_public_key),
+            teams: m.claims.teams.clone(),
+            models: m.claims.models.clone(),
+            grant: grant_name(m.caps).to_string(),
+            renew_asked_at: (m.renew_asked_at != 0).then_some(m.renew_asked_at),
+            renew_allowed: m.renew_once,
         }
     }
 }
 
-/// Member records, one row per device (a record approved on its own is a device of one).
-fn by_device<'a>(members: impl Iterator<Item = &'a MemberRecord>) -> Vec<MemberView> {
+/// Fix plan H (H6): the code of the device `device` (its statement's hash) as the owner holds it,
+/// else the fingerprint of `key` (no device statement).
+fn code_of(devices: &BTreeMap<String, DeviceStatement>, device: &str, key: &str) -> String {
+    devices.get(device).filter(|_| !device.is_empty()).map(|st| st.code()).unwrap_or_else(|| key_fingerprint(key))
+}
+
+/// Third review (M2): whether any of `keys` is in the owner's record already: "guest" (its pass isn't
+/// renewed), "member", or none.
+pub fn existing_of(rec: &SwarmRecord, keys: &[String]) -> Option<&'static str> {
+    let found: Vec<&MemberRecord> = rec.members.iter().filter(|m| m.is_active() && keys.iter().any(|k| k.eq_ignore_ascii_case(&m.member_public_key))).collect();
+    if found.is_empty() {
+        None
+    } else if found.iter().any(|m| !m.renewable) {
+        Some("guest")
+    } else {
+        Some("member")
+    }
+}
+
+/// [`existing_of`] for the group `swarm_public_key` on this computer (none when it isn't here, or
+/// this computer isn't its owner).
+pub fn existing_in(dir: &Path, swarm_public_key: &str, keys: &[String]) -> Option<&'static str> {
+    read_swarm(dir, swarm_public_key).ok().flatten().filter(|r| r.role == SwarmRole::Owner).and_then(|r| existing_of(&r, keys))
+}
+
+/// What capabilities read as for the app: "member" (use and serve), "consume" (use only),
+/// "provide" (serve only), "" (neither).
+pub fn grant_name(caps: u32) -> &'static str {
+    match (caps & CAP_SERVE != 0, caps & CAP_PROVIDE != 0) {
+        (true, true) => "member",
+        (true, false) => "consume",
+        (false, true) => "provide",
+        (false, false) => "",
+    }
+}
+
+/// Member records, one row per device (a record approved on its own is a device of one). The
+/// limits shown are the ones on the device's key that uses the swarm.
+fn by_device<'a>(members: impl Iterator<Item = &'a MemberRecord>, devices: &BTreeMap<String, DeviceStatement>) -> Vec<MemberView> {
     let mut out: Vec<MemberView> = Vec::new();
     let mut at: BTreeMap<String, usize> = BTreeMap::new();
     for m in members {
@@ -678,12 +808,27 @@ fn by_device<'a>(members: impl Iterator<Item = &'a MemberRecord>) -> Vec<MemberV
             Some(&i) => {
                 out[i].keys.push(m.member_public_key.clone());
                 out[i].expires_at = out[i].expires_at.max(m.expires_at);
+                let caps = m.caps | match out[i].grant.as_str() {
+                    "member" => CAP_SERVE | CAP_PROVIDE,
+                    "consume" => CAP_SERVE,
+                    "provide" => CAP_PROVIDE,
+                    _ => 0,
+                };
+                out[i].grant = grant_name(caps).to_string();
+                if m.renew_asked_at != 0 {
+                    out[i].renew_asked_at = Some(out[i].renew_asked_at.map_or(m.renew_asked_at, |a| a.min(m.renew_asked_at)));
+                }
+                out[i].renew_allowed |= m.renew_once;
+                if m.caps & CAP_SERVE != 0 {
+                    out[i].teams = m.claims.teams.clone();
+                    out[i].models = m.claims.models.clone();
+                }
             }
             None => {
                 if !m.device.is_empty() {
                     at.insert(m.device.clone(), out.len());
                 }
-                out.push(MemberView::of(m));
+                out.push(MemberView::of(m, devices));
             }
         }
     }
@@ -718,6 +863,8 @@ impl SwarmRecord {
                     if !p.device.is_empty() {
                         at.insert(p.device.clone(), out.len());
                     }
+                    let cap = invite_cap(&live, p);
+                    let grants = pending_device_grants(&live, p, None).iter().fold(0, |a, (_, k)| a | k);
                     out.push(PendingView {
                         member_public_key: p.request.member_public_key.clone(),
                         fingerprint: key_fingerprint(&p.request.member_public_key),
@@ -725,6 +872,10 @@ impl SwarmRecord {
                         role: p.role.clone(),
                         received_at: p.received_at,
                         keys: vec![p.request.member_public_key.clone()],
+                        device_code: code_of(&live.devices, &p.device, &p.request.member_public_key),
+                        invite_allows: (cap != u32::MAX).then(|| grant_name(cap & DEFAULT_MEMBER_CAPS).to_string()),
+                        grants: grant_name(grants).to_string(),
+                        existing: existing_of(&live, &device_keys(&live, &p.request.member_public_key)).map(String::from),
                     });
                 }
             }
@@ -771,14 +922,14 @@ impl SwarmRecord {
             fingerprint: key_fingerprint(&self.swarm_public_key),
             label: self.label.clone(),
             role: self.role,
-            members: by_device(self.members.iter().filter(|m| m.is_active())),
-            revoked_members: by_device(self.members.iter().filter(|m| !m.is_active())),
+            members: by_device(self.members.iter().filter(|m| m.is_active()), &self.devices),
+            revoked_members: by_device(self.members.iter().filter(|m| !m.is_active()), &self.devices),
             needs_update: if self.role == SwarmRole::Owner {
-                by_device(self.members.iter().filter(|m| m.is_active() && m.caps == 0 && m.device.is_empty()))
+                by_device(self.members.iter().filter(|m| m.is_active() && m.caps == 0 && m.device.is_empty()), &self.devices)
             } else {
                 Vec::new()
             },
-            member_count: by_device(self.members.iter().filter(|m| m.is_active())).len(),
+            member_count: by_device(self.members.iter().filter(|m| m.is_active()), &self.devices).len(),
             revoked_count: self.revoked.len(),
             credential_expires_at: self.credential.as_ref().map(|c| c.expires_at),
             member_can_control: control_cred.is_some(),
@@ -803,8 +954,36 @@ impl SwarmRecord {
             renew_declined: (self.role == SwarmRole::Member && self.renew_refused_at != 0).then(|| {
                 if self.renew_refused_reason.is_empty() { "no reason given".to_string() } else { self.renew_refused_reason.clone() }
             }),
+            device_code: (self.role == SwarmRole::Member)
+                .then(|| self.join.as_ref().and_then(|j| j.statement.as_ref()).or(self.device_statement.as_ref()).map(|st| st.code()))
+                .flatten(),
+            renew_failing_since: (self.role == SwarmRole::Member && self.renew_refused_at != 0)
+                .then_some(if self.renew_refused_since != 0 { self.renew_refused_since } else { self.renew_refused_at }),
+            owner_unreachable_since: (self.role == SwarmRole::Member && self.owner_unreachable_since != 0).then_some(self.owner_unreachable_since),
+            secret_behind: (self.role == SwarmRole::Member && self.join.is_none() && self.rekey_to > self.secret_epoch && !self.is_stranded())
+                .then(|| self.rekey_to - self.secret_epoch),
+            lookup_failing_since: (self.role == SwarmRole::Member && self.nothing_since != 0).then_some(self.nothing_since),
+            joined_after_backup: self.role == SwarmRole::Member && self.renew_refused_at != 0 && self.renew_refused_reason == JOINED_AFTER_BACKUP,
+            auto_renew: (self.role == SwarmRole::Owner).then_some(self.auto_renew),
+            join_ended: self.join.as_ref().is_some_and(|j| join_message_ends(&j.last_message)),
+            advertised: Vec::new(),
             created_at: self.created_at,
         }
+    }
+}
+
+/// Fix plan H (H2): fill each view's `advertised` from the provider's status `swarms` block
+/// (`advertised`: by swarm, `{models, at_ms}`), counting only adverts younger than 10 minutes at
+/// `now_ms`. No status (the provider isn't running): every list stays empty.
+pub fn apply_advertised(views: &mut [SwarmView], provider_swarms: Option<&serde_json::Value>, now_ms: u64) {
+    for v in views.iter_mut() {
+        v.advertised = provider_swarms
+            .and_then(|s| s.get("advertised"))
+            .and_then(|a| a.get(&v.swarm_public_key))
+            .filter(|a| a["at_ms"].as_u64().is_some_and(|at| at.saturating_add(openhydra_network::swarm_blob::ADVERT_MAX_AGE_MS) > now_ms))
+            .and_then(|a| a["models"].as_array())
+            .map(|m| m.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
     }
 }
 
@@ -848,7 +1027,7 @@ fn sibling_path(path: &Path) -> PathBuf {
 /// dropped come back from the sibling: it couldn't have changed fields it doesn't know, and the ones
 /// it does know (its members, its revocations) are taken from the file as it left them.
 fn parse_swarm_text(path: &Path, text: &str) -> Result<SwarmRecord, String> {
-    let mut v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("parse swarm file: {e}"))?;
+    let mut v: serde_json::Value = serde_json::from_str(crate::bom::strip(text)).map_err(|e| format!("parse swarm file: {e}"))?;
     let rewritten = v.get(SWARM_FORMAT_KEY).and_then(|f| f.as_u64()).is_none_or(|f| f < SWARM_FORMAT);
     if rewritten {
         if let Some(serde_json::Value::Object(sib)) = std::fs::read_to_string(sibling_path(path)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
@@ -1046,6 +1225,47 @@ pub fn list_swarms(dir: &Path) -> Result<Vec<SwarmView>, String> {
     }
     out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
     Ok(out)
+}
+
+/// A private group this computer shares with another one (the Network view's "Groups in common").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GroupInCommon {
+    pub label: String,
+    pub fingerprint: String,
+    /// What the other computer is in it: `member` (of a group this computer owns) or `owner` (of a
+    /// group this computer belongs to).
+    pub their_role: &'static str,
+}
+
+/// The private groups this computer shares with the node `libp2p_peer_id`, as far as its own
+/// records say: the groups it owns in which one of that node's keys is an approved member, and the
+/// groups it belongs to whose owner runs that node. Fellow members of someone else's group aren't
+/// known to a member, so they aren't found.
+pub fn groups_with_peer(dir: &Path, libp2p_peer_id: &str) -> Result<Vec<GroupInCommon>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("read swarms dir: {e}")),
+    };
+    let peer = libp2p_peer_id.trim();
+    let is_peer = |key_hex: &str| openhydra_network::membership::peer_id_of_public_key_hex(key_hex).is_ok_and(|p| p.to_base58() == peer);
+    let now = now_unix_ms();
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(rec) = std::fs::read_to_string(&path).ok().and_then(|s| parse_swarm_text(&path, &s).ok()) else { continue };
+        let their_role = match rec.role {
+            SwarmRole::Owner if rec.members.iter().any(|m| m.revoked_at == 0 && now < m.expires_at && is_peer(&m.member_public_key)) => "member",
+            SwarmRole::Member if rec.owner_peer_id == peer || rec.owner_nodes.get(peer).is_some_and(|n| now < n.expires_at) => "owner",
+            _ => continue,
+        };
+        out.push((rec.created_at, GroupInCommon { label: rec.label.clone(), fingerprint: key_fingerprint(&rec.swarm_public_key), their_role }));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out.into_iter().map(|(_, g)| g).collect())
 }
 
 // ── owner operations ──
@@ -1297,6 +1517,31 @@ fn rotate_root_in(rec: &mut SwarmRecord, now_ms: u64) -> Result<String, String> 
     Ok(new_pub)
 }
 
+/// The longest name a swarm may be given.
+pub const MAX_SWARM_LABEL_CHARS: usize = 64;
+
+/// Rename a swarm on this node. The name is this node's own label for it (an owner's is what its
+/// later invites carry); nothing signed changes, and other members keep the name they have.
+pub fn rename_swarm(dir: &Path, swarm_public_key: &str, label: &str) -> Result<(), String> {
+    let label = label.trim();
+    if label.is_empty() {
+        return Err("give the group a name".into());
+    }
+    if label.chars().count() > MAX_SWARM_LABEL_CHARS {
+        return Err(format!("a group's name is {MAX_SWARM_LABEL_CHARS} characters at most"));
+    }
+    if label.chars().any(char::is_control) {
+        return Err("a group's name can't hold line breaks or control characters".into());
+    }
+    let _lock = SwarmsLock::acquire(dir)?;
+    let mut rec = read_swarm(dir, swarm_public_key)?.ok_or_else(|| format!("no swarm {swarm_public_key} on this node"))?;
+    if rec.label != label {
+        rec.label = label.to_string();
+        write_swarm(dir, &rec)?;
+    }
+    Ok(())
+}
+
 /// Fix plan A: a new locator key for the swarm (the owner's command; revocations don't change it).
 /// Members learn it from the owner's notice under the swarm's tag; old invites stop locating.
 pub fn rotate_locator_key(dir: &Path, swarm_public_key: &str) -> Result<(), String> {
@@ -1427,9 +1672,330 @@ pub fn approve_member_with_caps(
     capabilities: u32,
     now_ms: u64,
 ) -> Result<ApprovedCredential, String> {
+    approve_member_with_limits(dir, swarm_public_key, request_str, member_label, ttl_secs, capabilities, None, now_ms)
+}
+
+/// [`approve_member_with_caps`] with the owner's limits on what the member may use (fix plan H,
+/// H18: teams and models, on a credential that uses the swarm; none: what its record keeps).
+#[allow(clippy::too_many_arguments)]
+pub fn approve_member_with_limits(
+    dir: &Path,
+    swarm_public_key: &str,
+    request_str: &str,
+    member_label: &str,
+    ttl_secs: u64,
+    capabilities: u32,
+    limits: Option<&MemberLimits>,
+    now_ms: u64,
+) -> Result<ApprovedCredential, String> {
     let _lock = SwarmsLock::acquire(dir)?;
     let mut record = read_swarm(dir, swarm_public_key)?
         .ok_or_else(|| format!("no swarm {swarm_public_key} on this node"))?;
+    let req = parse_enrollment_request(request_str)?;
+    let out = approve_request_in(&mut record, &req, swarm_public_key, member_label, ttl_secs, capabilities, limits, None, now_ms)?;
+    write_swarm(dir, &record)?;
+    Ok(out)
+}
+
+/// Fix plan H (H3): what a request code holds, for the owner to check before approving (a bundle
+/// or a bare `openhydra:enroll:` code; nothing is approved).
+#[derive(Debug, Clone, Serialize)]
+pub struct RequestCodePreview {
+    /// Whether it is a bundle (`openhydra:enroll-bundle:`).
+    pub bundled: bool,
+    pub label: String,
+    /// The group it names ("" when it names none).
+    pub swarm_public_key: String,
+    /// The code to check with the member: for a bundle, the device code over every key in it (with or
+    /// without a statement: a key swapped in transit changes it); for a bare code, its key's
+    /// fingerprint.
+    pub code: String,
+    /// Whether its keys are bound into one device (a bundle naming the group).
+    pub one_device: bool,
+    /// Its roles in order ("consume", "provide", "control"; "" for a bare code, whose role isn't said).
+    pub roles: Vec<String>,
+    pub keys: Vec<RequestCodeKey>,
+    /// Third review (M2): "guest" or "member" when one of its keys is in the group already (filled
+    /// by [`preview_request_code_in`]); none otherwise.
+    pub existing: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RequestCodeKey {
+    pub role: String,
+    pub member_public_key: String,
+    pub fingerprint: String,
+    pub member_openhydra_peer_id: String,
+}
+
+/// Read a request code (bundle or bare) and check every signature in it ([`RequestCodePreview`]).
+pub fn preview_request_code(s: &str) -> Result<RequestCodePreview, String> {
+    use openhydra_network::swarm_enroll::RequestBundle;
+    if RequestBundle::is_bundle(s) {
+        let b = RequestBundle::from_magnet(s).map_err(|e| e.to_string())?;
+        let first = &b.requests[0].request;
+        let keys: Vec<RequestCodeKey> = b
+            .requests
+            .iter()
+            .map(|r| RequestCodeKey { role: r.role.clone(), member_public_key: r.request.member_public_key.to_ascii_lowercase(), fingerprint: key_fingerprint(&r.request.member_public_key), member_openhydra_peer_id: r.request.member_openhydra_peer_id.clone() })
+            .collect();
+        return Ok(RequestCodePreview {
+            bundled: true,
+            label: first.label.clone(),
+            swarm_public_key: first.swarm_public_key.to_ascii_lowercase(),
+            code: b.code(),
+            one_device: b.statement.is_some(),
+            roles: keys.iter().map(|k| k.role.clone()).collect(),
+            keys,
+            existing: None,
+        });
+    }
+    let r = preview_enrollment_request(s)?;
+    Ok(RequestCodePreview {
+        bundled: false,
+        label: r.label.clone(),
+        swarm_public_key: r.swarm_public_key.to_ascii_lowercase(),
+        code: key_fingerprint(&r.member_public_key),
+        one_device: false,
+        roles: vec![String::new()],
+        keys: vec![RequestCodeKey { role: String::new(), member_public_key: r.member_public_key.to_ascii_lowercase(), fingerprint: key_fingerprint(&r.member_public_key), member_openhydra_peer_id: r.member_openhydra_peer_id }],
+        existing: None,
+    })
+}
+
+/// [`preview_request_code`], with `existing` filled from this computer's record of the group
+/// `swarm_public_key` (else the group the code names, when it names one).
+pub fn preview_request_code_in(dir: &Path, s: &str, swarm_public_key: Option<&str>) -> Result<RequestCodePreview, String> {
+    let mut p = preview_request_code(s)?;
+    let swarm = swarm_public_key.map(str::to_string).filter(|s| !s.is_empty()).unwrap_or_else(|| p.swarm_public_key.clone());
+    if is_valid_swarm_key(&swarm.to_ascii_lowercase()) {
+        let keys: Vec<String> = p.keys.iter().map(|k| k.member_public_key.clone()).collect();
+        p.existing = existing_in(dir, &swarm.to_ascii_lowercase(), &keys).map(String::from);
+    }
+    Ok(p)
+}
+
+/// Whether `s` is a bundled request code (`openhydra:enroll-bundle:`).
+pub fn is_request_bundle(s: &str) -> bool {
+    openhydra_network::swarm_enroll::RequestBundle::is_bundle(s)
+}
+
+/// Whether `s` is a pass bundle (`openhydra:credential-bundle:`).
+pub fn is_pass_bundle(s: &str) -> bool {
+    openhydra_network::swarm_enroll::PassBundle::is_bundle(s)
+}
+
+/// What a key labelled `role` in a bundle may be granted at most.
+pub fn role_cap(role: &str) -> u32 {
+    openhydra_network::swarm_enroll::role_cap(role)
+}
+
+/// Fix plan H (H3): a bundled request code from this device's keys (`keys`: role and identity file),
+/// for the swarm `swarm_hint` ("" if not named: then its keys aren't bound into one device).
+/// Returns the code and the device code to read out (over every key, bound or not).
+pub fn request_bundle_at(keys: &[(&str, &Path)], swarm_hint: &str, label: &str, now_ms: u64) -> Result<(String, String), String> {
+    let swarm_hint = &openhydra_network::swarm_enroll::check_group_hint(swarm_hint).map_err(|_| openhydra_network::swarm_enroll::BAD_GROUP_KEY.to_string())?;
+    let ids: Vec<(&str, Identity)> = keys
+        .iter()
+        .map(|(role, p)| Identity::load_or_create(p).map(|i| (*role, i)).map_err(|e| format!("load identity: {e}")))
+        .collect::<Result<_, _>>()?;
+    let refs: Vec<(&str, &_, String)> = ids.iter().map(|(r, i)| (*r, &i.keypair, i.openhydra_peer_id.clone())).collect();
+    let b = openhydra_network::swarm_enroll::RequestBundle::make(swarm_hint.trim(), label, now_ms, &refs).map_err(|e| e.to_string())?;
+    Ok((b.to_magnet().map_err(|e| e.to_string())?, b.code()))
+}
+
+/// Review 8 Dec (#6), third review (L2): what an online join checks, for a request code (bundled or
+/// bare): any key of the device removed, or the device turned down this week: refused; made more
+/// than a week ago (an invite's default life), or dated more than 5 minutes ahead: refused.
+fn check_request_code(record: &SwarmRecord, keys: &[String], made_at: &[u64], now_ms: u64) -> Result<(), String> {
+    use openhydra_network::swarm_enroll::STATEMENT_SKEW_MS;
+    if keys.iter().any(|k| is_revoked(record, k)) {
+        return Err("a key of this device was removed from the group; it can't be approved again".into());
+    }
+    if keys.iter().any(|k| record.denied.iter().any(|(d, at)| d.eq_ignore_ascii_case(k) && now_ms.saturating_sub(*at) < PENDING_KEEP_MS)) {
+        return Err("you turned this device down this week; it can't be approved from a request code yet".into());
+    }
+    if made_at.iter().any(|t| now_ms.saturating_sub(*t) > REQUEST_CODE_MAX_AGE_MS) {
+        return Err("this request code is too old; ask them to make a new one".into());
+    }
+    if made_at.iter().any(|t| *t > now_ms.saturating_add(STATEMENT_SKEW_MS)) {
+        return Err("this request code is dated ahead: check that device's clock".into());
+    }
+    Ok(())
+}
+
+/// Third review (L4): two device codes or fingerprints are the same, whatever their spacing or case.
+pub fn codes_match(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.chars().filter(|c| !c.is_whitespace() && *c != '\u{a0}').flat_map(char::to_uppercase).collect::<String>();
+    !norm(a).is_empty() && norm(a) == norm(b)
+}
+
+/// Third review (L2, L9): approve bare request codes (each with what its key gets) all or nothing,
+/// with a bundle's checks; one write.
+#[allow(clippy::too_many_arguments)]
+pub fn approve_request_codes(
+    dir: &Path,
+    swarm_public_key: &str,
+    codes: &[(String, u32)],
+    member_label: &str,
+    ttl_secs: u64,
+    limits: Option<&MemberLimits>,
+    now_ms: u64,
+) -> Result<Vec<ApprovedCredential>, String> {
+    let reqs: Vec<(EnrollmentRequest, u32)> = codes.iter().map(|(c, caps)| parse_enrollment_request(c).map(|r| (r, *caps))).collect::<Result<_, _>>()?;
+    let _lock = SwarmsLock::acquire(dir)?;
+    let mut record = read_swarm(dir, swarm_public_key)?.ok_or_else(|| format!("no swarm {swarm_public_key} on this node"))?;
+    if record.role != SwarmRole::Owner {
+        return Err("only the swarm owner can approve members".into());
+    }
+    let keys: Vec<String> = reqs.iter().map(|(r, _)| r.member_public_key.to_ascii_lowercase()).collect();
+    let times: Vec<u64> = reqs.iter().map(|(r, _)| r.requested_at).collect();
+    check_request_code(&record, &keys, &times, now_ms)?;
+    let mut out = Vec::new();
+    for (r, caps) in &reqs {
+        out.push(approve_request_in(&mut record, r, swarm_public_key, member_label, ttl_secs, *caps, limits, None, now_ms)?);
+    }
+    write_swarm(dir, &record)?;
+    Ok(out)
+}
+
+/// Review 8 Dec (#6): how long a bundled request code is good for: a week, an invite's default life
+/// (a code may sit in a chat for days).
+pub const REQUEST_CODE_MAX_AGE_MS: u64 = 7 * 24 * 3600 * 1000;
+
+/// The passes an owner issued for a request bundle: each role's, and all of them as one code.
+#[derive(Debug, Clone)]
+pub struct BundleApproval {
+    pub passes: Vec<(String, ApprovedCredential)>,
+    pub bundle: String,
+}
+
+/// One code carrying `passes` (role, credential) and the swarm's key sets (fix plan H, H3).
+pub fn pass_bundle(dir: &Path, swarm_public_key: &str, passes: &[(String, MembershipCredential)]) -> Result<String, String> {
+    let rec = read_swarm(dir, swarm_public_key)?.ok_or_else(|| format!("no swarm {swarm_public_key} on this node"))?;
+    openhydra_network::swarm_enroll::PassBundle {
+        version: openhydra_network::swarm_enroll::BUNDLE_VERSION,
+        passes: passes.iter().map(|(role, c)| openhydra_network::swarm_enroll::RolePass { role: role.clone(), credential: c.clone() }).collect(),
+        keysets: rec.keychain.sets.clone(),
+    }
+    .to_magnet()
+    .map_err(|e| e.to_string())
+}
+
+/// Fix plan H (H3): the owner approves a bundled request code. Each key gets at most what its role
+/// allows ([`openhydra_network::swarm_enroll::role_cap`]: use, serve or control), within the owner's
+/// `grant` (capabilities); a key left with nothing gets no pass. A bundle that binds its keys into
+/// one device (a statement made for no invite, every key signing) is recorded as one: one row, one
+/// device code, approved, denied and revoked together. All in one write.
+#[allow(clippy::too_many_arguments)]
+pub fn approve_request_bundle(
+    dir: &Path,
+    swarm_public_key: &str,
+    bundle: &str,
+    member_label: &str,
+    ttl_secs: u64,
+    grant: u32,
+    limits: Option<&MemberLimits>,
+    now_ms: u64,
+) -> Result<BundleApproval, String> {
+    use openhydra_network::swarm_enroll::{role_cap, RequestBundle};
+    let b = RequestBundle::from_magnet(bundle).map_err(|e| e.to_string())?;
+    let _lock = SwarmsLock::acquire(dir)?;
+    let mut record = read_swarm(dir, swarm_public_key)?.ok_or_else(|| format!("no swarm {swarm_public_key} on this node"))?;
+    if record.role != SwarmRole::Owner {
+        return Err("only the swarm owner can approve members".into());
+    }
+    let all_keys: Vec<String> = match &b.statement {
+        Some(st) => st.keys.clone(),
+        None => b.requests.iter().map(|r| r.request.member_public_key.to_ascii_lowercase()).collect(),
+    };
+    let times: Vec<u64> = match &b.statement {
+        Some(st) => vec![st.issued_at],
+        None => b.requests.iter().map(|r| r.request.requested_at).collect(),
+    };
+    check_request_code(&record, &all_keys, &times, now_ms)?;
+    let device = match &b.statement {
+        Some(st) => {
+            if st.swarm_public_key != record.swarm_public_key {
+                return Err(format!("this request code is for another group ({})", st.swarm_public_key));
+            }
+            let h = st.hash();
+            record.devices.insert(h.clone(), st.clone());
+            Some(h)
+        }
+        None => None,
+    };
+    let mut passes = Vec::new();
+    for r in &b.requests {
+        let caps = role_cap(&r.role) & grant;
+        if caps == 0 {
+            continue;
+        }
+        let a = approve_request_in(&mut record, &r.request, swarm_public_key, member_label, ttl_secs, caps, limits, device.as_deref(), now_ms)?;
+        passes.push((r.role.clone(), a));
+    }
+    if passes.is_empty() {
+        return Err("that choice grants none of the keys in this request code".into());
+    }
+    keep_live_devices(&mut record);
+    write_swarm(dir, &record)?;
+    let creds: Vec<(String, MembershipCredential)> = passes.iter().map(|(r, a)| (r.clone(), a.credential.clone())).collect();
+    let bundle = openhydra_network::swarm_enroll::PassBundle {
+        version: openhydra_network::swarm_enroll::BUNDLE_VERSION,
+        passes: creds.iter().map(|(role, c)| openhydra_network::swarm_enroll::RolePass { role: role.clone(), credential: c.clone() }).collect(),
+        keysets: record.keychain.sets.clone(),
+    }
+    .to_magnet()
+    .map_err(|e| e.to_string())?;
+    Ok(BundleApproval { passes, bundle })
+}
+
+/// Fix plan H (H3): the member takes a pass bundle: each pass accepted as a bare code is, by the key
+/// its capabilities bind (`identity_for`: the identity file for "consumer", "provider" or "control");
+/// each must verify and be bound to that key. The view after the last.
+pub fn accept_pass_bundle(dir: &Path, bundle: &str, identity_for: impl Fn(&str) -> PathBuf, label: &str, now_ms: u64) -> Result<SwarmView, String> {
+    let b = openhydra_network::swarm_enroll::PassBundle::from_magnet(bundle).map_err(|e| e.to_string())?;
+    // Third review (L3): every pass checked, and bound to this computer's key for it, before any is
+    // stored: a bad later pass leaves nothing half-stored.
+    let mut ready = Vec::new();
+    for (code, p) in b.single_codes().map_err(|e| e.to_string())?.into_iter().zip(&b.passes) {
+        let c = preview_credential(&code.1, now_ms).map_err(|e| format!("the {} pass: {e}", p.role))?;
+        let kind = if c.has_capability(CAP_CONTROL) && !c.has_capability(CAP_SERVE) && !c.has_capability(CAP_PROVIDE) {
+            "control"
+        } else if c.has_capability(CAP_PROVIDE) && !c.has_capability(CAP_SERVE) {
+            "provider"
+        } else {
+            "consumer"
+        };
+        let path = identity_for(kind);
+        let id = Identity::load_or_create(&path).map_err(|e| format!("load identity: {e}"))?;
+        let ours = keypair_public_hex(&id.keypair).map_err(|e| e.to_string())?;
+        if !c.member_public_key.eq_ignore_ascii_case(&ours) {
+            return Err(format!("the {} pass isn't for this computer's key", p.role));
+        }
+        ready.push((path, code.1));
+    }
+    let mut view = None;
+    for (path, code) in ready {
+        view = Some(accept_credential_at(dir, &path, &code, label, now_ms)?);
+    }
+    view.ok_or_else(|| "an empty pass bundle".into())
+}
+
+/// Approve one pasted request into the owner record `record` (under the lock; not written). `device`
+/// (fix plan H, H3): the device it is a key of, from a request bundle's statement; none: as found.
+#[allow(clippy::too_many_arguments)]
+fn approve_request_in(
+    record: &mut SwarmRecord,
+    req: &EnrollmentRequest,
+    swarm_public_key: &str,
+    member_label: &str,
+    ttl_secs: u64,
+    capabilities: u32,
+    limits: Option<&MemberLimits>,
+    device: Option<&str>,
+    now_ms: u64,
+) -> Result<ApprovedCredential, String> {
     if record.role != SwarmRole::Owner {
         return Err("only the swarm owner can approve members".to_string());
     }
@@ -1437,9 +2003,7 @@ pub fn approve_member_with_caps(
         .group_secret_key
         .clone()
         .ok_or_else(|| "owner record is missing its group key".to_string())?;
-
-    let req = parse_enrollment_request(request_str)?;
-    let verified = verify_enrollment_request(&req).map_err(|e| format!("bad enrollment request: {e}"))?;
+    let verified = verify_enrollment_request(req).map_err(|e| format!("bad enrollment request: {e}"))?;
     let member_pk = verified.request.member_public_key.to_ascii_lowercase();
     // If the request names a swarm, it must be THIS one (defends against approving into the wrong group).
     if !verified.request.swarm_public_key.is_empty()
@@ -1450,18 +2014,18 @@ pub fn approve_member_with_caps(
             verified.request.swarm_public_key
         ));
     }
-    if is_revoked(&record, &member_pk) {
+    if is_revoked(record, &member_pk) {
         return Err("this member is revoked; un-revoke before re-approving".to_string());
     }
 
     let _ = secret;
-    if ensure_swarm_secret(&mut record) {
+    if ensure_swarm_secret(record) {
         tracing::info!(swarm = %record.swarm_public_key, "a swarm secret made for an older swarm");
     }
     let expires_at = now_ms.saturating_add(ttl_secs.saturating_mul(1000));
     let kind = if capabilities == CAP_CONTROL { "control" } else if capabilities == CAP_PROVIDE { "provider" } else { "consumer" };
     let signed = issue_v3(
-        &record,
+        record,
         &member_pk,
         &verified.request.member_openhydra_peer_id,
         capabilities,
@@ -1469,16 +2033,22 @@ pub fn approve_member_with_caps(
         now_ms,
         expires_at,
     )?;
-    let signed = with_kept_claims(&record, &member_pk, signed, now_ms)?;
+    let signed = with_kept_claims(record, &member_pk, signed, now_ms)?;
+    let signed = match limits.filter(|_| capabilities & CAP_SERVE != 0) {
+        Some(l) => with_limits(record, signed, l, now_ms)?,
+        None => signed,
+    };
     // With the swarm's key sets when it has any (F34): pasted, a credential an issuing key signed
     // can be checked at once.
     let magnet = openhydra_network::membership::CredentialBundle { credential: signed.clone(), keysets: record.keychain.sets.clone() }
         .to_magnet()
         .map_err(|e| e.to_string())?;
 
-    // Record the member (replace any prior entry for the same key — a re-approval refreshes it).
+    // Record the member (replace any prior entry for the same key — a re-approval refreshes it). Third
+    // review (M2): a guest stays a guest.
+    let renewable = record.members.iter().find(|m| m.is_active() && m.member_public_key == member_pk).is_none_or(|m| m.renewable);
     record.members.retain(|m| m.member_public_key != member_pk);
-    let device = device_of_key(&record, &member_pk);
+    let device = device.map(str::to_string).unwrap_or_else(|| device_of_key(record, &member_pk));
     record.members.push(MemberRecord {
         member_public_key: member_pk,
         member_openhydra_peer_id: verified.request.member_openhydra_peer_id.clone(),
@@ -1486,13 +2056,14 @@ pub fn approve_member_with_caps(
         issued_at: now_ms,
         expires_at,
         caps: capabilities,
-        renewable: true,
+        renewable,
         revoked_at: 0,
         device,
         claims: MemberClaims::of(&signed),
         lapse_rotated: false,
+        renew_asked_at: 0,
+        renew_once: false,
     });
-    write_swarm(dir, &record)?;
     Ok(ApprovedCredential { credential: signed, magnet })
 }
 
@@ -1682,8 +2253,10 @@ pub fn enroll_request_at(
     label: &str,
     now_ms: u64,
 ) -> Result<EnrollmentRequestExport, String> {
+    // Review 8 Dec (#13): a group key named must be one.
+    let hint = openhydra_network::swarm_enroll::check_group_hint(swarm_public_key_hint).map_err(|_| openhydra_network::swarm_enroll::BAD_GROUP_KEY.to_string())?;
     let id = Identity::load_or_create(identity_path).map_err(|e| format!("load identity: {e}"))?;
-    build_enrollment_request(&id, swarm_public_key_hint, label, now_ms)
+    build_enrollment_request(&id, &hint, label, now_ms)
 }
 
 /// Load this node's identity from `identity_path` and accept a credential into `dir` — the desktop
@@ -1983,6 +2556,90 @@ fn caps_for_role(role: &str) -> u32 {
     }
 }
 
+/// Fix plan H (H7): what the invite a pending request came with lets it be granted at most: the
+/// grant copied into it at join; for a request saved before that was kept, its invite's while the
+/// owner still holds it (looked up by its code's hash); else nothing beyond what its role asks
+/// (`u32::MAX`: such a request is granted exactly what it was before).
+fn invite_cap(rec: &SwarmRecord, p: &PendingRequest) -> u32 {
+    if let Some(c) = p.invite_caps {
+        return c;
+    }
+    if p.invite.is_empty() {
+        return u32::MAX;
+    }
+    let swarm = &rec.swarm_public_key;
+    rec.invites.iter().find(|i| openhydra_network::swarm_enroll::code_hash(swarm, &i.code) == p.invite).map_or(u32::MAX, |i| i.caps)
+}
+
+/// The keys waiting of the device `p` belongs to (itself, with no device), each with what
+/// approving it grants: what its role asks, within what its invite allowed (H7) and within `caps`
+/// when the owner chose less. 0: nothing (that key is declined).
+fn pending_device_grants(rec: &SwarmRecord, p: &PendingRequest, caps: Option<u32>) -> Vec<(PendingRequest, u32)> {
+    let device: Vec<PendingRequest> = if p.device.is_empty() {
+        vec![p.clone()]
+    } else {
+        rec.pending.iter().filter(|q| q.device == p.device).cloned().collect()
+    };
+    device
+        .into_iter()
+        .map(|q| {
+            let k = caps_for_role(&q.role) & invite_cap(rec, &q) & caps.unwrap_or(u32::MAX);
+            (q, k)
+        })
+        .collect()
+}
+
+/// Fix plan H (H18): the limits an owner sets on what a member may use: its teams and models (the
+/// other claims are left as the record holds them). None: that list as the record holds it; an
+/// empty list: no limit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberLimits {
+    #[serde(default)]
+    pub teams: Option<Vec<String>>,
+    #[serde(default)]
+    pub models: Option<Vec<String>>,
+}
+
+/// Longest team or model name a limit takes.
+const LIMIT_ITEM_MAX_CHARS: usize = 128;
+
+impl MemberLimits {
+    /// Each item trimmed, blanks dropped, each once (first kept); refused when one has a control
+    /// character or is too long, or when there are more than a credential carries.
+    pub fn cleaned(teams: Option<&[String]>, models: Option<&[String]>) -> Result<MemberLimits, String> {
+        let clean = |what: &str, items: &[String]| -> Result<Vec<String>, String> {
+            let mut out: Vec<String> = Vec::new();
+            for i in items.iter().map(|i| i.trim()).filter(|i| !i.is_empty()) {
+                if i.chars().any(char::is_control) || i.chars().count() > LIMIT_ITEM_MAX_CHARS {
+                    return Err(format!("a {what} name must be one line of at most {LIMIT_ITEM_MAX_CHARS} characters"));
+                }
+                if !out.iter().any(|o| o == i) {
+                    out.push(i.to_string());
+                }
+            }
+            if out.len() > openhydra_network::membership::MAX_CLAIM_ITEMS {
+                return Err(format!("at most {} {what}s", openhydra_network::membership::MAX_CLAIM_ITEMS));
+            }
+            Ok(out)
+        };
+        Ok(MemberLimits { teams: teams.map(|t| clean("team", t)).transpose()?, models: models.map(|m| clean("model", m)).transpose()? })
+    }
+
+    /// Whether it changes nothing (neither list given).
+    pub fn is_empty(&self) -> bool {
+        self.teams.is_none() && self.models.is_none()
+    }
+
+    fn apply_to(&self, claims: &mut MemberClaims) {
+        if let Some(t) = &self.teams {
+            claims.teams = t.clone();
+        }
+        if let Some(m) = &self.models {
+            claims.models = m.clone();
+        }
+    }
+}
+
 fn kind_for_caps(caps: u32) -> &'static str {
     if caps == CAP_CONTROL {
         "control"
@@ -2041,6 +2698,8 @@ pub fn create_invite(
             .take(openhydra_network::swarm_enroll::MAX_INVITE_NODES)
             .map(|(p, n)| openhydra_network::swarm_enroll::InviteNode { peer_id: p.clone(), addrs: n.addrs.clone() })
             .collect(),
+        // Fix plan H (H8): signed, for the joiner's app to say truthfully.
+        auto_approve,
         signature: String::new(),
     };
     // Fix plan A: the locator key, made now if the swarm has none yet.
@@ -2061,8 +2720,10 @@ pub fn create_invite(
     invite.to_magnet().map_err(|e| e.to_string())
 }
 
-/// Issue, record and queue a member's credential (owner record `rec`, under the lock).
-fn approve_into(rec: &mut SwarmRecord, req: &EnrollmentRequest, caps: u32, ttl_secs: u64, requested_by: &str, device: &str, now_ms: u64) -> Result<MembershipCredential, String> {
+/// Issue, record and queue a member's credential (owner record `rec`, under the lock). `limits`
+/// (H18), when given, replace the teams and models its record keeps, on a key that uses the swarm.
+#[allow(clippy::too_many_arguments)]
+fn approve_into(rec: &mut SwarmRecord, req: &EnrollmentRequest, caps: u32, ttl_secs: u64, requested_by: &str, device: &str, limits: Option<&MemberLimits>, now_ms: u64) -> Result<MembershipCredential, String> {
     let member_pk = req.member_public_key.to_ascii_lowercase();
     if is_revoked(rec, &member_pk) {
         return Err("this member is revoked".into());
@@ -2071,6 +2732,12 @@ fn approve_into(rec: &mut SwarmRecord, req: &EnrollmentRequest, caps: u32, ttl_s
     let expires_at = now_ms.saturating_add(ttl_secs.saturating_mul(1000));
     let cred = issue_v3(rec, &member_pk, &req.member_openhydra_peer_id, caps, kind_for_caps(caps), now_ms, expires_at)?;
     let cred = with_kept_claims(rec, &member_pk, cred, now_ms)?;
+    let cred = match limits.filter(|_| caps & CAP_SERVE != 0) {
+        Some(l) => with_limits(rec, cred, l, now_ms)?,
+        None => cred,
+    };
+    // Third review (M2): approved again, a guest stays a guest (the guest switch changes that).
+    let renewable = rec.members.iter().find(|m| m.is_active() && m.member_public_key == member_pk).is_none_or(|m| m.renewable);
     rec.members.retain(|m| m.member_public_key != member_pk);
     rec.members.push(MemberRecord {
         member_public_key: member_pk.clone(),
@@ -2079,11 +2746,13 @@ fn approve_into(rec: &mut SwarmRecord, req: &EnrollmentRequest, caps: u32, ttl_s
         issued_at: now_ms,
         expires_at,
         caps,
-        renewable: true,
+        renewable,
         revoked_at: 0,
         device: device.to_string(),
         claims: MemberClaims::of(&cred),
         lapse_rotated: false,
+        renew_asked_at: 0,
+        renew_once: false,
     });
     rec.pending.retain(|p| !p.request.member_public_key.eq_ignore_ascii_case(&member_pk));
     rec.outbox.retain(|o| !o.credential.member_public_key.eq_ignore_ascii_case(&member_pk) && now_ms.saturating_sub(o.approved_at) < OUTBOX_KEEP_MS);
@@ -2095,8 +2764,58 @@ fn approve_into(rec: &mut SwarmRecord, req: &EnrollmentRequest, caps: u32, ttl_s
 pub const DEFAULT_CREDENTIAL_TTL_SECS: u64 = 90 * 24 * 3600;
 
 /// The owner approves a request that came in online: the credential waits for the member to collect
-/// it. `caps` none: what the member asked for.
+/// it. `caps` none: what the member asked for (within what its invite allowed, H7).
 pub fn approve_pending(dir: &Path, swarm_public_key: &str, member_public_key: &str, caps: Option<u32>, ttl_secs: u64, now_ms: u64) -> Result<MembershipCredential, String> {
+    approve_pending_with(dir, swarm_public_key, member_public_key, caps, None, ttl_secs, now_ms)
+}
+
+/// What approving a waiting device would do (fix plan H, H4): for the owner's confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub label: String,
+    /// The device's code (H6), or its key's fingerprint without a device.
+    pub device_code: String,
+    /// What its keys would be granted, together (H7: within its invite), and how many keys.
+    pub grants: u32,
+    pub keys: usize,
+    /// Third review (M2): "guest" or "member" when the device is in the group already.
+    pub existing: Option<&'static str>,
+}
+
+/// [`approve_pending_with`]'s outcome, without approving (fix plan H, H4).
+pub fn preview_pending_approval(dir: &Path, swarm_public_key: &str, member_public_key: &str, caps: Option<u32>, now_ms: u64) -> Result<PendingApproval, String> {
+    let mut rec = read_swarm(dir, swarm_public_key)?.ok_or_else(|| format!("no swarm {swarm_public_key} on this node"))?;
+    if rec.role != SwarmRole::Owner {
+        return Err("only the swarm owner can approve members".into());
+    }
+    prune_pending(&mut rec, now_ms);
+    let p = rec
+        .pending
+        .iter()
+        .find(|p| p.request.member_public_key.eq_ignore_ascii_case(member_public_key))
+        .cloned()
+        .ok_or("no such request waiting (it may have expired with its invite)")?;
+    let grants = pending_device_grants(&rec, &p, caps);
+    Ok(PendingApproval {
+        label: p.request.label.clone(),
+        device_code: code_of(&rec.devices, &p.device, &p.request.member_public_key),
+        grants: grants.iter().fold(0, |a, (_, k)| a | k),
+        keys: grants.iter().filter(|(_, k)| *k != 0).count(),
+        existing: existing_of(&rec, &device_keys(&rec, &p.request.member_public_key)),
+    })
+}
+
+/// [`approve_pending`] with the owner's limits on what the member may use (fix plan H, H18; none:
+/// what its record keeps).
+pub fn approve_pending_with(
+    dir: &Path,
+    swarm_public_key: &str,
+    member_public_key: &str,
+    caps: Option<u32>,
+    limits: Option<&MemberLimits>,
+    ttl_secs: u64,
+    now_ms: u64,
+) -> Result<MembershipCredential, String> {
     let _lock = SwarmsLock::acquire(dir)?;
     let mut rec = read_swarm(dir, swarm_public_key)?.ok_or_else(|| format!("no swarm {swarm_public_key} on this node"))?;
     if rec.role != SwarmRole::Owner {
@@ -2112,27 +2831,26 @@ pub fn approve_pending(dir: &Path, swarm_public_key: &str, member_public_key: &s
     if caps.is_some_and(|c| c == 0 || c & CAP_CONTROL != 0) || caps_for_role(&p.role) == 0 {
         return Err("rig control is granted with `swarm approve --grant control`, not to an online request".into());
     }
-    // The whole device (fix plan G, D6): each of its keys gets what its request asked, within `caps`
-    // when given; a key left with nothing is turned down (the device is "approved to use, not to
-    // serve").
-    let device: Vec<PendingRequest> = if p.device.is_empty() {
-        vec![p.clone()]
-    } else {
-        rec.pending.iter().filter(|q| q.device == p.device).cloned().collect()
-    };
-    let mut asked = None;
-    for q in &device {
-        let k = caps.map_or(caps_for_role(&q.role), |c| caps_for_role(&q.role) & c);
+    // The whole device (fix plan G, D6): each of its keys gets what its request asked, within what
+    // its invite allowed (fix plan H, H7: the auto-approve path's cap, by hand too) and within
+    // `caps` when given; a key left with nothing is turned down, as the auto-approve path does (the
+    // device is "approved to use, not to serve").
+    let (mut asked, mut first) = (None, None);
+    for (q, k) in pending_device_grants(&rec, &p, caps) {
         if k == 0 {
             rec.pending.retain(|x| !x.request.member_public_key.eq_ignore_ascii_case(&q.request.member_public_key));
             continue;
         }
-        let cred = approve_into(&mut rec, &q.request, k, ttl_secs, &q.from_peer, &q.device, now_ms)?;
+        let cred = approve_into(&mut rec, &q.request, k, ttl_secs, &q.from_peer, &q.device, limits, now_ms)?;
         if q.request.member_public_key.eq_ignore_ascii_case(member_public_key) {
-            asked = Some(cred);
+            asked = Some(cred.clone());
         }
+        first.get_or_insert(cred);
     }
-    let Some(cred) = asked else { return Err("that grant leaves this key nothing".into()) };
+    // The key named may be the one declined (its device's other keys approved): their credential.
+    let Some(cred) = asked.or(first) else {
+        return Err(if caps.is_some() { "that grant leaves this device nothing".into() } else { "this device's invite doesn't allow what it asks".into() });
+    };
     // One use of its invite, per device (fix plan J, F45).
     let swarm = rec.swarm_public_key.clone();
     if let Some(inv) = rec.invites.iter_mut().find(|i| !p.invite.is_empty() && openhydra_network::swarm_enroll::code_hash(&swarm, &i.code) == p.invite) {
@@ -2182,6 +2900,94 @@ pub fn set_member_claims(dir: &Path, swarm_public_key: &str, member_public_key: 
         .find(|m| m.is_active() && m.member_public_key.eq_ignore_ascii_case(member_public_key))
         .ok_or("no such member")?;
     m.claims = claims;
+    write_swarm(dir, &rec)
+}
+
+/// `cred`, just issued, signed again with `limits` in place of its teams and models (fix plan H,
+/// H18); its other claims as they were.
+fn with_limits(rec: &SwarmRecord, mut cred: MembershipCredential, limits: &MemberLimits, now_ms: u64) -> Result<MembershipCredential, String> {
+    let mut claims = MemberClaims::of(&cred);
+    limits.apply_to(&mut claims);
+    cred.signature.clear();
+    claims.apply(&mut cred);
+    sign_as_owner(rec, cred, now_ms)
+}
+
+/// Fix plan H (H18): the owner changes what a member's device may use (teams, models; the other
+/// claims kept): on its keys that use the swarm (all of them when none does), from their next
+/// credential, at renewal or approval.
+pub fn set_member_limits(dir: &Path, swarm_public_key: &str, member_public_key: &str, limits: &MemberLimits) -> Result<(), String> {
+    let _lock = SwarmsLock::acquire(dir)?;
+    let mut rec = read_swarm(dir, swarm_public_key)?.ok_or_else(|| format!("no swarm {swarm_public_key} on this node"))?;
+    if rec.role != SwarmRole::Owner {
+        return Err("only the swarm owner limits a member".into());
+    }
+    let keys = device_keys(&rec, member_public_key);
+    let of_device = |m: &MemberRecord| m.is_active() && keys.iter().any(|k| k.eq_ignore_ascii_case(&m.member_public_key));
+    if !rec.members.iter().any(of_device) {
+        return Err("no such member".into());
+    }
+    // Third review (L10): limits are on using the group; a record from before grants were kept
+    // (caps 0) may use it.
+    let using = |m: &MemberRecord| m.caps & CAP_SERVE != 0 || m.caps == 0;
+    if !rec.members.iter().any(|m| of_device(m) && using(m)) {
+        return Err(ONLY_SERVES.into());
+    }
+    for m in rec.members.iter_mut().filter(|m| of_device(m) && using(m)) {
+        limits.apply_to(&mut m.claims);
+    }
+    write_swarm(dir, &rec)
+}
+
+/// Third review (L10): limits on a device that only serves.
+pub const ONLY_SERVES: &str = "this device only serves; limits apply to using the group";
+
+/// Fix plan H (H17): the owner turns automatic renewal on or off for its swarm. Off, a member's
+/// renewal is refused ([`AUTO_RENEW_OFF`]); the owner can still approve a device again by hand.
+pub fn set_auto_renew(dir: &Path, swarm_public_key: &str, on: bool) -> Result<(), String> {
+    let _lock = SwarmsLock::acquire(dir)?;
+    let mut rec = read_swarm(dir, swarm_public_key)?.ok_or_else(|| format!("no swarm {swarm_public_key} on this node"))?;
+    if rec.role != SwarmRole::Owner {
+        return Err("only the swarm owner changes its renewals".into());
+    }
+    if rec.auto_renew != on {
+        rec.auto_renew = on;
+        // Review 8 Dec (#4): a hand renewal, or an ask, from before the switch doesn't carry over.
+        for m in rec.members.iter_mut() {
+            m.renew_once = false;
+            m.renew_asked_at = 0;
+        }
+        write_swarm(dir, &rec)?;
+    }
+    Ok(())
+}
+
+/// Third review (L8): a hand renewal while automatic renewal is on.
+pub const RENEWS_BY_ITSELF: &str = "automatic renewal is on: this device's pass renews by itself";
+
+/// Fix plan H (H17): the owner renews a member's device by hand while automatic renewal is off: its
+/// keys' next renewal is granted (once), as each record grants. The device asks again within the
+/// hour, or at once when its app's "Try now" is pressed.
+pub fn allow_renewal(dir: &Path, swarm_public_key: &str, member_public_key: &str) -> Result<(), String> {
+    let _lock = SwarmsLock::acquire(dir)?;
+    let mut rec = read_swarm(dir, swarm_public_key)?.ok_or_else(|| format!("no swarm {swarm_public_key} on this node"))?;
+    if rec.role != SwarmRole::Owner {
+        return Err("only the swarm owner renews a member".into());
+    }
+    // Third review (L8): with automatic renewal on, its pass renews by itself (checked under the
+    // lock, so a switch while the owner's dialog was open counts).
+    if rec.auto_renew {
+        return Err(RENEWS_BY_ITSELF.into());
+    }
+    let keys = device_keys(&rec, member_public_key);
+    let mut found = false;
+    for m in rec.members.iter_mut().filter(|m| m.is_active() && keys.iter().any(|k| k.eq_ignore_ascii_case(&m.member_public_key))) {
+        m.renew_once = true;
+        found = true;
+    }
+    if !found {
+        return Err("no such member".into());
+    }
     write_swarm(dir, &rec)
 }
 
@@ -2364,6 +3170,7 @@ pub fn import_backup(dir: &Path, text: &str, passphrase: &str, lost_machine: boo
     rec.control_credential = None;
     rec.restore_pending = true;
     rec.backup = None;
+    rec.restored_at = now_unix_ms();
     write_swarm(dir, &rec)?;
     Ok(rec.to_view())
 }
@@ -2518,11 +3325,19 @@ fn approved_reply(rec: &SwarmRecord, credentials: Vec<MembershipCredential>) -> 
         revocations: rec.revocations.parts.clone(),
         retry_after_s: None,
         results: Vec::new(),
+        refusal: None,
     }
 }
 
 /// How long a request waits for the owner, and a turned-down key stays turned down.
 const PENDING_KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
+
+/// Fix plan I (I5): a restored owner's answer to a member it has no record of, whose credential is
+/// the swarm's and not revoked: it was approved after the backup the owner was restored from.
+pub const JOINED_AFTER_BACKUP: &str = "this group was restored from a backup made before this device joined; ask the owner for a new invite";
+
+/// Fix plan H (H17): the owner's answer to a renewal while its automatic renewal is off.
+pub const AUTO_RENEW_OFF: &str = "the owner has turned off automatic renewal for this group; ask the owner to renew this device";
 
 /// The owner's node (`me`, its peer id) answers an enrollment message (join, poll, renew) from
 /// `from_peer` (the peer the connection authenticates).
@@ -2545,7 +3360,7 @@ pub fn handle_enroll(
     from_peer: &str,
     now_ms: u64,
 ) -> openhydra_network::swarm_enroll::EnrollReply {
-    use openhydra_network::swarm_enroll::{code_hash, EnrollReply, EnrollWire, KeyResult, STATEMENT_SKEW_MS};
+    use openhydra_network::swarm_enroll::{code_hash, EnrollReply, EnrollWire, KeyResult, RefusalKind, STATEMENT_SKEW_MS};
     let Ok(_lock) = SwarmsLock::acquire(dir) else { return EnrollReply::busy("busy; try again shortly", 5) };
     // One answer for "no such swarm", "not yours", "not approved": nothing about what this node owns.
     let not_here = || EnrollReply::refused("not approved");
@@ -2574,7 +3389,8 @@ pub fn handle_enroll(
                 return EnrollReply::refused("this device's keys aren't bound together properly");
             }
             if proof.verify(Some(&st), me, from_peer, now_ms).is_err() {
-                return EnrollReply::refused("the request isn't from this device, or its clock is more than 5 minutes off");
+                // Third review (M3): most often a clock off: the device fixes it and asks again.
+                return EnrollReply::refused_as("the request isn't from this device, or its clock is more than 5 minutes off", RefusalKind::Clock);
             }
             let mut seen = BTreeSet::new();
             if requests.iter().any(|r| !st.holds(&r.member_public_key) || !seen.insert(r.member_public_key.to_ascii_lowercase())) {
@@ -2592,9 +3408,6 @@ pub fn handle_enroll(
             let Ok(Some(mut rec)) = read_swarm(dir, &swarm) else { return not_here() };
             if rec.role != SwarmRole::Owner {
                 return not_here();
-            }
-            if rec.restore_pending {
-                return EnrollReply::busy(RESTORING, 30);
             }
             if st.keys.iter().any(|k| is_revoked(&rec, k)) {
                 return not_here();
@@ -2626,9 +3439,14 @@ pub fn handle_enroll(
             let Some(idx) = rec.invites.iter().position(|i| now_ms < i.expires_at && code_hash(&swarm, &i.code) == st.code_hash) else {
                 return not_here();
             };
+            // Review 8 Dec (#7): "restoring" only to a caller holding a live invite's code: anyone
+            // else gets the one refusal, which says nothing about what this node owns.
+            if rec.restore_pending {
+                return EnrollReply::busy(RESTORING, 30);
+            }
             let inv = rec.invites[idx].clone();
             if st.issued_at > now_ms.saturating_add(STATEMENT_SKEW_MS) || (inv.created_at != 0 && st.issued_at.saturating_add(STATEMENT_SKEW_MS) < inv.created_at) {
-                return EnrollReply::refused("this request was made before the invite, or this device's clock is far ahead; check its clock and try again");
+                return EnrollReply::refused_as("this request was made before the invite, or this device's clock is far ahead; check its clock and try again", RefusalKind::Clock);
             }
             prune_pending(&mut rec, now_ms);
             rec.denied.retain(|(_, at)| now_ms.saturating_sub(*at) < PENDING_KEEP_MS);
@@ -2637,7 +3455,12 @@ pub fn handle_enroll(
             }
             let device = st.hash();
             rec.devices.insert(device.clone(), st.clone());
-            if inv.auto_approve && (inv.max_uses == 0 || inv.uses < inv.max_uses) {
+            // Review 8 Dec (#8): a key that is a guest, or a member while automatic renewal is off,
+            // doesn't get a new pass from the link: the owner decides, as for a hand-approved invite.
+            let owner_decides = requests.iter().any(|r| {
+                rec.members.iter().any(|m| m.is_active() && m.member_public_key.eq_ignore_ascii_case(&r.member_public_key) && (!m.renewable || !rec.auto_renew))
+            });
+            if inv.auto_approve && !owner_decides && (inv.max_uses == 0 || inv.uses < inv.max_uses) {
                 let ttl = if inv.ttl_secs == 0 { DEFAULT_CREDENTIAL_TTL_SECS } else { inv.ttl_secs };
                 let (mut out, mut results) = (Vec::new(), Vec::new());
                 for (i, r) in requests.iter().enumerate() {
@@ -2647,7 +3470,7 @@ pub fn handle_enroll(
                         results.push(declined(&r.member_public_key, why));
                         continue;
                     }
-                    match approve_into(&mut rec, r, caps, ttl, from_peer, &device, now_ms) {
+                    match approve_into(&mut rec, r, caps, ttl, from_peer, &device, None, now_ms) {
                         Ok(c) => {
                             out.push(c);
                             results.push(granted(&r.member_public_key));
@@ -2676,7 +3499,7 @@ pub fn handle_enroll(
                 }
                 let waiting: BTreeSet<&str> = rec.pending.iter().filter(|p| p.invite == st.code_hash).map(|p| p.device.as_str()).collect();
                 if waiting.len() >= MAX_PENDING_PER_INVITE {
-                    return EnrollReply::refused("too many requests waiting on this invite; ask the owner");
+                    return EnrollReply::refused_as("too many requests waiting on this invite; ask the owner", RefusalKind::Full);
                 }
             }
             for (i, r) in requests.iter().enumerate() {
@@ -2684,7 +3507,7 @@ pub fn handle_enroll(
                     continue;
                 }
                 if rec.pending.len() >= MAX_PENDING {
-                    return EnrollReply::refused("too many requests waiting; ask the owner");
+                    return EnrollReply::refused_as("too many requests waiting; ask the owner", RefusalKind::Full);
                 }
                 rec.pending.push(PendingRequest {
                     request: r.clone(),
@@ -2694,6 +3517,8 @@ pub fn handle_enroll(
                     from_peer: from_peer.to_string(),
                     device: device.clone(),
                     invite: st.code_hash.clone(),
+                    // Fix plan H (H7): what this invite allows, kept with the request.
+                    invite_caps: Some(inv.caps),
                 });
             }
             keep_live_devices(&mut rec);
@@ -2751,29 +3576,56 @@ pub fn handle_enroll(
                 return not_here();
             }
             if rec.restore_pending {
-                return EnrollReply::busy(RESTORING, 30);
+                // Review 8 Dec (#7): "restoring" only to a caller whose credential is this swarm's
+                // and not revoked (its key proven above); anyone else gets the one refusal.
+                let revoked = rec.all_revoked();
+                let belongs = credentials.iter().any(|c| {
+                    openhydra_network::membership::verify_credential_as_issued(c, rec.keychain.view().as_ref()).is_ok()
+                        && !revoked.iter().any(|k| k.eq_ignore_ascii_case(&c.member_public_key))
+                });
+                return if belongs { EnrollReply::busy(RESTORING, 30) } else { not_here() };
             }
             let device = statement.as_ref().map(|st| st.hash());
             let (mut out, mut results) = (Vec::new(), Vec::new());
+            let mut asked_now = false;
             for credential in &credentials {
                 match renew_one(&rec, credential, device.as_deref(), now_ms) {
                     Ok(c) => {
                         if let Some(m) = rec.members.iter_mut().find(|m| m.is_active() && m.member_public_key.eq_ignore_ascii_case(&c.member_public_key)) {
                             m.issued_at = c.issued_at;
                             m.expires_at = c.expires_at;
+                            m.renew_asked_at = 0;
+                            m.renew_once = false;
                             // A legacy record learns its grant from its first renewal (fix plan J).
                             if m.caps == 0 {
                                 m.caps = c.effective_capabilities();
-                                m.claims = MemberClaims::of(&c);
+                                if m.claims.is_empty() {
+                                    m.claims = MemberClaims::of(&c);
+                                }
                             }
                         }
                         results.push(granted(&c.member_public_key));
                         out.push(c);
                     }
-                    Err(why) => results.push(declined(&credential.member_public_key, &why)),
+                    Err(why) => {
+                        // Fix plan H (H17): asked while automatic renewal is off: the owner sees
+                        // when (the first ask only: no write at each hourly retry).
+                        if why == AUTO_RENEW_OFF {
+                            if let Some(m) = rec.members.iter_mut().find(|m| m.is_active() && m.renew_asked_at == 0 && m.member_public_key.eq_ignore_ascii_case(&credential.member_public_key)) {
+                                m.renew_asked_at = now_ms.max(1);
+                                asked_now = true;
+                            }
+                        }
+                        results.push(declined(&credential.member_public_key, &why));
+                    }
                 }
             }
             if out.is_empty() {
+                if asked_now {
+                    if let Err(e) = write_swarm(dir, &rec) {
+                        tracing::warn!(%e, "swarm record not saved");
+                    }
+                }
                 let why = results.first().map(|r| r.message.clone()).unwrap_or_default();
                 return EnrollReply { results, ..EnrollReply::refused(why) };
             }
@@ -2801,6 +3653,13 @@ fn renew_one(rec: &SwarmRecord, credential: &MembershipCredential, device: Optio
         return Err("expired too long ago: ask the owner to approve you again".into());
     }
     let Some(member) = rec.members.iter().find(|m| m.is_active() && m.member_public_key.eq_ignore_ascii_case(&credential.member_public_key)).cloned() else {
+        // Fix plan I (I5): a restored owner has no record of a member approved after its backup.
+        // Only a caller whose credential is this swarm's (checked above, as issued) and not revoked
+        // (above), proven to hold its key (the caller's proof), is told so; everyone else gets the
+        // one refusal (fix plan J).
+        if rec.restored_at != 0 && !rec.members.iter().any(|m| m.member_public_key.eq_ignore_ascii_case(&credential.member_public_key)) {
+            return Err(JOINED_AFTER_BACKUP.into());
+        }
         return Err(no());
     };
     if device.is_some_and(|d| member.device != d) {
@@ -2808,6 +3667,10 @@ fn renew_one(rec: &SwarmRecord, credential: &MembershipCredential, device: Optio
     }
     if !member.renewable {
         return Err("this membership isn't renewed: ask the owner".into());
+    }
+    // Fix plan H (H17): the owner turned automatic renewal off for the swarm.
+    if !rec.auto_renew && !member.renew_once {
+        return Err(AUTO_RENEW_OFF.into());
     }
     // No more than the owner's record grants now (review 2 Dec: renewing an older credential brought
     // back rights the owner had since removed).
@@ -2822,7 +3685,9 @@ fn renew_one(rec: &SwarmRecord, credential: &MembershipCredential, device: Optio
     let expires_at = now_ms.saturating_add(life_ms);
     // The claims the owner's record holds (fix plan J, F44); a record from before claims were kept
     // (no capabilities recorded either) takes them, and its capabilities, from this first renewal.
-    let claims = if member.caps == 0 { MemberClaims::of(credential) } else { member.claims.clone() };
+    // Review 8 Dec (#2): claims the owner set on the record are never dropped or widened, even on a
+    // legacy record's first renewal.
+    let claims = if member.caps == 0 && member.claims.is_empty() { MemberClaims::of(credential) } else { member.claims.clone() };
     issue_v3(rec, &credential.member_public_key, &credential.member_openhydra_peer_id, caps, kind_for_caps(caps), now_ms, expires_at)
         .map(|mut c| {
             c.signature.clear();
@@ -2862,6 +3727,8 @@ pub fn request_join(
     let _lock = SwarmsLock::acquire(dir)?;
     let mut rec = match read_swarm(dir, &swarm)? {
         Some(r) if r.role == SwarmRole::Owner => return Err("this node owns the swarm".into()),
+        // Third review (M1): a member asking to join again would stop renewing; it renews.
+        Some(r) if holds_live_pass(&r, now_ms) => return Err(ALREADY_IN_GROUP.into()),
         Some(r) => r,
         None => SwarmRecord::new(swarm.clone(), invite.swarm_label.clone(), SwarmRole::Member, now_ms),
     };
@@ -2885,10 +3752,41 @@ pub fn request_join(
         started_at: now_ms,
         last_message: String::new(),
     });
-    rec.device_statement = Some(statement);
+    // Third review (M1): the statement the owner's record of this device holds stays until this
+    // join succeeds (it takes over then, in `store_online_credentials`); a first join has none.
+    if rec.device_statement.is_none() {
+        rec.device_statement = Some(statement);
+    }
     rec.declined_keys.clear();
     write_swarm(dir, &rec)?;
     Ok(rec.to_view())
+}
+
+/// Third review (M1): `request_join`'s answer when this computer already holds a live pass for the
+/// group (shown as it is).
+pub const ALREADY_IN_GROUP: &str = "You are already in this group";
+
+/// Whether a member record holds a pass for its swarm that hasn't expired at `now_ms`.
+pub fn holds_live_pass(rec: &SwarmRecord, now_ms: u64) -> bool {
+    rec.role == SwarmRole::Member && [&rec.credential, &rec.provide_credential, &rec.control_credential].into_iter().flatten().any(|c| now_ms < c.expires_at)
+}
+
+/// Third review (M1): a join that has ended (refused for good, its invite expired) on a record that
+/// still holds a live pass is dropped, so it neither shows nor stops renewals. A statement that join
+/// put in place of the device's (a record from before this fix) goes with it: renewals then go key
+/// by key, which the owner's record accepts. Whether it changed the record.
+pub fn clear_ended_join(dir: &Path, swarm_public_key: &str, now_ms: u64) -> bool {
+    let Ok(_lock) = SwarmsLock::acquire(dir) else { return false };
+    let Ok(Some(mut rec)) = read_swarm(dir, swarm_public_key) else { return false };
+    let Some(j) = rec.join.as_ref() else { return false };
+    if !join_message_ends(&j.last_message) || !holds_live_pass(&rec, now_ms) {
+        return false;
+    }
+    if rec.device_statement.is_some() && rec.device_statement == j.statement {
+        rec.device_statement = None;
+    }
+    rec.join = None;
+    write_swarm(dir, &rec).is_ok()
 }
 
 /// [`create_invite`] for the app: the owner node is the identity at `owner_identity`.
@@ -2975,6 +3873,19 @@ pub fn reachable_directly(network: &serde_json::Value) -> bool {
         && !openhydra_network::swarm_enroll::reach_addrs(&[], &[], &list("external_addrs"), false).is_empty()
 }
 
+/// Review 8 Dec (#11): how the owner's node can be reached now, by the rule the invite-maker uses
+/// ([`invite_addrs_checked`]): "direct" (a public address of its own, confirmed), "relay" (a relay
+/// circuit held), or none.
+pub fn reach_how(network: &serde_json::Value) -> Option<&'static str> {
+    if reachable_directly(network) {
+        Some("direct")
+    } else if holds_relay_circuit(network) {
+        Some("relay")
+    } else {
+        None
+    }
+}
+
 /// Fix plan A: whether a node's status (`network`) shows a relay circuit held: reachable from
 /// outside, whatever NAT it is behind.
 pub fn holds_relay_circuit(network: &serde_json::Value) -> bool {
@@ -3043,7 +3954,9 @@ pub fn store_online_credentials(
     }
     if kept > 0 {
         rec.renew_refused_at = 0;
+        rec.renew_refused_since = 0;
         rec.renew_refused_reason.clear();
+        rec.owner_unreachable_since = 0;
         if rec.secret_epoch >= rec.rekey_to {
             rec.rekey_to = 0;
         }
@@ -3059,6 +3972,10 @@ pub fn store_online_credentials(
             && j.requests.iter().all(|r| held.contains(&r.member_public_key.to_ascii_lowercase()) || declined.contains(&r.member_public_key.to_ascii_lowercase()))
         {
             rec.declined_keys = j.declined.clone();
+            // Third review (M1): the device as this join bound it, now the owner has it.
+            if j.statement.is_some() {
+                rec.device_statement = j.statement.clone();
+            }
             rec.join = None;
         } else if !note.is_empty() {
             j.last_message = note.to_string();
@@ -3084,8 +4001,26 @@ pub fn note_publish_problem(dir: &Path, swarm_public_key: &str, problem: Option<
     }
 }
 
+/// The join loop's messages after which a join can't go on by itself (review 8 Dec, #12).
+pub const JOIN_INVITE_EXPIRED: &str = "this invite has expired; ask the owner for a new one";
+pub const JOIN_TOO_OLD: &str = "open the invite again to join: this request was made by an older OpenHydra";
+/// Third review (M3): a join refused for a reason that fixes itself (still asking, not ended).
+pub const JOIN_CLOCK_OFF: &str = "this computer's clock is more than 5 minutes off the owner's; check this computer's clock";
+pub const JOIN_OWNER_FULL: &str = "the owner has too many requests waiting; asking again later";
+/// The prefix of the owner's refusal of a join.
+pub const JOIN_REFUSED_PREFIX: &str = "refused: ";
+
+/// Whether a join's last message ends it (it can't go on by itself).
+pub fn join_message_ends(message: &str) -> bool {
+    message.starts_with(JOIN_REFUSED_PREFIX) || message == JOIN_INVITE_EXPIRED || message == JOIN_TOO_OLD
+}
+
 /// Note the owner's answer on a join that isn't done (refused, or still waiting).
 pub fn note_join(dir: &Path, swarm_public_key: &str, message: &str) {
+    // Third review (L1): the owner's words (in a refusal) cleaned and bounded as a renewal's are; an
+    // enrollment reply is at most the registry protocol's 1 MiB message.
+    let message: String = message.chars().filter(|c| !c.is_control()).take(REASON_MAX_CHARS).collect();
+    let message = message.as_str();
     if let Ok(_lock) = SwarmsLock::acquire(dir) {
         if let Ok(Some(mut rec)) = read_swarm(dir, swarm_public_key) {
             if let Some(j) = rec.join.as_mut() {
@@ -3142,10 +4077,32 @@ pub fn note_swarm_state(
 /// Longest owner reason kept for the app.
 const REASON_MAX_CHARS: usize = 200;
 
+/// Fix plan H (H10/H14): whether a dial for a join or renewal reached one of the owner's nodes.
+/// Saved only when that changes (the time it stopped answering, or that it answers again), never
+/// at each failed try. Whether the record was written.
+pub fn note_owner_reachable(dir: &Path, swarm_public_key: &str, reached: bool, now_ms: u64) -> bool {
+    let Ok(_lock) = SwarmsLock::acquire(dir) else { return false };
+    let Ok(Some(mut rec)) = read_swarm(dir, swarm_public_key) else { return false };
+    if rec.role != SwarmRole::Member || reached == (rec.owner_unreachable_since == 0) {
+        return false;
+    }
+    rec.owner_unreachable_since = if reached { 0 } else { now_ms.max(1) };
+    match write_swarm(dir, &rec) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(%e, "swarm record not saved");
+            false
+        }
+    }
+}
+
 /// A refused renewal, and the owner's reason: retried an hour later.
 pub fn note_renew_refused(dir: &Path, swarm_public_key: &str, now_ms: u64, reason: &str) {
     if let Ok(_lock) = SwarmsLock::acquire(dir) {
         if let Ok(Some(mut rec)) = read_swarm(dir, swarm_public_key) {
+            if rec.renew_refused_at == 0 || rec.renew_refused_since == 0 {
+                rec.renew_refused_since = now_ms;
+            }
             rec.renew_refused_at = now_ms;
             rec.renew_refused_reason = reason.chars().filter(|c| !c.is_control()).take(REASON_MAX_CHARS).collect();
             if let Err(e) = write_swarm(dir, &rec) {
@@ -3379,6 +4336,64 @@ pub fn preview_credential(
     verify_credential_with(&bundle.credential, now_ms, &Trust { revoked: &BTreeSet::new(), keys: keys.as_ref() })
         .map(|v| v.credential)
         .map_err(|e| e.to_string())
+}
+
+/// Fix plan H (H3): what a pass bundle holds, for the member to check before adding it: every pass
+/// verified exactly as [`preview_credential`] verifies a bare one.
+#[derive(Debug, Clone, Serialize)]
+pub struct PassBundlePreview {
+    pub bundled: bool,
+    pub swarm_public_key: String,
+    pub swarm_label: String,
+    /// The group key's fingerprint.
+    pub fingerprint: String,
+    /// When the first of its passes expires (ms).
+    pub expires_at: u64,
+    /// What its passes allow together: "member" (use and serve), "consume", "provide", or "" (rig
+    /// control only); and the capability bits.
+    pub grant: String,
+    pub capabilities: u32,
+    /// Whether one of them is for rig control.
+    pub control: bool,
+    pub roles: Vec<String>,
+    pub passes: Vec<PassPreview>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PassPreview {
+    pub role: String,
+    pub member_public_key: String,
+    pub capabilities: u32,
+    pub issued_at: u64,
+    pub expires_at: u64,
+}
+
+/// Read a pass bundle and verify each pass as a bare one is (signature, schema, expiry, with the key
+/// sets it carries); one carrying passes for different groups is refused when read.
+pub fn preview_pass_bundle(s: &str, now_ms: u64) -> Result<PassBundlePreview, String> {
+    let b = openhydra_network::swarm_enroll::PassBundle::from_magnet(s).map_err(|e| e.to_string())?;
+    let mut passes = Vec::new();
+    for ((role, code), p) in b.single_codes().map_err(|e| e.to_string())?.into_iter().zip(&b.passes) {
+        let c = preview_credential(&code, now_ms).map_err(|e| format!("the {role} pass: {e}"))?;
+        if !c.swarm_public_key.eq_ignore_ascii_case(&b.passes[0].credential.swarm_public_key) || c != p.credential {
+            return Err("this pass code holds passes for different groups".into());
+        }
+        passes.push(PassPreview { role, member_public_key: c.member_public_key.to_ascii_lowercase(), capabilities: c.effective_capabilities(), issued_at: c.issued_at, expires_at: c.expires_at });
+    }
+    let first = &b.passes[0].credential;
+    let caps = passes.iter().fold(0, |a, p| a | p.capabilities);
+    Ok(PassBundlePreview {
+        bundled: true,
+        swarm_public_key: first.swarm_public_key.to_ascii_lowercase(),
+        swarm_label: first.swarm_label.clone(),
+        fingerprint: key_fingerprint(&first.swarm_public_key),
+        expires_at: passes.iter().map(|p| p.expires_at).min().unwrap_or(0),
+        grant: grant_name(caps).to_string(),
+        capabilities: caps,
+        control: caps & CAP_CONTROL != 0,
+        roles: passes.iter().map(|p| p.role.clone()).collect(),
+        passes,
+    })
 }
 
 /// A previewed enrollment request (verified member signature) so the owner sees who's asking + the
@@ -4517,7 +5532,7 @@ mod tests {
         // A request from before invites were kept: by age alone.
         let mut rec = read_swarm(owner.path(), &swarm).unwrap().unwrap();
         let old = an_identity();
-        rec.pending.push(PendingRequest { request: build_enrollment_request(&old, &swarm, "old", t).unwrap().request, role: "both".into(), received_at: t, code: String::new(), from_peer: old.libp2p_peer_id.to_string(), device: String::new(), invite: String::new() });
+        rec.pending.push(PendingRequest { request: build_enrollment_request(&old, &swarm, "old", t).unwrap().request, role: "both".into(), received_at: t, code: String::new(), from_peer: old.libp2p_peer_id.to_string(), device: String::new(), invite: String::new(), invite_caps: None });
         write_swarm(owner.path(), &rec).unwrap();
         assert_eq!(view(true), 1);
         let mut rec = read_swarm(owner.path(), &swarm).unwrap().unwrap();
@@ -4802,7 +5817,10 @@ mod tests {
         assert_eq!(ensure_own_credentials(new.path(), Some(&an_identity()), None, t), 0, "no own credentials yet");
         let code = openhydra_network::swarm_enroll::Invite::from_magnet(&create_invite(old.path(), &swarm, &node, &[], HOUR * 1000, true, DEFAULT_MEMBER_CAPS, 0, 5, t).unwrap()).unwrap().code;
         let j = an_identity();
-        assert_eq!(handle_enroll(new.path(), one_key_join(&swarm, &j, &code, &node, t), &node, &j.libp2p_peer_id.to_string(), t).status, EnrollStatus::Busy);
+        // Review 8 Dec (#7): an invite the restored record doesn't hold (invites aren't backed up):
+        // the one refusal, not "restoring".
+        let r = handle_enroll(new.path(), one_key_join(&swarm, &j, &code, &node, t), &node, &j.libp2p_peer_id.to_string(), t);
+        assert_eq!((r.status, r.message.as_str()), (EnrollStatus::Refused, "not approved"));
 
         // What the network holds (the old machine's newest), from one source: not enough.
         let mut f = RestoreFindings {
@@ -4868,6 +5886,49 @@ mod tests {
         assert_eq!(MemberClaims::of(&paste()), fewer);
     }
 
+    /// A group is renamed on this node only (a trimmed, bounded, single-line name), and the member
+    /// view says who is a guest.
+    #[test]
+    fn a_group_is_renamed_and_the_view_says_who_is_a_guest() {
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        rename_swarm(owner.path(), &swarm, "  Roberts family  ").unwrap();
+        assert_eq!(read_swarm(owner.path(), &swarm).unwrap().unwrap().label, "Roberts family");
+        for bad in ["", "   ", "two\nlines", &"x".repeat(MAX_SWARM_LABEL_CHARS + 1)] {
+            assert!(rename_swarm(owner.path(), &swarm, bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(read_swarm(owner.path(), &swarm).unwrap().unwrap().label, "Roberts family", "a refused name changes nothing");
+        assert!(rename_swarm(owner.path(), "no-such-swarm", "x").is_err());
+        let t = now_unix_ms();
+        let user = an_identity();
+        approve_member(owner.path(), &swarm, &build_enrollment_request(&user, &swarm, "laptop", t).unwrap().magnet, "laptop", 3600, t).unwrap();
+        let members = |d: &Path| read_swarm(d, &swarm).unwrap().unwrap().to_view().members;
+        assert!(members(owner.path())[0].renewable, "a member's pass renews by itself");
+        set_member_renewable(owner.path(), &swarm, &our_pk(&user), false).unwrap();
+        assert!(!members(owner.path())[0].renewable, "a guest's doesn't");
+    }
+
+    /// The Network view's "Groups in common": a member's node is found in the groups its owner
+    /// owns; a revoked one isn't; a stranger shares none.
+    #[test]
+    fn groups_in_common_are_found_from_this_computers_own_records() {
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Roberts family", 1_000).unwrap().swarm_public_key;
+        create_swarm(owner.path(), "Work", 2_000).unwrap();
+        let t = now_unix_ms();
+        let (user, stranger) = (an_identity(), an_identity());
+        approve_member(owner.path(), &swarm, &build_enrollment_request(&user, &swarm, "laptop", t).unwrap().magnet, "laptop", 3600, t).unwrap();
+        let found = groups_with_peer(owner.path(), &user.libp2p_peer_id.to_string()).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].label.as_str(), found[0].their_role), ("Roberts family", "member"));
+        assert_eq!(found[0].fingerprint, key_fingerprint(&swarm));
+        assert!(groups_with_peer(owner.path(), &stranger.libp2p_peer_id.to_string()).unwrap().is_empty());
+        assert!(groups_with_peer(owner.path(), "not a peer id").unwrap().is_empty());
+        assert!(groups_with_peer(&owner.path().join("missing"), "x").unwrap().is_empty(), "no groups folder: none");
+        revoke_member(owner.path(), &swarm, &our_pk(&user)).unwrap();
+        assert!(groups_with_peer(owner.path(), &user.libp2p_peer_id.to_string()).unwrap().is_empty(), "revoked: no longer in common");
+    }
+
     /// Fix plan J (F28): a stranger probing whether a node owns a swarm gets the same answer from a
     /// node that owns it and one that doesn't, whatever it sends: a wrong code, a revoked key, a poll.
     #[test]
@@ -4921,7 +5982,7 @@ mod tests {
         let waiting: Vec<Identity> = (0..3).map(|_| an_identity()).collect();
         let mut rec = read_swarm(owner.path(), &swarm).unwrap().unwrap();
         for w in &waiting {
-            rec.pending.push(PendingRequest { request: build_enrollment_request(w, &swarm, "old", t).unwrap().request, role: "both".into(), received_at: t, code: String::new(), from_peer: w.libp2p_peer_id.to_string(), device: String::new(), invite: String::new() });
+            rec.pending.push(PendingRequest { request: build_enrollment_request(w, &swarm, "old", t).unwrap().request, role: "both".into(), received_at: t, code: String::new(), from_peer: w.libp2p_peer_id.to_string(), device: String::new(), invite: String::new(), invite_caps: None });
         }
         write_swarm(owner.path(), &rec).unwrap();
         let rec = read_swarm(owner.path(), &swarm).unwrap().unwrap();
@@ -5652,5 +6713,903 @@ mod tests {
         let req = build_enrollment_request(&member, &swarm, "m", t).unwrap();
         let v3 = approve_member(owner.path(), &swarm, &req.magnet, "m", HOUR, t).unwrap().credential;
         auth.authorize(Some(&v3), &peer, t + 1).unwrap();
+    }
+
+    // ── fix plan H, phase 5 (8 Dec 2026) ──
+
+    /// An owner swarm, an owner node id, and a two-key device (consumer, provider) of a member that
+    /// asked to join with an invite made by `invite(dir, swarm, node)`; returns the member's dir too.
+    struct Joined {
+        owner: tempfile::TempDir,
+        member: tempfile::TempDir,
+        swarm: String,
+        node: String,
+        c: Identity,
+        p: Identity,
+    }
+
+    fn join_two_keys(auto: bool, caps: u32) -> Joined {
+        use openhydra_network::swarm_enroll::EnrollStatus;
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let node = an_identity().libp2p_peer_id.to_string();
+        let t = now_unix_ms();
+        let inv = create_invite(owner.path(), &swarm, &node, &[], HOUR * 1000, auto, caps, 0, 0, t).unwrap();
+        let member = tempfile::tempdir().unwrap();
+        let (c, p) = (an_identity(), an_identity());
+        request_join(member.path(), &inv, &c, Some(&p), None, "laptop", t).unwrap();
+        let j = read_swarm(member.path(), &swarm).unwrap().unwrap().join.unwrap();
+        let r = handle_enroll(owner.path(), join_wire(&j, &node, &c, t), &node, &c.libp2p_peer_id.to_string(), t);
+        if !auto {
+            assert_eq!(r.status, EnrollStatus::Pending, "{}", r.message);
+        }
+        Joined { owner, member, swarm, node, c, p }
+    }
+
+    fn owner_caps(w: &Joined, who: &Identity) -> Option<u32> {
+        read_swarm(w.owner.path(), &w.swarm).unwrap().unwrap().members.iter().find(|m| m.member_public_key == our_pk(who)).map(|m| m.caps)
+    }
+
+    /// Fix plan H (H7): a "use only" invite approved by hand grants no serving, whatever the owner
+    /// picks; the member reads "approved to use, not to serve". A full invite still grants both; the
+    /// owner's narrower choice still narrows; a request saved before the grant was copied in is
+    /// capped by its invite, looked up.
+    #[test]
+    fn hand_approval_is_capped_by_what_the_invite_allowed() {
+        use openhydra_network::swarm_enroll::EnrollStatus;
+        let t = now_unix_ms();
+        // Use only, by hand.
+        let w = join_two_keys(false, CAP_SERVE);
+        let rec = read_swarm(w.owner.path(), &w.swarm).unwrap().unwrap();
+        assert!(rec.pending.iter().all(|p| p.invite_caps == Some(CAP_SERVE)), "the grant copied in at join");
+        let pv = rec.to_view().pending;
+        assert_eq!(pv.len(), 1);
+        assert_eq!(pv[0].invite_allows.as_deref(), Some("consume"));
+        assert_eq!(pv[0].grants, "consume", "what approving gives");
+        assert_eq!(preview_pending_approval(w.owner.path(), &w.swarm, &our_pk(&w.c), None, t).unwrap().grants, CAP_SERVE);
+        // The owner asks for use and serve: still use only.
+        approve_pending(w.owner.path(), &w.swarm, &our_pk(&w.c), Some(DEFAULT_MEMBER_CAPS), 3600, t).unwrap();
+        assert_eq!(owner_caps(&w, &w.c), Some(CAP_SERVE));
+        assert_eq!(owner_caps(&w, &w.p), None, "the provider key is declined");
+        assert!(read_swarm(w.owner.path(), &w.swarm).unwrap().unwrap().members.iter().all(|m| m.caps & CAP_PROVIDE == 0), "nothing serves");
+        // The member collects and reads it as the auto-approve path's result reads.
+        let j = read_swarm(w.member.path(), &w.swarm).unwrap().unwrap().join.unwrap();
+        let r = handle_enroll(w.owner.path(), join_wire(&j, &w.node, &w.c, t), &w.node, &w.c.libp2p_peer_id.to_string(), t);
+        assert_eq!(r.status, EnrollStatus::Approved, "{}", r.message);
+        note_declined(w.member.path(), &w.swarm, &r.results);
+        store_online_credentials(w.member.path(), &w.swarm, &r.credentials, r.keychain.as_ref(), &[&w.c, &w.p], "", t).unwrap();
+        assert_eq!(read_swarm(w.member.path(), &w.swarm).unwrap().unwrap().to_view().grant_note.as_deref(), Some("approved to use, not to serve"));
+
+        // Naming the provider key: the device's consumer key is approved all the same.
+        let w = join_two_keys(false, CAP_SERVE);
+        approve_pending(w.owner.path(), &w.swarm, &our_pk(&w.p), None, 3600, t).unwrap();
+        assert_eq!((owner_caps(&w, &w.c), owner_caps(&w, &w.p)), (Some(CAP_SERVE), None));
+
+        // A full invite: both.
+        let w = join_two_keys(false, DEFAULT_MEMBER_CAPS);
+        assert_eq!(read_swarm(w.owner.path(), &w.swarm).unwrap().unwrap().to_view().pending[0].grants, "member");
+        approve_pending(w.owner.path(), &w.swarm, &our_pk(&w.c), None, 3600, t).unwrap();
+        assert_eq!((owner_caps(&w, &w.c), owner_caps(&w, &w.p)), (Some(CAP_SERVE), Some(CAP_PROVIDE)));
+        // The owner's narrower choice: use only.
+        let w = join_two_keys(false, DEFAULT_MEMBER_CAPS);
+        approve_pending(w.owner.path(), &w.swarm, &our_pk(&w.c), Some(CAP_SERVE), 3600, t).unwrap();
+        assert_eq!((owner_caps(&w, &w.c), owner_caps(&w, &w.p)), (Some(CAP_SERVE), None));
+
+        // A request saved before the field existed: capped by its invite, looked up by code hash.
+        let w = join_two_keys(false, CAP_SERVE);
+        let mut rec = read_swarm(w.owner.path(), &w.swarm).unwrap().unwrap();
+        for p in rec.pending.iter_mut() {
+            let mut v = serde_json::to_value(&*p).unwrap();
+            v.as_object_mut().unwrap().remove("invite_caps");
+            *p = serde_json::from_value(v).unwrap();
+            assert_eq!(p.invite_caps, None);
+        }
+        write_swarm(w.owner.path(), &rec).unwrap();
+        approve_pending(w.owner.path(), &w.swarm, &our_pk(&w.c), None, 3600, t).unwrap();
+        assert_eq!((owner_caps(&w, &w.c), owner_caps(&w, &w.p)), (Some(CAP_SERVE), None), "an old request gains nothing");
+        // One from before invites were kept (no invite, no grant): what its role asks, as before.
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let old = an_identity();
+        let mut rec = read_swarm(owner.path(), &swarm).unwrap().unwrap();
+        rec.pending.push(PendingRequest { request: build_enrollment_request(&old, &swarm, "old", t).unwrap().request, role: "both".into(), received_at: t, code: String::new(), from_peer: old.libp2p_peer_id.to_string(), device: String::new(), invite: String::new(), invite_caps: None });
+        write_swarm(owner.path(), &rec).unwrap();
+        assert_eq!(read_swarm(owner.path(), &swarm).unwrap().unwrap().to_view().pending[0].invite_allows, None);
+        approve_pending(owner.path(), &swarm, &our_pk(&old), None, 3600, t).unwrap();
+        assert_eq!(read_swarm(owner.path(), &swarm).unwrap().unwrap().members[0].caps, DEFAULT_MEMBER_CAPS);
+    }
+
+    /// Fix plan H (H6): the device code the joiner sees for itself (from its own keys, at once from
+    /// the join) is the one the owner sees on the waiting row and then on the member row; a member
+    /// without a device statement keeps its key's fingerprint.
+    #[test]
+    fn both_sides_see_the_same_device_code() {
+        use openhydra_network::swarm_enroll::device_code;
+        let t = now_unix_ms();
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let node = an_identity().libp2p_peer_id.to_string();
+        let inv = create_invite(owner.path(), &swarm, &node, &[], HOUR * 1000, false, DEFAULT_MEMBER_CAPS, 0, 0, t).unwrap();
+        let member = tempfile::tempdir().unwrap();
+        let (c, p, k) = (an_identity(), an_identity(), an_identity());
+        let joined = request_join(member.path(), &inv, &c, Some(&p), Some(&k), "laptop", t).unwrap();
+        let mine = device_code(&[our_pk(&k), our_pk(&c), our_pk(&p)]);
+        assert_eq!(joined.device_code.as_deref(), Some(mine.as_str()), "the join's own view has it");
+        let j = read_swarm(member.path(), &swarm).unwrap().unwrap().join.unwrap();
+        handle_enroll(owner.path(), join_wire(&j, &node, &c, t), &node, &c.libp2p_peer_id.to_string(), t);
+        let pending = read_swarm(owner.path(), &swarm).unwrap().unwrap().to_view().pending;
+        assert_eq!(pending[0].device_code, mine, "the owner's waiting row");
+        assert_eq!(preview_pending_approval(owner.path(), &swarm, &our_pk(&p), None, t).unwrap().device_code, mine);
+        approve_pending(owner.path(), &swarm, &our_pk(&c), None, 3600, t).unwrap();
+        let members = read_swarm(owner.path(), &swarm).unwrap().unwrap().to_view().members;
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].device_code, mine, "the member row");
+        assert_eq!(members[0].grant, "member");
+        // Pasted request: its key's fingerprint, as before.
+        let m = an_identity();
+        approve_member(owner.path(), &swarm, &build_enrollment_request(&m, &swarm, "m", t).unwrap().magnet, "m", 3600, t).unwrap();
+        let v = read_swarm(owner.path(), &swarm).unwrap().unwrap().to_view();
+        let row = v.members.iter().find(|r| r.member_public_key == our_pk(&m)).unwrap();
+        assert_eq!(row.device_code, key_fingerprint(&our_pk(&m)));
+    }
+
+    /// Fix plan H (H18): limits given at approval go on the device's key that uses the swarm (teams
+    /// and models only: other claims kept), show on its row, and a change keeps the list not sent.
+    #[test]
+    fn limits_at_approval_and_later() {
+        let t = now_unix_ms();
+        let w = join_two_keys(false, DEFAULT_MEMBER_CAPS);
+        let lim = MemberLimits::cleaned(Some(&[" research ".into(), "".into(), "research".into()]), Some(&["qwen3:8b".into()])).unwrap();
+        assert_eq!(lim.teams.as_deref(), Some(&["research".to_string()][..]), "trimmed, blanks dropped, once");
+        assert!(MemberLimits::cleaned(Some(&["a\nb".into()]), None).is_err());
+        assert!(MemberLimits::cleaned(None, Some(&vec!["m".to_string(); 1]).map(|v| v.as_slice())).is_ok());
+        let many: Vec<String> = (0..=openhydra_network::membership::MAX_CLAIM_ITEMS).map(|i| format!("t{i}")).collect();
+        assert!(MemberLimits::cleaned(Some(&many), None).is_err());
+        let cred = approve_pending_with(w.owner.path(), &w.swarm, &our_pk(&w.c), None, Some(&lim), 3600, t).unwrap();
+        assert_eq!((cred.teams.clone(), cred.models.clone()), (vec!["research".to_string()], vec!["qwen3:8b".to_string()]));
+        verify_credential(&cred, t + 1, &BTreeSet::new()).unwrap();
+        let rec = read_swarm(w.owner.path(), &w.swarm).unwrap().unwrap();
+        let of = |who: &Identity| rec.members.iter().find(|m| m.member_public_key == our_pk(who)).unwrap().claims.clone();
+        assert_eq!(of(&w.c).models, vec!["qwen3:8b".to_string()]);
+        assert!(of(&w.p).is_empty(), "the serving key isn't limited");
+        let row = &rec.to_view().members[0];
+        assert_eq!((row.teams.clone(), row.models.clone()), (vec!["research".to_string()], vec!["qwen3:8b".to_string()]));
+        // Teams changed only: models kept; other claims kept.
+        let mut r = rec.clone();
+        r.members.iter_mut().find(|m| m.member_public_key == our_pk(&w.c)).unwrap().claims.quota_class = "gold".into();
+        write_swarm(w.owner.path(), &r).unwrap();
+        set_member_limits(w.owner.path(), &w.swarm, &our_pk(&w.p), &MemberLimits::cleaned(Some(&["ops".into()]), None).unwrap()).unwrap();
+        let rec = read_swarm(w.owner.path(), &w.swarm).unwrap().unwrap();
+        let c = rec.members.iter().find(|m| m.member_public_key == our_pk(&w.c)).unwrap().claims.clone();
+        assert_eq!((c.teams, c.models, c.quota_class), (vec!["ops".to_string()], vec!["qwen3:8b".to_string()], "gold".to_string()));
+        // An empty list clears it.
+        set_member_limits(w.owner.path(), &w.swarm, &our_pk(&w.c), &MemberLimits::cleaned(None, Some(&[])).unwrap()).unwrap();
+        assert!(read_swarm(w.owner.path(), &w.swarm).unwrap().unwrap().members.iter().all(|m| m.claims.models.is_empty()));
+        // Pasted request, approved with limits.
+        let m = an_identity();
+        let a = approve_member_with_limits(w.owner.path(), &w.swarm, &build_enrollment_request(&m, &w.swarm, "m", t).unwrap().magnet, "m", 3600, CAP_SERVE, Some(&lim), t).unwrap();
+        assert_eq!(a.credential.models, vec!["qwen3:8b".to_string()]);
+    }
+
+    /// Fix plan H (H17): automatic renewal off: a member's renewal is refused with the neutral reason;
+    /// the owner sees when it asked (saved once) and renews it by hand, once; guests stay guests.
+    #[test]
+    fn auto_renew_off_refuses_and_the_owner_renews_by_hand() {
+        use openhydra_network::swarm_enroll::{sign_renew, EnrollStatus};
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let me = "owner-node";
+        let t = now_unix_ms();
+        let m = an_identity();
+        let cred = approve_member(owner.path(), &swarm, &build_enrollment_request(&m, &swarm, "m", t).unwrap().magnet, "m", 3600, t).unwrap().credential;
+        let renew = |at: u64| handle_enroll(owner.path(), sign_renew(cred.clone(), me, at, &m.keypair).unwrap(), me, &m.libp2p_peer_id.to_string(), at);
+        assert_eq!(read_swarm(owner.path(), &swarm).unwrap().unwrap().to_view().auto_renew, Some(true), "on by default");
+        assert_eq!(renew(t + 1).status, EnrollStatus::Approved);
+        set_auto_renew(owner.path(), &swarm, false).unwrap();
+        assert_eq!(read_swarm(owner.path(), &swarm).unwrap().unwrap().to_view().auto_renew, Some(false));
+        let r = renew(t + 2);
+        assert_eq!((r.status, r.message.as_str()), (EnrollStatus::Refused, AUTO_RENEW_OFF));
+        let asked = || read_swarm(owner.path(), &swarm).unwrap().unwrap().to_view().members[0].renew_asked_at;
+        assert_eq!(asked(), Some(t + 2));
+        renew(t + 3);
+        assert_eq!(asked(), Some(t + 2), "the first ask kept, not rewritten");
+        allow_renewal(owner.path(), &swarm, &our_pk(&m)).unwrap();
+        assert!(read_swarm(owner.path(), &swarm).unwrap().unwrap().to_view().members[0].renew_allowed);
+        assert_eq!(renew(t + 4).status, EnrollStatus::Approved, "renewed by hand");
+        assert_eq!(asked(), None);
+        assert_eq!(renew(t + 5).message, AUTO_RENEW_OFF, "once");
+        // A stranger still gets the one refusal.
+        let x = an_identity();
+        let other = create_swarm(owner.path(), "B", t).unwrap().swarm_public_key;
+        let xc = approve_member(owner.path(), &other, &build_enrollment_request(&x, &other, "x", t).unwrap().magnet, "x", 3600, t).unwrap().credential;
+        let mut forged = xc.clone();
+        forged.swarm_public_key = swarm.clone();
+        let r = handle_enroll(owner.path(), sign_renew(forged, me, t, &x.keypair).unwrap(), me, &x.libp2p_peer_id.to_string(), t);
+        assert_eq!(r.message, "not approved");
+        // On again: renews; a guest stays refused as a guest.
+        set_auto_renew(owner.path(), &swarm, true).unwrap();
+        assert_eq!(renew(t + 6).status, EnrollStatus::Approved);
+        set_member_renewable(owner.path(), &swarm, &our_pk(&m), false).unwrap();
+        assert!(renew(t + 7).message.contains("isn't renewed"));
+        // A member can't change it.
+        assert!(set_auto_renew(tempfile::tempdir().unwrap().path(), &swarm, false).is_err());
+    }
+
+    /// Fix plan I (I5): a restored owner tells a member approved after its backup, and only such a
+    /// member (credential the swarm's, not revoked), to ask for a new invite; one revoked after the
+    /// backup, a stranger, and a member of an owner never restored get the one refusal.
+    #[test]
+    fn a_member_who_joined_after_the_backup_is_told_so() {
+        use openhydra_network::swarm_enroll::{sign_renew, EnrollStatus};
+        let pass = "copper lantern orbit meadow";
+        let old = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(old.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let t = now_unix_ms();
+        let me = "owner-node";
+        let approve = |who: &Identity| approve_member(old.path(), &swarm, &build_enrollment_request(who, &swarm, "m", t).unwrap().magnet, "m", 3600, t).unwrap().credential;
+        let (a, b, x) = (an_identity(), an_identity(), an_identity());
+        let ca = approve(&a);
+        let backup = export_backup(old.path(), &swarm, pass, t).unwrap();
+        let cb = approve(&b);
+        let cx = approve(&x);
+        revoke_member(old.path(), &swarm, &our_pk(&x)).unwrap();
+        let net = read_swarm(old.path(), &swarm).unwrap().unwrap();
+        // Not restored: a member with no record gets the one refusal.
+        let mut lost = net.clone();
+        lost.members.retain(|m| m.member_public_key != our_pk(&b));
+        write_swarm(old.path(), &lost).unwrap();
+        let renew_at = |dir: &Path, c: &MembershipCredential, who: &Identity| handle_enroll(dir, sign_renew(c.clone(), me, t + 10, &who.keypair).unwrap(), me, &who.libp2p_peer_id.to_string(), t + 10);
+        assert_eq!(renew_at(old.path(), &cb, &b).message, "not approved", "never restored");
+
+        let new = tempfile::tempdir().unwrap();
+        import_backup(new.path(), &backup, pass, false).unwrap();
+        let f = RestoreFindings { bootstraps: 2, members: 0, lists: net.revocations.parts.clone(), keysets: net.keychain.sets.clone(), epoch: net.secret_epoch, catalogue: net.catalogue.clone() };
+        assert!(finish_restore(new.path(), &swarm, &f, t + 5).unwrap());
+        let r = renew_at(new.path(), &cb, &b);
+        assert_eq!((r.status, r.message.as_str()), (EnrollStatus::Refused, JOINED_AFTER_BACKUP));
+        assert_eq!(renew_at(new.path(), &ca, &a).status, EnrollStatus::Approved, "a member from before the backup renews");
+        assert_eq!(renew_at(new.path(), &cx, &x).message, "not approved", "revoked after the backup");
+        // A stranger: another swarm's credential relabelled as this one's.
+        let s = an_identity();
+        let other = create_swarm(old.path(), "B", t).unwrap().swarm_public_key;
+        let mut cs = approve_member(old.path(), &other, &build_enrollment_request(&s, &other, "s", t).unwrap().magnet, "s", 3600, t).unwrap().credential;
+        cs.swarm_public_key = swarm.clone();
+        assert_eq!(renew_at(new.path(), &cs, &s).message, "not approved");
+        // Someone else presenting b's credential can't prove its key.
+        assert!(sign_renew(cb.clone(), me, t, &s.keypair).is_err());
+        // The member's view.
+        let mdir = tempfile::tempdir().unwrap();
+        accept_credential(mdir.path(), &b, &approve_member(old.path(), &swarm, &build_enrollment_request(&b, &swarm, "b", t).unwrap().magnet, "b", 3600, t).unwrap().magnet, "", t).unwrap();
+        note_renew_refused(mdir.path(), &swarm, t, JOINED_AFTER_BACKUP);
+        assert!(read_swarm(mdir.path(), &swarm).unwrap().unwrap().to_view().joined_after_backup);
+        note_renew_refused(mdir.path(), &swarm, t, "not approved");
+        assert!(!read_swarm(mdir.path(), &swarm).unwrap().unwrap().to_view().joined_after_backup);
+    }
+
+    /// Fix plan H (H10/H14): a member's status: since when renewals fail (the first refusal), the
+    /// owner unreachable (saved when it starts and ends, not at each try), steps behind the secret,
+    /// lookups failing; none of it on an owner's view.
+    #[test]
+    fn a_members_status_shows_every_state() {
+        let t = now_unix_ms();
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let m = an_identity();
+        let mdir = tempfile::tempdir().unwrap();
+        accept_credential(mdir.path(), &m, &approve_member(owner.path(), &swarm, &build_enrollment_request(&m, &swarm, "m", t).unwrap().magnet, "m", 3600, t).unwrap().magnet, "", t).unwrap();
+        let view = || read_swarm(mdir.path(), &swarm).unwrap().unwrap().to_view();
+        let v = view();
+        assert_eq!((v.renew_failing_since, v.owner_unreachable_since, v.secret_behind, v.lookup_failing_since, v.auto_renew), (None, None, None, None, None));
+        // Owner unreachable: written once when it starts, once when it ends.
+        assert!(note_owner_reachable(mdir.path(), &swarm, false, t + 1));
+        assert!(!note_owner_reachable(mdir.path(), &swarm, false, t + 2), "no write at the next failed try");
+        assert_eq!(view().owner_unreachable_since, Some(t + 1));
+        assert!(note_owner_reachable(mdir.path(), &swarm, true, t + 3));
+        assert!(!note_owner_reachable(mdir.path(), &swarm, true, t + 4));
+        assert_eq!(view().owner_unreachable_since, None);
+        assert!(!note_owner_reachable(owner.path(), &swarm, false, t), "never on the owner's record");
+        // Renewals refused: since the first.
+        note_renew_refused(mdir.path(), &swarm, t + 10, "busy elsewhere");
+        note_renew_refused(mdir.path(), &swarm, t + 20, "busy elsewhere");
+        let v = view();
+        assert_eq!((v.renew_failing_since, v.renew_declined.as_deref()), (Some(t + 10), Some("busy elsewhere")));
+        // Behind on the secret, 1 to 16; further is "stranded".
+        let mut rec = read_swarm(mdir.path(), &swarm).unwrap().unwrap();
+        rec.rekey_to = rec.secret_epoch + 3;
+        rec.nothing_since = t + 30;
+        write_swarm(mdir.path(), &rec).unwrap();
+        let v = view();
+        assert_eq!((v.secret_behind, v.lookup_failing_since, v.stranded), (Some(3), Some(t + 30), false));
+        rec.rekey_to = rec.secret_epoch + MAX_PREV_SECRETS as u32 + 1;
+        write_swarm(mdir.path(), &rec).unwrap();
+        let v = view();
+        assert_eq!((v.secret_behind, v.stranded), (None, true));
+        // A renewal that lands clears the failing states.
+        let mut rec = read_swarm(mdir.path(), &swarm).unwrap().unwrap();
+        rec.rekey_to = 0;
+        rec.owner_unreachable_since = t;
+        write_swarm(mdir.path(), &rec).unwrap();
+        let fresh = approve_member(owner.path(), &swarm, &build_enrollment_request(&m, &swarm, "m", t).unwrap().magnet, "m", 3600, t + 40).unwrap().credential;
+        store_online_credentials(mdir.path(), &swarm, &[fresh], None, &[&m], "", t + 40).unwrap();
+        let v = view();
+        assert_eq!((v.renew_failing_since, v.renew_declined, v.owner_unreachable_since), (None, None, None));
+        assert_eq!(read_swarm(owner.path(), &swarm).unwrap().unwrap().to_view().renew_failing_since, None);
+    }
+
+    /// Fix plan H (H2): a group's `advertised` comes from the provider's status, only adverts still
+    /// counting (10 minutes), and empty without a provider.
+    #[test]
+    fn advertised_models_come_from_the_providers_status() {
+        let owner = tempfile::tempdir().unwrap();
+        let a = create_swarm(owner.path(), "A", 1_000).unwrap();
+        let b = create_swarm(owner.path(), "B", 1_000).unwrap();
+        let now = 10_000_000;
+        let status = serde_json::json!({"advertised": {
+            a.swarm_public_key.clone(): {"models": ["qwen3:8b", "llama3"], "at_ms": now - 60_000},
+            b.swarm_public_key.clone(): {"models": ["old"], "at_ms": now - openhydra_network::swarm_blob::ADVERT_MAX_AGE_MS},
+        }});
+        let mut views = vec![a.clone(), b.clone()];
+        apply_advertised(&mut views, Some(&status), now);
+        assert_eq!(views[0].advertised, vec!["qwen3:8b".to_string(), "llama3".to_string()]);
+        assert!(views[1].advertised.is_empty(), "an advert 10 minutes old no longer counts");
+        apply_advertised(&mut views, None, now);
+        assert!(views.iter().all(|v| v.advertised.is_empty()), "no provider running");
+    }
+
+    /// Fix plan H (H8): the invite carries the owner's choice, signed; the preview reads it.
+    #[test]
+    fn an_invite_says_whether_it_approves_by_itself() {
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let node = an_identity().libp2p_peer_id.to_string();
+        let t = now_unix_ms();
+        for auto in [false, true] {
+            let inv = create_invite(owner.path(), &swarm, &node, &[], HOUR * 1000, auto, DEFAULT_MEMBER_CAPS, 0, 0, t).unwrap();
+            let i = preview_invite(&inv, t).unwrap();
+            assert_eq!(i.auto_approve, auto);
+            assert!(!i.code.is_empty(), "every invite has a code: the code says nothing");
+        }
+    }
+
+    /// Fix plan H (H3, Sam 8 Dec 2026): a member added by one bundled request code is one device:
+    /// one row, the device code the joiner reads out, each key granted at most its role (a "use" key
+    /// never serves, whatever the owner grants), one pass code back, and revoking one key revokes
+    /// the device. Without the group named, the keys stay separate rows; a bare code still works.
+    #[test]
+    fn a_bundled_request_code_is_one_device() {
+        use openhydra_network::swarm_enroll::{device_code, PassBundle};
+        let t = now_unix_ms();
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let keys = tempfile::tempdir().unwrap();
+        let path = |n: &str| keys.path().join(format!("{n}.key"));
+        let (code_str, code) = request_bundle_at(&[("consume", &path("c")), ("provide", &path("p")), ("control", &path("k"))], &swarm, "laptop", t).unwrap();
+        let id = |n: &str| Identity::load_or_create(&path(n)).unwrap();
+        let (c, p, k) = (id("c"), id("p"), id("k"));
+        assert_eq!(code, device_code(&[our_pk(&c), our_pk(&p), our_pk(&k)]), "the joiner's code, from its own keys");
+        let pv = preview_request_code(&code_str).unwrap();
+        assert!(pv.bundled && pv.one_device);
+        assert_eq!(pv.roles, vec!["consume", "provide", "control"]);
+        assert_eq!(pv.code, code, "the owner checks the same code before approving");
+        // Everything asked for, use and serve granted: control isn't (not in the grant).
+        let a = approve_request_bundle(owner.path(), &swarm, &code_str, "laptop", 3600, DEFAULT_MEMBER_CAPS, None, t).unwrap();
+        assert_eq!(a.passes.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), vec!["consume", "provide"]);
+        let rec = read_swarm(owner.path(), &swarm).unwrap().unwrap();
+        let caps = |who: &Identity| rec.members.iter().find(|m| m.member_public_key == our_pk(who)).map(|m| m.caps);
+        assert_eq!((caps(&c), caps(&p), caps(&k)), (Some(CAP_SERVE), Some(CAP_PROVIDE), None));
+        let v = rec.to_view();
+        assert_eq!(v.members.len(), 1, "one row");
+        assert_eq!(v.members[0].device_code, code, "the owner's row shows the same code");
+        assert_eq!(v.members[0].grant, "member");
+        // The member pastes one code and holds both passes, each bound to its own key.
+        let mdir = tempfile::tempdir().unwrap();
+        assert!(PassBundle::is_bundle(&a.bundle));
+        let pick = |kind: &str| match kind {
+            "provider" => path("p"),
+            "control" => path("k"),
+            _ => path("c"),
+        };
+        let mv = accept_pass_bundle(mdir.path(), &a.bundle, pick, "", t).unwrap();
+        assert!(mv.member_can_provide);
+        let mrec = read_swarm(mdir.path(), &swarm).unwrap().unwrap();
+        assert_eq!(mrec.credential.as_ref().unwrap().member_public_key, our_pk(&c));
+        assert_eq!(mrec.provide_credential.as_ref().unwrap().member_public_key, our_pk(&p));
+        // A pass bundle accepted with the keys swapped: refused (each pass binds its own key).
+        assert!(accept_pass_bundle(tempfile::tempdir().unwrap().path(), &a.bundle, |_| path("c"), "", t).is_err());
+        // Revoking one key revokes the device.
+        revoke_member(owner.path(), &swarm, &our_pk(&p)).unwrap();
+        let rec = read_swarm(owner.path(), &swarm).unwrap().unwrap();
+        for who in [&c, &p, &k] {
+            assert!(rec.revoked.contains(&our_pk(who)), "every key of the device");
+        }
+
+        // Role caps: a "use" key gets at most use whatever the grant; with every capability asked.
+        let k2 = tempfile::tempdir().unwrap();
+        let (only_use, _) = request_bundle_at(&[("consume", &k2.path().join("c.key"))], &swarm, "phone", t).unwrap();
+        let a = approve_request_bundle(owner.path(), &swarm, &only_use, "phone", 3600, CAP_SERVE | CAP_PROVIDE | CAP_CONTROL, None, t).unwrap();
+        assert_eq!(a.passes[0].1.credential.effective_capabilities(), CAP_SERVE, "a use key never serves");
+        // A grant none of its keys can hold: refused, nothing written.
+        let k3 = tempfile::tempdir().unwrap();
+        let (serve_only, _) = request_bundle_at(&[("provide", &k3.path().join("p.key"))], &swarm, "rig", t).unwrap();
+        assert!(approve_request_bundle(owner.path(), &swarm, &serve_only, "rig", 3600, CAP_SERVE, None, t).is_err());
+        // For another group: refused.
+        let other = create_swarm(owner.path(), "B", t).unwrap().swarm_public_key;
+        let k4 = tempfile::tempdir().unwrap();
+        let (for_b, _) = request_bundle_at(&[("consume", &k4.path().join("c.key"))], &other, "x", t).unwrap();
+        assert!(approve_request_bundle(owner.path(), &swarm, &for_b, "x", 3600, CAP_SERVE, None, t).is_err());
+
+        // No group named: two keys, two rows (nothing binds them), each its own fingerprint.
+        let k5 = tempfile::tempdir().unwrap();
+        let (unpinned, ucode) = request_bundle_at(&[("consume", &k5.path().join("c.key")), ("provide", &k5.path().join("p.key"))], "", "tablet", t).unwrap();
+        let upv = preview_request_code(&unpinned).unwrap();
+        assert!(!upv.one_device);
+        assert_eq!(upv.code, ucode, "without the group key both sides still read the same code, over every key");
+        let before = read_swarm(owner.path(), &swarm).unwrap().unwrap().to_view().members.len();
+        approve_request_bundle(owner.path(), &swarm, &unpinned, "tablet", 3600, DEFAULT_MEMBER_CAPS, None, t).unwrap();
+        assert_eq!(read_swarm(owner.path(), &swarm).unwrap().unwrap().to_view().members.len(), before + 2);
+        // A bare code still works, and previews as one key with no stated role.
+        let m = an_identity();
+        let bare = build_enrollment_request(&m, &swarm, "m", t).unwrap().magnet;
+        let pv = preview_request_code(&bare).unwrap();
+        assert!(!pv.bundled && pv.roles == vec![String::new()] && pv.code == key_fingerprint(&our_pk(&m)));
+        approve_member_with_caps(owner.path(), &swarm, &bare, "m", 3600, CAP_SERVE, t).unwrap();
+    }
+
+    /// Fix plan H (H3): a pass bundle previews as what accepting it then stores (group, name, each
+    /// pass's key, grant and expiry); a tampered inner pass and passes for different groups are
+    /// refused before anything is added.
+    #[test]
+    fn a_pass_bundle_previews_as_it_is_then_stored() {
+        use openhydra_network::swarm_enroll::{PassBundle, RolePass, BUNDLE_VERSION};
+        let t = now_unix_ms();
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let keys = tempfile::tempdir().unwrap();
+        let path = |n: &str| keys.path().join(format!("{n}.key"));
+        let (code, _) = request_bundle_at(&[("consume", &path("c")), ("provide", &path("p"))], &swarm, "laptop", t).unwrap();
+        let a = approve_request_bundle(owner.path(), &swarm, &code, "laptop", 3600, DEFAULT_MEMBER_CAPS, None, t).unwrap();
+        let pv = preview_pass_bundle(&a.bundle, t).unwrap();
+        assert_eq!((pv.swarm_public_key.as_str(), pv.swarm_label.as_str(), pv.grant.as_str(), pv.control), (swarm.as_str(), "Acme", "member", false));
+        assert_eq!(pv.roles, vec!["consume", "provide"]);
+        assert_eq!(pv.fingerprint, key_fingerprint(&swarm));
+        let mdir = tempfile::tempdir().unwrap();
+        accept_pass_bundle(mdir.path(), &a.bundle, |k| if k == "provider" { path("p") } else { path("c") }, "", t).unwrap();
+        let rec = read_swarm(mdir.path(), &swarm).unwrap().unwrap();
+        let (c, p) = (rec.credential.unwrap(), rec.provide_credential.unwrap());
+        assert_eq!((pv.passes[0].member_public_key.clone(), pv.passes[0].capabilities, pv.passes[0].expires_at), (c.member_public_key.clone(), c.effective_capabilities(), c.expires_at));
+        assert_eq!((pv.passes[1].member_public_key.clone(), pv.passes[1].capabilities, pv.passes[1].expires_at), (p.member_public_key.clone(), p.effective_capabilities(), p.expires_at));
+        assert_eq!(pv.expires_at, c.expires_at.min(p.expires_at));
+        // A tampered inner pass: refused.
+        let mut b = PassBundle::from_magnet(&a.bundle).unwrap();
+        b.passes[1].credential.expires_at += 1;
+        assert!(preview_pass_bundle(&b.to_magnet().unwrap(), t).unwrap_err().contains("the provide pass"));
+        // Passes for different groups: refused.
+        let other = create_swarm(owner.path(), "B", t).unwrap().swarm_public_key;
+        let k2 = tempfile::tempdir().unwrap();
+        let (ocode, _) = request_bundle_at(&[("provide", &k2.path().join("p.key"))], &other, "x", t).unwrap();
+        let ob = PassBundle::from_magnet(&approve_request_bundle(owner.path(), &other, &ocode, "x", 3600, DEFAULT_MEMBER_CAPS, None, t).unwrap().bundle).unwrap();
+        let mixed = PassBundle { version: BUNDLE_VERSION, passes: vec![b.passes[0].clone(), RolePass { role: "provide".into(), credential: ob.passes[0].credential.clone() }], keysets: Vec::new() };
+        assert!(preview_pass_bundle(&mixed.to_magnet_unchecked().unwrap(), t).is_err());
+        // A bare pass still previews as before.
+        let bare = PassBundle::from_magnet(&a.bundle).unwrap().single_codes().unwrap().remove(0).1;
+        assert_eq!(preview_credential(&bare, t).unwrap(), c);
+    }
+
+
+    // ── review fixes, 8 Dec 2026 ──
+
+    /// Review #2: limits the owner set on a pre-v2 member (no grant kept) survive its first renewal,
+    /// on the pass and on the record; one never limited still takes its claims from that renewal.
+    #[test]
+    fn a_legacy_members_limits_survive_its_first_renewal() {
+        use openhydra_network::swarm_enroll::{sign_renew, EnrollStatus};
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let me = "owner-node";
+        let t = now_unix_ms();
+        let m = an_identity();
+        let cred = approve_member(owner.path(), &swarm, &build_enrollment_request(&m, &swarm, "m", t).unwrap().magnet, "m", 3600, t).unwrap().credential;
+        let mut rec = read_swarm(owner.path(), &swarm).unwrap().unwrap();
+        rec.members[0].caps = 0; // as a pre-v2 record
+        write_swarm(owner.path(), &rec).unwrap();
+        set_member_limits(owner.path(), &swarm, &our_pk(&m), &MemberLimits::cleaned(Some(&["ops".into()]), Some(&["qwen3:8b".into()])).unwrap()).unwrap();
+        let r = handle_enroll(owner.path(), sign_renew(cred, me, t + 1, &m.keypair).unwrap(), me, &m.libp2p_peer_id.to_string(), t + 1);
+        assert_eq!(r.status, EnrollStatus::Approved, "{}", r.message);
+        assert_eq!((r.credentials[0].teams.clone(), r.credentials[0].models.clone()), (vec!["ops".to_string()], vec!["qwen3:8b".to_string()]), "on the pass");
+        let c = read_swarm(owner.path(), &swarm).unwrap().unwrap().members[0].claims.clone();
+        assert_eq!((c.teams, c.models), (vec!["ops".to_string()], vec!["qwen3:8b".to_string()]), "on the record");
+    }
+
+    /// Review #4: switching automatic renewal either way spends nothing left from before: a hand
+    /// renewal and an ask are cleared.
+    #[test]
+    fn switching_auto_renew_clears_hand_renewals() {
+        use openhydra_network::swarm_enroll::sign_renew;
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let me = "owner-node";
+        let t = now_unix_ms();
+        let m = an_identity();
+        let cred = approve_member(owner.path(), &swarm, &build_enrollment_request(&m, &swarm, "m", t).unwrap().magnet, "m", 3600, t).unwrap().credential;
+        set_auto_renew(owner.path(), &swarm, false).unwrap();
+        handle_enroll(owner.path(), sign_renew(cred.clone(), me, t, &m.keypair).unwrap(), me, &m.libp2p_peer_id.to_string(), t);
+        let row = || read_swarm(owner.path(), &swarm).unwrap().unwrap().to_view().members[0].clone();
+        allow_renewal(owner.path(), &swarm, &our_pk(&m)).unwrap();
+        assert!(row().renew_allowed && row().renew_asked_at.is_some(), "set before the switch");
+        // Switched on: cleared at once.
+        set_auto_renew(owner.path(), &swarm, true).unwrap();
+        assert_eq!((row().renew_allowed, row().renew_asked_at), (false, None), "after switching on");
+        // Switched off again with a fresh ask and hand renewal: cleared again.
+        set_auto_renew(owner.path(), &swarm, false).unwrap();
+        handle_enroll(owner.path(), sign_renew(cred.clone(), me, t, &m.keypair).unwrap(), me, &m.libp2p_peer_id.to_string(), t);
+        allow_renewal(owner.path(), &swarm, &our_pk(&m)).unwrap();
+        set_auto_renew(owner.path(), &swarm, true).unwrap();
+        set_auto_renew(owner.path(), &swarm, false).unwrap();
+        assert_eq!((row().renew_allowed, row().renew_asked_at), (false, None), "after switching off");
+        let r = handle_enroll(owner.path(), sign_renew(cred, me, t + 1, &m.keypair).unwrap(), me, &m.libp2p_peer_id.to_string(), t + 1);
+        assert_eq!(r.message, AUTO_RENEW_OFF, "the old hand renewal isn't spent");
+        assert!(AUTO_RENEW_OFF.ends_with("ask the owner to renew this device"));
+    }
+
+    /// Review #6: a bundled code is refused, as an online join is, when a key of its device was
+    /// removed or the device turned down this week; and when it is older than a week.
+    #[test]
+    fn a_bundle_is_checked_as_a_join_is() {
+        let t = now_unix_ms();
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let keys = tempfile::tempdir().unwrap();
+        let p = |n: &str| keys.path().join(format!("{n}.key"));
+        let id = |n: &str| Identity::load_or_create(&p(n)).unwrap();
+        // The control key (never granted here) was revoked: the whole device is refused.
+        let (code, _) = request_bundle_at(&[("consume", &p("c")), ("control", &p("k"))], &swarm, "laptop", t).unwrap();
+        let mut rec = read_swarm(owner.path(), &swarm).unwrap().unwrap();
+        rec.revoked.insert(our_pk(&id("k")));
+        write_swarm(owner.path(), &rec).unwrap();
+        assert!(approve_request_bundle(owner.path(), &swarm, &code, "laptop", 3600, CAP_SERVE, None, t).unwrap_err().contains("removed from the group"));
+        // Turned down this week.
+        let (code, _) = request_bundle_at(&[("consume", &p("c2")), ("provide", &p("p2"))], &swarm, "desk", t).unwrap();
+        let mut rec = read_swarm(owner.path(), &swarm).unwrap().unwrap();
+        rec.denied.push((our_pk(&id("p2")), t - 1000));
+        write_swarm(owner.path(), &rec).unwrap();
+        assert!(approve_request_bundle(owner.path(), &swarm, &code, "desk", 3600, DEFAULT_MEMBER_CAPS, None, t).unwrap_err().contains("turned this device down"));
+        // A week old: refused; just under: taken.
+        let (old, _) = request_bundle_at(&[("consume", &p("c3"))], &swarm, "old", t - REQUEST_CODE_MAX_AGE_MS - 1).unwrap();
+        assert_eq!(approve_request_bundle(owner.path(), &swarm, &old, "old", 3600, CAP_SERVE, None, t).unwrap_err(), "this request code is too old; ask them to make a new one");
+        let (old_ok, _) = request_bundle_at(&[("consume", &p("c4"))], "", "old", t - REQUEST_CODE_MAX_AGE_MS + 60_000).unwrap();
+        approve_request_bundle(owner.path(), &swarm, &old_ok, "old", 3600, CAP_SERVE, None, t).unwrap();
+        let (old_unbound, _) = request_bundle_at(&[("consume", &p("c5"))], "", "old", t - REQUEST_CODE_MAX_AGE_MS - 1).unwrap();
+        assert!(approve_request_bundle(owner.path(), &swarm, &old_unbound, "old", 3600, CAP_SERVE, None, t).is_err(), "unbound: by its requests' time");
+    }
+
+    /// Review #7: a restoring owner says "restoring" only to a member whose credential is the
+    /// swarm's (renewal) or who holds a live invite (join); a stranger gets the one refusal.
+    #[test]
+    fn a_restoring_owner_says_so_only_to_its_own() {
+        use openhydra_network::swarm_enroll::{sign_renew, EnrollStatus, Invite};
+        let pass = "copper lantern orbit meadow";
+        let old = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(old.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let t = now_unix_ms();
+        let me = "owner-node";
+        let a = an_identity();
+        let ca = approve_member(old.path(), &swarm, &build_enrollment_request(&a, &swarm, "a", t).unwrap().magnet, "a", 3600, t).unwrap().credential;
+        let backup = export_backup(old.path(), &swarm, pass, t).unwrap();
+        let new = tempfile::tempdir().unwrap();
+        import_backup(new.path(), &backup, pass, false).unwrap();
+        let renew = |c: &MembershipCredential, who: &Identity| handle_enroll(new.path(), sign_renew(c.clone(), me, t, &who.keypair).unwrap(), me, &who.libp2p_peer_id.to_string(), t);
+        assert_eq!(renew(&ca, &a).status, EnrollStatus::Busy, "its own member is told to wait");
+        // A stranger's made-up credential naming the group, proven by its own key.
+        let s = an_identity();
+        let other = create_swarm(old.path(), "B", t).unwrap().swarm_public_key;
+        let mut cs = approve_member(old.path(), &other, &build_enrollment_request(&s, &other, "s", t).unwrap().magnet, "s", 3600, t).unwrap().credential;
+        cs.swarm_public_key = swarm.clone();
+        let r = renew(&cs, &s);
+        assert_eq!((r.status, r.message.as_str()), (EnrollStatus::Refused, "not approved"));
+        // A join with an invite the restoring record holds: "restoring"; with none: the one refusal.
+        let mut rec = read_swarm(new.path(), &swarm).unwrap().unwrap();
+        rec.restore_pending = false;
+        write_swarm(new.path(), &rec).unwrap();
+        let node = an_identity().libp2p_peer_id.to_string();
+        let code = Invite::from_magnet(&create_invite(new.path(), &swarm, &node, &[], HOUR * 1000, false, DEFAULT_MEMBER_CAPS, 0, 0, t).unwrap()).unwrap().code;
+        let mut rec = read_swarm(new.path(), &swarm).unwrap().unwrap();
+        rec.restore_pending = true;
+        write_swarm(new.path(), &rec).unwrap();
+        let j = an_identity();
+        assert_eq!(handle_enroll(new.path(), one_key_join(&swarm, &j, &code, &node, t), &node, &j.libp2p_peer_id.to_string(), t).status, EnrollStatus::Busy);
+        let r = handle_enroll(new.path(), one_key_join(&swarm, &j, "ffff", &node, t), &node, &j.libp2p_peer_id.to_string(), t);
+        assert_eq!((r.status, r.message.as_str()), (EnrollStatus::Refused, "not approved"));
+    }
+
+    /// Review #8: a guest, or a member while automatic renewal is off, joining again through a
+    /// self-approving link waits for the owner (its old pass untouched); a new device still gets in.
+    #[test]
+    fn a_self_approving_link_doesnt_renew_a_guest() {
+        use openhydra_network::swarm_enroll::{EnrollStatus, Invite};
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let node = an_identity().libp2p_peer_id.to_string();
+        let t = now_unix_ms();
+        let code = Invite::from_magnet(&create_invite(owner.path(), &swarm, &node, &[], HOUR * 1000, true, DEFAULT_MEMBER_CAPS, 0, 0, t).unwrap()).unwrap().code;
+        let join = |who: &Identity| handle_enroll(owner.path(), one_key_join(&swarm, who, &code, &node, t), &node, &who.libp2p_peer_id.to_string(), t);
+        let (g, m) = (an_identity(), an_identity());
+        assert_eq!(join(&g).status, EnrollStatus::Approved);
+        assert_eq!(join(&m).status, EnrollStatus::Approved);
+        set_member_renewable(owner.path(), &swarm, &our_pk(&g), false).unwrap();
+        let before = read_swarm(owner.path(), &swarm).unwrap().unwrap().members.iter().find(|x| x.member_public_key == our_pk(&g)).unwrap().clone();
+        // Its outbox pass from the first join would hand it over again: clear it, as after collecting.
+        let mut rec = read_swarm(owner.path(), &swarm).unwrap().unwrap();
+        rec.outbox.clear();
+        write_swarm(owner.path(), &rec).unwrap();
+        assert_eq!(join(&g).status, EnrollStatus::Pending, "a guest waits for the owner");
+        let after = read_swarm(owner.path(), &swarm).unwrap().unwrap().members.iter().find(|x| x.member_public_key == our_pk(&g)).unwrap().clone();
+        assert_eq!(after, before, "its old pass isn't replaced");
+        set_auto_renew(owner.path(), &swarm, false).unwrap();
+        assert_eq!(join(&m).status, EnrollStatus::Pending, "a member while auto-renew is off");
+        assert_eq!(join(&an_identity()).status, EnrollStatus::Approved, "a new device still gets in");
+    }
+
+    /// Review #11, #12, #13: the reach rule the invite-maker uses; a join that can't go on by
+    /// itself; a group key that isn't one is refused by name.
+    #[test]
+    fn reach_join_ended_and_group_key_checks() {
+        let relay = serde_json::json!({"relay_reservations": ["/ip4/45.79.190.172/tcp/4001/p2p/12D3KooWEL5wQfB4e4Yy3XhQb1fJ1v8RKzMZ6pNnA7c6GmvAEqMq"], "external_addrs": [], "listen_addrs": []});
+        let direct = serde_json::json!({"relay_reservations": [], "external_addrs": ["/ip4/203.0.113.9/tcp/4001"], "listen_addrs": [], "kad_server_mode": true});
+        let none = serde_json::json!({"relay_reservations": [], "external_addrs": [], "listen_addrs": []});
+        assert_eq!((reach_how(&relay), reach_how(&direct), reach_how(&none)), (Some("relay"), Some("direct"), None));
+        for n in [&relay, &direct, &none] {
+            assert_eq!(reach_how(n).is_some(), invite_addrs_checked(n, false).is_ok(), "the invite-maker's rule: {n}");
+        }
+        let t = now_unix_ms();
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let inv = create_invite(owner.path(), &swarm, &an_identity().libp2p_peer_id.to_string(), &[], HOUR * 1000, false, DEFAULT_MEMBER_CAPS, 0, 0, t).unwrap();
+        let member = tempfile::tempdir().unwrap();
+        request_join(member.path(), &inv, &an_identity(), None, None, "x", t).unwrap();
+        let ended = || read_swarm(member.path(), &swarm).unwrap().unwrap().to_view().join_ended;
+        assert!(!ended());
+        for (msg, end) in [("owner not reachable", false), ("waiting for the owner to approve", false), (JOIN_INVITE_EXPIRED, true), ("refused: not approved", true), (JOIN_TOO_OLD, true)] {
+            note_join(member.path(), &swarm, msg);
+            assert_eq!(ended(), end, "{msg}");
+        }
+        let keys = tempfile::tempdir().unwrap();
+        let k = keys.path().join("c.key");
+        for bad in ["abc", &"g".repeat(64), &"a".repeat(63)] {
+            assert_eq!(request_bundle_at(&[("consume", &k)], bad, "x", t).unwrap_err(), openhydra_network::swarm_enroll::BAD_GROUP_KEY);
+            assert_eq!(enroll_request_at(&k, bad, "x", t).unwrap_err(), openhydra_network::swarm_enroll::BAD_GROUP_KEY);
+        }
+        request_bundle_at(&[("consume", &k)], "", "x", t).unwrap();
+        let (b, _) = request_bundle_at(&[("consume", &k)], &swarm.to_ascii_uppercase(), "x", t).unwrap();
+        assert_eq!(preview_request_code(&b).unwrap().swarm_public_key, swarm, "upper case taken, lower-cased");
+    }
+
+
+    // ── third review, 8 Dec 2026 ──
+
+    /// M1: a member that opens an invite for its own group is told it is in already, and keeps
+    /// renewing; a record a pre-fix build left with an ended join over its own device statement
+    /// renews again once that join is cleared.
+    #[test]
+    fn opening_an_invite_for_ones_own_group_doesnt_strand_renewal() {
+        use openhydra_network::swarm_enroll::{sign_renew, EnrollStatus};
+        let t = now_unix_ms();
+        let w = join_two_keys(false, DEFAULT_MEMBER_CAPS);
+        approve_pending(w.owner.path(), &w.swarm, &our_pk(&w.c), None, 3600, t).unwrap();
+        let j = read_swarm(w.member.path(), &w.swarm).unwrap().unwrap().join.unwrap();
+        let r = handle_enroll(w.owner.path(), join_wire(&j, &w.node, &w.c, t), &w.node, &w.c.libp2p_peer_id.to_string(), t);
+        store_online_credentials(w.member.path(), &w.swarm, &r.credentials, r.keychain.as_ref(), &[&w.c, &w.p], "", t).unwrap();
+        let rec = read_swarm(w.member.path(), &w.swarm).unwrap().unwrap();
+        assert!(rec.join.is_none() && holds_live_pass(&rec, t));
+        let own_statement = rec.device_statement.clone().unwrap();
+        // A new invite for the same group: refused, nothing changed.
+        let inv = create_invite(w.owner.path(), &w.swarm, &w.node, &[], HOUR * 1000, false, DEFAULT_MEMBER_CAPS, 0, 0, t).unwrap();
+        assert_eq!(request_join(w.member.path(), &inv, &w.c, Some(&w.p), None, "laptop", t).unwrap_err(), ALREADY_IN_GROUP);
+        assert_eq!(read_swarm(w.member.path(), &w.swarm).unwrap().unwrap(), rec);
+        // A record as the pre-fix build left it: a re-join, refused, its statement over the device's.
+        let mut bad = rec.clone();
+        let other = an_identity();
+        let st2 = openhydra_network::swarm_enroll::DeviceStatement::sign(&w.swarm, &"cd".repeat(32), t, &[&w.c.keypair, &other.keypair]).unwrap();
+        bad.device_statement = Some(st2.clone());
+        bad.join = Some(PendingJoin { requests: vec![], roles: vec![], code: String::new(), statement: Some(st2), declined: vec![], invite_expires_at: 0, started_at: t, last_message: "refused: not approved".into() });
+        write_swarm(w.member.path(), &bad).unwrap();
+        // Its device renewal now fails (the statement isn't the owner's record of it)…
+        assert!(clear_ended_join(w.member.path(), &w.swarm, t));
+        let fixed = read_swarm(w.member.path(), &w.swarm).unwrap().unwrap();
+        assert!(fixed.join.is_none() && fixed.device_statement.is_none(), "the ended join and its statement go");
+        // …and renewing key by key works again.
+        let cred = fixed.credential.clone().unwrap();
+        let r = handle_enroll(w.owner.path(), sign_renew(cred, &w.node, t + 1, &w.c.keypair).unwrap(), &w.node, &w.c.libp2p_peer_id.to_string(), t + 1);
+        assert_eq!(r.status, EnrollStatus::Approved, "{}", r.message);
+        // A join still asking, or with no live pass, isn't cleared.
+        let mut asking = rec.clone();
+        asking.join = Some(PendingJoin { last_message: "waiting for the owner to approve".into(), ..bad.join.clone().unwrap() });
+        write_swarm(w.member.path(), &asking).unwrap();
+        assert!(!clear_ended_join(w.member.path(), &w.swarm, t));
+        assert!(!clear_ended_join(w.member.path(), &w.swarm, u64::MAX), "no live pass (all expired): kept, it shows ended");
+        assert_eq!(own_statement.code(), rec.to_view().device_code.unwrap());
+    }
+
+    /// M2: approving a guest again (online or from a request code) keeps it a guest; the waiting
+    /// row and the request-code preview say what it is.
+    #[test]
+    fn approving_a_guest_again_keeps_it_a_guest() {
+        use openhydra_network::swarm_enroll::{EnrollStatus, Invite};
+        let t = now_unix_ms();
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let node = an_identity().libp2p_peer_id.to_string();
+        let g = an_identity();
+        approve_member(owner.path(), &swarm, &build_enrollment_request(&g, &swarm, "g", t).unwrap().magnet, "g", 3600, t).unwrap();
+        set_member_renewable(owner.path(), &swarm, &our_pk(&g), false).unwrap();
+        let renewable = || read_swarm(owner.path(), &swarm).unwrap().unwrap().members.iter().find(|m| m.member_public_key == our_pk(&g)).unwrap().renewable;
+        // From a request code.
+        let code = build_enrollment_request(&g, &swarm, "g", t).unwrap().magnet;
+        assert_eq!(preview_request_code_in(owner.path(), &code, Some(&swarm)).unwrap().existing.as_deref(), Some("guest"));
+        approve_request_codes(owner.path(), &swarm, &[(code, CAP_SERVE)], "g", 3600, None, t).unwrap();
+        assert!(!renewable(), "still a guest");
+        // Online, through a hand-approved invite.
+        let ic = Invite::from_magnet(&create_invite(owner.path(), &swarm, &node, &[], HOUR * 1000, false, DEFAULT_MEMBER_CAPS, 0, 0, t).unwrap()).unwrap().code;
+        assert_eq!(handle_enroll(owner.path(), one_key_join(&swarm, &g, &ic, &node, t), &node, &g.libp2p_peer_id.to_string(), t).status, EnrollStatus::Pending);
+        let v = read_swarm(owner.path(), &swarm).unwrap().unwrap().to_view();
+        assert_eq!(v.pending[0].existing.as_deref(), Some("guest"));
+        assert_eq!(preview_pending_approval(owner.path(), &swarm, &our_pk(&g), None, t).unwrap().existing, Some("guest"));
+        approve_pending(owner.path(), &swarm, &our_pk(&g), None, 3600, t).unwrap();
+        assert!(!renewable(), "still a guest");
+        // A member reads "member"; a stranger none.
+        let m = an_identity();
+        approve_member(owner.path(), &swarm, &build_enrollment_request(&m, &swarm, "m", t).unwrap().magnet, "m", 3600, t).unwrap();
+        assert_eq!(preview_request_code_in(owner.path(), &build_enrollment_request(&m, &swarm, "m", t).unwrap().magnet, Some(&swarm)).unwrap().existing.as_deref(), Some("member"));
+        assert_eq!(preview_request_code_in(owner.path(), &build_enrollment_request(&an_identity(), &swarm, "x", t).unwrap().magnet, Some(&swarm)).unwrap().existing, None);
+    }
+
+    /// M3, owner side: a refusal says whether asking again helps: a clock off and a full waiting
+    /// list do; not approved doesn't.
+    #[test]
+    fn the_owner_says_which_refusals_fix_themselves() {
+        use openhydra_network::swarm_enroll::{code_hash, DeviceStatement, DialProof, EnrollStatus, EnrollWire, Invite, RefusalKind};
+        let t = now_unix_ms();
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let node = an_identity().libp2p_peer_id.to_string();
+        let code = Invite::from_magnet(&create_invite(owner.path(), &swarm, &node, &[], HOUR * 1000, false, DEFAULT_MEMBER_CAPS, 0, 0, t).unwrap()).unwrap().code;
+        let d = an_identity();
+        // A proof 10 minutes off: Clock.
+        let st = DeviceStatement::sign(&swarm, &code_hash(&swarm, &code), t, &[&d.keypair]).unwrap();
+        let proof = DialProof::sign(&node, Some(&st), t + 10 * 60_000, &d.keypair).unwrap();
+        let w = EnrollWire::Join { requests: vec![build_enrollment_request(&d, &swarm, "d", t).unwrap().request], roles: vec!["both".into()], statement: Some(st), proof: Some(proof) };
+        let r = handle_enroll(owner.path(), w, &node, &d.libp2p_peer_id.to_string(), t);
+        assert_eq!((r.status, r.refusal), (EnrollStatus::Refused, Some(RefusalKind::Clock)));
+        // A statement far ahead: Clock.
+        let r = handle_enroll(owner.path(), one_key_join(&swarm, &d, &code, &node, t + 20 * 60_000), &node, &d.libp2p_peer_id.to_string(), t);
+        assert_eq!(r.refusal, Some(RefusalKind::Clock), "{}", r.message);
+        // Eight devices waiting: the ninth is Full.
+        for _ in 0..MAX_PENDING_PER_INVITE {
+            let x = an_identity();
+            assert_eq!(handle_enroll(owner.path(), one_key_join(&swarm, &x, &code, &node, t), &node, &x.libp2p_peer_id.to_string(), t).status, EnrollStatus::Pending);
+        }
+        let r = handle_enroll(owner.path(), one_key_join(&swarm, &d, &code, &node, t), &node, &d.libp2p_peer_id.to_string(), t);
+        assert_eq!(r.refusal, Some(RefusalKind::Full), "{}", r.message);
+        // No such invite: final.
+        let r = handle_enroll(owner.path(), one_key_join(&swarm, &d, "ffff", &node, t), &node, &d.libp2p_peer_id.to_string(), t);
+        assert!(r.status == EnrollStatus::Refused && !r.retry_helps());
+    }
+
+    /// L1: the owner's words in a join are cleaned and bounded; the record isn't rewritten when only
+    /// what was cut off differs.
+    #[test]
+    fn a_joins_owner_text_is_cleaned_and_bounded() {
+        let t = now_unix_ms();
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let inv = create_invite(owner.path(), &swarm, &an_identity().libp2p_peer_id.to_string(), &[], HOUR * 1000, false, DEFAULT_MEMBER_CAPS, 0, 0, t).unwrap();
+        let member = tempfile::tempdir().unwrap();
+        request_join(member.path(), &inv, &an_identity(), None, None, "x", t).unwrap();
+        let long = format!("refused: a\nb\u{7}{}", "x".repeat(5000));
+        note_join(member.path(), &swarm, &long);
+        let m = read_swarm(member.path(), &swarm).unwrap().unwrap().join.unwrap().last_message;
+        assert_eq!(m.chars().count(), REASON_MAX_CHARS);
+        assert!(!m.chars().any(char::is_control) && m.starts_with("refused: ab"));
+        let path = member.path().join(format!("{swarm}.json"));
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        note_join(member.path(), &swarm, &format!("{long}yyyy"));
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), before, "only the cut-off tail differs: not rewritten");
+    }
+
+    /// L2, L9, L4: bare codes get a bundle's checks and are approved all or nothing; codes match
+    /// whatever their spacing or case.
+    #[test]
+    fn bare_codes_are_checked_and_all_or_nothing() {
+        let t = now_unix_ms();
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let (a, b) = (an_identity(), an_identity());
+        let code = |who: &Identity, at: u64| build_enrollment_request(who, &swarm, "x", at).unwrap().magnet;
+        assert_eq!(approve_request_codes(owner.path(), &swarm, &[(code(&a, t - REQUEST_CODE_MAX_AGE_MS - 1), CAP_SERVE)], "x", 3600, None, t).unwrap_err(), "this request code is too old; ask them to make a new one");
+        assert!(approve_request_codes(owner.path(), &swarm, &[(code(&a, t + 10 * 60_000), CAP_SERVE)], "x", 3600, None, t).unwrap_err().contains("dated ahead"));
+        let mut rec = read_swarm(owner.path(), &swarm).unwrap().unwrap();
+        rec.denied.push((our_pk(&b), t));
+        write_swarm(owner.path(), &rec).unwrap();
+        // The second key was turned down: neither is approved.
+        assert!(approve_request_codes(owner.path(), &swarm, &[(code(&a, t), CAP_SERVE), (code(&b, t), CAP_PROVIDE)], "x", 3600, None, t).unwrap_err().contains("turned this device down"));
+        assert!(read_swarm(owner.path(), &swarm).unwrap().unwrap().members.is_empty(), "nothing half-approved");
+        // A bad second code (not a code at all): nothing written either.
+        assert!(approve_request_codes(owner.path(), &swarm, &[(code(&a, t), CAP_SERVE), ("openhydra:enroll:zz".into(), CAP_PROVIDE)], "x", 3600, None, t).is_err());
+        assert!(read_swarm(owner.path(), &swarm).unwrap().unwrap().members.is_empty());
+        // The second code is for another group: refused inside the approval, nothing written.
+        let other = create_swarm(owner.path(), "B", t).unwrap().swarm_public_key;
+        let c = an_identity();
+        let for_b = build_enrollment_request(&c, &other, "x", t).unwrap().magnet;
+        assert!(approve_request_codes(owner.path(), &swarm, &[(code(&a, t), CAP_SERVE), (for_b, CAP_PROVIDE)], "x", 3600, None, t).unwrap_err().contains("different swarm"));
+        assert!(read_swarm(owner.path(), &swarm).unwrap().unwrap().members.is_empty(), "the first isn't kept");
+        assert_eq!(approve_request_codes(owner.path(), &swarm, &[(code(&a, t), CAP_SERVE)], "x", 3600, None, t).unwrap().len(), 1);
+        assert!(codes_match("abcd 1234\u{a0}EF56 7890", "ABCD1234EF567890") && !codes_match("ABCD", "ABCE") && !codes_match("", ""));
+    }
+
+    /// L3: a pass bundle is stored all or nothing: a later pass that isn't for this computer's key
+    /// leaves nothing stored.
+    #[test]
+    fn a_pass_bundle_is_stored_all_or_nothing() {
+        let t = now_unix_ms();
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let keys = tempfile::tempdir().unwrap();
+        let path = |n: &str| keys.path().join(format!("{n}.key"));
+        let (code, _) = request_bundle_at(&[("consume", &path("c")), ("provide", &path("p"))], &swarm, "x", t).unwrap();
+        let a = approve_request_bundle(owner.path(), &swarm, &code, "x", 3600, DEFAULT_MEMBER_CAPS, None, t).unwrap();
+        let m = tempfile::tempdir().unwrap();
+        // The provider pass would be checked against another key: refused, the consumer pass not kept.
+        assert!(accept_pass_bundle(m.path(), &a.bundle, |k| if k == "provider" { path("other") } else { path("c") }, "", t).unwrap_err().contains("provide pass"));
+        assert!(read_swarm(m.path(), &swarm).unwrap().is_none(), "nothing half-stored");
+    }
+
+    /// L8, L10: a hand renewal while auto-renew is on is refused; limits on a device that only
+    /// serves are refused.
+    #[test]
+    fn hand_renewal_and_limits_refuse_what_does_nothing() {
+        let t = now_unix_ms();
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let (m, p) = (an_identity(), an_identity());
+        approve_member(owner.path(), &swarm, &build_enrollment_request(&m, &swarm, "m", t).unwrap().magnet, "m", 3600, t).unwrap();
+        assert_eq!(allow_renewal(owner.path(), &swarm, &our_pk(&m)).unwrap_err(), RENEWS_BY_ITSELF);
+        set_auto_renew(owner.path(), &swarm, false).unwrap();
+        allow_renewal(owner.path(), &swarm, &our_pk(&m)).unwrap();
+        approve_member_with_caps(owner.path(), &swarm, &build_enrollment_request(&p, &swarm, "p", t).unwrap().magnet, "p", 3600, CAP_PROVIDE, t).unwrap();
+        let l = MemberLimits::cleaned(Some(&["ops".into()]), None).unwrap();
+        assert_eq!(set_member_limits(owner.path(), &swarm, &our_pk(&p), &l).unwrap_err(), ONLY_SERVES);
+        set_member_limits(owner.path(), &swarm, &our_pk(&m), &l).unwrap();
+    }
+
+    /// Weak spots the third review named: a dropped statement is refused where it is used (preview
+    /// and approval), and a restoring owner gives a stranger's Poll and a revoked member's Renew the
+    /// one refusal.
+    #[test]
+    fn a_dropped_statement_and_a_restoring_owners_poll_are_refused() {
+        use openhydra_network::swarm_enroll::{sign_renew, EnrollStatus, EnrollWire, RequestBundle};
+        let t = now_unix_ms();
+        let owner = tempfile::tempdir().unwrap();
+        let swarm = create_swarm(owner.path(), "Acme", 1_000).unwrap().swarm_public_key;
+        let keys = tempfile::tempdir().unwrap();
+        let (code, _) = request_bundle_at(&[("consume", &keys.path().join("c.key"))], &swarm, "x", t).unwrap();
+        let mut b = RequestBundle::from_magnet(&code).unwrap();
+        b.statement = None;
+        let dropped = b.to_magnet().unwrap();
+        assert!(preview_request_code(&dropped).unwrap_err().contains("must bind its keys"));
+        assert!(approve_request_bundle(owner.path(), &swarm, &dropped, "x", 3600, CAP_SERVE, None, t).unwrap_err().contains("must bind its keys"));
+        // Restoring: a stranger's Poll and a revoked member's Renew get "not approved".
+        let pass = "copper lantern orbit meadow";
+        let m = an_identity();
+        let cm = approve_member(owner.path(), &swarm, &build_enrollment_request(&m, &swarm, "m", t).unwrap().magnet, "m", 3600, t).unwrap().credential;
+        revoke_member(owner.path(), &swarm, &our_pk(&m)).unwrap();
+        let backup = export_backup(owner.path(), &swarm, pass, t).unwrap();
+        let new = tempfile::tempdir().unwrap();
+        import_backup(new.path(), &backup, pass, false).unwrap();
+        let me = "owner-node";
+        let r = handle_enroll(new.path(), sign_renew(cm, me, t, &m.keypair).unwrap(), me, &m.libp2p_peer_id.to_string(), t);
+        assert_eq!((r.status, r.message.as_str()), (EnrollStatus::Refused, "not approved"), "a revoked member");
+        let s = an_identity();
+        let r = handle_enroll(new.path(), EnrollWire::Poll { swarm_public_key: swarm.clone(), member_keys: vec![our_pk(&s)] }, me, &s.libp2p_peer_id.to_string(), t);
+        assert_eq!((r.status, r.message.as_str()), (EnrollStatus::Refused, "not approved"), "a stranger's poll");
     }
 }

@@ -22,4 +22,14 @@ if [ -n "$AGENT" ]; then
   fi
 fi
 
+# The `.openhydra` card type (/usr/share/mime/packages/openhydra.xml) and the launcher's file and
+# link types (Linux run 10 Dec, B7). Distribution triggers usually refresh these databases; this is a
+# best-effort refresh for those that don't. Never fails the install.
+if command -v update-mime-database >/dev/null 2>&1; then
+  update-mime-database /usr/share/mime >/dev/null 2>&1 || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
+fi
+
 exit 0

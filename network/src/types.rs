@@ -35,6 +35,9 @@ pub struct PeerRecord {
     pub runtime_backend: String,
     #[serde(default)]
     pub runtime_target: String,
+    /// Signed but unread by older nodes. Since the source-link design (9 Dec 2026, S4) it carries
+    /// the model's source link as `source:<link>` ([`crate::source_link`]); a value without that
+    /// prefix is never read as a link. Empty when the provider states no source.
     #[serde(default)]
     pub runtime_model_id: String,
     #[serde(default)]
@@ -194,6 +197,21 @@ pub struct DiscoveredPeer {
     /// attaches it only on such private routes. `""` for a public discovery/registry/card candidate.
     #[serde(default)]
     pub swarm_public_key: String,
+    /// When this candidate came from a **holder** card (cards-access §2.9), the card's `holder_key`:
+    /// the consumer signs a proof for this provider with the card's key, and only on this route.
+    /// `""` for every other candidate.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub holder_key: String,
+    /// The source link its provider states for the model (model-source-link §4), read from the
+    /// record's `runtime_model_id` (`source:` prefix), a group advert's `sources`, or a card. `""`
+    /// when none is stated or the kind isn't one this build reads. A statement, never trust.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// When the provider made the announcement (or group advert) this candidate comes from, by its
+    /// own clock (unix ms); 0 when unknown (a card). A consumer told "closed" by a provider skips it
+    /// for that model until a newer announcement arrives (sharing scheduler, stage 1).
+    #[serde(default)]
+    pub announced_ms: u64,
 }
 
 impl PeerRecord {
@@ -361,7 +379,9 @@ impl Default for PeerRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PeerStatus {
     pub peer_id: String,
-    /// Remote IPs of our direct connections to it, as observed (empty when only relayed).
+    /// Remote IPs of our direct connections to it, as observed (empty when only relayed through a
+    /// circuit). A connection to one of OpenHydra's relays at its own address is counted as relayed
+    /// (`tcp_relay`, `path`) but its address is listed here too.
     #[serde(default)]
     pub direct_ips: Vec<String>,
     pub quic_direct_v4: u32,
@@ -372,7 +392,37 @@ pub struct PeerStatus {
     pub failure_streak: u32,
     /// Derived label: `direct` / `relay` / `mixed` (both kinds live).
     pub path: String,
+    /// The last ping's round trip to it, in milliseconds (None until one has answered).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    /// Addresses it can be dialled at directly, as this node learned them (none through a relay).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addrs: Vec<String>,
+    /// The relays (peer ids) its relayed connections run through, as this node dialled or accepted
+    /// them (the circuit's relay hop): where a computer reached only through a relay sits on the app's
+    /// map is its relay's place, never one of its own. Local status only (never sent to a peer).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relayed_via: Vec<String>,
 }
+
+/// The public address other computers say they see this node at (libp2p identify's observed
+/// address), for the app's map only: what places "you" when no address is confirmed. It is **not**
+/// a confirmed or reachable address and is never used as one (AutoNAT alone confirms those); a peer
+/// can claim anything, so it is given only when a server (a bootstrap this node uses, or one of
+/// OpenHydra's own) reports it, or at least [`OBSERVED_MIN_PEERS`] peers agree on it
+/// ([`crate::observed::pick`]). Local status only (never sent to a peer).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedAddr {
+    /// The IP address (no port), global only.
+    pub ip: String,
+    /// How many of the servers this node is connected to report it.
+    pub servers: u32,
+    /// How many other connected computers report it.
+    pub peers: u32,
+}
+
+/// How many peers (no server among them) must agree on an observed address before it is given.
+pub const OBSERVED_MIN_PEERS: u32 = 2;
 
 /// One provider record this node knows (PEX-learned / discovered) — the `/status/swarm`
 /// row: which peer claims to serve which model.
@@ -384,6 +434,13 @@ pub struct KnownProvider {
     /// The provider's Ed25519 public key (hex): what this node's standing for it is keyed by.
     #[serde(default)]
     pub public_key: String,
+    /// When the provider made the record this node holds (its own clock, unix ms; 0 = not said).
+    #[serde(default)]
+    pub updated_unix_ms: u64,
+    /// The source link the provider's record states for the model (`runtime_model_id` with the
+    /// `source:` prefix), when it is one this build reads; `""` otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
 }
 
 /// Cumulative connectivity counters (NAT-traversal outcomes since start).
@@ -467,6 +524,15 @@ pub struct StatusSnapshot {
     /// no bootstrap answered; confirmed once this node reaches the provider).
     #[serde(default)]
     pub unconfirmed_models: Vec<String>,
+    /// OpenHydra's own servers (peer ids: the built-in bootstraps and relays, and the signed list's)
+    /// while this node is on the public network; empty in a private deployment, which never uses
+    /// them. The app counts them as infrastructure, never as peers.
+    #[serde(default)]
+    pub openhydra_servers: Vec<String>,
+    /// The address others see this node at, for the app's map only (see [`ObservedAddr`]); none
+    /// when no server reports one and too few peers agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_addr: Option<ObservedAddr>,
 }
 
 /// Phase 2b's part of the status snapshot (`on_demand`).

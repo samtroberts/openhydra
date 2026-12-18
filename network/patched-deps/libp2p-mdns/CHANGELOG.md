@@ -22,6 +22,14 @@ parse ("rdata length too large for remaining bytes").
 - (2026-11-23) Drop a packet whose header claims more questions and records than its bytes can
   hold, before decoding it (RUSTSEC-2026-0491: hickory-proto 0.24 reserved memory for the claimed
   counts, ~18 MB for a 12-byte packet from any device on the LAN).
+- (2026-12-11) The tokio one-shot timer (`Builder::at`, the expiry of discovered peers) is a sleep,
+  not upstream's interval with a period of ~u64::MAX seconds: polled more than 5 ms late (common on
+  Windows, possible anywhere) tokio's "skip missed ticks" added that period to now and panicked
+  ("overflow when adding duration to instant"), and LAN discovery stopped (Windows run 10 Dec, D1).
+  A panic inside a timer's poll is caught, logged, and the timer ticks once instead of taking the
+  task that polls it down. Upstream 0.46.0's `timer.rs` has the same overflowing `at()`. Tests:
+  `cargo test --locked --features tokio --lib timer` (the crate's default features don't build the
+  tokio timer).
 - (2026-11-25) Decode with hickory-proto 0.26 (≥ 0.26.2) instead of 0.24, which fixes
   RUSTSEC-2026-0491 at its source and the other 0.24 advisories. The header check above is kept as
   a cheap pre-filter. Packets are classified as before (a packet with no question is a response),

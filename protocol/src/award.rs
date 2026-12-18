@@ -655,7 +655,6 @@ mod tests {
         assert_eq!(back.recent_passes(1_000 + 7 * DAY_MS), s.recent_passes(1_000 + 7 * DAY_MS));
         assert_eq!(back.last_failed_ms(), Some(1_000));
         // A snapshot from before failures were timed still reads, with none.
-        let mut s = s;
         s.record_traffic_pass(2_000);
         let back = AuditStats::from_bytes(&s.to_bytes()).unwrap();
         assert_eq!(back.recent_traffic_passes(2_000, DAY_MS), 1);

@@ -21,7 +21,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crate::adapter::ToolCall;
@@ -106,7 +106,7 @@ const COUNT_TOLERANCE: f64 = 0.10;
 
 /// How many tokens `text` is under the tokenizer in `vocab`, using the scorer binary `scorer`.
 pub fn count_tokens(scorer: &Path, vocab: &Path, text: &str) -> Result<u64, String> {
-    let mut child = Command::new(scorer)
+    let mut child = crate::proc::command(scorer)
         .arg("--count-tokens")
         .arg(vocab)
         .stdin(Stdio::piped())

@@ -912,7 +912,7 @@ mod tests {
     fn audit_body_rejects_echo_only_continuation() {
         let n = "0123456789abcdef0123456789abcdef";
         // Nonce echoed but no substantive continuation → not a response (G2).
-        assert_eq!(audit_body(&format!("{n}"), n), None);
+        assert_eq!(audit_body(n, n), None);
         assert_eq!(audit_body(&format!("{n}\n  \n"), n), None);
         assert_eq!(audit_body(&format!("{n} ok"), n), None); // continuation too short
     }

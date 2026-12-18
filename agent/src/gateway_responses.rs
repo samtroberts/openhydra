@@ -687,7 +687,9 @@ pub(super) async fn responses(
         tools,
         None,
         None,
+        Vec::new(),
         !req.stream,
+        None,
     )
     .await
     {

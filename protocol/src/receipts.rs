@@ -57,6 +57,59 @@ const RECEIPT_FORMAT_V4: u8 = 4;
 /// v2/v3/v4 blob decodes them to `None`. Binding these makes a consumer/provider asset-or-peg
 /// disagreement non-repudiable rather than a silently mis-denominated claim.
 const RECEIPT_FORMAT_V5: u8 = 5;
+/// v6 (seller's price binding, x402 `batch-settlement`) is v5 plus a presence-flagged
+/// [`PricedCharge`]: the seller's per-token price, what this answer cost at it, and the payment
+/// channel it is paid from. A receipt carrying one serializes as v6 (a strict superset of the v5
+/// block); a receipt without one stays byte-identical v2/v3/v4/v5, and an older blob decodes to `None`.
+const RECEIPT_FORMAT_V6: u8 = 6;
+/// v7 (credited tier) is v5 plus a presence-flagged [`PricedCharge`] and the **credited tier**
+/// ([`ReceiptPayload::credit_tier`]) as one byte. Chosen exactly when the credited tier is present;
+/// every other receipt keeps its older format byte for byte, and an older blob decodes it to `None`.
+const RECEIPT_FORMAT_V7: u8 = 7;
+
+/// How many tokens a price is for: prices are stated per million tokens.
+pub const PRICE_BASIS_TOKENS: u64 = 1_000_000;
+
+/// An answer paid for at the **seller's own price** (receipt v6, preimage tag 6), out of an x402
+/// `batch-settlement` payment channel.
+///
+/// Both parties sign the price itself, not only an amount: a buyer signs only at the price it was
+/// quoted, a seller co-signs only at the price it asks, and anyone holding the receipt can recompute
+/// the charge from the price and the receipt's token split ([`charge_for`];
+/// [`ReceiptPayload::check_pricing`] refuses a receipt whose charge doesn't follow). Amounts are in
+/// the smallest unit of the channel's token (micro-USDC for USDC).
+///
+/// The receipt's `cumulative_amount` is then the channel's running voucher total **after** this
+/// answer, and `voucher` is the buyer's voucher for exactly that total on that channel (its
+/// signature by the channel's voucher key over `channel ‖ cumulative_amount ‖ expires 0`). So a
+/// co-signed receipt holds what the seller takes to the chain to be paid, bound to the answer it
+/// pays for; neither party can swap the voucher for another. (The receipt can't check the voucher
+/// itself: the voucher key is the channel's, which the seller reads from the chain.) Peg and
+/// settlement asset stay `None`: the channel fixes the token, and no credit-unit conversion is
+/// involved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PricedCharge {
+    /// The seller's price for input (prompt) tokens, per [`PRICE_BASIS_TOKENS`].
+    pub in_per_mtok: u64,
+    /// The seller's price for output (completion) tokens, per [`PRICE_BASIS_TOKENS`].
+    pub out_per_mtok: u64,
+    /// What this answer cost: [`charge_for`] of the price and the receipt's token split.
+    pub charge: u64,
+    /// The payment channel it is paid from: on Solana, the channel account's address.
+    pub channel: [u8; 32],
+    /// The buyer's voucher for the channel's running total after this answer (an Ed25519
+    /// signature, 64 bytes).
+    pub voucher: [u8; 64],
+}
+
+/// What `prompt` input and `completion` output tokens cost at a price per million tokens, rounded
+/// **up** to the token's smallest unit (so a priced answer never costs nothing; at most one unit
+/// more than the exact figure). `None` if it doesn't fit in a `u64`.
+pub fn charge_for(in_per_mtok: u64, out_per_mtok: u64, prompt: u64, completion: u64) -> Option<u64> {
+    // Each product fits in a u128; their sum may not.
+    let total = (u128::from(prompt) * u128::from(in_per_mtok)).checked_add(u128::from(completion) * u128::from(out_per_mtok))?;
+    u64::try_from(total.div_ceil(u128::from(PRICE_BASIS_TOKENS))).ok()
+}
 
 /// The content both parties sign over (the consumer directly, the provider via the
 /// co-signature). Identities are ed25519 public keys.
@@ -119,9 +172,54 @@ pub struct ReceiptPayload {
     /// receipt before co-signing (the amount would otherwise be settled at a rate the provider never
     /// agreed to). `None` for non-crypto receipts (byte-identical to v2/v3/v4).
     pub peg_micros_per_credit: Option<u64>,
+    /// The seller's price, this answer's charge at it, and the payment channel (`RECEIPT_FORMAT_V6`,
+    /// tag 6). `None` for every receipt not paid at a seller's price (byte-identical to v2–v5).
+    /// [`check_pricing`](Self::check_pricing) states what a receipt carrying one must hold.
+    pub priced: Option<PricedCharge>,
+    /// The **size weight the buyer counts this answer at** (preimage tag 7, blob v7): the model's
+    /// tier as the buyer prices it, capped by how far the buyer's node trusts the computer that
+    /// answered ([`crate::trust::max_cost_tier_for_authenticity`]). Stated by the buyer, co-signed by
+    /// the seller, so both book the same credits for the answer
+    /// ([`crate::weight::credits_at_tier`]): the seller earns only what the buyer counts. A seller
+    /// refuses a tier above the model it served and may accept any below. `None` = a receipt from a
+    /// buyer that predates it (or one paid in money), booked as before; it appends nothing to the
+    /// preimage, so such receipts stay byte-identical and older verifiers are unaffected.
+    pub credit_tier: Option<crate::weight::CostTier>,
 }
 
 impl ReceiptPayload {
+    /// The rules a receipt carrying a [`PricedCharge`] must keep (a receipt without one passes):
+    ///
+    /// - the token split is known (`completion_tokens` is `Some`, at most `tokens`): the charge
+    ///   depends on it, input and output being priced apart;
+    /// - the price isn't zero both ways, and `charge` is exactly [`charge_for`] of the price and
+    ///   the split (prompt = `tokens − completion`);
+    /// - `cumulative_amount` is present and at least `charge` (the channel's total after it);
+    /// - no settlement asset and no peg: those belong to the credit-pegged rail, and a receipt
+    ///   names its money one way only.
+    ///
+    /// [`verify_receipt`] applies these after the signatures, so a co-signed receipt that breaks
+    /// one is invalid wherever it is read.
+    pub fn check_pricing(&self) -> Result<(), &'static str> {
+        let Some(p) = &self.priced else { return Ok(()) };
+        let completion = self.completion_tokens.ok_or("a priced receipt must carry its input/output token split")?;
+        let prompt = self.tokens.checked_sub(completion).ok_or("a priced receipt counts more output tokens than tokens in all")?;
+        if p.in_per_mtok == 0 && p.out_per_mtok == 0 {
+            return Err("a priced receipt has no price");
+        }
+        if charge_for(p.in_per_mtok, p.out_per_mtok, prompt, completion) != Some(p.charge) {
+            return Err("a priced receipt's charge isn't its price times its tokens");
+        }
+        match self.cumulative_amount {
+            Some(total) if total >= p.charge => {}
+            _ => return Err("a priced receipt must carry the channel's running total, at least its charge"),
+        }
+        if self.settlement_asset.is_some() || self.peg_micros_per_credit.is_some() {
+            return Err("a priced receipt carries no settlement asset or peg: its channel fixes the token");
+        }
+        Ok(())
+    }
+
     /// Canonical bytes the **consumer** signs. Deterministic: a fixed payload always
     /// produces the same bytes (and, with ed25519's RFC-8032 determinism, the same
     /// signature — see the golden test). The `sig_alg` byte is bound in right after the
@@ -176,6 +274,24 @@ impl ReceiptPayload {
         if let Some(peg) = self.peg_micros_per_credit {
             b.push(5u8);
             b.extend_from_slice(&peg.to_le_bytes());
+        }
+        // The seller's price binding (tag 6, v6): price in, price out, this answer's charge, the
+        // channel, the buyer's voucher. Same downgrade-proofing: `None` appends nothing (legacy byte-identical), and the
+        // tag + fixed-size block keeps it unforgeable and unambiguous against the empty tail.
+        if let Some(p) = &self.priced {
+            b.push(6u8);
+            b.extend_from_slice(&p.in_per_mtok.to_le_bytes());
+            b.extend_from_slice(&p.out_per_mtok.to_le_bytes());
+            b.extend_from_slice(&p.charge.to_le_bytes());
+            b.extend_from_slice(&p.channel);
+            b.extend_from_slice(&p.voucher);
+        }
+        // The credited tier (tag 7): the buyer's trust-capped size weight for this answer. Same
+        // downgrade-proofing: `None` appends nothing (older receipts byte-identical), and the tag +
+        // tier index keeps it unforgeable and unambiguous against the empty tail.
+        if let Some(t) = self.credit_tier {
+            b.push(7u8);
+            b.push(t.index());
         }
         b
     }
@@ -242,6 +358,11 @@ pub fn payload_from_bytes(
         // silently-`None` field the caller has to remember to stamp afterward).
         settlement_asset,
         peg_micros_per_credit,
+        // A priced receipt (v6) is built by setting this afterwards (see the agent's receipt
+        // request): only the paying path has a price, a charge and a channel to put here.
+        priced: None,
+        // Likewise the credited tier: only a buyer's credit settlement states one.
+        credit_tier: None,
     })
 }
 
@@ -333,13 +454,19 @@ impl CoSignedReceipt {
         // denomination binding), else v4 iff a cumulative voucher amount, else v3 iff the split or a
         // canonical id, else byte-identical legacy v2. Each higher version still carries every lower
         // block so old fields parse; only the tail differs.
-        let is_v5 = self.payload.settlement_asset.is_some() || self.payload.peg_micros_per_credit.is_some();
+        let is_v7 = self.payload.credit_tier.is_some();
+        let is_v6 = !is_v7 && self.payload.priced.is_some();
+        let is_v5 = is_v7 || self.payload.priced.is_some() || self.payload.settlement_asset.is_some() || self.payload.peg_micros_per_credit.is_some();
         let is_v4 = self.payload.cumulative_amount.is_some();
         let is_v3 = self.payload.completion_tokens.is_some() || !canonical.is_empty();
         let mut b = Vec::with_capacity(
             2 + 32 + 32 + 16 + 8 + 8 + 1 + 8 + 4 + canonical.len() + 1 + 8 + 1 + 1 + 1 + 8 + 2 + csig.len() + 2 + psig.len() + 4 + model.len(),
         );
-        b.push(if is_v5 {
+        b.push(if is_v7 {
+            RECEIPT_FORMAT_V7
+        } else if is_v6 {
+            RECEIPT_FORMAT_V6
+        } else if is_v5 {
             RECEIPT_FORMAT_V5
         } else if is_v4 {
             RECEIPT_FORMAT_V4
@@ -391,6 +518,20 @@ impl CoSignedReceipt {
                 }
                 None => b.push(0u8),
             }
+            // v7 tail: the priced block presence-flagged, then the credited tier's index.
+            if let Some(t) = self.payload.credit_tier {
+                match &self.payload.priced {
+                    Some(p) => {
+                        b.push(1u8);
+                        write_priced(&mut b, p);
+                    }
+                    None => b.push(0u8),
+                }
+                b.push(t.index());
+            } else if let Some(p) = &self.payload.priced {
+                // v6 tail: the priced block, positional (v6 is chosen exactly when it is present).
+                write_priced(&mut b, p);
+            }
         } else if let Some(cumulative) = self.payload.cumulative_amount {
             // v4 tail: the cumulative voucher amount (always `Some` when `is_v4`), positional.
             b.extend_from_slice(&cumulative.to_le_bytes());
@@ -415,6 +556,8 @@ impl CoSignedReceipt {
             && fmt != RECEIPT_FORMAT_V3
             && fmt != RECEIPT_FORMAT_V4
             && fmt != RECEIPT_FORMAT_V5
+            && fmt != RECEIPT_FORMAT_V6
+            && fmt != RECEIPT_FORMAT_V7
         {
             return Err(format!("unsupported receipt format version: {fmt}"));
         }
@@ -429,7 +572,7 @@ impl CoSignedReceipt {
         // v3, v4 and v5 carry the completion split + canonical id here; v2 predates both (→ None /
         // empty, a legacy receipt).
         let (completion_tokens, canonical_model_id) =
-            if fmt == RECEIPT_FORMAT_V3 || fmt == RECEIPT_FORMAT_V4 || fmt == RECEIPT_FORMAT_V5 {
+            if fmt == RECEIPT_FORMAT_V3 || fmt == RECEIPT_FORMAT_V4 || fmt == RECEIPT_FORMAT_V5 || fmt == RECEIPT_FORMAT_V6 || fmt == RECEIPT_FORMAT_V7 {
                 let completion = match cur.u8()? {
                     0 => None,
                     1 => Some(u64::from_le_bytes(cur.arr::<8>()?)),
@@ -447,7 +590,7 @@ impl CoSignedReceipt {
         // The crypto-rail tail. v4 is a bare positional cumulative `u64`. v5 is a strict superset with
         // the cumulative + settlement asset + peg, each presence-flagged (so the denomination fields
         // are self-describing).
-        let (cumulative_amount, settlement_asset, peg_micros_per_credit) = if fmt == RECEIPT_FORMAT_V5 {
+        let (cumulative_amount, settlement_asset, peg_micros_per_credit) = if fmt == RECEIPT_FORMAT_V5 || fmt == RECEIPT_FORMAT_V6 || fmt == RECEIPT_FORMAT_V7 {
             let cumulative = match cur.u8()? {
                 0 => None,
                 1 => Some(u64::from_le_bytes(cur.arr::<8>()?)),
@@ -469,6 +612,23 @@ impl CoSignedReceipt {
         } else {
             (None, None, None)
         };
+        let priced = if fmt == RECEIPT_FORMAT_V6 {
+            Some(read_priced(&mut cur)?)
+        } else if fmt == RECEIPT_FORMAT_V7 {
+            match cur.u8()? {
+                0 => None,
+                1 => Some(read_priced(&mut cur)?),
+                other => return Err(format!("bad priced presence flag: {other}")),
+            }
+        } else {
+            None
+        };
+        let credit_tier = if fmt == RECEIPT_FORMAT_V7 {
+            let index = cur.u8()?;
+            Some(crate::weight::CostTier::from_index_checked(index).ok_or(format!("bad credited tier: {index}"))?)
+        } else {
+            None
+        };
         let consumer_sig = read_sig(sig_alg, cur.lp16()?)?;
         let provider_sig = read_sig(sig_alg, cur.lp16()?)?;
         let model_len = u32::from_le_bytes(cur.arr::<4>()?) as usize;
@@ -482,12 +642,33 @@ impl CoSignedReceipt {
         Ok(CoSignedReceipt {
             payload: ReceiptPayload {
                 sig_alg, provider, consumer, model_id, tokens, nonce, ts_unix_ms, completion_tokens,
-                canonical_model_id, cumulative_amount, settlement_asset, peg_micros_per_credit,
+                canonical_model_id, cumulative_amount, settlement_asset, peg_micros_per_credit, priced,
+                credit_tier,
             },
             consumer_sig,
             provider_sig,
         })
     }
+}
+
+/// Write a priced block's fields in blob order (v6 tail, v7 when flagged present).
+fn write_priced(b: &mut Vec<u8>, p: &PricedCharge) {
+    b.extend_from_slice(&p.in_per_mtok.to_le_bytes());
+    b.extend_from_slice(&p.out_per_mtok.to_le_bytes());
+    b.extend_from_slice(&p.charge.to_le_bytes());
+    b.extend_from_slice(&p.channel);
+    b.extend_from_slice(&p.voucher);
+}
+
+/// Read a priced block written by [`write_priced`].
+fn read_priced(cur: &mut Cursor<'_>) -> Result<PricedCharge, String> {
+    Ok(PricedCharge {
+        in_per_mtok: u64::from_le_bytes(cur.arr::<8>()?),
+        out_per_mtok: u64::from_le_bytes(cur.arr::<8>()?),
+        charge: u64::from_le_bytes(cur.arr::<8>()?),
+        channel: cur.arr::<32>()?,
+        voucher: cur.arr::<64>()?,
+    })
 }
 
 /// Why a receipt was rejected.
@@ -503,6 +684,9 @@ pub enum ReceiptError {
     /// The payload names a signature algorithm this build cannot verify (PQC0.1 — a
     /// known-but-unimplemented discriminant; e.g. ML-DSA before PQC3.1).
     UnsupportedAlg(SigAlg),
+    /// Both signatures verify, but the receipt's priced block breaks a rule of
+    /// [`ReceiptPayload::check_pricing`] (its charge doesn't follow from its price and tokens, say).
+    BadPricing,
 }
 
 /// Consumer-side signature over the payload.
@@ -540,7 +724,8 @@ pub fn build_receipt(
 ///
 /// Returns `Ok(())` only when the consumer signature verifies against the payload
 /// **and** the provider co-signature verifies against (payload ‖ consumer_sig),
-/// each against the public key named in the payload.
+/// each against the public key named in the payload, and the payload keeps the pricing rules
+/// ([`ReceiptPayload::check_pricing`]; a receipt without a price passes them).
 pub fn verify_receipt(receipt: &CoSignedReceipt) -> Result<(), ReceiptError> {
     // Crypto-agility (PQC0.1): only verify with an algorithm this build implements.
     // Today that is Ed25519; a reserved PQC discriminant is rejected, never downgraded.
@@ -559,6 +744,7 @@ pub fn verify_receipt(receipt: &CoSignedReceipt) -> Result<(), ReceiptError> {
         .provider
         .verify(&cosign, &receipt.provider_sig)
         .map_err(|_| ReceiptError::BadProviderSig)?;
+    receipt.payload.check_pricing().map_err(|_| ReceiptError::BadPricing)?;
     Ok(())
 }
 
@@ -632,6 +818,8 @@ mod tests {
             cumulative_amount: None,
             settlement_asset: None,
             peg_micros_per_credit: None,
+            priced: None,
+            credit_tier: None,
         }
     }
 
@@ -1139,5 +1327,277 @@ mod tests {
         stripped.payload.settlement_asset = None;
         stripped.payload.peg_micros_per_credit = None;
         assert_eq!(verify_receipt(&stripped), Err(ReceiptError::BadConsumerSig));
+    }
+
+    // ── v6: the seller's price binding (x402 batch-settlement) ──
+
+    /// 1,234 input and 567 output tokens at 0.10 / 0.40 USDC a million: 350.2 micro-USDC, so 351.
+    fn priced_payload(consumer: &SigningKey, provider: &SigningKey) -> ReceiptPayload {
+        let mut pl = split_payload(consumer, provider, 1_234 + 567, 567);
+        pl.cumulative_amount = Some(5_351);
+        pl.priced = Some(PricedCharge { in_per_mtok: 100_000, out_per_mtok: 400_000, charge: 351, channel: [7u8; 32], voucher: [9u8; 64] });
+        pl
+    }
+
+    #[test]
+    fn a_charge_is_the_price_times_the_tokens_rounded_up() {
+        assert_eq!(charge_for(100_000, 400_000, 1_234, 567), Some(351), "350.2 rounds up");
+        assert_eq!(charge_for(100_000, 400_000, 10_000, 5_000), Some(3_000), "exact stays exact");
+        assert_eq!(charge_for(1, 1, 1, 0), Some(1), "a priced token never costs nothing");
+        assert_eq!(charge_for(0, 0, 9, 9), Some(0));
+        assert_eq!(charge_for(100_000, 400_000, 0, 0), Some(0));
+        // Input and output are priced apart.
+        assert_eq!(charge_for(2_000_000, 0, 500_000, 500_000), Some(1_000_000));
+        assert_eq!(charge_for(0, 2_000_000, 500_000, 500_000), Some(1_000_000));
+        // No overflow on the way; a figure past u64 is refused.
+        assert_eq!(charge_for(u64::MAX, 0, 1_000_000, 0), Some(u64::MAX));
+        assert_eq!(charge_for(u64::MAX, u64::MAX, u64::MAX, u64::MAX), None);
+    }
+
+    #[test]
+    fn the_price_block_is_signed_in_a_fixed_layout() {
+        let (c, p) = keys();
+        let priced = priced_payload(&c, &p);
+        let mut bare = priced.clone();
+        bare.priced = None;
+        let (with, without) = (priced.canonical_bytes(), bare.canonical_bytes());
+        // Tag 6, then price in, price out, charge (u64 LE each), the 32-byte channel and the 64-byte
+        // voucher: 121 bytes, after everything the lower formats sign, which is unchanged.
+        assert_eq!(&with[..without.len()], &without[..]);
+        let tail = hex::encode(&with[without.len()..]);
+        assert_eq!(
+            tail,
+            format!("06{}{}{}{}{}", "a086010000000000", "801a060000000000", "5f01000000000000", "07".repeat(32), "09".repeat(64)),
+            "the tag-6 block, byte for byte"
+        );
+        // Every field of it is signed.
+        for change in [
+            |x: &mut PricedCharge| x.in_per_mtok += 1,
+            |x: &mut PricedCharge| x.out_per_mtok += 1,
+            |x: &mut PricedCharge| x.charge += 1,
+            |x: &mut PricedCharge| x.channel[31] ^= 1,
+            |x: &mut PricedCharge| x.voucher[0] ^= 1,
+        ] {
+            let mut other = priced.clone();
+            change(other.priced.as_mut().unwrap());
+            assert_ne!(other.canonical_bytes(), with);
+        }
+    }
+
+    #[test]
+    fn a_priced_receipt_is_v6_and_round_trips() {
+        let (c, p) = keys();
+        let r = build_receipt(priced_payload(&c, &p), &c, &p);
+        assert_eq!(verify_receipt(&r), Ok(()));
+        let blob = r.to_bytes();
+        assert_eq!(blob[0], RECEIPT_FORMAT_V6);
+        let back = CoSignedReceipt::from_bytes(&blob).unwrap();
+        assert_eq!(back.payload.priced, r.payload.priced);
+        assert_eq!((back.payload.tokens, back.payload.completion_tokens, back.payload.cumulative_amount), (1_801, Some(567), Some(5_351)));
+        assert_eq!((back.payload.settlement_asset, back.payload.peg_micros_per_credit), (None, None));
+        assert_eq!(back.to_bytes(), blob, "byte-identical both ways");
+        assert_eq!(verify_receipt(&back), Ok(()));
+        // Cut anywhere in the priced block: refused, not misread.
+        let priced_start = blob.len() - (2 + 64) * 2 - 4 - r.payload.model_id.len() - 120;
+        for cut in [priced_start + 1, priced_start + 30, priced_start + 119] {
+            let mut short = blob[..cut].to_vec();
+            short.extend_from_slice(&blob[priced_start + 120..]);
+            assert!(CoSignedReceipt::from_bytes(&short).is_err() || verify_receipt(&CoSignedReceipt::from_bytes(&short).unwrap()).is_err(), "cut at {cut}");
+        }
+        // A receipt without a price never becomes v6.
+        let mut unpriced = priced_payload(&c, &p);
+        unpriced.priced = None;
+        assert_eq!(build_receipt(unpriced, &c, &p).to_bytes()[0], RECEIPT_FORMAT_V4);
+    }
+
+    #[test]
+    fn neither_party_can_change_or_strip_the_price_after_signing() {
+        let (c, p) = keys();
+        let r = build_receipt(priced_payload(&c, &p), &c, &p);
+        let mut cheaper = r.clone();
+        if let Some(x) = cheaper.payload.priced.as_mut() {
+            x.out_per_mtok = 300_000;
+        }
+        assert_eq!(verify_receipt(&cheaper), Err(ReceiptError::BadConsumerSig));
+        let mut elsewhere = r.clone();
+        if let Some(x) = elsewhere.payload.priced.as_mut() {
+            x.channel = [8u8; 32];
+        }
+        assert_eq!(verify_receipt(&elsewhere), Err(ReceiptError::BadConsumerSig));
+        let mut other_voucher = r.clone();
+        if let Some(x) = other_voucher.payload.priced.as_mut() {
+            x.voucher[63] ^= 1;
+        }
+        assert_eq!(verify_receipt(&other_voucher), Err(ReceiptError::BadConsumerSig), "nor the voucher swapped");
+        let mut stripped = r;
+        stripped.payload.priced = None;
+        assert_eq!(verify_receipt(&stripped), Err(ReceiptError::BadConsumerSig), "a price can't be dropped either");
+    }
+
+    #[test]
+    fn a_priced_receipt_must_keep_the_pricing_rules() {
+        let (c, p) = keys();
+        assert_eq!(priced_payload(&c, &p).check_pricing(), Ok(()));
+        // A case name and the change that breaks the pricing rules.
+        type Breaker = (&'static str, fn(&mut ReceiptPayload));
+        let broken: [Breaker; 8] = [
+            ("no split", |pl| pl.completion_tokens = None),
+            ("more output than in all", |pl| pl.completion_tokens = Some(pl.tokens + 1)),
+            ("no price", |pl| {
+                let x = pl.priced.as_mut().unwrap();
+                (x.in_per_mtok, x.out_per_mtok, x.charge) = (0, 0, 0);
+            }),
+            ("charge one too low", |pl| pl.priced.as_mut().unwrap().charge -= 1),
+            ("charge one too high", |pl| pl.priced.as_mut().unwrap().charge += 1),
+            ("no running total", |pl| pl.cumulative_amount = None),
+            ("running total below the charge", |pl| pl.cumulative_amount = Some(350)),
+            ("a peg as well", |pl| pl.peg_micros_per_credit = Some(1_200)),
+        ];
+        for (what, f) in broken {
+            let mut pl = priced_payload(&c, &p);
+            f(&mut pl);
+            assert!(pl.check_pricing().is_err(), "{what}");
+            // Signed by both, it still isn't a valid receipt.
+            assert_eq!(verify_receipt(&build_receipt(pl, &c, &p)), Err(ReceiptError::BadPricing), "{what}");
+        }
+        let mut asset = priced_payload(&c, &p);
+        asset.settlement_asset = Some(SettlementAsset::Usdc);
+        assert!(asset.check_pricing().is_err(), "a settlement asset as well");
+        // The running total may equal the charge (the channel's first answer), and the split may
+        // be all output.
+        let mut first = priced_payload(&c, &p);
+        first.cumulative_amount = Some(351);
+        assert_eq!(first.check_pricing(), Ok(()));
+        let mut all_out = split_payload(&c, &p, 567, 567);
+        all_out.cumulative_amount = Some(227);
+        all_out.priced = Some(PricedCharge { in_per_mtok: 100_000, out_per_mtok: 400_000, charge: 227, channel: [7u8; 32], voucher: [9u8; 64] });
+        assert_eq!(all_out.check_pricing(), Ok(()));
+        // A receipt without a price is untouched by all this.
+        assert_eq!(payload(&c, &p, 512, [1u8; 16]).check_pricing(), Ok(()));
+    }
+
+    // ── v7: the credited tier (both sides book the same credits) ──
+
+    #[test]
+    fn a_receipt_without_a_credited_tier_is_byte_identical_to_before() {
+        // Every older shape keeps its preimage and its blob: no tag 7, no v7.
+        let (c, p) = keys();
+        let plain = build_receipt(payload(&c, &p, 512, [1u8; 16]), &c, &p);
+        assert_eq!(plain.to_bytes()[0], RECEIPT_FORMAT_V2);
+        assert_eq!(build_receipt(priced_payload(&c, &p), &c, &p).to_bytes()[0], RECEIPT_FORMAT_V6);
+        assert_eq!(build_receipt(cumulative_payload(&c, &p, 10, 99), &c, &p).to_bytes()[0], RECEIPT_FORMAT_V4);
+    }
+
+    #[test]
+    fn the_credited_tier_is_signed_and_round_trips() {
+        use crate::weight::CostTier;
+        let (c, p) = keys();
+        for tier in CostTier::ALL {
+            let mut pl = payload(&c, &p, 512, [3u8; 16]);
+            pl.credit_tier = Some(tier);
+            let r = build_receipt(pl, &c, &p);
+            let blob = r.to_bytes();
+            assert_eq!(blob[0], RECEIPT_FORMAT_V7);
+            let back = CoSignedReceipt::from_bytes(&blob).unwrap();
+            assert_eq!(back.payload.credit_tier, Some(tier));
+            assert_eq!(verify_receipt(&back), Ok(()));
+            // Raised or dropped after signing, neither signature holds.
+            let mut raised = r.clone();
+            raised.payload.credit_tier = Some(CostTier::Mega);
+            if tier != CostTier::Mega {
+                assert_eq!(verify_receipt(&raised), Err(ReceiptError::BadConsumerSig));
+            }
+            let mut dropped = r.clone();
+            dropped.payload.credit_tier = None;
+            assert_eq!(verify_receipt(&dropped), Err(ReceiptError::BadConsumerSig));
+        }
+        // With every other block present too (split, canonical, cumulative, asset, peg).
+        let mut full = denomination_payload(&c, &p, 77, 1_200);
+        full.completion_tokens = Some(5);
+        full.canonical_model_id = "qwen3/8b/q4_k_m/abcd0123abcd0123".into();
+        full.credit_tier = Some(CostTier::Medium);
+        let r = build_receipt(full, &c, &p);
+        let back = CoSignedReceipt::from_bytes(&r.to_bytes()).unwrap();
+        assert_eq!(back.to_bytes(), r.to_bytes());
+        assert_eq!((back.payload.credit_tier, back.payload.cumulative_amount, back.payload.peg_micros_per_credit), (Some(CostTier::Medium), Some(77), Some(1_200)));
+        assert_eq!(verify_receipt(&back), Ok(()));
+        // A priced one carrying a tier round-trips its price block too.
+        let mut priced = priced_payload(&c, &p);
+        priced.credit_tier = Some(CostTier::Nano);
+        let r = build_receipt(priced, &c, &p);
+        let back = CoSignedReceipt::from_bytes(&r.to_bytes()).unwrap();
+        assert_eq!(back.payload.priced, r.payload.priced);
+        assert_eq!(verify_receipt(&back), Ok(()));
+    }
+
+    /// The exact bytes of the tag-7 preimage and of the v7 blob, field by field: any change to
+    /// either breaks every receipt already signed with a credited tier.
+    #[test]
+    fn the_credited_tier_preimage_and_v7_blob_have_exact_bytes() {
+        use crate::weight::CostTier;
+        let (c, p) = keys();
+        let mut pl = payload(&c, &p, 512, [42u8; 16]);
+        pl.credit_tier = Some(CostTier::Large); // index 3
+        // Preimage: the legacy v2 preimage, then `07 ‖ index` and nothing else.
+        let mut want = Vec::new();
+        want.extend_from_slice(b"openhydra/receipt/v2");
+        want.push(SigAlg::Ed25519.to_u8());
+        want.extend_from_slice(p.verifying_key().as_bytes());
+        want.extend_from_slice(c.verifying_key().as_bytes());
+        want.extend_from_slice(&(pl.model_id.len() as u32).to_le_bytes());
+        want.extend_from_slice(pl.model_id.as_bytes());
+        want.extend_from_slice(&512u64.to_le_bytes());
+        want.extend_from_slice(&[42u8; 16]);
+        want.extend_from_slice(&pl.ts_unix_ms.to_le_bytes());
+        want.extend_from_slice(&[0x07, 0x03]);
+        assert_eq!(pl.canonical_bytes(), want);
+        // Blob: v5 layout (empty v3 block, three absent flags), a priced flag, the index, then the
+        // signatures and the model as in every format.
+        let r = build_receipt(pl.clone(), &c, &p);
+        let mut blob = vec![7u8, SigAlg::Ed25519.to_u8()];
+        blob.extend_from_slice(p.verifying_key().as_bytes());
+        blob.extend_from_slice(c.verifying_key().as_bytes());
+        blob.extend_from_slice(&[42u8; 16]);
+        blob.extend_from_slice(&512u64.to_le_bytes());
+        blob.extend_from_slice(&pl.ts_unix_ms.to_le_bytes());
+        blob.push(0); // no completion split
+        blob.extend_from_slice(&0u32.to_le_bytes()); // empty canonical id
+        blob.extend_from_slice(&[0, 0, 0]); // no cumulative, asset, peg
+        blob.push(0); // no priced block
+        blob.push(0x03); // the credited tier's index
+        blob.extend_from_slice(&64u16.to_le_bytes());
+        blob.extend_from_slice(&r.consumer_sig.to_bytes());
+        blob.extend_from_slice(&64u16.to_le_bytes());
+        blob.extend_from_slice(&r.provider_sig.to_bytes());
+        blob.extend_from_slice(&(pl.model_id.len() as u32).to_le_bytes());
+        blob.extend_from_slice(pl.model_id.as_bytes());
+        assert_eq!(r.to_bytes(), blob);
+        // With a price: the flag is 1 and the 120-byte block sits between it and the index; in the
+        // preimage tag 6 comes before tag 7.
+        let mut priced = priced_payload(&c, &p);
+        priced.credit_tier = Some(CostTier::Nano);
+        let pre = priced.canonical_bytes();
+        assert_eq!(&pre[pre.len() - 2..], &[0x07, 0x00]);
+        assert_eq!(pre[pre.len() - 2 - 120 - 1], 0x06);
+        let pr = build_receipt(priced.clone(), &c, &p).to_bytes();
+        let tail = pr.len() - (2 + 64 + 2 + 64 + 4 + priced.model_id.len());
+        assert_eq!(pr[tail - 1], 0x00, "Nano's index last");
+        assert_eq!(pr[tail - 1 - 120 - 1], 1, "the priced flag");
+        let p6 = priced.priced.unwrap();
+        assert_eq!(&pr[tail - 1 - 120..tail - 1 - 120 + 8], &p6.in_per_mtok.to_le_bytes());
+        assert_eq!(&pr[tail - 1 - 64..tail - 1], &p6.voucher);
+    }
+
+    #[test]
+    fn a_v7_blob_naming_no_tier_is_refused() {
+        let (c, p) = keys();
+        let mut pl = payload(&c, &p, 512, [3u8; 16]);
+        pl.credit_tier = Some(crate::weight::CostTier::Large);
+        let mut blob = build_receipt(pl, &c, &p).to_bytes();
+        // The tier byte sits right before the signatures: 2 + 64 + 2 + 64 + 4 + model from the end.
+        let at = blob.len() - (2 + 64 + 2 + 64 + 4 + "qwen3.5/2b/fp16/5632a1b48425a5ae".len()) - 1;
+        assert_eq!(blob[at], crate::weight::CostTier::Large.index());
+        blob[at] = 6;
+        assert!(CoSignedReceipt::from_bytes(&blob).unwrap_err().contains("credited tier"));
     }
 }

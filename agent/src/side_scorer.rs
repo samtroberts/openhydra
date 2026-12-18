@@ -487,7 +487,7 @@ impl ScorerLauncher for ProcessLauncher {
             let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
             use std::io::Write;
             let _ = writeln!(log, "== openhydra-agent: starting {} {:?} on port {port}", binary.display(), extra);
-            let mut child = std::process::Command::new(binary)
+            let mut child = crate::proc::command(binary)
                 .args(scorer_args(weights, port, extra))
                 .stdin(std::process::Stdio::piped())
                 .stdout(log.try_clone().map_err(|e| e.to_string())?)
@@ -644,6 +644,9 @@ impl<A> SideScored<A> {
 impl<A: EngineAdapter> EngineAdapter for SideScored<A> {
     fn engine_name(&self) -> &'static str {
         self.inner.engine_name()
+    }
+    fn serving_engine(&self, model_ref: &str) -> Option<&'static str> {
+        self.inner.serving_engine(model_ref)
     }
     fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
         self.inner.detect_models()

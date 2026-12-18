@@ -164,6 +164,8 @@ impl<H: HttpClient> EngineAdapter for AnthropicAdapter<H> {
                 quant: String::new(),
                 size_bytes: 0,
                 weight_digest: String::new(),
+                tool_calling: crate::adapter::ToolEvidence::NotReported,
+                decision: Default::default(),
             })
             .collect())
     }

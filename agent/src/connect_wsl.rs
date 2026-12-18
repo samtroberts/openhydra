@@ -349,12 +349,9 @@ pub fn refresh_running(origin: &str, api_key: &str) -> Vec<(String, Result<crate
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    /// No console window flashes up when the desktop app (a GUI process) runs these.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     /// One `wsl.exe` call, a distro's boot included.
     const CALL_LIMIT: Duration = Duration::from_secs(45);
     /// All of one Connect's WSL work.
@@ -362,12 +359,11 @@ mod windows {
 
     /// `exe args…`, its stdout when it succeeds within `limit`; killed (with its children) past it.
     pub(super) fn run(exe: &str, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
-        let mut child = Command::new(exe)
+        let mut child = crate::proc::command(exe)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .ok()?;
         let mut stdout = child.stdout.take()?;
@@ -384,9 +380,8 @@ mod windows {
             match child.try_wait().ok()? {
                 Some(s) => break s,
                 None if Instant::now() >= deadline => {
-                    let _ = Command::new("taskkill")
+                    let _ = crate::proc::command("taskkill")
                         .args(["/T", "/F", "/PID", &child.id().to_string()])
-                        .creation_flags(CREATE_NO_WINDOW)
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status();

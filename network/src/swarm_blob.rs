@@ -708,6 +708,11 @@ pub struct SwarmAdvert {
     /// honest mistakes, not a lying member). Signed when present.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub digests: std::collections::BTreeMap<String, String>,
+    /// The source link the provider states for a model (model-source-link S13): model → link
+    /// ([`crate::source_link`]). Signed when present, after the digests; an advert without it signs
+    /// as before. A statement, never trust.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sources: std::collections::BTreeMap<String, String>,
     pub provide_credential: MembershipCredential,
     pub issued_at_ms: u64,
     #[serde(default)]
@@ -733,6 +738,10 @@ fn advert_bytes(a: &SwarmAdvert) -> Vec<u8> {
     // Only when present: an advert without digests signs as before.
     for (m, d) in &a.digests {
         s = format!("{s}\ndigest={m} {d}");
+    }
+    // Only when present, after the digests: an advert without sources signs as before.
+    for (m, l) in &a.sources {
+        s = format!("{s}\nsource={m} {l}");
     }
     s.into_bytes()
 }
@@ -770,15 +779,38 @@ pub fn sign_advert_with_digests(
     issued_at_ms: u64,
     provider: &libp2p::identity::Keypair,
 ) -> Result<SwarmAdvert, MembershipError> {
+    sign_advert_full(swarm_public_key, models, digests, std::collections::BTreeMap::new(), provide_credential, issued_at_ms, provider)
+}
+
+/// Whether an advert's `sources` are well-formed: each for a listed model, each a well-formed link.
+fn check_sources(models: &[String], sources: &std::collections::BTreeMap<String, String>) -> Result<(), MembershipError> {
+    if sources.keys().any(|m| !models.contains(m)) || sources.values().any(|l| !crate::source_link::is_well_formed(l)) {
+        return Err(MembershipError::Malformed("an advert's sources".into()));
+    }
+    Ok(())
+}
+
+/// [`sign_advert_with_digests`] also stating a source link for some of the models (S13).
+pub fn sign_advert_full(
+    swarm_public_key: &str,
+    models: Vec<String>,
+    digests: std::collections::BTreeMap<String, String>,
+    sources: std::collections::BTreeMap<String, String>,
+    provide_credential: MembershipCredential,
+    issued_at_ms: u64,
+    provider: &libp2p::identity::Keypair,
+) -> Result<SwarmAdvert, MembershipError> {
     check_models(&models)?;
     if digests.keys().any(|m| !models.contains(m)) || digests.values().any(|d| d.is_empty() || d.len() > 128 || d.contains('\n')) {
         return Err(MembershipError::Malformed("an advert's digests".into()));
     }
+    check_sources(&models, &sources)?;
     let mut a = SwarmAdvert {
         swarm_public_key: swarm_public_key.to_ascii_lowercase(),
         provider_peer_id: provider.public().to_peer_id().to_string(),
         models,
         digests,
+        sources,
         provide_credential,
         issued_at_ms,
         signature: String::new(),
@@ -800,6 +832,7 @@ pub fn verify_advert(
     if a.digests.keys().any(|m| !a.models.contains(m)) || a.digests.values().any(|d| d.is_empty() || d.len() > 128 || d.contains('\n')) {
         return Err(MembershipError::Malformed("an advert's digests".into()));
     }
+    check_sources(&a.models, &a.sources)?;
     let swarm = swarm_public_key.to_ascii_lowercase();
     if a.swarm_public_key != swarm || a.provide_credential.swarm_public_key.to_ascii_lowercase() != swarm {
         return Err(MembershipError::Malformed("advert for another swarm".into()));
@@ -828,6 +861,148 @@ pub fn verify_advert(
         return Err(MembershipError::BadSignature);
     }
     Ok(v)
+}
+
+/// Bootstrap scaling Phase 3, design note 3 (7 Dec 2026): a providing member's "where I am now",
+/// under the swarm's tag, sealed with its key (as adverts are), so a bootstrap learns nothing it
+/// didn't already see. A node holds one home bootstrap and reserves relays on its nearest ones;
+/// when it fails over, its relay address moves and the hints members held go stale. Each
+/// providing node publishes its own, every [`LOCATOR_EVERY_MS`] and at once when its addresses
+/// change; members keep the newest (highest `seq`) per provider and dial it there. It carries no
+/// models: only the swarm's members, who already read the adverts, can open it.
+pub const KIND_PROVIDER_LOCATOR: u8 = 9;
+/// A provider's locator lasts this long at most (it is re-sent every [`LOCATOR_EVERY_MS`], and is
+/// used only while the provider's adverts are current).
+pub const PROVIDER_LOCATOR_MAX_LIFE_MS: u64 = 3600 * 1000;
+const PROVIDER_LOCATOR_DOMAIN: &str = "openhydra-swarm-provider-locator-v1";
+
+/// Where one provider of a swarm can be reached now: signed by the provider's own identity, with
+/// the Provide credential that makes it one (checked as an advert's is, [`verify_provider_locator`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderLocator {
+    pub swarm_public_key: String,
+    pub peer_id: String,
+    #[serde(default)]
+    pub addrs: Vec<String>,
+    /// Higher is newer, per provider.
+    pub seq: u64,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub provide_credential: MembershipCredential,
+    #[serde(default)]
+    pub signature: String,
+}
+
+fn provider_locator_bytes(l: &ProviderLocator) -> Vec<u8> {
+    let mut cred = cred_canonical_bytes(&l.provide_credential);
+    cred.push(b'\n');
+    cred.extend_from_slice(l.provide_credential.signature.as_bytes());
+    let mut s = format!(
+        "{PROVIDER_LOCATOR_DOMAIN}\nswarm_public_key={}\npeer_id={}\nseq={}\nissued_at_ms={}\nexpires_at_ms={}\ncredential={}\naddrs={}",
+        l.swarm_public_key,
+        l.peer_id,
+        l.seq,
+        l.issued_at_ms,
+        l.expires_at_ms,
+        hex::encode(Sha256::digest(&cred)),
+        l.addrs.len()
+    );
+    for a in &l.addrs {
+        s.push('\n');
+        s.push_str(a);
+    }
+    s.into_bytes()
+}
+
+fn check_locator_addrs(addrs: &[String]) -> Result<(), MembershipError> {
+    if addrs.len() > MAX_LOCATOR_ADDRS || addrs.iter().any(|a| a.contains('\n') || a.parse::<libp2p::Multiaddr>().is_err()) {
+        return Err(MembershipError::Malformed("a provider locator's addresses".into()));
+    }
+    Ok(())
+}
+
+/// Sign a provider's locator with its identity (the key its Provide credential binds), valid from
+/// `issued_at_ms` for `life_ms` (at most [`PROVIDER_LOCATOR_MAX_LIFE_MS`]).
+pub fn sign_provider_locator(
+    swarm_public_key: &str,
+    addrs: Vec<String>,
+    seq: u64,
+    issued_at_ms: u64,
+    life_ms: u64,
+    provide_credential: MembershipCredential,
+    provider: &libp2p::identity::Keypair,
+) -> Result<ProviderLocator, MembershipError> {
+    check_locator_addrs(&addrs)?;
+    if life_ms == 0 || life_ms > PROVIDER_LOCATOR_MAX_LIFE_MS {
+        return Err(MembershipError::Malformed("a provider locator's life".into()));
+    }
+    let mut l = ProviderLocator {
+        swarm_public_key: swarm_public_key.to_ascii_lowercase(),
+        peer_id: provider.public().to_peer_id().to_string(),
+        addrs,
+        seq,
+        issued_at_ms,
+        expires_at_ms: issued_at_ms.saturating_add(life_ms),
+        provide_credential,
+        signature: String::new(),
+    };
+    l.signature = b64(&provider.sign(&provider_locator_bytes(&l)).map_err(crypto)?);
+    Ok(l)
+}
+
+/// Check a provider's locator for `swarm_public_key` at `now_ms`: well formed, current (not expired,
+/// living [`PROVIDER_LOCATOR_MAX_LIFE_MS`] at most, dated no more than [`LOCATOR_MAX_FUTURE_MS`]
+/// ahead), its credential verified against `trust` with the Provide capability (the chain to the
+/// swarm's root that adverts use), bound to the peer that signed it.
+pub fn verify_provider_locator(
+    l: &ProviderLocator,
+    swarm_public_key: &str,
+    now_ms: u64,
+    trust: &Trust<'_>,
+) -> Result<VerifiedCredential, MembershipError> {
+    check_locator_addrs(&l.addrs)?;
+    let swarm = swarm_public_key.to_ascii_lowercase();
+    if l.swarm_public_key != swarm || l.provide_credential.swarm_public_key.to_ascii_lowercase() != swarm {
+        return Err(MembershipError::Malformed("provider locator for another swarm".into()));
+    }
+    if l.expires_at_ms <= l.issued_at_ms || l.expires_at_ms - l.issued_at_ms > PROVIDER_LOCATOR_MAX_LIFE_MS || l.issued_at_ms > now_ms.saturating_add(LOCATOR_MAX_FUTURE_MS) {
+        return Err(MembershipError::Malformed("a provider locator's dates".into()));
+    }
+    // A provider numbers its locators with the time it signs them (`seq` = `issued_at_ms`): one
+    // numbered further ahead would outrank every later one until members restart (review 7 Dec, C3).
+    if l.seq > l.issued_at_ms.saturating_add(LOCATOR_MAX_FUTURE_MS) {
+        return Err(MembershipError::Malformed("a provider locator's sequence is ahead of its date".into()));
+    }
+    if now_ms >= l.expires_at_ms {
+        return Err(MembershipError::Expired { expires_at: l.expires_at_ms, now_ms });
+    }
+    let v = verify_credential_with(&l.provide_credential, now_ms, trust)?;
+    if !v.credential.has_capability(CAP_PROVIDE) {
+        return Err(MembershipError::Malformed("the provider locator's credential doesn't grant Provide".into()));
+    }
+    let bound = credential_member_peer_id(&v.credential)?;
+    if bound.to_string() != l.peer_id {
+        return Err(MembershipError::MemberMismatch { expected: l.peer_id.clone(), found: bound.to_string() });
+    }
+    let pk_bytes = hex::decode(&v.credential.member_public_key).map_err(crypto)?;
+    let pk = libp2p::identity::ed25519::PublicKey::try_from_bytes(&pk_bytes).map_err(crypto)?;
+    if !pk.verify(&provider_locator_bytes(l), &unb64(&l.signature)?) {
+        return Err(MembershipError::BadSignature);
+    }
+    Ok(v)
+}
+
+/// Of `locators` (already verified), the newest per provider: the highest `seq`, ties to the later
+/// expiry. A replayed older one never displaces a newer one.
+pub fn newest_provider_locators(locators: impl IntoIterator<Item = ProviderLocator>) -> std::collections::BTreeMap<String, ProviderLocator> {
+    let mut out: std::collections::BTreeMap<String, ProviderLocator> = std::collections::BTreeMap::new();
+    for l in locators {
+        let newer = out.get(&l.peer_id).is_none_or(|h| (l.seq, l.expires_at_ms) > (h.seq, h.expires_at_ms));
+        if newer {
+            out.insert(l.peer_id.clone(), l);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1051,6 +1226,36 @@ mod tests {
         assert!(seal_blob(&keys, KIND_ADVERT, &me, NOW, &vec![0u8; MAX_BLOB_BYTES + 1]).is_err());
     }
 
+    /// S13: an advert's source links are signed (after the digests), only for listed models, only
+    /// well-formed; an advert without them signs exactly as before (frozen tail).
+    #[test]
+    fn an_adverts_sources_are_signed_and_absent_ones_change_nothing() {
+        let (root, provider) = (kp(), kp());
+        let swarm = keypair_public_hex(&root).unwrap();
+        let none = BTreeSet::new();
+        let trust = Trust { revoked: &none, keys: None };
+        let cred = provide_cred(&root, &provider, CAP_SERVE | CAP_PROVIDE);
+        let d: std::collections::BTreeMap<String, String> = [("m".to_string(), "sha256:aa".to_string())].into();
+        let src: std::collections::BTreeMap<String, String> = [("m".to_string(), "hf:unsloth/gemma-3-4b-it-GGUF@main".to_string())].into();
+        let plain = sign_advert_with_digests(&swarm, vec!["m".into()], d.clone(), cred.clone(), NOW, &provider).unwrap();
+        let bytes = String::from_utf8(advert_bytes(&plain)).unwrap();
+        assert!(bytes.ends_with("\nmodels=1\nm\ndigest=m sha256:aa"), "no sources: the bytes end as before: {bytes}");
+        assert!(!serde_json::to_string(&plain).unwrap().contains("sources"));
+        let with = sign_advert_full(&swarm, vec!["m".into()], d.clone(), src.clone(), cred.clone(), NOW, &provider).unwrap();
+        assert!(String::from_utf8(advert_bytes(&with)).unwrap().ends_with("\ndigest=m sha256:aa\nsource=m hf:unsloth/gemma-3-4b-it-GGUF@main"));
+        verify_advert(&with, &swarm, NOW + 1000, &trust).unwrap();
+        // A rewritten or added link breaks the signature.
+        let mut forged = with.clone();
+        forged.sources.insert("m".into(), "hf:evilco/gemma-3-4b-it-GGUF@main".into());
+        assert!(matches!(verify_advert(&forged, &swarm, NOW + 1000, &trust), Err(MembershipError::BadSignature)));
+        let mut stapled = plain.clone();
+        stapled.sources = src.clone();
+        assert!(verify_advert(&stapled, &swarm, NOW + 1000, &trust).is_err());
+        // Only listed models; only well-formed links.
+        assert!(sign_advert_full(&swarm, vec!["m".into()], d.clone(), [("x".to_string(), "hf:a/b@main".to_string())].into(), cred.clone(), NOW, &provider).is_err());
+        assert!(sign_advert_full(&swarm, vec!["m".into()], d, [("m".to_string(), "hf:a b@main".to_string())].into(), cred, NOW, &provider).is_err());
+    }
+
     #[test]
     fn an_advert_needs_a_provide_credential_bound_to_its_signer() {
         let (root, provider, thief) = (kp(), kp(), kp());
@@ -1081,5 +1286,101 @@ mod tests {
         ));
         // Another swarm's advert: refused.
         assert!(verify_advert(&ad, &keypair_public_hex(&kp()).unwrap(), NOW + 1, &trust).is_err());
+    }
+
+    /// Phase 3, design note 3 (7 Dec 2026): a provider's locator is its own (signed by the key its
+    /// Provide credential binds), for its swarm, current, every field signed; sealed with the swarm's
+    /// keys; the newest per provider wins.
+    #[test]
+    fn a_provider_locator_is_the_providers_own_current_and_sealed() {
+        let (root, provider, thief) = (kp(), kp(), kp());
+        let swarm = keypair_public_hex(&root).unwrap();
+        let none = BTreeSet::new();
+        let trust = Trust { revoked: &none, keys: None };
+        let cred = provide_cred(&root, &provider, CAP_SERVE | CAP_PROVIDE);
+        let circuit = "/ip4/203.0.113.4/tcp/4001/p2p/12D3KooWEL5wQfB4e4Yy3XhQb1fJ1v8RKzMZ6pNnA7c6GmvAEqMq/p2p-circuit".to_string();
+        let life = PROVIDER_LOCATOR_MAX_LIFE_MS;
+        let l = sign_provider_locator(&swarm, vec![circuit.clone()], NOW, NOW, life, cred.clone(), &provider).unwrap();
+        assert_eq!(l.peer_id, provider.public().to_peer_id().to_string());
+        verify_provider_locator(&l, &swarm, NOW + 1, &trust).unwrap();
+
+        // Expired, or dated too far ahead of the reader: refused.
+        assert!(matches!(verify_provider_locator(&l, &swarm, NOW + life, &trust), Err(MembershipError::Expired { .. })));
+        assert!(verify_provider_locator(&l, &swarm, NOW - LOCATOR_MAX_FUTURE_MS - 1, &trust).is_err(), "from the future");
+        verify_provider_locator(&l, &swarm, NOW - LOCATOR_MAX_FUTURE_MS + 1, &trust).unwrap();
+        // Review 7 Dec (C3): a sequence further ahead of its date than a clock may be off: refused
+        // (it would outrank every later locator of the provider's); one within it is taken.
+        let ahead = sign_provider_locator(&swarm, vec![], u64::MAX, NOW, life, cred.clone(), &provider).unwrap();
+        assert!(verify_provider_locator(&ahead, &swarm, NOW + 1, &trust).is_err(), "a huge sequence");
+        let ahead = sign_provider_locator(&swarm, vec![], NOW + LOCATOR_MAX_FUTURE_MS + 1, NOW, life, cred.clone(), &provider).unwrap();
+        assert!(verify_provider_locator(&ahead, &swarm, NOW + 1, &trust).is_err(), "just past the allowance");
+        let within = sign_provider_locator(&swarm, vec![], NOW + LOCATOR_MAX_FUTURE_MS, NOW, life, cred.clone(), &provider).unwrap();
+        verify_provider_locator(&within, &swarm, NOW + 1, &trust).unwrap();
+        // Longer than allowed: not signed, and refused if made by hand.
+        assert!(sign_provider_locator(&swarm, vec![], NOW, NOW, life + 1, cred.clone(), &provider).is_err());
+        let mut long = l.clone();
+        long.expires_at_ms += 1;
+        assert!(verify_provider_locator(&long, &swarm, NOW + 1, &trust).is_err());
+
+        // Any field changed after signing: refused.
+        for change in 0..5 {
+            let mut t = l.clone();
+            match change {
+                0 => t.seq += 1,
+                1 => t.addrs.push("/ip4/198.51.100.7/udp/4001/quic-v1".into()),
+                2 => t.addrs.clear(),
+                3 => t.issued_at_ms += 1,
+                // Another valid credential of the provider's, swapped in.
+                _ => {
+                    let c = MembershipCredential::new_unsigned(keypair_public_hex(&provider).unwrap(), "", "Acme", NOW - 2000, NOW + 86_400_000).granting(CAP_SERVE | CAP_PROVIDE).schema3();
+                    t.provide_credential = sign_credential(c, &root).unwrap();
+                    verify_credential_with(&t.provide_credential, NOW + 1, &trust).unwrap();
+                }
+            }
+            assert!(verify_provider_locator(&t, &swarm, NOW + 1, &trust).is_err(), "change {change}");
+        }
+        // Signed by someone else with the provider's credential: refused (bound to the provider);
+        // and claiming the provider's peer id doesn't help either.
+        let stolen = sign_provider_locator(&swarm, vec![circuit.clone()], NOW, NOW, life, cred.clone(), &thief).unwrap();
+        assert!(matches!(verify_provider_locator(&stolen, &swarm, NOW + 1, &trust), Err(MembershipError::MemberMismatch { .. })));
+        let mut posing = stolen.clone();
+        posing.peer_id = l.peer_id.clone();
+        assert!(matches!(verify_provider_locator(&posing, &swarm, NOW + 1, &trust), Err(MembershipError::BadSignature)));
+        // Another swarm: refused (its credential is this swarm's, and the reader's swarm differs).
+        assert!(verify_provider_locator(&l, &keypair_public_hex(&kp()).unwrap(), NOW + 1, &trust).is_err());
+        let other_root = kp();
+        let other_swarm = keypair_public_hex(&other_root).unwrap();
+        let mixed = sign_provider_locator(&other_swarm, vec![], NOW, NOW, life, cred.clone(), &provider).unwrap();
+        assert!(verify_provider_locator(&mixed, &other_swarm, NOW + 1, &trust).is_err(), "a credential of another swarm");
+        // A consume-only credential, or a revoked provider: refused.
+        let consumer = sign_provider_locator(&swarm, vec![], NOW, NOW, life, provide_cred(&root, &provider, CAP_SERVE), &provider).unwrap();
+        assert!(verify_provider_locator(&consumer, &swarm, NOW + 1, &trust).is_err());
+        let revoked: BTreeSet<String> = [keypair_public_hex(&provider).unwrap()].into_iter().collect();
+        assert!(matches!(verify_provider_locator(&l, &swarm, NOW + 1, &Trust { revoked: &revoked, keys: None }), Err(MembershipError::Revoked(_))));
+        // Too many, or bad, addresses: refused.
+        assert!(sign_provider_locator(&swarm, vec![circuit.clone(); MAX_LOCATOR_ADDRS + 1], NOW, NOW, life, cred.clone(), &provider).is_err());
+        assert!(sign_provider_locator(&swarm, vec!["not an address".into()], NOW, NOW, life, cred.clone(), &provider).is_err());
+
+        // Sealed with the swarm's keys: another secret can't open it; the bootstrap sees no models
+        // and no addresses.
+        let keys = swarm_keys(&generate_swarm_secret(), 1, &swarm);
+        let blob = seal_blob(&keys, KIND_PROVIDER_LOCATOR, &provider.public().to_peer_id(), NOW, &serde_json::to_vec(&l).unwrap()).unwrap();
+        assert!(open_blob(&swarm_keys(&generate_swarm_secret(), 1, &swarm), &blob).is_err());
+        assert!(!serde_json::to_string(&blob).unwrap().contains("203.0.113.4"));
+        let back: ProviderLocator = serde_json::from_slice(&open_blob(&keys, &blob).unwrap()).unwrap();
+        assert_eq!(back, l);
+
+        // The newest per provider wins, whatever order they come in.
+        let newer = sign_provider_locator(&swarm, vec!["/ip4/198.51.100.7/udp/4001/quic-v1".into()], NOW + 5, NOW + 5, life, cred.clone(), &provider).unwrap();
+        let other = sign_provider_locator(&swarm, vec![], NOW, NOW, life, cred.clone(), &thief).unwrap();
+        for order in [vec![l.clone(), newer.clone(), other.clone()], vec![newer.clone(), other.clone(), l.clone()]] {
+            let best = newest_provider_locators(order);
+            assert_eq!(best.len(), 2);
+            assert_eq!(best[&l.peer_id], newer);
+            assert_eq!(best[&other.peer_id], other);
+        }
+        // A kind of its own.
+        assert!(![KIND_ADVERT, KIND_REVOCATIONS, KIND_KEYSET, KIND_EPOCH, KIND_LOCATOR, KIND_LOCATOR_KEY, KIND_CATALOGUE, KIND_RECOVERY].contains(&KIND_PROVIDER_LOCATOR));
+        assert!(KIND_PROVIDER_LOCATOR <= MAX_KIND && !RECOVERY_TAG_KINDS.contains(&KIND_PROVIDER_LOCATOR));
     }
 }

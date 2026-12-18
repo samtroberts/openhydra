@@ -40,6 +40,10 @@ pub enum AdapterError {
     Cancelled(String),
     /// The provider was too busy to take the request (its serve pool full); try another.
     Overloaded(String),
+    /// The provider isn't taking requests for this model now (paused, off by schedule, no longer
+    /// shared, or its private group's gate refused): try another, and leave this one alone until it
+    /// announces again. The text is its reason. Costs it nothing.
+    Closed(String),
     /// A model an imported card pins couldn't be served by the card's providers, and no fallback
     /// was allowed (a private card never falls back; a public one only when the caller lets it).
     CardUnavailable(Box<CardUnavailable>),
@@ -55,8 +59,9 @@ pub struct CardUnavailable {
     pub model: String,
     /// The card is private: the request never leaves its swarm, so nothing else is offered.
     pub private: bool,
-    /// `offline` (couldn't be reached), `overloaded` (it shed the request) or `refused` (it answered
-    /// with an error).
+    /// `offline` (couldn't be reached), `overloaded` (it shed the request), `refused` (it answered
+    /// with an error), `closed` (paused, or not at this hour), `not_sharing` (it said it doesn't share
+    /// the model now; 18 Dec 2026) or `expired` (the card).
     pub reason: String,
     /// The card providers' short ids (the last characters of their peer ids).
     pub providers: Vec<String>,
@@ -82,6 +87,7 @@ impl fmt::Display for AdapterError {
             AdapterError::Network(m) => write!(f, "network: {m}"),
             AdapterError::Cancelled(m) => write!(f, "cancelled: {m}"),
             AdapterError::Overloaded(m) => write!(f, "provider overloaded: {m}"),
+            AdapterError::Closed(m) => write!(f, "provider closed: {m}"),
             AdapterError::CardUnavailable(c) => f.write_str(&c.message),
         }
     }
@@ -99,8 +105,48 @@ impl AdapterError {
             | AdapterError::Provider(m)
             | AdapterError::Network(m)
             | AdapterError::Cancelled(m)
-            | AdapterError::Overloaded(m) => m,
+            | AdapterError::Overloaded(m)
+            | AdapterError::Closed(m) => m,
             AdapterError::CardUnavailable(c) => &c.message,
+        }
+    }
+}
+
+/// What a provider tells whoever asked when the engine that had the model doesn't answer at all
+/// (nothing listens where it was: it was stopped) or the model is gone from what its engines list:
+/// it isn't running there now (18 Dec 2026). An error the engine gave itself keeps its own meaning.
+pub const NOT_RUNNING_THERE: &str = "that computer doesn't have this model running now";
+
+impl AdapterError {
+    /// The engine serving the model isn't there any more: nothing answers at its address, or the model
+    /// is no longer in what this computer's engines list. Not an answer of the engine's own.
+    pub fn engine_gone(&self) -> bool {
+        matches!(self, AdapterError::Http(m) if m.starts_with(crate::http::NOT_LISTENING) || m.starts_with("no local engine serves"))
+    }
+
+    /// An engine's failure as the person who asked is told it: what it means for them, not the
+    /// engine's own words. Those say which engine this computer runs, which it doesn't tell others
+    /// (decision of 9 Dec 2026; a card holder was sent llama.cpp's raw JSON, Linux run 17 Dec 2026).
+    /// The details go to this computer's own log.
+    pub fn for_others(&self) -> &'static str {
+        let m = self.message().to_ascii_lowercase();
+        let has = |words: &[&str]| words.iter().any(|w| m.contains(w));
+        if self.engine_gone() {
+            NOT_RUNNING_THERE
+        } else if has(&["tool choice", "tool_choice", "tool-call-parser"]) {
+            "this computer isn't set up for tool calls: send the request without tools, or choose another model"
+        } else if has(&["support tools", "take tool calls"]) {
+            "this model can't take tool calls: choose another for a request with tools"
+        } else if has(&["too long", "too many tokens", "longer than"]) || (m.contains("context") && has(&["length", "window", "size", "exceed"])) {
+            "this is longer than the model can take on that computer: shorten it, or start a new chat"
+        } else if has(&["out of memory", "insufficient memory", "more system memory", "outofmemory"]) {
+            "that computer doesn't have enough free memory for this model now"
+        } else if has(&["(404", "model not found"]) {
+            "that computer doesn't have this model ready any more"
+        } else if m.contains("client error (4") {
+            "the model didn't accept this request"
+        } else {
+            "that computer couldn't finish the answer. Try again in a moment"
         }
     }
 }
@@ -131,6 +177,14 @@ pub trait HttpClient {
         url: &str,
         body: &str,
     ) -> Result<Box<dyn Iterator<Item = Result<String, AdapterError>>>, AdapterError>;
+
+    /// `DELETE {url}` with a JSON `body` → response body as a string. Only Ollama's model delete
+    /// uses it; the default refuses, so a transport (or mock) that doesn't implement it can never
+    /// delete anything.
+    fn delete_json(&self, url: &str, body: &str) -> Result<String, AdapterError> {
+        let _ = (url, body);
+        Err(AdapterError::Unsupported("DELETE not supported by this transport".into()))
+    }
 
     /// `GET {url}` → raw response bytes — for engines whose outputs are binary (ComfyUI
     /// images). Default errors so text-only mocks/transports are untouched; the live
@@ -387,6 +441,86 @@ pub struct DetectedModel {
     /// disclosed on the signed `.openhydra` card's `weight_hash` (UNIFIED_TRUST_STACK 2c). On its own
     /// it is only **disclosed**: it raises nothing until a log-prob round against that file passes.
     pub weight_digest: String,
+    /// What the engine itself reports about the model's tool-calling support (11 Dec 2026): read at
+    /// detection from the engine's own model details, never by sending a request, never from the
+    /// name. See [`ToolEvidence`].
+    pub tool_calling: ToolEvidence,
+    /// What the engine itself says of the model being a **decision model only** ([`decision_only`]):
+    /// it answers yes/no, picks a label or gives a score, and doesn't chat. Such a model is never
+    /// shared or offered for chat (decision models, 18 Dec 2026). Never guessed from a name.
+    pub decision: DecisionReport,
+}
+
+impl DetectedModel {
+    /// The engine was read and says this is a decision model only.
+    pub fn decision_only(&self) -> bool {
+        self.decision.only == Some(true)
+    }
+}
+
+/// What detection learnt of a model being a decision model only (18 Dec 2026).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DecisionReport {
+    /// `Some(true)`: the engine was read and says it only decides. `Some(false)`: it was read and
+    /// doesn't say so (an older engine that reports nothing counts as read). `None`: the engine's
+    /// description of the model wasn't read this time (a failed or timed-out request), so what was
+    /// known before stands (the provider keeps it, [`crate::provider`] `note_decision_only`).
+    pub only: Option<bool>,
+    /// What the engine's own list identifies the model's files by now (Ollama's manifest `digest`
+    /// in `/api/tags`), `""` where it says nothing: a model replaced under the same name while its
+    /// description can't be read is kept from sharing until it is.
+    pub listed_as: String,
+}
+
+impl DecisionReport {
+    /// Read: the engine said `only`.
+    pub fn read(only: bool) -> Self {
+        Self { only: Some(only), listed_as: String::new() }
+    }
+}
+
+/// The one answer to "is it a decision model only?" (18 Dec 2026), from what the engine itself
+/// reports about one model: Ollama's `/api/show` `capabilities` (`"decision"` / `"completion"`),
+/// `llama-server`'s `/v1/models` `architecture.output_modalities` (`"decisions"` / `"text"`), or LM
+/// Studio's model `type` (`"decision"` / `"llm"`). True only when the engine says it does decisions
+/// **and** says nothing of chat or text: a model that does both (llama.cpp's `["text",
+/// "decisions"]`) is an ordinary chat model, and an engine that says nothing (an older Ollama,
+/// vLLM, SGLang, a failed or unread reply) changes nothing.
+pub fn decision_only<S: AsRef<str>>(reported: &[S]) -> bool {
+    let has = |words: &[&str]| reported.iter().any(|r| words.iter().any(|w| r.as_ref().eq_ignore_ascii_case(w)));
+    has(&["decision", "decisions"]) && !has(&["completion", "text", "llm", "chat"])
+}
+
+/// What an engine reports about a model's tool-calling support (cards contract, 11 Dec 2026 §2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolEvidence {
+    /// The engine answered but says nothing reliable about it.
+    NotReported,
+    /// The engine reports that the model supports tool-calling.
+    Supported,
+    /// The engine reports that it doesn't.
+    NotSupported,
+    /// Couldn't ask (the engine's model details didn't answer), or a value from a newer build.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl ToolEvidence {
+    /// What a card states for it: only the engine's own yes; anything else is not stated. ("Not
+    /// supported" stays on this computer: only some engines say it, so on a card it would tell which
+    /// engine the maker runs, review finding 2, 11 Dec 2026.)
+    pub fn card_statement(self) -> Option<openhydra_network::card::ToolCalling> {
+        match self {
+            ToolEvidence::Supported => Some(openhydra_network::card::ToolCalling::Supported),
+            ToolEvidence::NotSupported | ToolEvidence::NotReported | ToolEvidence::Unknown => None,
+        }
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        *self == ToolEvidence::Unknown
+    }
 }
 
 /// Does `s` end in a `.gguf` extension, case-insensitively? Byte-based so it never panics on a
@@ -455,12 +589,28 @@ pub trait EngineAdapter {
         None
     }
 
+    /// The engine (its detection label, as [`EngineAdapter::engine_name`]) that serves `model_ref`:
+    /// this adapter's own; a composite one says which of its engines (live run 10 Dec, defect 2: a
+    /// found source is the serving engine's).
+    fn serving_engine(&self, model_ref: &str) -> Option<&'static str> {
+        let _ = model_ref;
+        Some(self.engine_name())
+    }
+
     /// Whether the engine runs one request at a time (an in-process engine with no batching). The
     /// provider then refuses a serve at once while one is running, so its consumer fails over instead
     /// of queueing, and answers challenges from their own workers. `false` by default: external
     /// engines queue and batch on their own.
     fn one_request_at_a_time(&self) -> bool {
         false
+    }
+
+    /// What the engine says about memory, for the desktop's Engines screen only (18 Dec 2026): at most
+    /// one cheap, bounded request (none where detection already read it). `None`: not reported (an
+    /// engine that says nothing, a failed request, an older engine, an unreadable answer). Never asked
+    /// by the provider; nothing of it leaves this computer. See [`crate::engine_memory`].
+    fn memory_report(&self) -> Option<crate::engine_memory::EngineMemory> {
+        None
     }
 }
 
@@ -482,6 +632,63 @@ pub trait EmbeddingAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 18 Dec 2026 (E1 on Linux and Windows): an engine that was stopped answers nothing at its
+    /// address. Through the real transport, each kind of engine's serve then fails as "gone", which
+    /// whoever asked is told as "not running there now"; an engine that answers with an error of its
+    /// own is not "gone".
+    #[test]
+    fn a_stopped_engine_is_gone_and_an_engine_that_answers_an_error_is_not() {
+        use std::io::{Read, Write};
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{closed}");
+        let req = InferenceRequest { model_ref: "m".into(), messages: vec![ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }], max_tokens: Some(4), temperature: None, tools: Vec::new(), think: None, seed: None, stop: Default::default() };
+        let serve = |a: &dyn EngineAdapter| a.serve_stream(&req, &mut |_| {}).unwrap_err();
+        for e in [serve(&crate::live_llamacpp(&url).unwrap()), serve(&crate::live_ollama(&url).unwrap()), serve(&crate::live_openai(&url, "lm-studio").unwrap())] {
+            assert!(e.engine_gone(), "{e}");
+            assert_eq!(e.for_others(), NOT_RUNNING_THERE);
+        }
+        // An engine that is there, and answers with an error of its own.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in l.incoming().take(3) {
+                let Ok(mut c) = c else { continue };
+                let mut b = [0u8; 8192];
+                let _ = c.read(&mut b);
+                let body = r#"{"error":{"message":"server is shutting down"}}"#;
+                let _ = c.write_all(format!("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            }
+        });
+        let e = serve(&crate::live_llamacpp(&format!("http://127.0.0.1:{port}")).unwrap());
+        assert!(!e.engine_gone(), "{e}");
+        assert_ne!(e.for_others(), NOT_RUNNING_THERE);
+    }
+
+    /// Linux run 17 Dec 2026: the raw error named the engine.
+    #[test]
+    fn others_are_told_what_a_failure_means_never_which_engine_failed() {
+        let of = |m: &str| AdapterError::Http(m.into()).for_others();
+        for (raw, says) in [
+            (r#"openai: {"code":503,"message":"server is shutting down","type":"unavailable_error"}"#, "couldn't finish the answer"),
+            ("ollama: model requires more system memory (9.1 GiB) than is available (4.2 GiB)", "enough free memory"),
+            (r#"openai: {"message":"the request exceeds the available context size (4096 tokens)"}"#, "shorten it"),
+            ("HTTP status client error (400 Bad Request): prompt is too long", "shorten it"),
+            ("HTTP status client error (400 Bad Request): \"auto\" tool choice requires --enable-auto-tool-choice (vLLM needs it)", "isn't set up for tool calls"),
+            ("HTTP status client error (400 Bad Request): registry.ollama.ai/library/x does not support tools", "can't take tool calls"),
+            ("HTTP status client error (404 Not Found) for url (http://127.0.0.1:1234/v1/chat/completions)", "ready any more"),
+            ("no local engine serves model 'm' (auto mode)", "running now"),
+            ("nothing answers at that address: error sending request", "running now"),
+            ("error sending request", "couldn't finish the answer"),
+            ("HTTP status client error (400 Bad Request): role", "didn't accept this request"),
+        ] {
+            let told = of(raw);
+            assert!(told.contains(says), "{raw}: {told}");
+            for name in ["ollama", "llama", "vllm", "lm studio", "openai", "sglang", "127.0.0.1", "http"] {
+                assert!(!told.to_lowercase().contains(name), "{told}");
+            }
+        }
+    }
 
     #[test]
     fn content_tolerates_explicit_null() {
@@ -571,5 +778,29 @@ mod tests {
         let back: ToolCall = serde_json::from_str(r#"{"id":"c","function":{"name":"f"}}"#).unwrap();
         assert_eq!(back.kind, "function");
         assert_eq!(back.function.arguments, "");
+    }
+
+    /// The one rule for "decision only" (18 Dec 2026), on each engine's own words: decisions and
+    /// nothing of chat or text. Both kinds stay chat models; nothing said changes nothing.
+    #[test]
+    fn decision_only_is_decisions_and_no_chat_in_the_engines_own_words() {
+        // Ollama `capabilities`.
+        assert!(decision_only(&["decision"]));
+        assert!(decision_only(&["decision", "vision"]));
+        assert!(!decision_only(&["completion", "tools", "thinking"]));
+        assert!(!decision_only(&["completion", "decision"]));
+        assert!(!decision_only(&["embedding"]));
+        // llama.cpp `output_modalities`.
+        assert!(decision_only(&["decisions"]));
+        assert!(!decision_only(&["text", "decisions"]));
+        assert!(!decision_only(&["text"]));
+        assert!(!decision_only(&["audio"]));
+        // LM Studio `type`.
+        assert!(decision_only(&["decision"]));
+        assert!(!decision_only(&["llm"]));
+        assert!(!decision_only(&["embedding"]));
+        // Nothing said.
+        assert!(!decision_only::<&str>(&[]));
+        assert!(!decision_only(&[""]));
     }
 }

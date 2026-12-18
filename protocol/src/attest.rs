@@ -21,7 +21,7 @@
 //! Apple-signed attestation chain (Managed Device Attestation via MDM, or App Attest), and every
 //! field of the claim — including `binary_hash` and `sip_enabled` — is the device's own word until
 //! such a chain vouches for the key. So [`verify_attestation`] yields
-//! [`DeviceTrust::SelfSigned`] (darkbloom's `self_signed` level): a live, nonce-bound, key-continuous
+//! [`DeviceTrust::SelfSigned`] (the `self_signed` level): a live, nonce-bound, key-continuous
 //! identity plus a *claimed* device profile. It does **not** lift the authenticity tier.
 //!
 //! The A3 lift is a separate pure rule, [`attested_methods`]: `hardware_attested` is set **only**
@@ -105,7 +105,7 @@ pub enum DeviceTrust {
 }
 
 impl DeviceTrust {
-    /// Stable display label (status API / badges), mirroring darkbloom's trust levels.
+    /// Stable display label (status API / badges).
     pub fn label(self) -> &'static str {
         match self {
             DeviceTrust::SelfSigned => "self_signed",

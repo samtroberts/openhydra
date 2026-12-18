@@ -66,3 +66,27 @@ pub trait Provider: Unpin + Send + Sized + 'static {
         target: SocketAddr,
     ) -> BoxFuture<'a, io::Result<usize>>;
 }
+
+/// A copy of `socket` that programs this process starts don't get.
+///
+/// On Windows a copy made with `try_clone` can be inherited, although it asks not to be (OpenHydra's
+/// Windows run, 17 Dec 2026): an engine started by the sharing process kept the copy of its listening
+/// socket, outlived it, and held the port, so the next start couldn't listen. Elsewhere a copy closes
+/// when another program is started.
+pub(crate) fn copy_socket(socket: &UdpSocket) -> io::Result<UdpSocket> {
+    let copy = socket.try_clone()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetHandleInformation(object: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+        }
+        const HANDLE_FLAG_INHERIT: u32 = 1;
+        // SAFETY: the handle is the copy's own, open until after the call.
+        if unsafe { SetHandleInformation(copy.as_raw_socket() as *mut _, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(copy)
+}

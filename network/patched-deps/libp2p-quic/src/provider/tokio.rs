@@ -62,7 +62,7 @@ impl super::Provider for Provider {
         target: SocketAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
-            tokio::net::UdpSocket::from_std(udp_socket.try_clone()?)?
+            tokio::net::UdpSocket::from_std(super::copy_socket(udp_socket)?)?
                 .send_to(buf, target)
                 .await
         })

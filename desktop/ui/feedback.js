@@ -10,5 +10,8 @@ export function reportUrl(version) {
 
 export const KNOWN_ISSUES_URL = `${REPO}/blob/main/KNOWN_ISSUES.md`;
 
+/** Where OpenHydra's development can be sponsored (GitHub Sponsors). */
+export const SPONSOR_URL = "https://github.com/sponsors/samtroberts";
+
 /** The community Discord: an invite that doesn't expire. */
 export const DISCORD_URL = "https://discord.gg/vNn3fWxAqP";

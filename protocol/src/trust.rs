@@ -7,8 +7,7 @@
 
 //! Unified trust stack — the typed assurance model (UNIFIED_TRUST_STACK_v1 §5).
 //!
-//! OpenHydra, darkbloom, and AntSeed are usually mistaken for competitors; they mostly aren't.
-//! Each owns a **different axis of trust**, and no system has all three:
+//! Trust in a provider has three **separate axes**, each answered by a different mechanism:
 //!
 //! | Axis | Question it answers | Mechanism |
 //! |---|---|---|
@@ -101,7 +100,7 @@ impl AuthenticityTier {
     }
 }
 
-/// **Privacy** — *can the provider's adversarial owner read my prompt?* darkbloom's axis. OpenHydra's
+/// **Privacy** — *can the provider's adversarial owner read my prompt?* OpenHydra's
 /// BYO-external engine (plaintext crosses an IPC boundary the owner controls) is inherently `P0`;
 /// the higher tiers require the engine inside an attested boundary and slot in as an optional tier,
 /// never the default. Disclosed in this increment; its verifier lands with the privacy tiers.
@@ -110,12 +109,12 @@ pub enum PrivacyTier {
     /// **None.** BYO-external engine — the provider's owner can read the prompt. The default.
     None,
     /// **Attested agent.** A genuine unmodified OpenHydra agent binary, bound to the live connection
-    /// (a platform-capability-as-identity signal, à la darkbloom's APNs trick). Raises the bar on
+    /// (a platform-capability-as-identity signal). Raises the bar on
     /// the *agent*, but the BYO engine still sees plaintext.
     AttestedAgent,
     /// **Attested in-process engine.** A first-party in-process engine (Candle/Burn) inside a
     /// hardened, attested boundary (SIP + Hardened-Runtime, GPU-CC / TDX) — the owner cannot read
-    /// prompt or activations. The darkbloom guarantee, offered as a managed-engine tier.
+    /// prompt or activations. Offered as a managed-engine tier.
     AttestedInProcessEngine,
 }
 
@@ -144,8 +143,8 @@ impl PrivacyTier {
     }
 }
 
-/// **Settlement** — *do I get paid, and are cheats punished?* AntSeed's axis. OpenHydra keeps custody
-/// with the user (non-custodial USDC on Base), and — uniquely — can slash on *model substitution*
+/// **Settlement** — *do I get paid, and are cheats punished?* OpenHydra keeps custody
+/// with the user (non-custodial USDC on Base), and can slash on *model substitution*
 /// because its authenticity layer makes it detectable. Disclosed in this increment; its wiring lands
 /// at the payout layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -156,8 +155,7 @@ pub enum SettlementTier {
     /// redemption) — value settles without an intermediary holding it.
     NonCustodialVoucher,
     /// **Staked + slashable.** The provider stakes; a proven model substitution (authenticity-axis
-    /// detection) triggers clawback/slash — the fault AntSeed's non-delivery-only slashing can't
-    /// punish.
+    /// detection) triggers clawback/slash, so a model swap is punished, not only non-delivery.
     StakedSlashable,
 }
 
@@ -213,7 +211,7 @@ impl AssuranceTier {
 /// filter / serve gate) what to do with a `false`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PolicyMode {
-    /// Refuse the candidate outright (a hard 502-equivalent) — AntSeed's `--require-verifier`. The
+    /// Refuse the candidate outright (a hard 502-equivalent). The
     /// buyer would rather not be served than be served below the bar.
     HardGate,
     /// Route anyway, but surface the achieved tier (and log the shortfall). Buyer-sovereign default:
@@ -387,7 +385,7 @@ pub fn max_cost_tier_for_authenticity(authenticity: AuthenticityTier, claimed: C
     claimed.min(cap)
 }
 
-// ── Verifier plugin seam (UNIFIED_TRUST_STACK Increment 3, AntSeed-borrowed) ──
+// ── Verifier plugin seam (UNIFIED_TRUST_STACK Increment 3) ──
 //
 // The detection side of the stack. A `Verifier` turns evidence into an authenticity verdict; the
 // enforcement side (the credit-tiering `award` primitives, the routing `AssurancePolicy`) consumes
@@ -399,8 +397,7 @@ pub fn max_cost_tier_for_authenticity(authenticity: AuthenticityTier, claimed: C
 /// A verdict from one [`Verifier`]: the authenticity tier it establishes, plus whether that verdict
 /// is **determinate** (settled from sufficient evidence) and so may be cached, versus transient /
 /// inconclusive (insufficient evidence, a probe error) which must **never** be cached — a transient
-/// "unknown" must not be frozen into a lasting low tier (AntSeed's "verdict cache that refuses to
-/// cache transient failures").
+/// "unknown" must not be frozen into a lasting low tier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifierVerdict {
     /// The pinned id of the verifier that produced this verdict (`name@N`).

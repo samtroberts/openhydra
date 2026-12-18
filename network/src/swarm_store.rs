@@ -40,9 +40,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::swarm_blob::{SealedBlob, KIND_ADVERT, KIND_KEYSET, KIND_REVOCATIONS};
+use crate::swarm_blob::{SealedBlob, KIND_ADVERT, KIND_KEYSET, KIND_PROVIDER_LOCATOR, KIND_REVOCATIONS};
 
 pub const ADVERT_TTL_MS: u64 = crate::swarm_blob::ADVERT_MAX_AGE_MS;
+/// A provider's locator: no longer than it can be used (Phase 3, 7 Dec 2026). One slot per
+/// provider per tag, as every kind has, so a provider re-sending it replaces its own and nobody else's.
+pub const PROVIDER_LOCATOR_TTL_MS: u64 = crate::swarm_blob::PROVIDER_LOCATOR_MAX_LIFE_MS;
 /// Every kind but adverts: lists, key sets, notices, locators, catalogues, and kinds not known yet.
 pub const LIST_TTL_MS: u64 = 24 * 3600 * 1000;
 /// A blob dated further ahead than this of the receiver's clock is refused.
@@ -180,11 +183,16 @@ impl Default for SwarmStore {
     }
 }
 
-/// How long a kind is kept: adverts are re-sent every 2 minutes and taken for 10; everything else
-/// (lists, key sets, notices, locators, catalogues, and kinds this build doesn't know) for a day
-/// unless sent again.
+/// How long a kind is kept: adverts are re-sent every 2 minutes and taken for 10; providers'
+/// locators for their life at most (an hour, re-sent every 10 minutes: Phase 3, 7 Dec 2026);
+/// everything else (lists, key sets, notices, owner locators, catalogues, and kinds this build
+/// doesn't know) for a day unless sent again.
 fn ttl(kind: u8) -> u64 {
-    if kind == KIND_ADVERT { ADVERT_TTL_MS } else { LIST_TTL_MS }
+    match kind {
+        KIND_ADVERT => ADVERT_TTL_MS,
+        KIND_PROVIDER_LOCATOR => PROVIDER_LOCATOR_TTL_MS,
+        _ => LIST_TTL_MS,
+    }
 }
 
 fn cost(blob: &SealedBlob, network: &str, via: &str) -> usize {
@@ -591,6 +599,35 @@ mod tests {
         assert_eq!(st.expire(NOW + LIST_TTL_MS), 1);
         assert_eq!((st.len(), st.bytes()), (0, 0));
         assert!(st.per_network.is_empty() && st.per_peer.is_empty() && st.per_tag.is_empty() && st.by_seq.is_empty());
+    }
+
+    /// Phase 3 (7 Dec 2026): a provider's locator is kept, one per provider (its newest replaces
+    /// its own, never another's), answered by the provider's peer id, and goes after its hour while
+    /// lists stay their day.
+    #[test]
+    fn provider_locators_are_kept_one_per_provider_for_their_life() {
+        use crate::swarm_blob::KIND_PROVIDER_LOCATOR;
+        let mut st = SwarmStore::default();
+        let secret = generate_swarm_secret();
+        let (a, b) = (peer(), peer());
+        let first = blob(&secret, &a, KIND_PROVIDER_LOCATOR, NOW);
+        let tag = first.tag.clone();
+        st.put(first, &a.to_string(), "n1", true, NOW).unwrap();
+        st.put(blob(&secret, &b, KIND_PROVIDER_LOCATOR, NOW), &b.to_string(), "n2", true, NOW).unwrap();
+        st.put(blob(&secret, &a, KIND_REVOCATIONS, NOW), &a.to_string(), "n1", true, NOW).unwrap();
+        // A's newer locator replaces A's, not B's; an older one is refused.
+        st.put(blob(&secret, &a, KIND_PROVIDER_LOCATOR, NOW + 10), &a.to_string(), "n1", true, NOW + 10).unwrap();
+        assert_eq!(st.put(blob(&secret, &a, KIND_PROVIDER_LOCATOR, NOW + 5), &a.to_string(), "n1", true, NOW + 10), Err(PutError::Stale));
+        let located: Vec<SealedBlob> = all(&st, &tag, NOW + 10).into_iter().filter(|x| x.kind == KIND_PROVIDER_LOCATOR).collect();
+        assert_eq!(located.len(), 2);
+        assert!(located.iter().any(|x| x.uploader == a.to_string() && x.issued_at_ms == NOW + 10));
+        // Found by the provider's peer id.
+        let (only_a, _) = st.get(std::slice::from_ref(&tag), &[a.to_string()], None, NOW + 10);
+        assert!(only_a.iter().all(|x| x.uploader == a.to_string()) && only_a.iter().any(|x| x.kind == KIND_PROVIDER_LOCATOR));
+        // Gone after their life; the list stays.
+        assert_eq!(st.expire(NOW + PROVIDER_LOCATOR_TTL_MS + 10), 2);
+        assert_eq!(all(&st, &tag, NOW + PROVIDER_LOCATOR_TTL_MS + 10).iter().map(|x| x.kind).collect::<Vec<_>>(), vec![KIND_REVOCATIONS]);
+        const { assert!(PROVIDER_LOCATOR_TTL_MS < LIST_TTL_MS && PROVIDER_LOCATOR_TTL_MS > ADVERT_TTL_MS) };
     }
 
     /// Fix plan D7: a bootstrap keeps kinds it doesn't know (a later release's), and each part of a

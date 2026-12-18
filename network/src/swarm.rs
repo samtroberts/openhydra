@@ -78,6 +78,9 @@ pub struct SwarmOptions {
     /// A private deployment (`--public-relays off`): never connect to OpenHydra's own bootstraps and
     /// relays, however the node hears of them ([`crate::fence`]).
     pub fence_openhydra: bool,
+    /// `--no-openhydra-relays`: never reserve on or dial through OpenHydra's relays
+    /// ([`crate::fence::NoOpenHydraHopTransport`]); the node stays on the public network.
+    pub no_openhydra_relay_hops: bool,
     /// The node is on OpenHydra's public network ([`crate::relay::uses_public_network`]): the routing
     /// table then takes no private address ([`routable_on_public_network`]), so none goes into a DHT
     /// answer. Off (a private deployment, a local test) takes every address.
@@ -110,6 +113,7 @@ impl Default for SwarmOptions {
             protocol_version: "openhydra/0.1.0".to_string(),
             enable_peer_relay: false,
             fence_openhydra: false,
+            no_openhydra_relay_hops: false,
             public_network: false,
             enable_mdns: true,
             network_id: "public".into(),
@@ -533,6 +537,11 @@ pub fn build_swarm(
     } else {
         combined_transport
     };
+    let combined_transport = if opts.no_openhydra_relay_hops {
+        crate::fence::NoOpenHydraHopTransport::new(combined_transport).boxed()
+    } else {
+        combined_transport
+    };
     let combined_transport = crate::transport::with_setup_timeouts(
         combined_transport,
         crate::transport::OUTBOUND_SETUP_TIMEOUT,
@@ -555,7 +564,7 @@ pub fn build_swarm(
             tracing::info!(%addr, "private network: not listening on QUIC (it can't carry the network key; see --private-network-quic)");
             continue;
         }
-        swarm.listen_on(addr.clone())?;
+        swarm.listen_on(addr.clone()).inspect_err(|e| crate::transport::note_taken(&addr, e))?;
     }
 
     Ok((swarm, peer_relay_leech))

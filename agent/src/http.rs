@@ -20,23 +20,66 @@ use reqwest::blocking::Client;
 
 use crate::adapter::{AdapterError, HttpClient};
 
+thread_local! {
+    /// Set while this thread runs [`probing`]: its requests only look for an engine.
+    static PROBING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` as a probe: a request in it that finds nothing listening (refused, or timed out) is
+/// logged at debug level instead of as a warning. Engine detection asks every standard port, and
+/// most have no engine on them: a warning for each filled the log seven lines a scan (live test
+/// 7 Dec, report D defect 8). Requests that serve answers are never wrapped, and keep warning.
+/// Per thread, and restored afterwards (also on a panic), so it nests.
+pub fn probing<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROBING.with(|p| p.set(self.0));
+        }
+    }
+    let _restore = Restore(PROBING.with(|p| p.replace(true)));
+    f()
+}
+
+/// Whether this thread is inside [`probing`].
+pub fn is_probing() -> bool {
+    PROBING.with(|p| p.get())
+}
+
+/// Whether a failed request is only a probe finding nothing there (logged at debug level).
+fn quiet_failure(probing: bool, connect: bool, timeout: bool) -> bool {
+    probing && (connect || timeout)
+}
+
 fn http_err(e: reqwest::Error) -> AdapterError {
     // Without the engine's URL: an error's text reaches the consumer that asked, and where this
     // provider's engine listens is its own business (review 11 Nov: replies named
     // `http://127.0.0.1:8080/...`). The operator's own log keeps it.
     // At warning level: the default log shows warnings, and without the address an operator
-    // couldn't tell which engine failed (review 11 Nov).
+    // couldn't tell which engine failed (review 11 Nov). A probe that finds nothing listening is
+    // not a failure worth a warning ([`probing`]).
     if let Some(url) = e.url() {
-        tracing::warn!(%url, error = %e, "engine request failed");
+        if quiet_failure(is_probing(), e.is_connect(), e.is_timeout()) {
+            tracing::debug!(%url, error = %e, "engine probe: nothing answering");
+        } else {
+            tracing::warn!(%url, error = %e, "engine request failed");
+        }
     }
     let e = e.without_url();
     // reqwest's text for a timeout doesn't say so: callers tell timeouts by "timed out" (round 10).
     if e.is_timeout() {
         AdapterError::Http(format!("timed out: {e}"))
+    } else if e.is_connect() {
+        // Nothing listens there (a stopped engine): said so, as [`AdapterError::engine_gone`] reads it.
+        AdapterError::Http(format!("{NOT_LISTENING}: {e}"))
     } else {
         AdapterError::Http(e.to_string())
     }
 }
+
+/// The start of the error for a request that found nothing listening at the address (connection
+/// refused, or no route there): the engine isn't running there now (18 Dec 2026).
+pub const NOT_LISTENING: &str = "nothing answers at that address";
 
 /// The reply itself when it succeeded; else an error that says what the engine said. Replaces
 /// `error_for_status`, which dropped the engine's explanation (live 11 Nov: vLLM's "auto tool
@@ -120,9 +163,41 @@ const STREAM_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Production HTTP transport for engine adapters.
 pub struct ReqwestClient {
-    client: Client,
+    /// Made when first used: for addresses elsewhere (a proxy set in the environment applies), and
+    /// for this computer (never through a proxy). Each starts a thread of its own, so only the ones
+    /// used are made.
+    remote: std::sync::OnceLock<Result<Client, String>>,
+    local: std::sync::OnceLock<Result<Client, String>>,
+    connect: Duration,
+    headers: reqwest::header::HeaderMap,
     /// The total cap on one streamed request ([`STREAM_TIMEOUT`] unless set).
     stream_timeout: Duration,
+}
+
+/// Whether `url` is on this computer: a loopback address, `localhost` or a name under it. A request
+/// to one never goes through a proxy (an engine, the app's own ports): reqwest applies `HTTP_PROXY`,
+/// `HTTPS_PROXY` and `ALL_PROXY` to loopback too, so a SOCKS or HTTP proxy set for the internet
+/// would have received this computer's requests, and failed them (18 Dec 2026).
+pub fn on_this_computer(url: &str) -> bool {
+    let Some(host) = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)) else { return false };
+    match host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback(),
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        Err(_) => {
+            let d = host.trim_end_matches('.');
+            d == "localhost" || d.ends_with(".localhost")
+        }
+    }
+}
+
+/// A blocking client builder for `url`: one for this computer ([`on_this_computer`]) uses no proxy.
+pub fn builder_for(url: &str) -> reqwest::blocking::ClientBuilder {
+    let b = Client::builder();
+    if on_this_computer(url) {
+        b.no_proxy()
+    } else {
+        b
+    }
 }
 
 impl ReqwestClient {
@@ -141,12 +216,23 @@ impl ReqwestClient {
         value.set_sensitive(true);
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(reqwest::header::AUTHORIZATION, value);
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .default_headers(headers)
-            .build()
-            .map_err(http_err)?;
-        Ok(Self { client, stream_timeout: STREAM_TIMEOUT })
+        Ok(Self::made(Duration::from_secs(5), headers))
+    }
+
+    fn made(connect: Duration, headers: reqwest::header::HeaderMap) -> Self {
+        Self { remote: Default::default(), local: Default::default(), connect, headers, stream_timeout: STREAM_TIMEOUT }
+    }
+
+    /// The client for `url` ([`on_this_computer`]: without a proxy), made when first needed.
+    fn client(&self, url: &str) -> Result<&Client, AdapterError> {
+        let local = on_this_computer(url);
+        let made = if local { &self.local } else { &self.remote };
+        made.get_or_init(|| {
+            let b = if local { Client::builder().no_proxy() } else { Client::builder() };
+            b.connect_timeout(self.connect).default_headers(self.headers.clone()).build().map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| AdapterError::Http(e.clone()))
     }
 
     /// The total cap on a streamed request through this client. A local gateway bounds its own
@@ -161,15 +247,13 @@ impl ReqwestClient {
     /// Per-request timeouts still apply, so an adapter built this way serves long streams
     /// fine while a stalled request stays bounded.
     pub fn with_connect_timeout(connect: Duration) -> Result<Self, AdapterError> {
-        let client = Client::builder().connect_timeout(connect).build().map_err(http_err)?;
-        Ok(Self { client, stream_timeout: STREAM_TIMEOUT })
+        Ok(Self::made(connect, reqwest::header::HeaderMap::new()))
     }
 
     /// `POST {url}` with a JSON body, returning the status and body whatever the status: for a
     /// caller that reads an error response's body (a gateway's refusal says why).
     pub fn post_json_any_status(&self, url: &str, body: &str) -> Result<(u16, String), AdapterError> {
-        let resp = self
-            .client
+        let resp = self.client(url)?
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_string())
@@ -189,8 +273,7 @@ impl ReqwestClient {
         url: &str,
         body: &str,
     ) -> Result<Result<Box<dyn Iterator<Item = Result<String, AdapterError>> + Send>, (u16, String)>, AdapterError> {
-        let resp = self
-            .client
+        let resp = self.client(url)?
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_string())
@@ -208,7 +291,7 @@ impl ReqwestClient {
 
 impl HttpClient for ReqwestClient {
     fn get(&self, url: &str) -> Result<String, AdapterError> {
-        self.client
+        self.client(url)?
             .get(url)
             .timeout(GET_TIMEOUT)
             .send()
@@ -219,12 +302,11 @@ impl HttpClient for ReqwestClient {
     }
 
     fn get_status(&self, url: &str) -> Result<u16, AdapterError> {
-        Ok(self.client.get(url).timeout(GET_TIMEOUT).send().map_err(http_err)?.status().as_u16())
+        Ok(self.client(url)?.get(url).timeout(GET_TIMEOUT).send().map_err(http_err)?.status().as_u16())
     }
 
     fn get_bytes(&self, url: &str) -> Result<Vec<u8>, AdapterError> {
-        Ok(self
-            .client
+        Ok(self.client(url)?
             .get(url)
             .timeout(GET_TIMEOUT)
             .send()
@@ -236,7 +318,7 @@ impl HttpClient for ReqwestClient {
     }
 
     fn post_json(&self, url: &str, body: &str) -> Result<String, AdapterError> {
-        self.client
+        self.client(url)?
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_string())
@@ -256,8 +338,21 @@ impl HttpClient for ReqwestClient {
         self.post_stream_with_headers(url, body, &[])
     }
 
+    fn delete_json(&self, url: &str, body: &str) -> Result<String, AdapterError> {
+        self.client(url)?
+            .delete(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_string())
+            .timeout(POST_JSON_TIMEOUT)
+            .send()
+            .map_err(http_err)
+            .and_then(ok_or_status)?
+            .text()
+            .map_err(http_err)
+    }
+
     fn get_with_headers(&self, url: &str, headers: &[(&str, &str)]) -> Result<String, AdapterError> {
-        let mut req = self.client.get(url).timeout(GET_TIMEOUT);
+        let mut req = self.client(url)?.get(url).timeout(GET_TIMEOUT);
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
@@ -274,8 +369,7 @@ impl HttpClient for ReqwestClient {
         body: &str,
         headers: &[(&str, &str)],
     ) -> Result<String, AdapterError> {
-        let mut req = self
-            .client
+        let mut req = self.client(url)?
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_string())
@@ -296,8 +390,7 @@ impl HttpClient for ReqwestClient {
         body: &str,
         headers: &[(&str, &str)],
     ) -> Result<Box<dyn Iterator<Item = Result<String, AdapterError>>>, AdapterError> {
-        let mut req = self
-            .client
+        let mut req = self.client(url)?
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_string())
@@ -320,6 +413,28 @@ impl HttpClient for ReqwestClient {
 #[cfg(test)]
 mod engine_error_tests {
     use super::*;
+
+    /// Live test 7 Dec (report D defect 8): a probe finding no engine logs at debug level; the same
+    /// failure while serving, or any other failure in a probe, still warns. The marker is per thread,
+    /// nests, and is restored after a panic.
+    #[test]
+    fn a_probe_that_finds_nothing_is_quiet_and_the_marker_is_scoped() {
+        assert!(quiet_failure(true, true, false) && quiet_failure(true, false, true));
+        assert!(!quiet_failure(false, true, false), "serving requests keep warning");
+        assert!(!quiet_failure(true, false, false), "a probe that got a bad answer still warns");
+        assert!(!is_probing());
+        let inner = probing(|| probing(is_probing) && is_probing());
+        assert!(inner && !is_probing());
+        assert!(!std::thread::spawn(is_probing).join().unwrap());
+        let _ = std::panic::catch_unwind(|| probing(|| panic!("boom")));
+        assert!(!is_probing(), "restored after a panic");
+        // A real probe of a closed port fails as a connection failure, which a probe keeps quiet.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let client = ReqwestClient::with_connect_timeout(Duration::from_secs(1)).unwrap();
+        let url = format!("http://127.0.0.1:{port}/");
+        let err = client.client(&url).unwrap().get(&url).send().unwrap_err();
+        assert!(quiet_failure(true, err.is_connect(), err.is_timeout()), "{err}");
+    }
 
     /// Review 11 Nov: the engine's explanation is kept, its address never.
     #[test]

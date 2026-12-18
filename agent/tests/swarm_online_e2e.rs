@@ -60,7 +60,7 @@ fn a_member_joins_online_once_the_owner_approves() {
         member_dir.clone(),
         member_net.swarm_client(),
         openhydra_agent::swarm_sync::SwarmDirectory::new(),
-        openhydra_agent::swarm_sync::SyncRole { consumer: Some(Identity::load_or_create(&member_key).unwrap()), provider: None },
+        openhydra_agent::swarm_sync::SyncRole { consumer: Some(Identity::load_or_create(&member_key).unwrap()), provider: None, ..Default::default() },
     );
     // It reaches the owner: the request waits there, and the member is told so.
     let pk = wait(40, "the request to reach the owner", || {

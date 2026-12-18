@@ -5,12 +5,44 @@
 //! Drives the swarm through a synchronous [`handle::NetworkHandle`] for the
 //! `openhydra-agent` host (and the `openhydra-bootstrap` binary).
 
+// Printing never panics in this crate (see `protocol/src/quiet_out.rs`): these shadow `std`'s print macros in every
+// module declared below. Keep them above the first `mod`; `quiet_out_guard` checks it. Not in test
+// builds, so the test harness still captures what tests print.
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! print {
+    ($($arg:tt)*) => { ::openhydra_protocol::quiet_out::out(::std::format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! println {
+    () => { ::openhydra_protocol::quiet_out::out_line(::std::format_args!("")) };
+    ($($arg:tt)*) => { ::openhydra_protocol::quiet_out::out_line(::std::format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! eprint {
+    ($($arg:tt)*) => { ::openhydra_protocol::quiet_out::err(::std::format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! eprintln {
+    () => { ::openhydra_protocol::quiet_out::err_line(::std::format_args!("")) };
+    ($($arg:tt)*) => { ::openhydra_protocol::quiet_out::err_line(::std::format_args!($($arg)*)) };
+}
+
 pub mod address_book;
 pub mod behaviour;
 pub mod bootstrap_hold;
+pub mod bootstrap_list;
+pub mod bootstrap_check;
 pub mod clock_skew;
 pub mod incoming_cap;
 pub mod card;
+/// A model's source link (`hf:`, `ollama:`, `hf-ollama:`): the grammar shared by cards and records.
+pub mod source_link;
+/// A card's signed preview summary for the website's link previews.
+pub mod card_summary;
 pub mod kad_idle;
 pub mod proxy;
 pub mod push;
@@ -38,6 +70,7 @@ pub mod swarm_enroll;
 pub mod swarm_proto;
 pub mod swarm_store;
 pub mod nat;
+pub mod observed;
 pub mod pinned;
 pub mod node;
 /// M5: the signed `REMOTE_SCOPE_SET` remote-rig control command — a control-capable swarm member

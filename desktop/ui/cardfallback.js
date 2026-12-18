@@ -33,7 +33,7 @@ export function shouldOfferFallback(details) {
   return !!details && details.private !== true && Number(details.alternatives) > 0 && details.fallback === "ask";
 }
 
-const REASON = { offline: "is offline", overloaded: "is busy", refused: "refused the request" };
+const REASON = { offline: "is offline", overloaded: "is busy", refused: "refused the request", not_sharing: "isn't sharing this model now" };
 
 // The question for the user: title, body, button.
 export function offerText(model, details) {

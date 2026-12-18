@@ -1204,18 +1204,20 @@ mod tests {
             cumulative_amount: None,
             settlement_asset: None,
             peg_micros_per_credit: None,
+            priced: None,
+            credit_tier: None,
         };
         let receipt = build_receipt(payload, &consumer, &provider);
 
         let store = Store::open(&path).unwrap();
 
         // First record: newly ledgered.
-        assert_eq!(store.record_receipt(&receipt).unwrap(), true);
+        assert!(store.record_receipt(&receipt).unwrap());
         assert_eq!(store.receipt_count().unwrap(), 1);
         assert!(store.has_nonce(&nonce).unwrap(), "nonce burnt in the same txn");
 
         // Second record of the same receipt: replay → false, nothing changes.
-        assert_eq!(store.record_receipt(&receipt).unwrap(), false);
+        assert!(!store.record_receipt(&receipt).unwrap());
         assert_eq!(store.receipt_count().unwrap(), 1, "replay must not add a row");
 
         // And the stored blob still decodes back to the same receipt.
@@ -1254,6 +1256,8 @@ mod tests {
             cumulative_amount: None,
             settlement_asset: None,
             peg_micros_per_credit: None,
+            priced: None,
+            credit_tier: None,
         };
         let receipt = build_receipt(payload, &consumer, &provider);
 

@@ -40,7 +40,7 @@ use openhydra_protocol::trust::{
 };
 use openhydra_protocol::payout::{gated_accrual_asset, FeeSplit, GatedVoucher, SettlementAsset};
 use openhydra_protocol::weight::{
-    cost_tier_for_handle, credits_for_receipt, receipt_weighted_units, CostTier,
+    cost_tier_for_handle, receipt_weighted_units, CostTier,
 };
 
 use serde_json::Value;
@@ -89,6 +89,9 @@ pub struct SelectedProvider {
     /// M4: the swarm (hex group public key) this candidate is gated on, when it came from a private
     /// card — the consumer presents the matching credential on this route. `""` for a public route.
     pub swarm_public_key: String,
+    /// The holder card's key, when this candidate came from a holder card: the consumer signs the
+    /// card's proof for this provider on this route only. `""` otherwise.
+    pub holder_key: String,
 }
 
 // Per-provider attempt budget for the (buffered) serve round-trip — see [`attempt_timeout`].
@@ -110,6 +113,60 @@ pub fn provider_state_id(peer_id: &str, public_key_hex: &str) -> String {
         Ok(pk) if pk.len() == 32 => openhydra_network::identity::openhydra_state_id(&pk),
         _ => peer_id.to_string(),
     }
+}
+
+/// What marks the record a provider's key-card routes keep their standing in, after its state id.
+/// Never in a state id (hex, or a legacy peer id) nor in a voucher key's separator (`#`).
+const KEY_CARD_STANDING: &str = "+key-card";
+
+/// The id a provider's **key-card** routes keep their standing under (review finding 1, 11 Dec
+/// 2026): apart from its public route's (`state_id`). A key card's answers are never audited, so
+/// they must neither raise the standing public audits earned nor be paid by it: reputation, the
+/// authenticity tier, the credited tier and the gated voucher amount of a key-card route are all
+/// read from and written to this record. Payment state (the voucher's running total) is not: it
+/// follows the on-chain claim's key, which a key card shares with the public route.
+pub fn key_card_standing_id(state_id: &str) -> String {
+    format!("{state_id}{KEY_CARD_STANDING}")
+}
+
+/// Whether `peer` (the peer half of a reputation key) is a key card's record.
+fn is_key_card_standing(peer: &str) -> bool {
+    peer.ends_with(KEY_CARD_STANDING)
+}
+
+/// The id the standing of a route to `p` is kept under: its state id, or for a key card's route
+/// ([`DiscoveredPeer::holder_key`] set) [`key_card_standing_id`] of it.
+fn standing_id_of(p: &DiscoveredPeer) -> String {
+    let state = provider_state_id(&p.peer_id, &p.public_key);
+    if p.holder_key.is_empty() {
+        state
+    } else {
+        key_card_standing_id(&state)
+    }
+}
+
+impl SelectedProvider {
+    /// The id this route's standing (reputation, authenticity, credited tier) is kept under: the
+    /// provider's [`state_id`](Self::state_id), or for a key card's route ([`audit_exempt`]) the
+    /// record of its own ([`key_card_standing_id`]). Follows the route actually taken: a gateway
+    /// holding a key card and a public route to the same provider and model uses the key card's
+    /// record for every request the card routes and the public one for the rest. A public card's
+    /// route and a group's share the provider's normal record (they are audited, or gated by the
+    /// group, like any route).
+    pub fn standing_id(&self) -> String {
+        if audit_exempt(self) {
+            key_card_standing_id(&self.state_id)
+        } else {
+            self.state_id.clone()
+        }
+    }
+}
+
+/// The credited tier of a key card's answer (review finding 1): the floor a computer new to the
+/// gateway is counted at, whatever the provider earned on its public route. Never above `claimed`
+/// (the size the model is priced at), so never above what the provider accepts.
+fn key_card_credit_tier(claimed: CostTier) -> CostTier {
+    openhydra_protocol::trust::max_cost_tier_for_authenticity(AuthenticityTier::SelfReported, claimed)
 }
 
 /// The crypto-rail voucher key of a provider: its `(peer, model)` reputation key plus its full
@@ -279,6 +336,31 @@ fn settle_retryable(e: &AdapterError) -> bool {
     !msg.contains("provider rejected receipt") || msg.contains("retry")
 }
 
+/// After a provider refused a receipt's credited tier as above its model (its refusal carries
+/// [`crate::receipt::CREDIT_TIER_ABOVE_MODEL`]), the tier to settle at instead: the size the model's
+/// name states, below which a provider's ceiling never goes. `None` when the outcome isn't that
+/// refusal, or when `stated` already was at most that size (so a second refusal is final: no loop).
+fn lowered_credit_tier(
+    outcome: &Result<openhydra_protocol::receipts::CoSignedReceipt, ReceiptFailure>,
+    stated: Option<CostTier>,
+    model_id: &str,
+) -> Option<CostTier> {
+    let refused = matches!(outcome, Err(ReceiptFailure::Failed(e))
+        if e.to_string().contains(crate::receipt::CREDIT_TIER_ABOVE_MODEL));
+    let by_name = cost_tier_for_handle(model_id);
+    stated.filter(|&t| refused && t > by_name).map(|t| t.min(by_name))
+}
+
+/// Whether `outcome` is a provider that predates the credited tier (0.3.25) refusing a receipt that
+/// stated one (`stated`): its decoder finds the tier's bytes after the last field it knows and
+/// answers "trailing bytes", before it checks or consumes anything, so the same serve can be
+/// settled again without it.
+fn refused_for_credit_tier(outcome: &Result<openhydra_protocol::receipts::CoSignedReceipt, ReceiptFailure>, stated: bool) -> bool {
+    stated
+        && matches!(outcome, Err(ReceiptFailure::Failed(e))
+            if e.to_string().contains("provider rejected receipt") && e.to_string().contains("trailing bytes"))
+}
+
 /// Whether a reported count above the billable one (`billable`) counts against the provider: only
 /// from a provider that says it follows the shared billing rule ([`crate::serve::BILLING_VERSION`]),
 /// which never reports more. An older provider reported the engine's own count, which can honestly
@@ -401,6 +483,15 @@ fn settle_admitted(in_flight: usize, queued: Option<usize>, workers: usize) -> b
         }
 }
 
+/// Whether a route is kept out of every audit, probe, replay and score check (live run 10 Dec,
+/// defect 1): a route a card that works as a key chose. Its model is used only with the card's own
+/// computer and only for the person's own requests, so nothing about its requests (their prompts,
+/// their shape, a probe like them) goes to any other computer, and the card's proof goes with
+/// nothing but the person's own request (an audit's probe there would count as a use).
+fn audit_exempt(provider: &SelectedProvider) -> bool {
+    !provider.holder_key.is_empty()
+}
+
 /// A completed serve waiting for its receipt to be settled (see [`ConsumerNode::settle_receipt`]).
 struct SettleJob {
     provider_libp2p: String,
@@ -410,16 +501,25 @@ struct SettleJob {
     canonical: String,
     /// The provider's validated engine handle ([`rep_model_key`]).
     model_key: String,
-    /// The provider's 128-bit state id.
+    /// The record this route's standing is kept in ([`SelectedProvider::standing_id`]): the
+    /// provider's 128-bit state id, or a key card's own record.
     peer_id: String,
     /// The provider's OpenHydra id, for its ledger row.
     ledger_peer: String,
     tokens: u64,
     nonce: [u8; 16],
     purpose: SettlePurpose,
+    /// The size weight this answer is counted at: the provider's model tier capped by our trust in
+    /// it, fixed when the serve ends. Stated in every receipt signed for this serve and booked as
+    /// spent here, so the provider (which books what the receipt states) holds the same number.
+    credit_tier: CostTier,
     /// Counts this settlement in flight until it is concluded or dropped.
     _slot: SettleSlot,
 }
+
+/// Tests only: a stand-in for the network a receipt settlement goes over.
+#[cfg(test)]
+type SettleTransport = Arc<dyn Fn(&str, &[u8]) -> Result<Vec<u8>, AdapterError> + Send + Sync>;
 
 /// A settlement's receipt, signed and ready to send.
 struct PreparedReceipt {
@@ -670,6 +770,89 @@ const AUDIT_COMPARE_CHARS: usize = 256;
 /// Serves kept for replay as audits (review round 3, D1), at most, and for how long. In memory
 /// only: a prompt kept for an audit is never written to disk, and goes once replayed or stale.
 const REPLAY_KEEP: usize = 32;
+
+thread_local! {
+    /// The providers (libp2p ids) the request this thread serves asked not to use
+    /// ([`ConsumerNode::complete_avoiding`]). Empty otherwise.
+    static AVOID: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(Default::default());
+}
+
+/// What the app is told about an answer's receipt once the provider answered it: its state, why it
+/// wasn't co-signed, and the credits counted (as [`ConsumerNode::record_contribution`] counts them,
+/// at the tier the co-signed receipt states, else the serve's own). A receipt reaches `Ok` only once
+/// both signatures checked out (`read_receipt_response`).
+fn answer_receipt_outcome(
+    outcome: &Result<openhydra_protocol::receipts::CoSignedReceipt, ReceiptFailure>,
+    settled_earlier: bool,
+    earlier_tier: CostTier,
+    own_tier: CostTier,
+    tokens: u64,
+) -> (&'static str, Option<String>, Option<u64>) {
+    let credits = |tier: CostTier| Some(openhydra_protocol::weight::credits_at_tier(tier, tokens));
+    if settled_earlier {
+        return ("co_signed", None, credits(earlier_tier));
+    }
+    match outcome {
+        Ok(receipt) => ("co_signed", None, credits(receipt.payload.credit_tier.unwrap_or(own_tier))),
+        Err(ReceiptFailure::Failed(e)) => ("not_co_signed", Some(format!("The computer that answered didn't sign it: {}", e.message())), None),
+        Err(ReceiptFailure::Behind(_)) => ("not_co_signed", Some("The computer that answered holds a later receipt, and this one couldn't be added to it.".into()), None),
+        Err(ReceiptFailure::PaidBehind(_)) => ("not_co_signed", Some("The computer that answered treated it as a paid receipt.".into()), None),
+    }
+}
+
+/// How long an answer waits to learn how its provider is connected (a reply that the event loop is
+/// too busy to give in this time is reported as not known).
+const PEER_PATH_WITHIN: Duration = Duration::from_secs(1);
+
+/// Whether a served answer is kept to be replayed to other providers as an audit (D1): a request
+/// that could be replayed, answered in text long enough to compare.
+fn keeps_for_replay(replayable: bool, summary: &ServeSummary, answer: &str) -> bool {
+    replayable && summary.tool_calls.is_empty() && answer.chars().count() >= MIN_REPLAY_ANSWER_CHARS
+}
+
+/// Sets [`AVOID`] for this thread and puts back what was there when dropped (also on a panic).
+struct AvoidScope(std::collections::HashSet<String>);
+
+impl AvoidScope {
+    fn set(avoid: std::collections::HashSet<String>) -> Self {
+        Self(AVOID.with(|a| a.replace(avoid)))
+    }
+}
+
+impl Drop for AvoidScope {
+    fn drop(&mut self) {
+        let prev = std::mem::take(&mut self.0);
+        AVOID.with(|a| *a.borrow_mut() = prev);
+    }
+}
+
+/// Whether a request for a model this machine's own provider shares asks only that provider, not the
+/// network: so it does when the model is shared on this machine only (Device or Private: its name
+/// isn't sent to a bootstrap, and no stranger announcing the same name takes it), unless the request
+/// itself avoids this machine's provider, which is the app's "Ask another computer": the person chose
+/// a computer on the network (18 Dec 2026). A Global model is looked up as any.
+fn own_provider_alone(own_serves: bool, own_global: bool, own_avoided: bool) -> bool {
+    own_serves && !own_global && !own_avoided
+}
+
+/// Whether this thread's request avoids `peer` ([`AVOID`]).
+fn avoided(peer: &str) -> bool {
+    AVOID.with(|a| a.borrow().contains(peer))
+}
+
+/// Take the providers in `avoid` out of `peers`; the error to fail with when that leaves none (and
+/// there were some).
+fn drop_avoided(peers: &mut Vec<DiscoveredPeer>, avoid: &std::collections::HashSet<String>, model: &str) -> Option<AdapterError> {
+    let before = peers.len();
+    peers.retain(|p| !avoid.contains(&p.libp2p_peer_id));
+    (peers.is_empty() && before > 0).then(|| avoided_all_error(model))
+}
+
+/// Every provider found for `model` is one the request asked not to use. Worded with "no provider"
+/// so the gateway reports it as `no_provider` (503).
+pub fn avoided_all_error(model: &str) -> AdapterError {
+    AdapterError::Route(format!("no provider of '{model}' other than the computer this request avoids is available right now"))
+}
 const REPLAY_TTL_MS: u64 = 60 * 60 * 1000;
 /// A replayable serve's prompt is at most this many bytes (larger ones are left alone).
 const REPLAY_MAX_PROMPT_BYTES: usize = 64 * 1024;
@@ -952,17 +1135,33 @@ fn card_alternatives(found: &[DiscoveredPeer], pinned: &std::collections::HashSe
 /// `AuthzError` and `scope_gate`), not the request: no credential, a revoked or expired one, one for
 /// another swarm or another peer, or a model not shared with this swarm.
 fn membership_refusal(e: &AdapterError) -> bool {
-    let AdapterError::Provider(m) = e else { return false };
+    // (Told as "closed" by a provider on the sharing-scheduler build, as a plain error by an older one.)
+    let (AdapterError::Provider(m) | AdapterError::Closed(m)) = e else { return false };
     let m = m.to_ascii_lowercase();
     ["membership credential is required", "not authorised", "credential authorises", "credential lacks", "not shared with your swarm"]
         .iter()
         .any(|needle| m.contains(needle))
 }
 
+/// Why a card's providers couldn't serve, as the card's error states it: [`card_failure_reason`] of
+/// the error, except that a request no provider took because every card provider told us it doesn't
+/// share the model ([`NOT_SHARED`], now or a moment ago: then it isn't asked again) is
+/// `not_sharing`, not `offline` (live run 18 Dec 2026, defect 5: an old public card for a model its
+/// computer had stopped sharing said that computer was offline, while it was answering). `said_so`
+/// tells whether a provider gave that answer.
+fn card_reason(e: &AdapterError, card_peers: &[DiscoveredPeer], said_so: &dyn Fn(&DiscoveredPeer) -> bool) -> &'static str {
+    match e {
+        AdapterError::Route(m) if m.contains("no provider") && !card_peers.is_empty() && card_peers.iter().all(said_so) => "not_sharing",
+        _ => card_failure_reason(e),
+    }
+}
+
 fn card_failure_reason(e: &AdapterError) -> &'static str {
     match e {
         AdapterError::Overloaded(_) | AdapterError::Busy(_) => "overloaded",
         AdapterError::Provider(m) if m.to_ascii_lowercase().contains("overloaded") => "overloaded",
+        AdapterError::Closed(_) if membership_refusal(e) => "refused",
+        AdapterError::Closed(_) => "closed",
         AdapterError::Provider(_) => "refused",
         _ => "offline",
     }
@@ -1017,12 +1216,26 @@ fn card_unavailable(
     }))
 }
 
+/// The model half of the "told closed" memory's key: the model, and for a holder card's route its
+/// key too, so a "closed" for one card (cancelled) doesn't hold back another card for the same
+/// model and provider.
+fn closed_key(model: &str, holder_key: &str) -> String {
+    if holder_key.is_empty() {
+        model.to_string()
+    } else {
+        format!("{model}\u{0}{holder_key}")
+    }
+}
+
 /// What happened to a card's provider, as [`card_unavailable`] says it (`reason` from
 /// [`card_failure_reason`], or `"expired"`).
 fn card_failure_what(private: bool, reason: &str, err: &AdapterError) -> String {
     let who = if private { "the swarm's provider" } else { "the card's provider" };
     match reason {
         "overloaded" => format!("{who} is busy (it turned the request away)"),
+        "closed" => format!("{who} isn't taking requests for it right now (it is paused, or doesn't share it at this hour)"),
+        // Its answer is the one it gives for every model it doesn't share: nothing more is known.
+        "not_sharing" => format!("{who} says it isn't sharing this model now"),
         // The provider's own words aren't passed on (they could say anything); they are logged.
         "refused" => {
             tracing::info!(provider_error = %err.message().chars().take(300).collect::<String>(), "a card's provider refused the request");
@@ -1031,6 +1244,24 @@ fn card_failure_what(private: bool, reason: &str, err: &AdapterError) -> String 
         "expired" => "the private card for it has expired; renew or remove it".to_string(),
         _ => format!("{who} is offline (it couldn't be reached)"),
     }
+}
+
+/// The error for a holder card's model whose computer couldn't serve: a card failure (no fallback),
+/// worded for a card that works as a key. "closed" covers a cancelled card too: the provider gives
+/// one answer for every reason (D21), so the wording names the possibilities.
+fn holder_card_unavailable(model: &str, reason: &str, err: &AdapterError, providers: Vec<String>) -> AdapterError {
+    let mut e = card_unavailable(model, true, reason, err, providers, 0, crate::cards::CardFallback::Never, false);
+    if let AdapterError::CardUnavailable(c) = &mut e {
+        let what = match reason {
+            "overloaded" => "the card's computer is busy (it turned the request away)",
+            "closed" | "not_sharing" => "the card's computer isn't taking requests with this card (it may have been cancelled, or the model is paused or not shared right now)",
+            "refused" => "the card's computer refused the request",
+            "expired" => "the card has expired; ask the person who sent it for a new one",
+            _ => "the card's computer is offline (it couldn't be reached)",
+        };
+        c.message = format!("{model}: {what}. A card that works as a key is used only with its own computer, so nothing else was tried.");
+    }
+    e
 }
 
 /// The error for a private card's model on a keyed private network ([`pooled_in_private_network`]),
@@ -1089,6 +1320,9 @@ fn add_own_models(providers: &mut Vec<openhydra_network::types::KnownProvider>, 
                 openhydra_peer_id: own.peer_id.clone(),
                 libp2p_peer_id: me.to_string(),
                 public_key: own.public_key.clone(),
+                updated_unix_ms: 0,
+                // This computer's own link for the model, as its provider states it.
+                source: own.sources.get(model).cloned().unwrap_or_default(),
             });
         }
     }
@@ -1100,6 +1334,11 @@ fn add_own_models(providers: &mut Vec<openhydra_network::types::KnownProvider>, 
 /// ask is cheap when it fails: one at a time, a refused loopback dial when the gateway knows where
 /// its provider listens (`--self-provider-addr`), else at once under the relayed-dial back-off.
 const OWN_MODELS_RETRY_MS: u64 = 2_000;
+/// How long this gateway remembers that its own provider stopped offering a model (as long as the
+/// network remembers a withdrawal, about).
+const OWN_WITHDRAWN_MEMORY_MS: u64 = 10 * 60 * 1000;
+/// At most this many such models are remembered.
+const MAX_OWN_WITHDRAWN: usize = 1024;
 
 /// How long a conversation stays with the provider that served it last. Engines evict an idle
 /// prompt cache; after this the conversation is placed like any other request.
@@ -1231,7 +1470,7 @@ pub fn rank_providers_with_reputation(
 /// word). The gate then depends on the policy's [`PolicyMode`]:
 ///
 /// * [`HardGate`](PolicyMode::HardGate) — a provider whose achieved assurance does not clear the
-///   policy's floors is **dropped** before scoring (AntSeed's `--require-verifier`). If none clear
+///   policy's floors is **dropped** before scoring. If none clear
 ///   it, routing is empty and the serve fails over to nothing (fail-closed) — the honest outcome
 ///   when a buyer demands a tier no reachable provider has proven.
 /// * [`VerifyButRoute`](PolicyMode::VerifyButRoute) — every compatible provider is kept and ranked
@@ -1289,7 +1528,7 @@ pub fn rank_providers_measured(
                 PolicyMode::HardGate => {
                     let achieved = AssuranceTier {
                         authenticity: achieved_authenticity(
-                            &provider_state_id(&p.peer_id, &p.public_key),
+                            &standing_id_of(p),
                             rep_model_key(&p.canonical_model_id, &p.model_id),
                         ),
                         privacy: PrivacyTier::None,
@@ -1307,7 +1546,9 @@ pub fn rank_providers_measured(
         .iter()
         .map(|p| PeerScoreInput {
             // Ranked (and matched back) by the 128-bit id: two providers sharing a 64-bit id stay apart.
-            peer_id: provider_state_id(&p.peer_id, &p.public_key),
+            // A key card's route by its own record's ([`standing_id_of`]): it neither borrows the
+            // public route's standing nor is confused with it.
+            peer_id: standing_id_of(p),
             // The round trip this node measured (libp2p ping), or [`UNMEASURED_RTT_MS`] when there
             // is none yet (an unconnected provider, a card not yet dialled): no measurement must
             // not look like the nearest provider there is.
@@ -1321,7 +1562,7 @@ pub fn rank_providers_measured(
             // record's own `reputation_score`: it isn't signed, so any provider could claim the top
             // and take the audit slots (review T2). A provider that failed *us* on this model ranks
             // below an untried one.
-            reputation: earned_reputation(&provider_state_id(&p.peer_id, &p.public_key), rep_model_key(&p.canonical_model_id, &p.model_id))
+            reputation: earned_reputation(&standing_id_of(p), rep_model_key(&p.canonical_model_id, &p.model_id))
                 .unwrap_or(50.0),
             bandwidth_mbps: 0.0,
             s2s_rtt_ms: 0.0,
@@ -1334,15 +1575,16 @@ pub fn rank_providers_measured(
         .filter_map(|ranked| {
             compatible
                 .iter()
-                .find(|p| provider_state_id(&p.peer_id, &p.public_key) == ranked.peer_id)
+                .find(|p| standing_id_of(p) == ranked.peer_id)
                 .map(|p| SelectedProvider {
                     libp2p_peer_id: p.libp2p_peer_id.clone(),
                     peer_id: p.peer_id.clone(),
-                    state_id: ranked.peer_id.clone(),
+                    state_id: provider_state_id(&p.peer_id, &p.public_key),
                     public_key: p.public_key.clone(),
                     model_id: p.model_id.clone(),
                     canonical_model_id: p.canonical_model_id.clone(),
                     swarm_public_key: p.swarm_public_key.clone(),
+                    holder_key: p.holder_key.clone(),
                 })
         })
         .collect();
@@ -1404,6 +1646,8 @@ pub fn request_completion(
                     card_fallback: None,
                     served_on: Default::default(),
                     auto_skipped: Vec::new(),
+                    facts: Default::default(),
+                    engine_gone: false,
                 })
             }
         }
@@ -1972,6 +2216,8 @@ fn dispatch_stream_slice(
                     card_fallback: None,
                     served_on: Default::default(),
                     auto_skipped: Vec::new(),
+                    facts: Default::default(),
+                    engine_gone: false,
                 }))
             }
             // A refusal is the first frame of the stream's opening reply (B3).
@@ -1992,12 +2238,17 @@ fn provider_error(msg: String, at_admission: bool) -> AdapterError {
         Some(rest) if !at_admission => AdapterError::Provider(format!("refused payment after the serve began: {rest}")),
         // Its serve pool was full (the provider's own shed reply, before anything was served).
         _ if at_admission && msg == SHED_REPLY => AdapterError::Overloaded(msg),
+        // It isn't taking requests for this model now (paused, off by schedule, not shared, or its
+        // group's gate said no). Only a refusal: after anything else it is an ordinary failure.
+        _ if at_admission && crate::serve::closed_reason(&msg).is_some() => {
+            AdapterError::Closed(crate::serve::closed_reason(&msg).unwrap_or_default().to_string())
+        }
         _ => AdapterError::Provider(msg),
     }
 }
 
 /// The text of a provider's shed reply to a request its full serve pool couldn't take.
-const SHED_REPLY: &str = "provider overloaded, retry";
+const SHED_REPLY: &str = crate::serve::BUSY_REPLY;
 
 /// How often, and how far apart, a stream whose held open was lost is asked for before the attempt
 /// gives up on that provider (its close then settles whatever the provider counted).
@@ -2297,6 +2548,13 @@ fn request_completion_streaming_paced(
     }
 }
 
+/// `(provider, model)` → `(announced_ms, told_ms, not_shared)`: see [`ConsumerNode`]'s `told_closed`.
+type ToldClosed = HashMap<(String, String), (u64, u64, bool)>;
+
+/// Provider (libp2p id) → when it was last asked, and its quote for each model: see
+/// [`ConsumerNode`]'s `prices`.
+type PriceBook = HashMap<String, (u64, std::collections::BTreeMap<String, crate::prices::Quoted>)>;
+
 /// A consumer node: discovers providers and serves completions over the swarm — the
 /// **synchronous core** the HTTP/SSE gateway wraps (`complete` blocks; the gateway calls
 /// it from a `spawn_blocking` task and streams the deltas).
@@ -2348,6 +2606,9 @@ pub struct ConsumerNode {
     /// The load each provider last reported with a finished serve, and when (unix ms), keyed by
     /// libp2p id: what [`spread_load`] compares.
     reported_load: Mutex<HashMap<String, (crate::serve::ProviderLoad, u64)>>,
+    /// What each card's computer last said about the model it answered for (cards contract, 11 Dec
+    /// 2026 §5), keyed by (libp2p id, model), and when: compared with the held cards for display only.
+    statements: Mutex<HashMap<(String, String), (crate::card_drift::ModelStatement, u64)>>,
     /// Serves this consumer has open at each provider right now, keyed by libp2p id.
     open_at: Mutex<HashMap<String, u32>>,
     /// Conversation → the provider that last served it and when (unix ms), so a conversation's next
@@ -2370,6 +2631,12 @@ pub struct ConsumerNode {
     /// Held while one request asks our own provider what it shares, so a burst of requests on an
     /// expired list makes one ask (the rest use the last answer) instead of each waiting on it.
     own_models_asking: std::sync::atomic::AtomicBool,
+    /// Models this machine's own provider shared with everyone and stopped offering (switched off, a
+    /// decision model, its engine gone), by when this gateway saw that in its answer: its own word,
+    /// so its announcement, still known on the network for a while, isn't listed (18 Dec 2026).
+    own_withdrawn: Mutex<HashMap<String, u64>>,
+    /// Each provider's stated source link, held a day before a change is taken (source pick, §4).
+    source_sticky: crate::source_pick::Sticky,
     /// Whether this gateway lists and routes its own provider's Device and Private models. Off on a
     /// gateway other machines can reach: those models are "this machine only", and its callers
     /// aren't this machine.
@@ -2402,6 +2669,13 @@ pub struct ConsumerNode {
     /// Providers (libp2p id) that answered a receipt batch as one that predates them → until when
     /// their receipts go one at a time.
     settle_batch_refused: Mutex<HashMap<String, u64>>,
+    /// Providers (libp2p id) that refused a receipt stating its credited tier as one that predates
+    /// it (0.3.25: "trailing bytes") → until when their receipts state none (and they book as before).
+    credit_tier_refused: Mutex<HashMap<String, u64>>,
+    /// Tests only: where receipt settlements go instead of the network (provider libp2p id, framed
+    /// request) → reply.
+    #[cfg(test)]
+    settle_transport: Mutex<Option<SettleTransport>>,
     /// `(provider libp2p id, model)` → when it last refused us over payment: tried last (and not
     /// audited) for [`PAYMENT_REFUSAL_TTL_MS`], so a consumer that doesn't pay its price doesn't ask
     /// it first on every request.
@@ -2410,6 +2684,24 @@ pub struct ConsumerNode {
     /// anything (round 8 T8-3). Tried last for [`UNAVAILABLE_RANK_LAST_MS`]; a second within
     /// [`UNAVAILABLE_REPEAT_MS`] costs reputation.
     unavailable: Mutex<HashMap<(String, String), u64>>,
+    /// Providers that told us "closed" for a model (sharing scheduler): `(provider, model)` to the
+    /// announcement we had of it then (its `announced_ms`, by its clock) and when it said so (ours).
+    /// It is skipped until a newer announcement of it arrives.
+    told_closed: Mutex<ToldClosed>,
+    /// What providers say they charge ([`crate::prices`]): provider (libp2p id) → when it was last
+    /// asked, and its quote for each model. Their own claims; nothing is charged from them.
+    prices: Mutex<PriceBook>,
+    /// A round of asking providers for prices is running.
+    prices_refreshing: std::sync::atomic::AtomicBool,
+    /// Payment channels (x402 `batch-settlement` on Solana): this node's buyer desk. With it, an
+    /// answer from a provider it has a channel with, at that provider's price, is paid after it is
+    /// given, by a voucher in its receipt. None: answers are settled in credit only.
+    payment_channels: Option<Mutex<crate::paychan::buyer::Buyer<crate::http::ReqwestClient>>>,
+    /// The input tokens each answer's engine counted (from its `Done` frame), by serve nonce, until
+    /// the answer is settled: a paid receipt charges for them. With when it was noted.
+    serve_inputs: Mutex<HashMap<[u8; 16], (u64, u64)>>,
+    /// One paid settlement at a time per provider: each voucher builds on the one before.
+    paid_turns: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Per private card model: when its swarm's provider last refused us (a revoked membership, say)
     /// or couldn't be reached, and for how long `auto` leaves it out ([`CARD_REFUSED_SKIP_MS`],
     /// [`CARD_OFFLINE_SKIP_MS`]). Review 11 Nov: a revoked member's `auto` tried the refused card
@@ -2566,6 +2858,12 @@ const UNREACHABLE_RETRY_WAITS: [std::time::Duration; 10] = {
 /// dial (the relay-forward timeout), so a provider that takes that long to become reachable is still
 /// served, while one that does sooner is served sooner.
 const UNREACHABLE_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+/// The same for a card's own computers (a card names them; nobody else is looked for): enough for one
+/// that has just started to get its relay reservation (0.5 + 1 + 1 + 1 + 2 + 2 s of waits), not the
+/// 30 s a provider found by discovery may need (Linux confirm run 11 Dec: an offline key card's
+/// computer took 60–80 s to be reported). A slow but reachable relayed connection isn't affected:
+/// its dial waits for it; this budget only follows a dial that failed outright.
+const CARD_UNREACHABLE_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Did this attempt fail because every provider's dial failed outright (none reachable yet), as
 /// opposed to no provider at all or a provider's own error?
@@ -2578,6 +2876,30 @@ fn is_unreachable_dial(e: &AdapterError) -> bool {
 /// error says (a poll that lost the connection carries the dial error too).
 fn attempt_not_reachable_yet(opened: bool, e: &AdapterError) -> bool {
     !opened && is_unreachable_dial(e)
+}
+
+/// The reason of a provider's one generic refusal (provider D21): an unknown or unshared model, and
+/// every failure of a card that works as a key, byte for byte the same.
+const NOT_SHARED: &str = "not shared";
+
+/// The answer when every provider asked said "closed", with each one's reason. All of them the
+/// generic refusal: said as for a model nobody serves ("no provider", the answer the cards review
+/// settled for a gateway without the key; live run 10 Dec, defect 6: it read "paused, or doesn't
+/// share it at this hour", which none of them said).
+fn closed_outcome(model: &str, reasons: &[&str]) -> AdapterError {
+    if !reasons.is_empty() && reasons.iter().all(|r| *r == NOT_SHARED) {
+        return AdapterError::Route(format!("no provider for model '{model}'"));
+    }
+    all_closed_error(model, reasons.len())
+}
+
+/// Every provider of `model` we know of said it isn't taking requests now.
+fn all_closed_error(model: &str, providers: usize) -> AdapterError {
+    AdapterError::Closed(if providers == 1 {
+        format!("the only provider of '{model}' isn't taking requests right now (it is paused, or doesn't share it at this hour)")
+    } else {
+        format!("none of the {providers} providers of '{model}' is taking requests right now (each is paused, or doesn't share it at this hour)")
+    })
 }
 
 /// How a pass whose candidates all failed (nothing streamed) ends: `AllShed` when every attempt was
@@ -2601,6 +2923,42 @@ fn failure_costs_reputation(self_serve: bool, refused: bool, cancelled: bool, sh
     let excused = shed || (unreachable && !missed_again);
     !self_serve && !refused && !cancelled && !excused
 }
+
+/// A provider is asked for its prices again after this long.
+pub const PRICE_TTL_MS: u64 = 10 * 60 * 1000;
+/// At most this many providers are asked for prices in one round (each waits up to 3 s).
+pub const PRICE_ASKS_PER_ROUND: usize = 16;
+/// The largest answer to a price request read, and the most models taken from one.
+const MAX_PRICE_ANSWER_BYTES: usize = 512 * 1024;
+
+/// A provider's answer to a price request: `{"quotes": {model: x402 PaymentRequired}}`. Kept: the
+/// quotes that read as such ([`crate::prices::read_quote`]) for models in `serves` (what this node
+/// knows the provider to serve). Anything else (an older provider's reply, junk) is no prices.
+fn read_price_answer(bytes: &[u8], serves: &std::collections::BTreeSet<String>) -> std::collections::BTreeMap<String, crate::prices::Quoted> {
+    let mut out = std::collections::BTreeMap::new();
+    if bytes.len() > MAX_PRICE_ANSWER_BYTES {
+        return out;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(bytes) else { return out };
+    let Some(quotes) = v.get("quotes").and_then(Value::as_object) else { return out };
+    for (model, quote) in quotes {
+        if serves.contains(model) {
+            if let Some(q) = crate::prices::read_quote(quote, model) {
+                out.insert(model.clone(), q);
+            }
+        }
+    }
+    out
+}
+
+/// A provider that told us "closed" is forgotten after this long whatever its record says (well past
+/// the 300 s a withdrawn record can linger).
+const CLOSED_FORGET_MS: u64 = 15 * 60 * 1000;
+/// How long a provider known only from a card (no announcement time to compare) is skipped after it
+/// told us "closed": a little over one re-announce interval.
+const CLOSED_UNDATED_MS: u64 = 130 * 1000;
+/// At most this many `(provider, model)` pairs are remembered as closed.
+const MAX_TOLD_CLOSED: usize = 4096;
 
 /// The first wait after a pass in which every provider shed the request (its serve workers were all
 /// busy); each later wait doubles, up to [`SHED_RETRY_MAX`], with ±25% jitter so requests waiting on
@@ -2637,6 +2995,7 @@ fn next_shed_wait(backoff: &mut std::time::Duration, waited: std::time::Duration
 /// - Nothing is retried once output reached the client (`Fatal`), or after the client left.
 fn run_passes(
     model: &str,
+    unreachable_budget: std::time::Duration,
     pass: &mut dyn FnMut(bool) -> AttemptOutcome,
     cancel: &dyn Fn() -> bool,
     elapsed: &dyn Fn() -> std::time::Duration,
@@ -2688,7 +3047,7 @@ fn run_passes(
                 // than fail the request. Only when no provider could be reached at all, and
                 // nothing has been streamed.
                 let since = bypassed.unwrap_or_default();
-                match next_unreachable_wait(&mut unreachable_waits, elapsed().saturating_sub(since), false) {
+                match next_unreachable_wait(&mut unreachable_waits, elapsed().saturating_sub(since), false, unreachable_budget) {
                     Some(w) => {
                         tracing::info!(model, wait_ms = w.as_millis() as u64, "provider not reachable yet; looking again shortly");
                         // Its client may have left while we waited (L6).
@@ -2736,11 +3095,12 @@ fn next_unreachable_wait(
     waits: &mut std::slice::Iter<'_, std::time::Duration>,
     elapsed: std::time::Duration,
     cancelled: bool,
+    budget: std::time::Duration,
 ) -> Option<std::time::Duration> {
     if cancelled {
         return None;
     }
-    waits.next().copied().filter(|w| elapsed + *w <= UNREACHABLE_RETRY_BUDGET)
+    waits.next().copied().filter(|w| elapsed + *w <= budget)
 }
 
 enum AttemptOutcome {
@@ -2779,6 +3139,7 @@ impl ConsumerNode {
             stats: None,
             self_provider: None,
             reported_load: Mutex::new(HashMap::new()),
+            statements: Mutex::new(HashMap::new()),
             open_at: Mutex::new(HashMap::new()),
             affinity: Mutex::new(HashMap::new()),
             buffered_only: Mutex::new(std::collections::HashSet::new()),
@@ -2786,6 +3147,8 @@ impl ConsumerNode {
             cards: None,
             own_models: Mutex::new(None),
             own_models_asking: std::sync::atomic::AtomicBool::new(false),
+            own_withdrawn: Mutex::new(HashMap::new()),
+            source_sticky: Default::default(),
             own_models_allowed: true,
             seeds: None,
             creds: None,
@@ -2794,9 +3157,18 @@ impl ConsumerNode {
             settlement_chain: None,
             settle_queues: Mutex::new(HashMap::new()),
             settle_batch_refused: Mutex::new(HashMap::new()),
+            credit_tier_refused: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            settle_transport: Mutex::new(None),
             settles_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             payment_refusals: Mutex::new(HashMap::new()),
             unavailable: Mutex::new(HashMap::new()),
+            told_closed: Mutex::new(HashMap::new()),
+            prices: Mutex::new(HashMap::new()),
+            prices_refreshing: std::sync::atomic::AtomicBool::new(false),
+            payment_channels: None,
+            serve_inputs: Mutex::new(HashMap::new()),
+            paid_turns: Mutex::new(HashMap::new()),
             card_misses: Mutex::new(HashMap::new()),
             served_ok: Mutex::new(HashMap::new()),
             writer_candidates: Mutex::new(HashMap::new()),
@@ -3076,6 +3448,25 @@ impl ConsumerNode {
         self
     }
 
+    /// This machine's own provider (libp2p id), when it also serves.
+    pub fn self_provider(&self) -> Option<&str> {
+        self.self_provider.as_deref()
+    }
+
+    /// Whether this machine's own provider says, now, that it serves `model` (by the name it serves
+    /// it under). A provider that doesn't answer serves nothing. Blocking: it may ask it.
+    pub fn serves_here(&self, model: &str) -> bool {
+        self.own_peer_for(model, now_unix_ms()).is_some()
+    }
+
+    /// Whether this machine's own provider says `model` (by its network name) is a decision model
+    /// its engine has: one that doesn't chat, so it is neither shared nor looked for elsewhere
+    /// (18 Dec 2026). A provider that doesn't answer, or an older one, says none. Blocking: it may
+    /// ask it.
+    pub fn decision_here(&self, model: &str) -> bool {
+        self.self_provider.is_some() && self.own_models(now_unix_ms()).is_some_and(|m| m.decision.iter().any(|d| d == model))
+    }
+
     /// Whether this gateway may list and route its own provider's Device and Private models
     /// (builder form; on by default). A gateway other machines reach turns it off.
     pub fn with_own_models(mut self, allowed: bool) -> Self {
@@ -3214,6 +3605,7 @@ impl ConsumerNode {
             stats: None,
             self_provider: None,
             reported_load: Mutex::new(HashMap::new()),
+            statements: Mutex::new(HashMap::new()),
             open_at: Mutex::new(HashMap::new()),
             affinity: Mutex::new(HashMap::new()),
             buffered_only: Mutex::new(std::collections::HashSet::new()),
@@ -3221,6 +3613,8 @@ impl ConsumerNode {
             cards: None,
             own_models: Mutex::new(None),
             own_models_asking: std::sync::atomic::AtomicBool::new(false),
+            own_withdrawn: Mutex::new(HashMap::new()),
+            source_sticky: Default::default(),
             own_models_allowed: true,
             seeds: None,
             creds: None,
@@ -3229,9 +3623,18 @@ impl ConsumerNode {
             settlement_chain: None,
             settle_queues: Mutex::new(HashMap::new()),
             settle_batch_refused: Mutex::new(HashMap::new()),
+            credit_tier_refused: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            settle_transport: Mutex::new(None),
             settles_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             payment_refusals: Mutex::new(HashMap::new()),
             unavailable: Mutex::new(HashMap::new()),
+            told_closed: Mutex::new(HashMap::new()),
+            prices: Mutex::new(HashMap::new()),
+            prices_refreshing: std::sync::atomic::AtomicBool::new(false),
+            payment_channels: None,
+            serve_inputs: Mutex::new(HashMap::new()),
+            paid_turns: Mutex::new(HashMap::new()),
             card_misses: Mutex::new(HashMap::new()),
             served_ok: Mutex::new(HashMap::new()),
             writer_candidates: Mutex::new(HashMap::new()),
@@ -3423,6 +3826,42 @@ impl ConsumerNode {
     /// score decayed to now, and the tier from [`authenticity_of`](Self::authenticity_of). With a
     /// week's half-life the decayed score moves slowly (about a tenth of a point per half hour
     /// near the top). The standing score as of the last outcome is reported beside it.
+    /// The source link picked for each model name (model-source-link §4): this computer's own link,
+    /// then an imported card's provider's, then other computers' when they agree. Display only:
+    /// nothing that routes, trusts or pays reads it (S14).
+    pub fn model_source_picks(&self) -> std::collections::BTreeMap<String, crate::source_pick::SourcePick> {
+        let now = now_unix_ms();
+        let own: std::collections::BTreeMap<String, String> = self.own_models(now).map(|m| m.sources).unwrap_or_default();
+        let mut cards = std::collections::BTreeMap::new();
+        for card in self.cards.as_ref().map(|c| c.valid_cards(now)).unwrap_or_default() {
+            if let Some(l) = card.source_link() {
+                cards.entry(card.model_id.clone()).or_insert_with(|| l.to_link());
+            }
+        }
+        let me = self.self_provider.clone().unwrap_or_default();
+        let mut others: Vec<(String, String, String)> = self
+            .net
+            .known_providers()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.libp2p_peer_id != me)
+            .map(|p| (p.libp2p_peer_id, p.model_id, p.source))
+            .collect();
+        if let Some(c) = &self.cards {
+            others.extend(c.swarm_sources(now).into_iter().filter(|(p, _, _)| *p != me));
+        }
+        crate::source_pick::pick_all(&self.source_sticky, &own, &cards, &others, now)
+    }
+
+    /// Publish [`Self::model_source_picks`] to the status endpoint (`/status/sources`).
+    pub fn publish_model_sources(&self) {
+        if let Some(stats) = &self.stats {
+            stats.publish_card_drift(self.card_drift(now_unix_ms()));
+            stats.publish_model_sources(self.model_source_picks());
+            stats.publish_group_models(self.cards.as_ref().map(|c| c.group_listed_models()).unwrap_or_default());
+        }
+    }
+
     pub fn economy_snapshot(&self) -> (Vec<crate::status::RepEntry>, Vec<crate::status::CreditEntry>) {
         let now = now_unix_ms();
         // Crypto-rail voucher: cumulative net owed per `(peer, model)`. Snapshotted under its own
@@ -3481,6 +3920,9 @@ impl ConsumerNode {
         let round = |x: f64| (x * 10.0).round() / 10.0;
         let reputation = scores
             .into_iter()
+            // A key card's record (review finding 1) is this gateway's private bookkeeping for its
+            // card, not the provider's standing: it isn't listed beside the public one.
+            .filter(|(key, _, _)| !split_reputation_key(key).is_some_and(|(peer, _)| is_key_card_standing(peer)))
             .map(|(key, standing, score)| {
                 // Phase 4a: the map key is the composite `(peer, model)` — split it back for display.
                 // A key without the separator (should not occur post-migration) degrades gracefully
@@ -3610,6 +4052,30 @@ impl ConsumerNode {
         }
     }
 
+    /// Tests: give `(state_id, model)` the standing a provider earns on its public route here by
+    /// serving well and passing audits (A1, "ReputationRedundant"), as of `at`.
+    #[cfg(test)]
+    pub(crate) fn earn_public_standing_for_test(&self, state_id: &str, model: &str, at: u64) {
+        for i in 0..30 {
+            self.record_outcome(state_id, model, VerificationOutcome::Honored, at + i);
+        }
+        for i in 0..12 {
+            self.record_audit(state_id, model, AuditClass::Pass, false, at + i);
+        }
+    }
+
+    /// Tests: when the record for `(peer, model)` last changed, if there is one.
+    #[cfg(test)]
+    pub(crate) fn standing_updated_at_for_test(&self, peer: &str, model: &str) -> Option<u64> {
+        self.reputation.lock().unwrap().get(&reputation_key(peer, model)).map(|t| t.last_update_ms())
+    }
+
+    /// Tests: the tier this gateway's routing and pricing see for `(peer, model)`.
+    #[cfg(test)]
+    pub(crate) fn authenticity_for_test(&self, peer: &str, model: &str) -> AuthenticityTier {
+        self.authenticity_of(peer, model, now_unix_ms())
+    }
+
     /// Accrue this serve's authenticity-gated amount into the per-`(peer, model)` crypto-rail
     /// **voucher** (UNIFIED_TRUST_STACK crypto sequence step 3). The rate is capped at the *achieved*
     /// authenticity tier ([`gated_accrual`] over the handle-implied claimed tier — the same H1/H3
@@ -3737,6 +4203,38 @@ impl ConsumerNode {
     /// Whether `provider` shed or missed a request of ours for `model` within
     /// [`UNAVAILABLE_RANK_LAST_MS`] (it is then tried last).
     /// Remember the load `provider` reported with a serve that just ended.
+    /// Keep what `provider` said about `model` on its answer (only what a card could carry), for
+    /// [`Self::card_drift`]. Bounded: the stalest goes first.
+    fn note_statement(&self, provider: &str, model: &str, statement: crate::card_drift::ModelStatement, now: u64) {
+        // Every serve asks; only a card's computer's answer is compared with anything.
+        if !self.holds_card_from(provider, model, now) {
+            return;
+        }
+        let statement = statement.checked().for_wire();
+        let mut m = self.statements.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (provider.to_string(), model.to_string());
+        if m.len() >= crate::card_drift::MAX_STATEMENTS && !m.contains_key(&key) {
+            if let Some(oldest) = m.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone()) {
+                m.remove(&oldest);
+            }
+        }
+        m.insert(key, (statement, now));
+    }
+
+    /// Whether this node holds a usable card from `provider` for `model`: then it keeps what the
+    /// provider says about the model on its answers ([`crate::serve::ACCEPTS_STATEMENT`]).
+    fn holds_card_from(&self, provider: &str, model: &str, now: u64) -> bool {
+        self.cards.as_ref().is_some_and(|c| c.valid_cards(now).iter().any(|card| card.libp2p_peer_id == provider && card.model_id == model))
+    }
+
+    /// The held cards whose computer, on its last answer, described the model differently (display
+    /// only: never routes, refuses or scores).
+    pub fn card_drift(&self, now: u64) -> Vec<crate::card_drift::CardDrift> {
+        let cards = self.cards.as_ref().map(|c| c.valid_cards(now)).unwrap_or_default();
+        let m = self.statements.lock().unwrap_or_else(|e| e.into_inner());
+        crate::card_drift::drift_of(&cards, &|p, model| m.get(&(p.to_string(), model.to_string())).cloned())
+    }
+
     fn note_load(&self, provider: &str, load: crate::serve::ProviderLoad, now: u64) {
         let mut m = self.reported_load.lock().unwrap_or_else(|e| e.into_inner());
         if m.len() >= MAX_LOAD_REPORTS && !m.contains_key(provider) {
@@ -3787,6 +4285,296 @@ impl ConsumerNode {
     fn open_serve(&self, provider: &str) -> OpenServe<'_> {
         *self.open_at.lock().unwrap_or_else(|e| e.into_inner()).entry(provider.to_string()).or_insert(0) += 1;
         OpenServe { consumer: self, provider: provider.to_string() }
+    }
+
+    /// Ask the providers this node knows of what they charge, those not asked in the last
+    /// [`PRICE_TTL_MS`], at most [`PRICE_ASKS_PER_ROUND`] a round, and keep their answers. One round
+    /// at a time; a provider that doesn't answer (or predates prices) is remembered as pricing
+    /// nothing until asked again. Blocks while it asks: call it off the request path.
+    pub fn refresh_prices(&self, now: u64) -> usize {
+        use std::sync::atomic::Ordering;
+        if self.prices_refreshing.swap(true, Ordering::SeqCst) {
+            return 0;
+        }
+        struct Done<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _done = Done(&self.prices_refreshing);
+        // Who serves what, as this node knows it: a quote counts only for a model its provider is
+        // known to serve.
+        let mut serves: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+        for p in self.net.known_providers().unwrap_or_default() {
+            if !openhydra_network::fence::peer_blocked(&p.libp2p_peer_id) {
+                serves.entry(p.libp2p_peer_id).or_default().insert(p.model_id);
+            }
+        }
+        let due: Vec<String> = {
+            let mut kept = self.prices.lock().unwrap_or_else(|e| e.into_inner());
+            kept.retain(|peer, _| serves.contains_key(peer));
+            let mut due: Vec<String> = serves.keys().filter(|peer| kept.get(*peer).is_none_or(|(at, _)| now.saturating_sub(*at) > PRICE_TTL_MS)).cloned().collect();
+            due.sort();
+            due.truncate(PRICE_ASKS_PER_ROUND);
+            due
+        };
+        for peer in &due {
+            let answer = self.net.proxy_forward_timeout(peer.clone(), vec![crate::provider::PRICE_REQUEST], std::time::Duration::from_secs(3)).ok();
+            let quotes = answer.as_deref().map(|bytes| read_price_answer(bytes, &serves[peer])).unwrap_or_default();
+            self.prices.lock().unwrap_or_else(|e| e.into_inner()).insert(peer.clone(), (now, quotes));
+        }
+        due.len()
+    }
+
+    /// How many providers a round of [`Self::refresh_prices`] would ask now: those known to serve
+    /// something whose prices were never asked, or asked longer ago than [`PRICE_TTL_MS`].
+    pub fn prices_due(&self, now: u64) -> usize {
+        let peers: std::collections::BTreeSet<String> =
+            self.net.known_providers().unwrap_or_default().into_iter().map(|p| p.libp2p_peer_id).filter(|p| !openhydra_network::fence::peer_blocked(p)).collect();
+        let kept = self.prices.lock().unwrap_or_else(|e| e.into_inner());
+        peers.iter().filter(|peer| kept.get(*peer).is_none_or(|(at, _)| now.saturating_sub(*at) > PRICE_TTL_MS)).count()
+    }
+
+    /// Whether a round of [`Self::refresh_prices`] is running.
+    pub fn prices_refreshing(&self) -> bool {
+        self.prices_refreshing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Pay providers from payment channels through `buyer` (see the `payment_channels` field).
+    pub fn with_payment_channels(mut self, buyer: crate::paychan::buyer::Buyer<crate::http::ReqwestClient>) -> Self {
+        self.payment_channels = Some(Mutex::new(buyer));
+        self
+    }
+
+    fn buyer(&self) -> Option<std::sync::MutexGuard<'_, crate::paychan::buyer::Buyer<crate::http::ReqwestClient>>> {
+        self.payment_channels.as_ref().map(|b| b.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// The channel offer `provider` (its libp2p id) made in its latest quote, if any.
+    fn channel_offer_of(&self, provider: &str) -> Option<crate::paychan::wire::Requirements> {
+        let kept = self.prices.lock().unwrap_or_else(|e| e.into_inner());
+        kept.get(provider)?.1.values().find_map(|q| q.channel_offer.clone())
+    }
+
+    /// `provider`'s quote for `model`, if it has one.
+    fn quote_of(&self, provider: &str, model: &str) -> Option<crate::prices::Quoted> {
+        self.prices.lock().unwrap_or_else(|e| e.into_inner()).get(provider)?.1.get(model).cloned()
+    }
+
+    /// Send a payment-channel message to `provider` and read its x402 settlement response.
+    fn paychan_round_trip(&self, provider: &str, payload: &crate::paychan::wire::PaymentPayload) -> Result<crate::paychan::wire::SettlementResponse, String> {
+        let mut framed = vec![crate::provider::PAYCHAN_REQUEST];
+        framed.extend_from_slice(&serde_json::to_vec(payload).map_err(|e| e.to_string())?);
+        // Opening sends a transaction and waits for it to confirm: allow for that.
+        let reply = self.net.proxy_forward_timeout(provider.to_string(), framed, std::time::Duration::from_secs(90)).map_err(|e| format!("the provider didn't answer: {e}"))?;
+        serde_json::from_slice(&reply).map_err(|_| "the provider's answer isn't an x402 settlement response (does it take payment from channels?)".to_string())
+    }
+
+    /// Open a payment channel with `provider` (its libp2p id) holding `amount` of its offer's token
+    /// from this node's wallet, or top up the one there is. The provider's quote must offer
+    /// channels (ask for prices first). The deposit is checked on chain before it is counted.
+    pub fn open_channel(&self, provider: &str, amount: u64) -> Result<crate::paychan::buyer::ChannelView, String> {
+        if self.payment_channels.is_none() {
+            return Err("this node has no wallet for payment channels".into());
+        }
+        let offer = self.channel_offer_of(provider).ok_or("that provider's quote offers no payment channels (or its prices haven't been asked yet)")?;
+        let pending = self.buyer().ok_or("this node has no wallet for payment channels")?.deposit(provider, &offer, amount)?;
+        let answer = self.paychan_round_trip(provider, &pending.payload)?;
+        let view = self.buyer().ok_or("no wallet")?.deposited(pending, &answer)?;
+        // It refused us its priced models for want of a channel (or of what was in it): not now.
+        self.payment_refusals.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _), _| p != provider);
+        Ok(view)
+    }
+
+    /// Ask `provider` to close the channel now and return what is unspent (no grace period). A
+    /// provider that won't: [`crate::paychan::buyer::Buyer::leave`] closes it without it.
+    pub fn close_channel(&self, provider: &str) -> Result<(), String> {
+        let request = self.buyer().ok_or("this node has no wallet for payment channels")?.refund_request(provider)?;
+        let answer = self.paychan_round_trip(provider, &request)?;
+        self.buyer().ok_or("no wallet")?.refunded(provider, &answer)
+    }
+
+    /// This node's payment channels.
+    pub fn channels(&self) -> Option<Vec<crate::paychan::buyer::ChannelView>> {
+        Some(self.buyer()?.views())
+    }
+
+    /// Note the input tokens the engine counted for the answer under `nonce` (from its `Done`).
+    fn note_input(&self, nonce: [u8; 16], input: Option<u64>) {
+        let Some(input) = input else { return };
+        if self.payment_channels.is_none() {
+            return;
+        }
+        let now = now_unix_ms();
+        let mut inputs = self.serve_inputs.lock().unwrap_or_else(|e| e.into_inner());
+        inputs.retain(|_, (_, at)| now.saturating_sub(*at) < 30 * 60 * 1000);
+        if inputs.len() < 10_000 {
+            inputs.insert(nonce, (input, now));
+        }
+    }
+
+    /// Pay for the answer under `nonce` from the channel with its provider, if it is a paid one: a
+    /// user's answer, from a provider with a price for the model and a channel offer, with which this
+    /// node has a channel under that offer, whose input tokens were counted when input has a price.
+    /// Returns false when it isn't (it is settled in credit as before). The settlement runs on its
+    /// own thread, one at a time per provider: sign the voucher for the channel's confirmed total
+    /// plus this answer's charge, sign the receipt carrying it, send it (again, unchanged, if the
+    /// provider can't be reached), and confirm the total once the receipt comes back co-signed.
+    fn settle_paid(self: &Arc<Self>, provider: &SelectedProvider, output: u64, nonce: [u8; 16], purpose: SettlePurpose) -> bool {
+        if purpose != SettlePurpose::User || self.payment_channels.is_none() {
+            return false;
+        }
+        let seller = provider.libp2p_peer_id.clone();
+        let Some(quote) = self.quote_of(&seller, &provider.model_id) else { return false };
+        let Some(offer) = quote.channel_offer.clone() else { return false };
+        if !self.buyer().is_some_and(|b| b.pays(&seller, &offer)) {
+            return false;
+        }
+        let input = self.serve_inputs.lock().unwrap_or_else(|e| e.into_inner()).remove(&nonce).map(|(n, _)| n);
+        if quote.price.in_micros > 0 && input.is_none() {
+            tracing::info!(provider = %provider.peer_id, "the engine didn't count this answer's input tokens; settled in credit, not paid");
+            return false;
+        }
+        let input = input.unwrap_or(0);
+        let Some(charge) = quote.price.charge(input, output) else { return false };
+        let (Ok(provider_pub), Ok(consumer_pub)) = (hex::decode(&provider.public_key), self.net.public_key_bytes()) else { return false };
+        let node = Arc::clone(self);
+        let (model, canonical, peer) = (provider.model_id.clone(), provider.canonical_model_id.clone(), provider.peer_id.clone());
+        std::thread::spawn(move || {
+            let turn = Arc::clone(node.paid_turns.lock().unwrap_or_else(|e| e.into_inner()).entry(seller.clone()).or_default());
+            let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+            let sign_voucher = |m: &[u8]| -> Result<[u8; 64], String> { node.net.sign(m)?.try_into().map_err(|_| "a signature of the wrong size".to_string()) };
+            let sign = |m: &[u8]| node.net.sign(m).unwrap_or_default();
+            // At most twice, the provider's count is ahead of ours (a reply we never got): we take
+            // it up to our own signature and pay again on top of it.
+            for _resync in 0..3 {
+                let paid = match node.buyer().map(|mut b| b.pay(&seller, charge, &sign_voucher)) {
+                    Some(Ok(p)) => p,
+                    Some(Err(e)) => return tracing::warn!(provider = %peer, error = %e, "couldn't pay for an answer from the channel"),
+                    None => return,
+                };
+                let (channel, total, voucher) = paid;
+                let priced = openhydra_protocol::receipts::PricedCharge { in_per_mtok: quote.price.in_micros, out_per_mtok: quote.price.out_micros, charge, channel, voucher };
+                let request = crate::receipt::sign_receipt_request(
+                    &sign, &provider_pub, &consumer_pub, &model, input + output, nonce, now_unix_ms(), &canonical, Some(total), None, None,
+                    Some(crate::receipt::PaidAnswer { completion_tokens: output, priced }), None,
+                );
+                let request = match request {
+                    Ok(r) => r,
+                    Err(e) => return tracing::warn!(provider = %peer, error = %e, "couldn't sign a paid receipt"),
+                };
+                // Sent again, unchanged, if the provider can't be reached: its replay cache answers a
+                // request it already co-signed.
+                let mut outcome = Err(crate::receipt::ReceiptFailure::Failed(AdapterError::Http("not sent".into())));
+                for _ in 0..3 {
+                    match node.net.proxy_forward_timeout(seller.clone(), request.framed.clone(), std::time::Duration::from_secs(20)) {
+                        Ok(reply) => {
+                            outcome = crate::receipt::read_receipt_response(&request, &reply).map(|_| ());
+                            break;
+                        }
+                        Err(e) => outcome = Err(crate::receipt::ReceiptFailure::Failed(AdapterError::Http(e.to_string()))),
+                    }
+                }
+                match outcome {
+                    Ok(()) => {
+                        match node.buyer().map(|mut b| b.paid(&seller, total, charge)) {
+                            Some(Ok(())) => tracing::info!(provider = %peer, charge, total, input, output, "answer paid from the channel"),
+                            Some(Err(e)) => tracing::warn!(provider = %peer, error = %e, "a paid receipt came back, but the channel's count disagrees"),
+                            None => {}
+                        }
+                        return;
+                    }
+                    Err(crate::receipt::ReceiptFailure::PaidBehind(corrective)) => {
+                        let adopted = serde_json::from_slice::<serde_json::Value>(&corrective)
+                            .ok()
+                            .and_then(|v| {
+                                let state: crate::paychan::wire::ChannelState = serde_json::from_value(v.get("channelState")?.clone()).ok()?;
+                                let proof: crate::paychan::wire::VoucherState = serde_json::from_value(v.get("voucherState")?.clone()).ok()?;
+                                Some((state, proof))
+                            })
+                            .ok_or_else(|| "the provider's corrective answer isn't readable".to_string())
+                            .and_then(|(state, proof)| node.buyer().ok_or("no wallet")?.adopt(&seller, &state, &proof));
+                        match adopted {
+                            Ok(()) => tracing::info!(provider = %peer, "caught up with the provider's count of the channel; paying again"),
+                            Err(e) => return tracing::warn!(provider = %peer, error = %e, "the provider's count of the channel can't be taken"),
+                        }
+                    }
+                    // The voucher stays counted as at risk: the provider may have it.
+                    Err(e) => {
+                        let e = match e {
+                            crate::receipt::ReceiptFailure::Failed(e) => e.to_string(),
+                            _ => "the provider holds a later receipt".into(),
+                        };
+                        return tracing::warn!(provider = %peer, charge, total, error = %e, "an answer's payment wasn't taken");
+                    }
+                }
+            }
+        });
+        true
+    }
+
+    /// What is known of prices now: model → each provider's quote, cheapest first (by input price,
+    /// then output).
+    pub fn price_list(&self) -> std::collections::BTreeMap<String, Vec<(String, crate::prices::Quoted)>> {
+        let kept = self.prices.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: std::collections::BTreeMap<String, Vec<(String, crate::prices::Quoted)>> = Default::default();
+        for (peer, (_, quotes)) in kept.iter() {
+            for (model, q) in quotes {
+                out.entry(model.clone()).or_default().push((peer.clone(), q.clone()));
+            }
+        }
+        for offers in out.values_mut() {
+            offers.sort_by(|a, b| (a.1.price.in_micros, a.1.price.out_micros, &a.0).cmp(&(b.1.price.in_micros, b.1.price.out_micros, &b.0)));
+        }
+        out
+    }
+
+    /// `provider` told us "closed" for `model`; `announced_ms` is the announcement of it we acted on.
+    /// Tests only: the serve path calls [`Self::note_closed_why`].
+    #[cfg(test)]
+    fn note_closed(&self, provider: &str, model: &str, announced_ms: u64, now: u64) {
+        self.note_closed_why(provider, model, announced_ms, now, false);
+    }
+
+    /// `note_closed`, keeping whether its reason was the generic refusal (`not_shared`).
+    fn note_closed_why(&self, provider: &str, model: &str, announced_ms: u64, now: u64, not_shared: bool) {
+        let mut m = self.told_closed.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() >= MAX_TOLD_CLOSED {
+            m.retain(|_, (_, at, _)| now.saturating_sub(*at) <= CLOSED_FORGET_MS);
+            if m.len() >= MAX_TOLD_CLOSED {
+                m.clear();
+            }
+        }
+        m.insert((provider.to_string(), model.to_string()), (announced_ms, now, not_shared));
+    }
+
+    /// Whether `p` told us, within [`CLOSED_FORGET_MS`], that it doesn't share its model ([`NOT_SHARED`]).
+    fn said_not_shared(&self, p: &DiscoveredPeer, now: u64) -> bool {
+        let key = (p.libp2p_peer_id.clone(), closed_key(&p.model_id, &p.holder_key));
+        self.told_closed.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|(_, at, not_shared)| *not_shared && now.saturating_sub(*at) <= CLOSED_FORGET_MS)
+    }
+
+    /// Whether `p`'s "closed" was the generic refusal ([`NOT_SHARED`]).
+    fn closed_not_shared(&self, p: &DiscoveredPeer) -> bool {
+        let key = (p.libp2p_peer_id.clone(), closed_key(&p.model_id, &p.holder_key));
+        self.told_closed.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|v| v.2)
+    }
+
+    /// Whether `p` is still the announcement a provider told us "closed" under: skipped until it
+    /// announces again. A record with no announcement time (a card's) is skipped for
+    /// [`CLOSED_UNDATED_MS`]. Forgotten after [`CLOSED_FORGET_MS`] whatever else: a provider whose
+    /// record never changes must not be shut out for good by one refusal.
+    fn still_closed(&self, p: &DiscoveredPeer, now: u64) -> bool {
+        let mut m = self.told_closed.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (p.libp2p_peer_id.clone(), closed_key(&p.model_id, &p.holder_key));
+        let Some(&(seen, at, _)) = m.get(&key) else { return false };
+        let age = now.saturating_sub(at);
+        let closed = age <= CLOSED_FORGET_MS && if p.announced_ms == 0 || seen == 0 { age <= CLOSED_UNDATED_MS } else { p.announced_ms <= seen };
+        if !closed {
+            m.remove(&key);
+        }
+        closed
     }
 
     fn briefly_unavailable(&self, provider: &str, model: &str, now: u64) -> bool {
@@ -4066,9 +4854,13 @@ impl ConsumerNode {
     /// discovery, which churns), and those this node knows first-hand (its own provider's, and its
     /// usable cards'), which are exact: one that leaves them (unshared, a credential expired) is gone.
     pub fn known_models_by_source(&self) -> Result<(Vec<String>, Vec<String>), String> {
-        let announced = self.net.known_models()?;
-        let mut models = Vec::new();
+        let mut announced = self.net.known_models()?;
         let now = now_unix_ms();
+        // This machine's own announcement of a model it no longer offers is still known on the network
+        // for a while (its withdrawal reaches this gateway only through others): its own word wins.
+        let gone = self.own_withdrawn(now);
+        announced.retain(|m| !gone.contains(m));
+        let mut models = Vec::new();
         // Our own provider's models, whatever their reach (Device and Private ones aren't announced).
         if let Some(own) = self.own_models(now) {
             for m in own.models {
@@ -4112,7 +4904,12 @@ impl ConsumerNode {
     /// the gateway beside it reaches them; its scope gate lets this machine in).
     fn own_peer_for(&self, model: &str, now: u64) -> Option<DiscoveredPeer> {
         let own = self.self_provider.clone()?;
-        let mine = self.own_models(now)?;
+        let mut mine = self.own_models(now)?;
+        // It may have been added a moment ago. (With no name of its own, the last ask failed, and its
+        // retry has its own time.)
+        if !mine.peer_id.is_empty() && !mine.models.iter().any(|m| m == model) {
+            mine = self.own_models_within(now, OWN_MODELS_RETRY_MS)?;
+        }
         mine.models.iter().any(|m| m == model).then(|| DiscoveredPeer {
             peer_id: mine.peer_id,
             libp2p_peer_id: own.clone(),
@@ -4153,13 +4950,18 @@ impl ConsumerNode {
     /// `None` without a `--self-provider`. A provider that can't be reached counts as sharing
     /// nothing until the next ask, [`OWN_MODELS_RETRY_MS`] later.
     fn own_models(&self, now: u64) -> Option<crate::provider::OwnModels> {
+        self.own_models_within(now, OWN_MODELS_TTL_MS)
+    }
+
+    /// [`Self::own_models`] with an answer at most `age` old.
+    fn own_models_within(&self, now: u64, age: u64) -> Option<crate::provider::OwnModels> {
         if !self.own_models_allowed {
             return None;
         }
         let own = self.self_provider.clone()?;
         let cached = || -> Option<(u64, crate::provider::OwnModels)> { self.own_models.lock().unwrap_or_else(|e| e.into_inner()).clone() };
         if let Some((at, models)) = cached() {
-            if now.saturating_sub(at) < OWN_MODELS_TTL_MS {
+            if now.saturating_sub(at) < age {
                 return Some(models);
             }
         }
@@ -4186,14 +4988,63 @@ impl ConsumerNode {
             .ok()
             .and_then(|r| serde_json::from_slice::<crate::provider::OwnModels>(&r).ok());
         let at = if answer.is_some() { now } else { failed_own_models_ask_at(now, asked.elapsed()) };
+        if let (Some(new), Some((_, old))) = (&answer, &stale) {
+            self.note_own_withdrawn(old, new, now);
+        }
         let fresh = answer.unwrap_or_default();
         *self.own_models.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, fresh.clone()));
         Some(fresh)
     }
 
-    /// Models their last known provider withdrew in the last few minutes (and nobody serves now).
+    /// Models their last known provider withdrew in the last few minutes (and nobody serves now): as
+    /// the network heard it, and this machine's own provider's, as it told this gateway
+    /// ([`Self::own_withdrawn`]).
     pub fn recently_withdrawn(&self) -> Result<Vec<String>, String> {
-        self.net.recently_withdrawn()
+        let mut gone = self.net.recently_withdrawn()?;
+        for m in self.own_withdrawn(now_unix_ms()) {
+            if !gone.contains(&m) {
+                gone.push(m);
+            }
+        }
+        gone.sort();
+        Ok(gone)
+    }
+
+    /// Note what this machine's own provider offered everyone in its `old` answer and offers nobody in
+    /// its `new` one; a model it offers again is forgotten.
+    fn note_own_withdrawn(&self, old: &crate::provider::OwnModels, new: &crate::provider::OwnModels, now: u64) {
+        // An answer with no name of its own is a failed ask, not "nothing shared".
+        if new.peer_id.is_empty() {
+            return;
+        }
+        let mut m = self.own_withdrawn.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|model, at| now.saturating_sub(*at) <= OWN_WITHDRAWN_MEMORY_MS && !new.models.contains(model));
+        for g in old.global.iter().filter(|g| !new.models.contains(g)) {
+            if m.len() < MAX_OWN_WITHDRAWN {
+                m.insert(g.clone(), now);
+            }
+        }
+    }
+
+    /// This machine's own provider's models it stopped offering lately ([`Self::note_own_withdrawn`])
+    /// that no other provider is known to serve: what this gateway's model list leaves out at once.
+    /// Asks the own provider when its answer is older than [`OWN_MODELS_TTL_MS`].
+    pub fn own_withdrawn(&self, now: u64) -> Vec<String> {
+        if self.own_models(now).is_none() {
+            return Vec::new();
+        }
+        let mine: Vec<String> = {
+            let m = self.own_withdrawn.lock().unwrap_or_else(|e| e.into_inner());
+            m.iter().filter(|(_, at)| now.saturating_sub(**at) <= OWN_WITHDRAWN_MEMORY_MS).map(|(k, _)| k.clone()).collect()
+        };
+        if mine.is_empty() {
+            return mine;
+        }
+        let me = self.self_provider.clone().unwrap_or_default();
+        let others = self.net.known_providers().unwrap_or_default();
+        let mut out: Vec<String> = mine.into_iter().filter(|m| !others.iter().any(|p| &p.model_id == m && p.libp2p_peer_id != me)).collect();
+        out.sort();
+        out
     }
 
     /// Discover a provider for `model`, pick the best, and stream the completion's text
@@ -4225,6 +5076,31 @@ impl ConsumerNode {
         cancel: &dyn Fn() -> bool,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<ServeSummary, AdapterError> {
+        self.complete_avoiding(model, messages, max_tokens, temperature, tools, think, min_authenticity, only, fallback, whole, &Default::default(), cancel, on_delta)
+    }
+
+    /// [`Self::complete`], never asking the providers in `avoid` (libp2p ids) for this request: the
+    /// app's "try again on another computer". When every provider found is avoided it fails at once
+    /// ([`avoided_all_error`]) instead of waiting for another to appear.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_avoiding(
+        self: &Arc<Self>,
+        model: &str,
+        messages: Vec<ChatMessage>,
+        max_tokens: Option<u32>,
+        temperature: Option<f64>,
+        tools: Vec<Value>,
+        think: Option<bool>,
+        min_authenticity: Option<AuthenticityTier>,
+        only: Option<&std::collections::HashSet<String>>,
+        fallback: Option<crate::cards::CardFallback>,
+        whole: bool,
+        avoid: &std::collections::HashSet<String>,
+        cancel: &dyn Fn() -> bool,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<ServeSummary, AdapterError> {
+        // The serve runs on this thread (its passes and attempts too), so the set is scoped to it.
+        let _avoid = AvoidScope::set(avoid.clone());
         let result = self.complete_inner(model, messages, max_tokens, temperature, tools, think, min_authenticity, only, fallback, whole, cancel, on_delta);
         self.note_card_outcome(model, &result, now_unix_ms());
         result
@@ -4297,7 +5173,10 @@ impl ConsumerNode {
                 // Restricted to this machine's own provider (`openhydra/auto` chose one of its models)
                 // and dialled on loopback: a failed dial means it isn't running, so one pass. The
                 // retries for a provider that just joined would only delay the answer by ~28 s.
-                if self.own_provider_only(only) || (only.is_none() && self.own_pinned_serves(model)) {
+                // Unless this machine's provider is avoided ("Ask another computer"): then the network is
+                // looked at with the usual patience.
+                let own_avoided = self.self_provider.as_deref().is_some_and(avoided);
+                if !own_avoided && (self.own_provider_only(only) || (only.is_none() && self.own_pinned_serves(model))) {
                     return self.serve_one_pass(model, &messages, max_tokens, temperature, &tools, think, whole, &policy, only, false, None, cancel, on_delta);
                 }
                 return self.serve_passes(model, &messages, max_tokens, temperature, &tools, think, whole, &policy, only, false, None, cancel, on_delta);
@@ -4340,6 +5219,8 @@ impl ConsumerNode {
                 };
             }
             crate::cards::CardPin::Private { peers, .. } => (peers.clone(), true),
+            // A holder card pins like a private one, keyed private network or not (§2.7).
+            crate::cards::CardPin::Holder { peers, .. } => (peers.clone(), true),
             crate::cards::CardPin::Public { peers, .. } => (peers.clone(), false),
         };
         let pinned = restrict_to(only, card_peer_ids(&card_peers, self.self_provider.as_deref()));
@@ -4371,6 +5252,19 @@ impl ConsumerNode {
                     });
             }
         }
+        if let crate::cards::CardPin::Holder { holds_key, .. } = &pin {
+            // Holding the card's key is a property of this gateway, as membership is: the wording of
+            // a failure tells the card exists only when the gateway holds the key (§2.9).
+            let own_shares = self.own_models(now_unix_ms()).is_some_and(|m| m.models.iter().any(|x| x == model));
+            if card_peers.is_empty() && !own_shares {
+                tracing::warn!(model, "every holder card for this model has expired or lost its key; not routing it");
+                return Err(if *holds_key {
+                    holder_card_unavailable(model, "expired", &AdapterError::Route(String::new()), Vec::new())
+                } else {
+                    AdapterError::Route(format!("no provider for model '{model}'"))
+                });
+            }
+        }
         // Whether any of the answer reached the client: then nothing else may be tried.
         let delivered = std::cell::Cell::new(false);
         // The providers the lookups for this request found (a public card's possible fallbacks).
@@ -4390,7 +5284,8 @@ impl ConsumerNode {
             if known_down {
                 self.serve_one_pass(model, &messages, max_tokens, temperature, &tools, think, whole, &policy, Some(&pinned), private, Some(&seen), cancel, &mut track)
             } else {
-                self.serve_passes(model, &messages, max_tokens, temperature, &tools, think, whole, &policy, Some(&pinned), private, Some(&seen), cancel, &mut track)
+                // A card's own computers: a short patience after a dial that failed outright.
+                self.serve_passes_within(model, &messages, max_tokens, temperature, &tools, think, whole, &policy, Some(&pinned), private, Some(&seen), cancel, &mut track, CARD_UNREACHABLE_RETRY_BUDGET)
             }
         };
         let err = match first {
@@ -4398,8 +5293,12 @@ impl ConsumerNode {
             Err(e) if delivered.get() || cancel() || matches!(e, AdapterError::Cancelled(_)) => return Err(e),
             Err(e) => e,
         };
-        let reason = card_failure_reason(&err);
+        let reason = card_reason(&err, &card_peers, &|p| self.said_not_shared(p, now_unix_ms()));
         let shown: Vec<String> = card_peers.iter().map(|p| short_peer(&p.libp2p_peer_id)).collect();
+        if matches!(pin, crate::cards::CardPin::Holder { .. }) {
+            tracing::warn!(model, reason, "a holder card's provider couldn't serve; not looking elsewhere");
+            return Err(holder_card_unavailable(model, reason, &err, shown));
+        }
         if private {
             tracing::warn!(model, reason, "a private card's provider couldn't serve; not looking elsewhere");
             return Err(card_unavailable(model, true, reason, &err, shown, 0, crate::cards::CardFallback::Never, false));
@@ -4456,7 +5355,7 @@ impl ConsumerNode {
         let pick = |found: Vec<DiscoveredPeer>| -> std::collections::HashSet<String> {
             card_alternatives(&found, pinned, canonicals)
                 .into_iter()
-                .filter(|p| only.is_none_or(|o| o.contains(p)) && openhydra_network::fence::peer_allowed(p))
+                .filter(|p| only.is_none_or(|o| o.contains(p)) && openhydra_network::fence::peer_allowed(p) && !openhydra_network::fence::peer_blocked(p))
                 .collect()
         };
         let found = pick(seen);
@@ -4520,6 +5419,29 @@ impl ConsumerNode {
         cancel: &dyn Fn() -> bool,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<ServeSummary, AdapterError> {
+        self.serve_passes_within(model, messages, max_tokens, temperature, tools, think, whole, policy, only, no_discovery, seen, cancel, on_delta, UNREACHABLE_RETRY_BUDGET)
+    }
+
+    /// [`Self::serve_passes`] with the patience for a provider not reachable yet (see
+    /// [`CARD_UNREACHABLE_RETRY_BUDGET`]).
+    #[allow(clippy::too_many_arguments)]
+    fn serve_passes_within(
+        self: &Arc<Self>,
+        model: &str,
+        messages: &[ChatMessage],
+        max_tokens: Option<u32>,
+        temperature: Option<f64>,
+        tools: &[Value],
+        think: Option<bool>,
+        whole: bool,
+        policy: &AssurancePolicy,
+        only: Option<&std::collections::HashSet<String>>,
+        no_discovery: bool,
+        seen: Option<&std::cell::RefCell<Vec<DiscoveredPeer>>>,
+        cancel: &dyn Fn() -> bool,
+        on_delta: &mut dyn FnMut(&str),
+        unreachable_budget: std::time::Duration,
+    ) -> Result<ServeSummary, AdapterError> {
         let now = now_unix_ms();
         // Providers this request already noted as unavailable: its retries are one miss (L5).
         let noted = std::cell::RefCell::new(std::collections::HashSet::new());
@@ -4528,6 +5450,7 @@ impl ConsumerNode {
         let started = std::time::Instant::now();
         run_passes(
             model,
+            unreachable_budget,
             &mut |fresh| {
                 if fresh && !no_discovery {
                     let _ = self.net.invalidate_discover(model);
@@ -4577,7 +5500,7 @@ impl ConsumerNode {
         // card's providers (below) are its only fallback. Shared Global: the usual lookup (quick, it
         // is announced), and the model's other providers fall back behind this machine's.
         let own_peer = self.own_peer_for(model, now).filter(|p| allowed(p));
-        let own_only = own_peer.is_some() && !self.own_shares_globally(model, now);
+        let own_only = own_provider_alone(own_peer.is_some(), self.own_shares_globally(model, now), own_peer.as_ref().is_some_and(|p| avoided(&p.libp2p_peer_id)));
         let mut peers = if own_only {
             Vec::new()
         } else if no_discovery {
@@ -4657,6 +5580,26 @@ impl ConsumerNode {
         // Our own provider is never held to the floor (review round 4 H2): it is never audited (it is
         // us), so it could never meet one, and the floor is about others' engines. (A private card's
         // provider is: the card is the provider's own word that it belongs to the swarm, R5T-8.)
+        // Sharing scheduler: a provider that told us "closed" for this model is left alone until it
+        // announces again. When that leaves nobody, say so at once (it isn't "busy", and looking
+        // again wouldn't change it).
+        // The providers this request asked not to use (the app's "try again on another computer").
+        // When they were all there was, say so at once: waiting wouldn't bring another.
+        if let Some(e) = AVOID.with(|a| drop_avoided(&mut peers, &a.borrow(), model)) {
+            return AttemptOutcome::Fatal(e);
+        }
+        // A computer this user blocked is never asked: it is as if it weren't there.
+        peers.retain(|p| !openhydra_network::fence::peer_blocked(&p.libp2p_peer_id));
+        let found = peers.len();
+        let reasons: Vec<&str> = peers.iter().map(|p| if self.closed_not_shared(p) { NOT_SHARED } else { "closed" }).collect();
+        let still: Vec<bool> = peers.iter().map(|p| self.still_closed(p, now)).collect();
+        let reasons: Vec<&str> = reasons.into_iter().zip(&still).filter(|(_, c)| **c).map(|(r, _)| r).collect();
+        let mut keep = still.iter().map(|c| !c);
+        peers.retain(|_| keep.next().unwrap_or(true));
+        if peers.is_empty() && found > 0 {
+            return AttemptOutcome::Fatal(closed_outcome(model, &reasons));
+        }
+        let announced: HashMap<String, u64> = peers.iter().map(|p| (p.libp2p_peer_id.clone(), p.announced_ms)).collect();
         let own: std::collections::HashSet<String> = peers
             .iter()
             .filter(|p| self.is_self_serve(&p.libp2p_peer_id))
@@ -4696,7 +5639,7 @@ impl ConsumerNode {
             .map(|p| provider_state_id(&p.peer_id, &p.public_key))
             .collect();
         let earned = |c: &SelectedProvider| {
-            self.earned_reputation(&c.state_id, rep_model_key(&c.canonical_model_id, &c.model_id), now).unwrap_or(50.0)
+            self.earned_reputation(&c.standing_id(), rep_model_key(&c.canonical_model_id, &c.model_id), now).unwrap_or(50.0)
         };
         let lead = |c: &SelectedProvider| {
             (
@@ -4777,8 +5720,11 @@ impl ConsumerNode {
         // The last error a provider we reached gave: what the client is told, rather than that
         // another provider couldn't be reached.
         let mut answered_err: Option<AdapterError> = None;
-        // Whether every attempt so far was shed by a busy provider before it served anything.
+        // Whether every attempt so far was shed by a busy provider before it served anything
+        // (providers that said "closed" aside: they are not busy, they are not serving).
         let mut all_shed = true;
+        let (mut shed_attempts, mut closed_attempts) = (0usize, 0usize);
+        let mut closed_reasons: Vec<&str> = Vec::new();
         for (i, provider) in candidates.into_iter().enumerate() {
             // Its client left: don't open anything more at providers (L6).
             if cancel() {
@@ -4814,11 +5760,19 @@ impl ConsumerNode {
             let oversized = std::cell::Cell::new(false);
             let text_cap = delivered_text_cap(max_tokens);
             let delivered_bytes = std::cell::Cell::new(0u64);
+            // When the first and the latest text arrived: the speed this consumer measured.
+            let first_at: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None);
+            let last_at: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None);
             let exchange = {
                 let mut guarded = |d: &str| {
                     if oversized.get() {
                         return;
                     }
+                    let at = std::time::Instant::now();
+                    if first_at.get().is_none() {
+                        first_at.set(Some(at));
+                    }
+                    last_at.set(Some(at));
                     delivered = true;
                     let mut t = delivered_text.get();
                     t.push(d);
@@ -4866,6 +5820,9 @@ impl ConsumerNode {
                 if let Some(load) = summary.metrics.load {
                     self.note_load(&provider_libp2p, load, now_unix_ms());
                 }
+                if let Some(st) = &summary.metrics.statement {
+                    self.note_statement(&provider_libp2p, &provider.model_id, st.clone(), now_unix_ms());
+                }
                 if summary.ok {
                     if let Some(k) = conversation_key(model, messages) {
                         self.note_affinity(k, &provider_libp2p, now_unix_ms());
@@ -4882,7 +5839,7 @@ impl ConsumerNode {
                     summary.served_on = self.served_on(&provider_libp2p, &provider.swarm_public_key, now_unix_ms());
                     // The tier the routing decision saw for this provider, for the client to see.
                     if !self.is_self_serve(&provider_libp2p) {
-                        summary.authenticity = Some(self.authenticity_of(&provider.state_id, model_key_now, now));
+                        summary.authenticity = Some(self.authenticity_of(&provider.standing_id(), model_key_now, now));
                     }
                     tracing::debug!(elapsed = ?t_serve.elapsed(), attempt = i + 1, "serve ok");
                     // #7: a serve routed to our OWN co-located provider is not a market
@@ -4909,6 +5866,7 @@ impl ConsumerNode {
                             }
                         }
                         let claimed = summary.tokens;
+                        self.note_input(nonce, crate::serve::input_tokens(&summary.metrics));
                         if tokens < summary.tokens {
                             over_reported = over_reported_by_billing(&summary, tokens, max_tokens);
                             tracing::warn!(provider = %provider.peer_id, reported = summary.tokens, signable = tokens,
@@ -4931,7 +5889,7 @@ impl ConsumerNode {
                                     delivered: delivered_text.get(),
                                     tool_calls: summary.tool_calls.clone(),
                                     offered: crate::serve::offered_tool_names(tools),
-                                    state_id: provider.state_id.clone(),
+                                    state_id: provider.standing_id(),
                                     model_key: model_key_now.to_string(),
                                     mark_over: true,
                                 };
@@ -4948,6 +5906,11 @@ impl ConsumerNode {
                             }
                             None => false,
                         };
+                        // This answer's receipt, for the app to follow ("About this answer").
+                        summary.facts.receipt_nonce = Some(nonce);
+                        if let Some(stats) = &self.stats {
+                            stats.note_answer_receipt(&nonce, &provider.libp2p_peer_id, model, tokens, now_unix_ms());
+                        }
                         if !recounted {
                             self.settle_receipt(&provider, tokens, nonce, SettlePurpose::User);
                         }
@@ -4957,7 +5920,11 @@ impl ConsumerNode {
                     }
                     if summary.ok && !self_serve {
                         self.note_served_ok(&provider.libp2p_peer_id, &provider.model_id, now);
-                        self.note_writer_candidate(&provider, now);
+                        // A key card's answers make nobody a writer of audit questions (review
+                        // finding 1): they are no evidence about the provider's public route.
+                        if !audit_exempt(&provider) {
+                            self.note_writer_candidate(&provider, now);
+                        }
                     }
                     // M2.2(a): a clean served completion earns the provider reputation for THIS
                     // model (Phase 4a) — but not for a self-serve (no earning off yourself).
@@ -4965,13 +5932,14 @@ impl ConsumerNode {
                     if !self_serve {
                         let outcome =
                             if over_reported { VerificationOutcome::Rejected } else { VerificationOutcome::Honored };
-                        self.record_outcome(&provider.state_id, model_key, outcome, now);
+                        // A key card's answer in the key card's own record (review finding 1).
+                        self.record_outcome(&provider.standing_id(), model_key, outcome, now);
                     }
                     req_span.record("provider", provider.peer_id.as_str());
                     req_span.record("tokens", summary.tokens);
                     // M2.2(b): sampled background redundant-exec audit of this provider (off
                     // the response path — the caller already has its completion).
-                    if !self_serve && provider.swarm_public_key.is_empty() {
+                    if !self_serve && provider.swarm_public_key.is_empty() && !audit_exempt(&provider) {
                         // What its requests look like, for the probes that audit this model (D1).
                         self.traffic
                             .lock()
@@ -4987,8 +5955,20 @@ impl ConsumerNode {
                                 replayable,
                             );
                     }
+                    // How it came here, and how fast (the app's "About this answer").
+                    summary.facts.route = if self_serve { Some("this_computer") } else { self.net.peer_path(&provider_libp2p, PEER_PATH_WITHIN) };
+                    summary.facts.measured_tps_tenths = match (first_at.get(), last_at.get()) {
+                        (Some(a), Some(b)) => crate::serve::measured_tps_tenths(summary.tokens, b.saturating_duration_since(a)),
+                        _ => None,
+                    };
+                    if let (Some(stats), Some(t)) = (&self.stats, summary.facts.measured_tps_tenths) {
+                        if !self_serve {
+                            stats.record_provider_speed(model, &provider_libp2p, t as f64 / 10.0, now_unix_ms());
+                        }
+                    }
                     let answer = answer.into_inner();
-                    if replayable && summary.tool_calls.is_empty() && answer.chars().count() >= MIN_REPLAY_ANSWER_CHARS {
+                    summary.facts.audit_copy = keeps_for_replay(replayable, &summary, &answer);
+                    if keeps_for_replay(replayable, &summary, &answer) {
                         let entry = Replayable {
                             provider: provider.clone(),
                             model: model.to_string(),
@@ -4999,8 +5979,11 @@ impl ConsumerNode {
                         keep_replayable(&mut self.replays.lock().unwrap_or_else(|e| e.into_inner()), entry, now);
                     }
                     if !self_serve {
+                        // Not for a key card's route (`audit_exempt`; also checked inside).
                         self.maybe_audit(model, model_key, &provider);
-                        // Phase 0 device attestation (opt-in, detached, rate-limited per provider).
+                        // Phase 0 device attestation (opt-in, detached, rate-limited per provider). A
+                        // key card's computer too, as a private card's (cards D12): a challenge to
+                        // that computer only, with no prompt and no card proof, never counted as a use.
                         self.maybe_attest(&provider);
                         // Track A2-Logprob prompt-scoring round (opt-in, detached, every few hours).
                         self.maybe_logprob_check(&provider, model_key);
@@ -5013,6 +5996,8 @@ impl ConsumerNode {
                     // A shed is routine while a busy provider is waited for (see `run_passes`).
                     if !delivered && matches!(e, AdapterError::Overloaded(_)) {
                         tracing::debug!(provider = %provider.libp2p_peer_id, attempt = i + 1, total, error = %e, "provider busy");
+                    } else if !delivered && matches!(e, AdapterError::Closed(_)) {
+                        tracing::debug!(provider = %provider.libp2p_peer_id, attempt = i + 1, total, error = %e, "provider closed");
                     } else if !cancelled {
                         tracing::warn!(
                             provider = %provider.libp2p_peer_id, attempt = i + 1, total,
@@ -5036,12 +6021,26 @@ impl ConsumerNode {
                     let shed = !delivered && matches!(e, AdapterError::Overloaded(_));
                     let unreachable = !delivered && matches!(e, AdapterError::Network(_));
                     let missed_again = (shed || unreachable) && self.note_unavailable_once(noted, &provider.libp2p_peer_id, &provider.model_id, now);
-                    all_shed &= shed;
+                    // "Closed": its choice, not a fault. Nothing is scored; it is left alone for this
+                    // model until it announces again (a membership refusal aside: renewing fixes
+                    // that at once, so it is asked again next time); and it doesn't count as busy.
+                    let closed = !delivered && matches!(e, AdapterError::Closed(_));
+                    if closed {
+                        closed_attempts += 1;
+                        let not_shared = matches!(&e, AdapterError::Closed(r) if r == NOT_SHARED);
+                        closed_reasons.push(if not_shared { NOT_SHARED } else { "closed" });
+                        if !membership_refusal(&e) {
+                            self.note_closed_why(&provider.libp2p_peer_id, &closed_key(&provider.model_id, &provider.holder_key), announced.get(&provider.libp2p_peer_id).copied().unwrap_or(0), now, not_shared);
+                        }
+                    } else {
+                        all_shed &= shed;
+                        shed_attempts += usize::from(shed);
+                    }
                     let self_serve = self.is_self_serve(&provider.libp2p_peer_id);
-                    let rejected = failure_costs_reputation(self_serve, refused, cancelled, shed, unreachable, missed_again);
+                    let rejected = !closed && failure_costs_reputation(self_serve, refused, cancelled, shed, unreachable, missed_again);
                     if rejected {
                         let model_key = rep_model_key(&provider.canonical_model_id, &provider.model_id);
-                        self.record_outcome(&provider.state_id, model_key, VerificationOutcome::Rejected, now);
+                        self.record_outcome(&provider.standing_id(), model_key, VerificationOutcome::Rejected, now);
                     }
                     // With the model's tokenizer at hand, what this attempt delivered is counted
                     // before it is paid, as a completed serve's is (H1).
@@ -5052,7 +6051,7 @@ impl ConsumerNode {
                         delivered: delivered_text.get(),
                         tool_calls: exchange.tool_calls.clone(),
                         offered: crate::serve::offered_tool_names(tools),
-                        state_id: provider.state_id.clone(),
+                        state_id: provider.standing_id(),
                         model_key: model_key_now.to_string(),
                         mark_over: !rejected,
                     });
@@ -5077,6 +6076,7 @@ impl ConsumerNode {
                         // A buffered serve that failed after its text reached us: owed for that text,
                         // which the provider counts the same way (round 8 S8-2).
                         let tokens = tally.billable(max_tokens);
+                        self.note_input(nonce, tally.input_tokens());
                         if tokens > 0 {
                             tracing::info!(provider = %provider.peer_id, tokens, "serve failed part-way; settling for what was received");
                             match recount {
@@ -5102,8 +6102,17 @@ impl ConsumerNode {
         }
         // Every candidate failed, but nothing was streamed → safe for the caller to bypass the
         // discovery cache and retry once.
+        // Every provider tried said "closed": nobody is serving it, and that is the answer now.
+        if closed_attempts == total && total > 0 {
+            return AttemptOutcome::Fatal(match answered_err.or(last_err) {
+                // One provider's membership refusal keeps its own words (the app acts on them).
+                Some(e) if total == 1 && membership_refusal(&e) => e,
+                _ => closed_outcome(model, &closed_reasons),
+            });
+        }
         let all_not_reachable_yet = all_not_reachable_yet && last_err.is_some();
-        let all_shed = all_shed && (answered_err.is_some() || last_err.is_some());
+        // "Every provider is busy" needs a busy one: closed providers don't make a pass a busy one.
+        let all_shed = all_shed && shed_attempts > 0 && (answered_err.is_some() || last_err.is_some());
         failed_pass_outcome(
             answered_err.or(last_err).unwrap_or_else(|| AdapterError::Route(format!("all providers failed for '{model}'"))),
             all_not_reachable_yet,
@@ -5123,6 +6132,18 @@ impl ConsumerNode {
         tools: &[Value],
         think: Option<bool>,
     ) -> ServeRequest {
+        let nonce = rand::random::<[u8; 16]>();
+        // A holder card's proof ONLY on that card's route: a candidate from a holder card names its
+        // key, and the key's card is for this very provider (cards-access §2.9). Never on any other
+        // route, so the key is never used toward another provider.
+        let card_proof = if provider.holder_key.is_empty() {
+            None
+        } else {
+            self.cards
+                .as_ref()
+                .and_then(|c| c.holder_secret_for(&provider.holder_key, &provider.libp2p_peer_id))
+                .and_then(|secret| crate::serve::CardProof::sign(&secret, &provider.libp2p_peer_id, self.net.libp2p_peer_id(), &provider.model_id, &nonce))
+        };
         ServeRequest {
             reply_to: self.net.libp2p_peer_id().to_string(),
             model_ref: provider.model_id.clone(),
@@ -5131,7 +6152,7 @@ impl ConsumerNode {
             temperature,
             tools: tools.to_vec(),
             think,
-            nonce: rand::random::<[u8; 16]>(),
+            nonce,
             // M4-base: present our swarm membership credential ONLY on a private route — a
             // candidate that came from a private card names the swarm it's gated on
             // (`provider.swarm_public_key`), and we attach the matching credential. This both
@@ -5156,6 +6177,12 @@ impl ConsumerNode {
             stream_hold_ms: Some(STREAM_HOLD.as_millis() as u32),
             // Set by the caller whose client takes the reply whole (#3).
             stream_whole: false,
+            // Told "closed" by a paused or un-sharing provider, we move on at once (sharing scheduler).
+            // Every serve asks what the provider now says about the model (review finding 2): asked
+            // only by a card's holder, the request told a public card's maker who holds its card.
+            // The answer is kept only for a computer this node holds a card from (`note_statement`).
+            accepts: vec![crate::serve::ACCEPTS_CLOSED.to_string(), crate::serve::ACCEPTS_STATEMENT.to_string()],
+            card_proof,
         }
     }
 
@@ -5277,6 +6304,7 @@ impl ConsumerNode {
         if self.closes_in_flight.fetch_add(1, Ordering::AcqRel) >= MAX_CLOSES_IN_FLIGHT {
             self.closes_in_flight.fetch_sub(1, Ordering::AcqRel);
             let tokens = tally.billable(max_tokens);
+            self.note_input(nonce, tally.input_tokens());
             if tokens > 0 {
                 match recount {
                     Some(r) => self.settle_recounted(provider, tokens, nonce, purpose, r),
@@ -5317,6 +6345,7 @@ impl ConsumerNode {
             // The close adds at most its cap to the bill, however large the frames it returned (a
             // `Done` bounds the count by the text's size, and fragments can be any size).
             let tokens = tally.billable(max_tokens).min(ceiling);
+            node.note_input(nonce, tally.input_tokens());
             if tokens > 0 {
                 match recount {
                     // Already off the request's thread: counted here.
@@ -5442,21 +6471,42 @@ impl ConsumerNode {
     /// batch at a time ([`ConsumerNode::settle_jobs`]). Credit is advisory, so a dropped settlement
     /// never affects the completion.
     fn settle_receipt(self: &Arc<Self>, provider: &SelectedProvider, tokens: u64, nonce: [u8; 16], purpose: SettlePurpose) {
+        let tell = |state: &'static str, reason: Option<&str>| {
+            if let (SettlePurpose::User, Some(stats)) = (purpose, &self.stats) {
+                stats.settle_answer_receipt(&nonce, state, reason.map(str::to_string), tokens, None);
+            }
+        };
+        // Paid from a payment channel at the provider's price, when this answer is one.
+        if self.settle_paid(provider, tokens, nonce, purpose) {
+            tell("paid", None);
+            return;
+        }
+        self.serve_inputs.lock().unwrap_or_else(|e| e.into_inner()).remove(&nonce);
         // Cheap up-front checks on the caller thread so an unkeyed provider costs nothing.
         let provider_pub = match hex::decode(&provider.public_key) {
             Ok(b) if b.len() == 32 => b,
-            _ => return, // legacy / unkeyed provider — nothing to settle against
+            _ => {
+                // legacy / unkeyed provider — nothing to settle against
+                tell("not_co_signed", Some("The computer that answered has no key to sign receipts with."));
+                return;
+            }
         };
         let consumer_pub = match self.net.public_key_bytes() {
             Ok(b) => b,
-            Err(_) => return,
+            Err(_) => {
+                tell("not_co_signed", Some("This computer couldn't sign the receipt."));
+                return;
+            }
         };
         // `canonical` is still carried in the receipt (records what the provider claimed, for future
         // fingerprint verification); `model_key` is the validated handle used for reputation + the
         // cost-weighted display credit (the identity the audit actually exercises — review H1/H3).
         let model_key = rep_model_key(&provider.canonical_model_id, &provider.model_id).to_string();
-        // The provider's 128-bit state id — keys the per-(peer, model) gated voucher + authenticity lookup.
-        let peer_id = provider.state_id.clone();
+        // The provider's 128-bit state id — keys the per-(peer, model) voucher (its running total).
+        let state_id = provider.state_id.clone();
+        // The record this route's standing is kept in (a key card's own, review finding 1) — keys
+        // the authenticity lookup that gates the voucher's amount and the credited tier.
+        let peer_id = provider.standing_id();
         // The voucher is keyed by the provider's full public key — what the on-chain claim (and its
         // already-settled amount) is keyed by — not just its 64-bit OpenHydra id: two keys sharing an
         // id (a ~2^32 search) would otherwise share one running total, and each claim all of it
@@ -5466,7 +6516,14 @@ impl ConsumerNode {
         // would re-authorize the whole history).
         // On Base, by our wallet too: on-chain, what was paid so far is kept per wallet, so a new
         // wallet's running total starts from nothing (review round 3, S1).
-        let vkey = format!("{}{}", voucher_key(&peer_id, &model_key, &provider_pub), self.voucher_scope());
+        let vkey = format!("{}{}", voucher_key(&state_id, &model_key, &provider_pub), self.voucher_scope());
+        // A key card's answer: always the floor, a computer new to this gateway (review finding 1).
+        // Never above the provider's own ceiling, so it never makes an honest receipt fail.
+        let credit_tier = if audit_exempt(provider) {
+            key_card_credit_tier(self.claimed_tier(&peer_id, &model_key, now_unix_ms()))
+        } else {
+            self.credited_tier(&peer_id, &model_key, now_unix_ms())
+        };
         let in_flight = self.settles_in_flight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let job = SettleJob {
             provider_libp2p: provider.libp2p_peer_id.clone(),
@@ -5480,6 +6537,7 @@ impl ConsumerNode {
             tokens,
             nonce,
             purpose,
+            credit_tier,
             _slot: SettleSlot(Arc::clone(&self.settles_in_flight)),
         };
         // Review F1: a pair's settlements run one batch at a time (its worker), so its running total
@@ -5491,6 +6549,7 @@ impl ConsumerNode {
                 drop(queues);
                 tracing::warn!(provider = %provider.peer_id, in_flight, tokens,
                     "too many settlements in flight; dropping this one (the serve stays unpaid)");
+                tell("not_co_signed", Some("Too many receipts were waiting, so this one was dropped. Nothing was counted."));
                 return;
             }
             match queues.get_mut(&vkey) {
@@ -5569,15 +6628,14 @@ impl ConsumerNode {
                     }
                     prepared.push(PreparedReceipt { job, base: built_on, voucher, signed });
                 }
-                Err(e) => tracing::warn!(provider = %job.ledger_peer, tokens = job.tokens, error = %e, "receipt not signed"),
+                Err(e) => {
+                    tracing::warn!(provider = %job.ledger_peer, tokens = job.tokens, error = %e, "receipt not signed");
+                    self.answer_receipt_failed(&job, "This computer couldn't sign the receipt.");
+                }
             }
         }
         let requests: Vec<&crate::receipt::SignedReceiptRequest> = prepared.iter().map(|p| &p.signed).collect();
-        let mut transport = |framed: &[u8]| -> Result<Vec<u8>, AdapterError> {
-            self.net
-                .proxy_forward_timeout(provider.clone(), framed.to_vec(), SETTLE_TIMEOUT)
-                .map_err(AdapterError::Http)
-        };
+        let mut transport = |framed: &[u8]| -> Result<Vec<u8>, AdapterError> { self.settle_forward(&provider, framed) };
         let mut batches = !self.settle_batches_refused(&provider);
         let redo_from = send_receipts(
             &requests,
@@ -5618,8 +6676,35 @@ impl ConsumerNode {
         })
     }
 
+    /// Send one framed receipt message to `provider` and wait for its reply (the network; in tests,
+    /// the stand-in set on the node).
+    fn settle_forward(&self, provider: &str, framed: &[u8]) -> Result<Vec<u8>, AdapterError> {
+        #[cfg(test)]
+        if let Some(t) = self.settle_transport.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return t(provider, framed);
+        }
+        self.net.proxy_forward_timeout(provider.to_string(), framed.to_vec(), SETTLE_TIMEOUT).map_err(AdapterError::Http)
+    }
+
+    /// The credited tier `job`'s receipt states: the job's, except to a provider that predates it
+    /// (it would refuse the receipt).
+    fn stated_tier(&self, job: &SettleJob) -> Option<CostTier> {
+        (!self.credit_tier_refused(&job.provider_libp2p)).then_some(job.credit_tier)
+    }
+
     /// Build and sign `job`'s receipt carrying `voucher` (and, on a settlement chain, its claim).
     fn sign_settlement(&self, job: &SettleJob, voucher: Option<(FeeSplit, u64)>, now: u64) -> Result<crate::receipt::SignedReceiptRequest, AdapterError> {
+        self.sign_settlement_at(job, voucher, now, self.stated_tier(job))
+    }
+
+    /// [`Self::sign_settlement`], stating `stated` as the credited tier.
+    fn sign_settlement_at(
+        &self,
+        job: &SettleJob,
+        voucher: Option<(FeeSplit, u64)>,
+        now: u64,
+        stated: Option<CostTier>,
+    ) -> Result<crate::receipt::SignedReceiptRequest, AdapterError> {
         let sign = |msg: &[u8]| self.net.sign(msg).unwrap_or_default();
         // On a settlement chain: the receipt's on-chain claim, valid for CLAIM_LIFETIME_SECS.
         let chain = self.settlement_chain.as_ref();
@@ -5637,7 +6722,7 @@ impl ConsumerNode {
         let claim_signer = chain.map(|_| {
             (expires_at, &sign_claim as &dyn Fn(&openhydra_protocol::settlement::SettlementClaim) -> Vec<u8>)
         });
-        crate::receipt::sign_receipt_request(
+        crate::receipt::sign_credited_receipt_request(
             &sign,
             &job.provider_pub,
             &job.consumer_pub,
@@ -5651,22 +6736,29 @@ impl ConsumerNode {
             // exact peg used, so the provider co-signs — and can reject — the claim's units.
             voucher.map(|_| SettlementAsset::Usdc),
             self.settlement_peg,
+            // Not yet paid at a seller's price: that comes with the post-pay flow.
+            None,
             claim_signer,
+            // The size we count this answer at, so the provider books the same credits.
+            stated,
         )
     }
 
-    /// Sign `job`'s receipt carrying `voucher` and settle it on its own (retrying a failed round
-    /// trip).
-    fn settle_single(&self, vkey: &str, job: &SettleJob, voucher: Option<(FeeSplit, u64)>, now: u64) -> Result<openhydra_protocol::receipts::CoSignedReceipt, ReceiptFailure> {
-        let signed = self.sign_settlement(job, voucher, now)?;
+    /// Sign `job`'s receipt carrying `voucher`, stating `stated` as the credited tier, and settle it
+    /// on its own (retrying a failed round trip).
+    fn settle_single_at(
+        &self,
+        vkey: &str,
+        job: &SettleJob,
+        voucher: Option<(FeeSplit, u64)>,
+        now: u64,
+        stated: Option<CostTier>,
+    ) -> Result<openhydra_protocol::receipts::CoSignedReceipt, ReceiptFailure> {
+        let signed = self.sign_settlement_at(job, voucher, now, stated)?;
         if let Some((_, cumulative)) = voucher {
             self.note_signed(vkey, cumulative);
         }
-        let mut transport = |framed: &[u8]| -> Result<Vec<u8>, AdapterError> {
-            self.net
-                .proxy_forward_timeout(job.provider_libp2p.clone(), framed.to_vec(), SETTLE_TIMEOUT)
-                .map_err(AdapterError::Http)
-        };
+        let mut transport = |framed: &[u8]| -> Result<Vec<u8>, AdapterError> { self.settle_forward(&job.provider_libp2p, framed) };
         let mut outcome = None;
         send_receipts(&[&signed], &mut transport, &mut false, &SETTLE_RETRY_WAITS, &mut std::thread::sleep, &mut |_, o| {
             outcome = Some(o)
@@ -5686,9 +6778,13 @@ impl ConsumerNode {
     ) {
         let job = &prepared.job;
         let mut voucher = prepared.voucher;
+        // The credited tier the last request sent for this serve stated.
+        let mut stated = prepared.signed.payload.credit_tier;
         // Behind the provider's high-water: catch up to the receipt it sent back (ours, by its
         // signature) and sign again on top of it — once.
         let mut settled_earlier = false;
+        // The credited tier of the receipt the provider co-signed earlier for this serve.
+        let mut earlier_tier = None;
         if let Err(ReceiptFailure::Behind(latest)) = &outcome {
             let chain = self.settlement_chain.as_ref();
             let signed_here = |l: &crate::receipt::LatestReceipt| signed_for_deployment(chain, l);
@@ -5705,6 +6801,7 @@ impl ConsumerNode {
                 BehindReceipt::ThisServe(c) => {
                     self.raise_gated_voucher(vkey, c);
                     settled_earlier = true;
+                    earlier_tier = latest.receipt.payload.credit_tier;
                 }
                 BehindReceipt::Adopt(c) => {
                     tracing::info!(provider = %job.peer_id, from = prepared.base, to = c,
@@ -5713,11 +6810,29 @@ impl ConsumerNode {
                     // On top of the provider's receipt, not of the one we just signed: that one
                     // already holds this serve.
                     voucher = self.settle_voucher(job, c, now);
-                    outcome = self.settle_single(vkey, job, voucher, now);
+                    stated = self.stated_tier(job);
+                    outcome = self.settle_single_at(vkey, job, voucher, now, stated);
                 }
                 other => tracing::warn!(provider = %job.peer_id, ?other,
                     "provider sent back a receipt this consumer can't adopt"),
             }
+        }
+        // A provider that predates the credited tier (0.3.25) refuses a receipt stating one as having
+        // trailing bytes, before it consumes anything: it is sent once more without it, and that
+        // provider's receipts state none for a while (it then books the answer as it always did).
+        if refused_for_credit_tier(&outcome, stated.is_some()) {
+            if !self.credit_tier_refused(&job.provider_libp2p) {
+                tracing::info!(provider = %job.peer_id, "provider predates the credited tier in receipts; its receipts state none");
+            }
+            self.note_credit_tier_refused(&job.provider_libp2p);
+            outcome = self.settle_single_at(vkey, job, voucher, now, None);
+        } else if let Some(lower) = lowered_credit_tier(&outcome, stated, &job.model_id) {
+            // The provider puts its model below the tier we priced it at (we may have verified a
+            // wider quantisation than it declares): sent once more at the size the model's name
+            // states, which every provider accepts, and booked at that.
+            tracing::info!(provider = %job.peer_id, stated = ?stated, at = ?lower,
+                "provider refused the credited tier as above its model; settling at the size its name states");
+            outcome = self.settle_single_at(vkey, job, voucher, now, Some(lower));
         }
         // An older provider (v0.3.20) reads only the original framing, which can't carry the
         // canonical id: a plain receipt it refused for its length is sent once more without it
@@ -5725,26 +6840,33 @@ impl ConsumerNode {
         let legacy_framing = matches!(&outcome, Err(ReceiptFailure::Failed(e)) if e.message().contains("length mismatch"));
         if voucher.is_none() && self.settlement_chain.is_none() && !job.canonical.is_empty() && legacy_framing {
             let sign = |msg: &[u8]| self.net.sign(msg).unwrap_or_default();
-            let mut transport = |framed: &[u8]| -> Result<Vec<u8>, AdapterError> {
-                self.net
-                    .proxy_forward_timeout(job.provider_libp2p.clone(), framed.to_vec(), SETTLE_TIMEOUT)
-                    .map_err(AdapterError::Http)
-            };
+            let mut transport = |framed: &[u8]| -> Result<Vec<u8>, AdapterError> { self.settle_forward(&job.provider_libp2p, framed) };
             outcome = request_receipt(
-                &sign, &mut transport, &job.provider_pub, &job.consumer_pub, &job.model_id, job.tokens, job.nonce, now, "", None, None, None, None,
+                &sign, &mut transport, &job.provider_pub, &job.consumer_pub, &job.model_id, job.tokens, job.nonce, now, "", None, None, None, None, None,
             );
         }
         // On a *successfully co-signed* receipt the provider has served us `tokens` — credit
         // its contribution (M2.3 give-side), the mirror of the provider's take-side accrual.
         self.note_settled(&job.provider_libp2p, settled_earlier || outcome.is_ok());
+        // What the app shows about this answer's receipt (an answer's only: checks aren't answers).
+        if job.purpose == SettlePurpose::User {
+            if let Some(stats) = &self.stats {
+                let (state, reason, credits) = answer_receipt_outcome(&outcome, settled_earlier, earlier_tier.unwrap_or(job.credit_tier), job.credit_tier, job.tokens);
+                stats.settle_answer_receipt(&job.nonce, state, reason, job.tokens, credits);
+            }
+        }
         match outcome {
+            // Booked at the tier the co-signed receipt states (what the provider booked); a receipt
+            // stating none (a provider that predates it) at the serve's own.
             _ if settled_earlier => {
-                self.record_contribution(&job.provider_libp2p, &job.peer_id, &job.model_key, job.tokens, &job.ledger_peer, &job.model_id, job.purpose);
+                let tier = earlier_tier.unwrap_or(job.credit_tier);
+                self.record_contribution(&job.provider_libp2p, job.tokens, &job.ledger_peer, &job.model_id, job.purpose, tier);
             }
             Ok(receipt) => {
                 tracing::debug!(provider = %job.peer_id, tokens = job.tokens, cumulative = ?receipt.payload.cumulative_amount,
                     "receipt co-signed");
-                self.record_contribution(&job.provider_libp2p, &job.peer_id, &job.model_key, job.tokens, &job.ledger_peer, &job.model_id, job.purpose);
+                let tier = receipt.payload.credit_tier.unwrap_or(job.credit_tier);
+                self.record_contribution(&job.provider_libp2p, job.tokens, &job.ledger_peer, &job.model_id, job.purpose, tier);
                 if let Some((_, cumulative)) = voucher {
                     self.raise_gated_voucher(vkey, cumulative);
                 }
@@ -5756,6 +6878,16 @@ impl ConsumerNode {
                 tracing::warn!(provider = %job.peer_id, tokens = job.tokens, "receipt still behind the provider after catching up");
             }
             Err(ReceiptFailure::Behind(_)) => {}
+            Err(ReceiptFailure::PaidBehind(_)) => {
+                tracing::warn!(provider = %job.peer_id, "a provider answered a credit receipt as a paid one");
+            }
+        }
+    }
+
+    /// Tell the app an answer's receipt wasn't co-signed (`reason`).
+    fn answer_receipt_failed(&self, job: &SettleJob, reason: &str) {
+        if let (SettlePurpose::User, Some(stats)) = (job.purpose, &self.stats) {
+            stats.settle_answer_receipt(&job.nonce, "not_co_signed", Some(reason.to_string()), job.tokens, None);
         }
     }
 
@@ -5764,6 +6896,35 @@ impl ConsumerNode {
     fn settle_batches_refused(&self, provider: &str) -> bool {
         let map = self.settle_batch_refused.lock().unwrap_or_else(|e| e.into_inner());
         map.get(provider).is_some_and(|&until| now_unix_ms() < until)
+    }
+
+    /// Whether `provider` refused a receipt stating its credited tier as one that predates it,
+    /// recently: its receipts then state none.
+    fn credit_tier_refused(&self, provider: &str) -> bool {
+        let map = self.credit_tier_refused.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(provider).is_some_and(|&until| now_unix_ms() < until)
+    }
+
+    fn note_credit_tier_refused(&self, provider: &str) {
+        let now = now_unix_ms();
+        let mut map = self.credit_tier_refused.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_SETTLE_BATCH_REFUSALS {
+            map.retain(|_, until| now < *until);
+        }
+        if map.contains_key(provider) || map.len() < MAX_SETTLE_BATCH_REFUSALS {
+            map.insert(provider.to_string(), now + SETTLE_BATCH_REFUSED_MS);
+        }
+    }
+
+    /// The size weight an answer from `(peer_id, model_key)` counts at now: the tier its model is
+    /// priced at, capped by how far this node trusts that provider for it (a computer new to us ×1,
+    /// a trusted one at most ×12, a verified model its full weight). The receipt states it, and both
+    /// sides book [`openhydra_protocol::weight::credits_at_tier`] of it.
+    fn credited_tier(&self, peer_id: &str, model_key: &str, now_ms: u64) -> CostTier {
+        openhydra_protocol::trust::max_cost_tier_for_authenticity(
+            self.authenticity_of(peer_id, model_key, now_ms),
+            self.claimed_tier(peer_id, model_key, now_ms),
+        )
     }
 
     fn note_settle_batches_refused(&self, provider: &str) {
@@ -5780,19 +6941,15 @@ impl ConsumerNode {
     /// Record that a provider **served** us `tokens` (give-side, M2.3): the provider earns give/take
     /// throttle credit in our ledger, keyed by its libp2p id, in **raw tokens** — the throttle is
     /// bandwidth priority and its constants are token-scaled (review H2). Separately, the
-    /// cost-weighted "credits spent" display counter is incremented, weighted by the validated
-    /// handle. The per-counterparty cap still bounds collusion. Best-effort persisted; a failed
-    /// write never affects the completion.
-    ///
-    /// `model_key` is the provider's validated engine **handle** (= [`rep_model_key`]) — it keys the
-    /// per-`(peer, model)` reputation and sizes the cost-weighted display credit (the handle-implied
-    /// tier is the ceiling until model-authenticity fingerprinting lands; a self-declared canonical
-    /// can't inflate it — review H1/H3). The give-side receipt carries no prompt/completion split
-    /// yet (Phase 2b) → the blended in/out rate.
+    /// cost-weighted "credits spent" display counter is incremented at `credit_tier` (the serve's
+    /// [`Self::credited_tier`], the tier its receipt states: the provider books the same number).
+    /// The per-counterparty cap still bounds collusion. Best-effort persisted; a failed write never
+    /// affects the completion. The give-side receipt carries no prompt/completion split → the
+    /// blended in/out rate (2.5 a token), on both sides.
     /// `ledger_peer` / `ledger_model` label the Ledger's `used` row (the provider's OpenHydra id and
     /// the model it served): the row is written here, on a co-signed settlement, so its credits are
     /// exactly what `credits_spent` counts.
-    fn record_contribution(&self, provider_libp2p_id: &str, peer_id: &str, model_key: &str, tokens: u64, ledger_peer: &str, ledger_model: &str, purpose: SettlePurpose) {
+    fn record_contribution(&self, provider_libp2p_id: &str, tokens: u64, ledger_peer: &str, ledger_model: &str, purpose: SettlePurpose, credit_tier: CostTier) {
         let now = now_unix_ms();
         let me = self.net.libp2p_peer_id().to_string();
 
@@ -5810,15 +6967,11 @@ impl ConsumerNode {
             acct.record_served(&me, tokens, now);
             acct.to_bytes()
         };
-        // Display: cost-weighted credit SPENT, weighted by the **validated handle** (`model_key`) —
-        // the ceiling that stops a mislabelled canonical inflating the number.
-        // At the tier payments are capped at (what the provider's achieved authenticity allows), not
-        // the tier its model name claims: a renamed model can't make the display say it cost more.
-        let awarded = openhydra_protocol::trust::max_cost_tier_for_authenticity(
-            self.authenticity_of(peer_id, model_key, now),
-            self.claimed_tier(peer_id, model_key, now),
-        );
-        let spent = credits_for_receipt(awarded.weight(), tokens, None);
+        // Display: cost-weighted credit SPENT, at the serve's credited tier ([`Self::credited_tier`]:
+        // the validated handle's tier — the ceiling that stops a mislabelled canonical inflating the
+        // number — capped by the provider's achieved authenticity), the tier its receipt states, so
+        // the provider books the same number as earned (2.5 a token, rounded down, times the weight).
+        let spent = openhydra_protocol::weight::credits_at_tier(credit_tier, tokens);
         // One place for the total and the row, both at settlement: "used" is what the user asked
         // for; a background check (audit, question writer, log-prob probe) is its own kind
         // (ADVERSARIAL item 5).
@@ -5926,6 +7079,9 @@ impl ConsumerNode {
     /// into the audit history + reputation. Never touches the completion.
     fn maybe_logprob_check(self: &Arc<Self>, provider: &SelectedProvider, model_key: &str) {
         let Some(lp) = self.provider_logprob.clone() else { return };
+        if audit_exempt(provider) {
+            return;
+        }
         let key = reputation_key(&provider.state_id, model_key);
         let now = now_unix_ms();
         // Not due yet: skip, except for an occasional spot check of a provider that passed (LP7).
@@ -6297,6 +7453,7 @@ impl ConsumerNode {
         self.audit_replay
             && temperature == Some(0.0)
             && provider.swarm_public_key.is_empty()
+            && !audit_exempt(provider)
             && !self.is_self_serve(&provider.libp2p_peer_id)
             && messages.iter().map(|m| m.content.len()).sum::<usize>() <= REPLAY_MAX_PROMPT_BYTES
     }
@@ -6305,6 +7462,9 @@ impl ConsumerNode {
     /// replaying one of its recent serves to another provider when this consumer allows replay and
     /// has one, or else with a probe shaped like this consumer's requests for the model.
     fn maybe_audit(self: &Arc<Self>, model: &str, model_key: &str, provider: &SelectedProvider) {
+        if audit_exempt(provider) {
+            return;
+        }
         let rate = self.audit_rate_for(&provider.state_id, model_key, now_unix_ms());
         if rand::random::<f64>() >= rate {
             return; // not sampled this time
@@ -6340,6 +7500,7 @@ impl ConsumerNode {
                 .filter(|p| {
                     !self.is_self_serve(&p.libp2p_peer_id)
                         && p.swarm_public_key.is_empty()
+                        && !audit_exempt(p)
                         && !admitted.iter().any(|a| a.state_id == p.state_id)
                 })
                 .collect();
@@ -6447,6 +7608,9 @@ impl ConsumerNode {
     /// `plain`: probe with a plain greedy shape when this consumer's traffic gives none to copy (a
     /// provider it has nothing else to audit by, H2).
     fn spawn_audit(self: &Arc<Self>, model: &str, provider: &SelectedProvider, delay: Duration, plain: bool, why: &'static str) {
+        if audit_exempt(provider) {
+            return;
+        }
         let Some(slot) = self.audit_slot() else {
             tracing::debug!(model, subject = %provider.state_id, why, "audit skipped: too many running");
             return;
@@ -6469,6 +7633,9 @@ impl ConsumerNode {
     /// "probe"). `plain` as for [`spawn_audit`](Self::spawn_audit); `strict`: a follow-up, whose
     /// subject not answering counts against it.
     fn audit(self: &Arc<Self>, model: &str, provider: &SelectedProvider, plain: bool, strict: bool) -> Result<(&'static str, AuditReport), AdapterError> {
+        if audit_exempt(provider) {
+            return Err(AdapterError::Route(format!("no audit for '{model}': its route is a card that works as a key, used only for its holder's own requests")));
+        }
         let now = now_unix_ms();
         let kept = take_replayable(&mut self.replays.lock().unwrap_or_else(|e| e.into_inner()), &provider.state_id, model, now);
         if let Some(entry) = kept {
@@ -6691,8 +7858,12 @@ impl ConsumerNode {
     fn audit_request_for(&self, provider: &SelectedProvider, request: &AuditRequest) -> ServeRequest {
         // Taken whole or streamed at random, as users' requests come both ways: always one way would
         // tell a provider which requests can't be audits (review, 18 Nov).
-        self.serve_request_for(provider, &request.messages, request.max_tokens, Some(0.0), &request.tools, request.think)
-            .taken_whole_with(rand::random::<bool>(), STREAM_HOLD_WHOLE.as_millis() as u32)
+        let mut serve = self
+            .serve_request_for(provider, &request.messages, request.max_tokens, Some(0.0), &request.tools, request.think)
+            .taken_whole_with(rand::random::<bool>(), STREAM_HOLD_WHOLE.as_millis() as u32);
+        // A card's proof goes with the person's own requests only, never an audit's.
+        serve.card_proof = None;
+        serve
     }
 
     /// Serve `request` at `provider` for an audit, exactly as a user's serve goes (the same request
@@ -6848,6 +8019,11 @@ impl ConsumerNode {
             // judge others by, nor to send user prompts to (round 8 T8-7).
             .filter(|c| !self.failed_audit_recently(&c.state_id, rep_model_key(&c.canonical_model_id, &c.model_id), now))
             .collect();
+        // Nobody to compare the subject against: the audit can't conclude, so the subject is sent
+        // nothing (it was probed first, and the probe, paid like any serve, was thrown away).
+        if served.is_none() && order.is_empty() {
+            return Err(AdapterError::Route(format!("redundant-exec audit needs ≥2 providers that serve us '{model}', found 1")));
+        }
         {
             use rand::seq::SliceRandom;
             order.shuffle(&mut rand::thread_rng());
@@ -7613,6 +8789,37 @@ mod tests {
         assert!(asked.borrow().contains(&sb), "B is looked up under its own id");
     }
 
+    /// Review finding 1 (11 Dec 2026): one provider, one model, reached both on its public route
+    /// and through a key card. Each route is ranked on its own record: the key card's never borrows
+    /// what the public route earned, and each candidate keeps its own route (key or none).
+    #[test]
+    fn review1_a_key_card_route_is_ranked_on_its_own_record_not_the_public_one() {
+        let k = [7u8; 32];
+        let state = openhydra_network::identity::openhydra_state_id(&k);
+        let mut public = discovered("0123456789abcdef", "", 10.0);
+        public.public_key = hex::encode(k);
+        public.libp2p_peer_id = "P".into();
+        let held = DiscoveredPeer { holder_key: "ab".repeat(32), ..public.clone() };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ranked = rank_providers_with_reputation(&[held, public], "", 0, &|pid, _| {
+            asked.borrow_mut().push(pid.to_string());
+            (pid == state).then_some(99.0) // earned on the public route only
+        });
+        assert_eq!(ranked.len(), 2, "both routes kept, neither shadowing the other");
+        let public = ranked.iter().find(|p| p.holder_key.is_empty()).unwrap();
+        let held = ranked.iter().find(|p| !p.holder_key.is_empty()).unwrap();
+        assert_eq!((public.state_id.as_str(), held.state_id.as_str()), (state.as_str(), state.as_str()), "the same provider");
+        assert_eq!(public.standing_id(), state);
+        assert_eq!(held.standing_id(), key_card_standing_id(&state));
+        assert!(asked.borrow().contains(&key_card_standing_id(&state)), "the key card's route is looked up under its own record");
+        assert!(ranked[0].holder_key.is_empty(), "the public route's standing isn't lent to the key card's");
+        // A public card's or a group's route keeps the provider's normal record.
+        let group = SelectedProvider { holder_key: String::new(), swarm_public_key: "cd".repeat(32), ..held.clone() };
+        assert_eq!(group.standing_id(), state);
+        assert_eq!(key_card_credit_tier(CostTier::Large), CostTier::Nano, "the floor, a computer new to the gateway");
+        assert_eq!(key_card_credit_tier(CostTier::Nano), CostTier::Nano);
+    }
+
     #[test]
     fn a_state_id_extends_the_peer_id_and_legacy_peers_keep_theirs() {
         let key = [3u8; 32];
@@ -7879,6 +9086,7 @@ mod tests {
                     Some(SettlementAsset::Usdc),
                     Some(1_000),
                     None,
+                    None,
                 )
                 .unwrap()
             })
@@ -7903,7 +9111,7 @@ mod tests {
             assert!(outcomes[i].is_none(), "each receipt concludes once");
             outcomes[i] = Some(match o {
                 Ok(r) => Ok(r.payload.cumulative_amount.unwrap()),
-                Err(ReceiptFailure::Behind(_)) => Err("behind".to_string()),
+                Err(ReceiptFailure::Behind(_) | ReceiptFailure::PaidBehind(_)) => Err("behind".to_string()),
                 Err(ReceiptFailure::Failed(e)) => Err(e.to_string()),
             });
         });
@@ -8059,7 +9267,7 @@ mod tests {
             settlement_peg: None,
             settlement_domain: None,
             settlement_wallet: None,
-            stream_hold_ms: None, stream_whole: false,
+            stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
         }
     }
 
@@ -8146,7 +9354,7 @@ mod tests {
         let adapter = StubAdapter { deltas: vec![], tokens: 0, fail: Some("engine down") };
         let mut transport = |req: &[u8]| Ok(handle_serve_inbound(req, &adapter));
         let err = request_completion(&mut transport, &request(), &mut |_| {}).unwrap_err();
-        assert!(matches!(err, AdapterError::Provider(m) if m.contains("engine down")));
+        assert!(matches!(err, AdapterError::Provider(m) if m.contains("couldn't finish the answer")));
         // A hostile provider's error can't forge log lines or flood the reply.
         let long = format!("x\n2026-10-12 INFO forged\x1b[2J{}", "y".repeat(100_000));
         match provider_error(long, true) {
@@ -9076,6 +10284,7 @@ mod tests {
             openhydra_peer_id: openhydra_network::identity::openhydra_peer_id(&pk),
             libp2p_peer_id: "12D3KooWProvider".into(),
             public_key: hex::encode(pk),
+            source: String::new(), updated_unix_ms: 0,
         };
         let now = now_unix_ms();
         let state_id = provider_state_id(&provider.openhydra_peer_id, &provider.public_key);
@@ -9099,9 +10308,238 @@ mod tests {
         // An unproven provider (A0) whose model name claims a very large model.
         let big = "llama3.1:405b";
         assert!(openhydra_protocol::weight::cost_tier_for_handle(big) > openhydra_protocol::award::FLOOR_TIER);
-        node.record_contribution("12D3KooWBig", "state-big", big, 1000, "peer-big", big, SettlePurpose::User);
-        let floor = credits_for_receipt(openhydra_protocol::award::FLOOR_TIER.weight(), 1000, None);
+        node.record_contribution("12D3KooWBig", 1000, "peer-big", big, SettlePurpose::User, node.credited_tier("state-big", big, now_unix_ms()));
+        let floor = openhydra_protocol::weight::credits_for_receipt(openhydra_protocol::award::FLOOR_TIER.weight(), 1000, None);
         assert_eq!(stats.credits_spent.load(Ordering::Relaxed), floor, "shown at the floor tier, not the claimed one");
+    }
+
+    /// Spent is booked at the tier the serve's receipt states (the provider books the same), with
+    /// the 2.5 rounded down before the weight.
+    #[test]
+    fn spent_is_booked_at_the_credited_tier_the_receipt_states() {
+        use std::sync::atomic::Ordering;
+        let (_dir, node) = test_node();
+        let stats = Arc::new(crate::status::TransferStats::default());
+        let node = node.with_stats(stats.clone());
+        node.record_contribution("12D3KooWMid", 3, "peer-mid", "m:30b", SettlePurpose::User, CostTier::Medium);
+        assert_eq!(stats.credits_spent.load(Ordering::Relaxed), 84, "⌊2.5 × 3⌋ × 12, not ⌊7.5 × 12⌋");
+        node.record_contribution("12D3KooWBig", 100, "peer-big", "m:405b", SettlePurpose::User, CostTier::Nano);
+        assert_eq!(stats.credits_spent.load(Ordering::Relaxed), 84 + 250);
+    }
+
+    /// A stand-in seller for `conclude_settlement` / `settle_jobs`: a released 0.3.25 provider (the
+    /// frozen decoder and handler), a new one with a credit ceiling, or one that refuses every
+    /// receipt as having trailing bytes. Holds serve commitments; counts messages; keeps the tier of
+    /// each receipt it co-signed and books it the way the real provider does (`receipt_credits`'s rule).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Seller {
+        V0325,
+        New(CostTier),
+        AlwaysTrailing,
+    }
+
+    struct FakeSeller {
+        key: ed25519_dalek::SigningKey,
+        kind: Seller,
+        commitments: Mutex<std::collections::HashSet<[u8; 16]>>,
+        messages: std::sync::atomic::AtomicUsize,
+        /// The credited tier of each receipt it co-signed (`None`: stated none).
+        cosigned: Mutex<Vec<Option<CostTier>>>,
+    }
+
+    impl FakeSeller {
+        fn new(kind: Seller, nonces: &[[u8; 16]]) -> Arc<Self> {
+            Arc::new(Self {
+                key: ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]),
+                kind,
+                commitments: Mutex::new(nonces.iter().copied().collect()),
+                messages: Default::default(),
+                cosigned: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn settle_one(&self, request: &[u8]) -> Vec<u8> {
+            use crate::receipt::BindRejection;
+            let sign = |m: &[u8]| ed25519_dalek::Signer::sign(&self.key, m).to_bytes().to_vec();
+            let public = self.key.verifying_key().to_bytes();
+            let kind = self.kind;
+            let bind = |p: &openhydra_protocol::receipts::ReceiptPayload, _: Option<&crate::receipt::ClaimSig>| {
+                if let Seller::New(ceiling) = kind {
+                    crate::provider::check_credit_tier_against(p.credit_tier, ceiling).map_err(BindRejection::from)?;
+                }
+                if !self.commitments.lock().unwrap().remove(&p.nonce) {
+                    return Err(BindRejection::Reject("no serve commitment for this receipt nonce".into()));
+                }
+                Ok(())
+            };
+            let (reply, accepted) = match kind {
+                Seller::V0325 => crate::receipt::frozen_v0325::handle_receipt_inbound(request, &sign, &public, &bind),
+                Seller::New(_) => crate::receipt::handle_receipt_inbound(request, &sign, &public, &bind),
+                Seller::AlwaysTrailing => {
+                    let mut b = vec![0x01];
+                    b.extend_from_slice(AdapterError::Parse("receipt request has trailing bytes".into()).to_string().as_bytes());
+                    (b, None)
+                }
+            };
+            if let Some(r) = accepted {
+                self.cosigned.lock().unwrap().push(r.payload.credit_tier);
+            }
+            reply
+        }
+
+        /// Install on `node` as where its settlements go.
+        fn serve(self: &Arc<Self>, node: &ConsumerNode) {
+            let me = Arc::clone(self);
+            *node.settle_transport.lock().unwrap() = Some(Arc::new(move |_provider: &str, framed: &[u8]| {
+                me.messages.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(match framed.first() {
+                    Some(&crate::receipt::RECEIPT_BATCH) => crate::receipt::handle_receipt_batch(framed, &mut |r: &[u8]| me.settle_one(r)),
+                    _ => me.settle_one(framed),
+                })
+            }));
+        }
+    }
+
+    fn credit_job(node: &ConsumerNode, seller: &FakeSeller, model: &str, tokens: u64, nonce: [u8; 16], tier: CostTier) -> SettleJob {
+        SettleJob {
+            provider_libp2p: "12D3KooWSeller".into(),
+            provider_pub: seller.key.verifying_key().to_bytes().to_vec(),
+            consumer_pub: node.net.public_key_bytes().unwrap(),
+            model_id: model.into(),
+            canonical: String::new(),
+            model_key: model.into(),
+            peer_id: "seller-state".into(),
+            ledger_peer: "seller".into(),
+            tokens,
+            nonce,
+            purpose: SettlePurpose::User,
+            credit_tier: tier,
+            _slot: SettleSlot(Arc::new(std::sync::atomic::AtomicUsize::new(1))),
+        }
+    }
+
+    /// Settle one job the way `settle_jobs` does (first send, then `conclude_settlement`).
+    fn settle_one_job(node: &ConsumerNode, job: SettleJob) {
+        let now = now_unix_ms();
+        let signed = node.sign_settlement(&job, None, now).unwrap();
+        let outcome = node
+            .settle_forward(&job.provider_libp2p, &signed.framed)
+            .map_err(ReceiptFailure::Failed)
+            .and_then(|reply| crate::receipt::read_receipt_response(&signed, &reply));
+        let prepared = PreparedReceipt { job, base: 0, voucher: None, signed };
+        node.conclude_settlement("vk", &prepared, outcome, now);
+    }
+
+    fn stats_node() -> (tempfile::TempDir, ConsumerNode, Arc<crate::status::TransferStats>) {
+        let (dir, node) = test_node();
+        let stats = Arc::new(crate::status::TransferStats::default());
+        (dir, node.with_stats(stats.clone()), stats)
+    }
+
+    /// A 0.3.25 seller refuses the tier as trailing bytes: exactly one resend without it, booked
+    /// once (at the serve's tier, the old seller booking its own way), and the seller remembered;
+    /// the next receipt to it states none from the start.
+    #[test]
+    fn an_older_seller_gets_one_resend_without_the_tier_and_is_remembered() {
+        use std::sync::atomic::Ordering;
+        let (_dir, node, stats) = stats_node();
+        let seller = FakeSeller::new(Seller::V0325, &[[1; 16], [2; 16]]);
+        seller.serve(&node);
+        settle_one_job(&node, credit_job(&node, &seller, "m:70b", 100, [1; 16], CostTier::Nano));
+        assert_eq!(seller.messages.load(Ordering::SeqCst), 2, "the refused one, then one without the tier");
+        assert_eq!(*seller.cosigned.lock().unwrap(), vec![None]);
+        assert_eq!(stats.credits_spent.load(Ordering::Relaxed), 250, "booked once");
+        assert!(node.credit_tier_refused("12D3KooWSeller"));
+        assert!((node.provider_balance("12D3KooWSeller") - (openhydra_protocol::credit::STARTER_GRANT + 100.0)).abs() < 1.0, "tally once");
+        // The next serve: no tier stated, one message.
+        settle_one_job(&node, credit_job(&node, &seller, "m:70b", 100, [2; 16], CostTier::Nano));
+        assert_eq!(seller.messages.load(Ordering::SeqCst), 3);
+        assert_eq!(stats.credits_spent.load(Ordering::Relaxed), 500);
+    }
+
+    #[test]
+    fn a_second_trailing_bytes_refusal_is_final() {
+        use std::sync::atomic::Ordering;
+        let (_dir, node, stats) = stats_node();
+        let seller = FakeSeller::new(Seller::AlwaysTrailing, &[[1; 16]]);
+        seller.serve(&node);
+        settle_one_job(&node, credit_job(&node, &seller, "m:70b", 100, [1; 16], CostTier::Nano));
+        assert_eq!(seller.messages.load(Ordering::SeqCst), 2, "one resend, no more");
+        assert_eq!(stats.credits_spent.load(Ordering::Relaxed), 0, "nothing settled, nothing booked");
+        assert!(node.credit_tier_refused("12D3KooWSeller"));
+    }
+
+    /// A new seller whose model is below the tier we priced it at refuses with the stable prefix:
+    /// one resend at the size the model's name states, booked at that by both.
+    #[test]
+    fn a_larger_model_refusal_settles_once_at_the_size_the_name_states() {
+        use std::sync::atomic::Ordering;
+        let (_dir, node, stats) = stats_node();
+        // An 8B named model (Small by name) that we verified as bf16 (Medium); the seller's
+        // ceiling is Small.
+        let seller = FakeSeller::new(Seller::New(CostTier::Small), &[[1; 16]]);
+        seller.serve(&node);
+        settle_one_job(&node, credit_job(&node, &seller, "m:8b", 100, [1; 16], CostTier::Medium));
+        assert_eq!(seller.messages.load(Ordering::SeqCst), 2);
+        assert_eq!(*seller.cosigned.lock().unwrap(), vec![Some(CostTier::Small)], "the seller books Small");
+        assert_eq!(stats.credits_spent.load(Ordering::Relaxed), openhydra_protocol::weight::credits_at_tier(CostTier::Small, 100), "and so do we, once");
+        assert!(!node.credit_tier_refused("12D3KooWSeller"), "not taken for an older seller");
+    }
+
+    #[test]
+    fn a_second_larger_model_refusal_is_final() {
+        use std::sync::atomic::Ordering;
+        let (_dir, node, stats) = stats_node();
+        // A seller putting its ceiling below the name's size (it shouldn't): refused at Medium,
+        // refused again at Small, and left there.
+        let seller = FakeSeller::new(Seller::New(CostTier::Nano), &[[1; 16]]);
+        seller.serve(&node);
+        settle_one_job(&node, credit_job(&node, &seller, "m:8b", 100, [1; 16], CostTier::Medium));
+        assert_eq!(seller.messages.load(Ordering::SeqCst), 2, "one resend, no loop");
+        assert!(seller.cosigned.lock().unwrap().is_empty());
+        assert_eq!(stats.credits_spent.load(Ordering::Relaxed), 0);
+        // Stated at or below the name's size already: no resend at all.
+        let (_dir2, node2, _) = stats_node();
+        let seller2 = FakeSeller::new(Seller::New(CostTier::Nano), &[[2; 16]]);
+        seller2.serve(&node2);
+        settle_one_job(&node2, credit_job(&node2, &seller2, "m:8b", 100, [2; 16], CostTier::Small));
+        assert_eq!(seller2.messages.load(Ordering::SeqCst), 1);
+    }
+
+    /// A batch to a 0.3.25 seller: it answers a batch only up to its first refusal. Every serve
+    /// still settles once, without the tier, and each is booked once.
+    #[test]
+    fn a_batch_to_an_older_seller_settles_every_receipt_once() {
+        use std::sync::atomic::Ordering;
+        let (_dir, node, stats) = stats_node();
+        let node = Arc::new(node);
+        let n: Vec<[u8; 16]> = (1..=4u8).map(|i| [i; 16]).collect();
+        let seller = FakeSeller::new(Seller::V0325, &n);
+        seller.serve(&node);
+        let jobs: Vec<SettleJob> = n.iter().map(|&nonce| credit_job(&node, &seller, "m:70b", 100, nonce, CostTier::Nano)).collect();
+        node.settle_jobs("vk", jobs, Some(0));
+        assert_eq!(*seller.cosigned.lock().unwrap(), vec![None; 4], "each co-signed once, stating no tier");
+        assert_eq!(stats.credits_spent.load(Ordering::Relaxed), 4 * 250, "each booked once");
+        assert!(node.credit_tier_refused("12D3KooWSeller"));
+        assert!(seller.messages.load(Ordering::SeqCst) <= 2 * 4, "at most a refusal and a resend each");
+        assert!(seller.commitments.lock().unwrap().is_empty());
+    }
+
+    /// A 0.3.25 provider refuses a receipt stating its credited tier as having trailing bytes; only
+    /// that refusal, of a receipt that stated one, sends it again without.
+    #[test]
+    fn only_an_older_providers_trailing_bytes_refusal_drops_the_credited_tier() {
+        let refused = |msg: &str| Err(ReceiptFailure::Failed(AdapterError::Http(format!("provider rejected receipt: {msg}"))));
+        assert!(refused_for_credit_tier(&refused("receipt request has trailing bytes"), true));
+        assert!(!refused_for_credit_tier(&refused("receipt request has trailing bytes"), false), "it stated none");
+        assert!(!refused_for_credit_tier(&refused("the receipt counts the answer at a larger model (medium) than the one served (small)"), true));
+        assert!(!refused_for_credit_tier(&refused("no serve commitment for this receipt nonce"), true));
+        assert!(!refused_for_credit_tier(&Err(ReceiptFailure::Failed(AdapterError::Http("timed out".into()))), true));
+        let (_dir, node) = test_node();
+        assert!(!node.credit_tier_refused("12D3KooWOld"));
+        node.note_credit_tier_refused("12D3KooWOld");
+        assert!(node.credit_tier_refused("12D3KooWOld"));
+        assert!(!node.credit_tier_refused("12D3KooWNew"));
     }
 
     #[test]
@@ -9129,6 +10567,7 @@ mod tests {
             openhydra_peer_id: openhydra_network::identity::openhydra_peer_id(&pk),
             libp2p_peer_id: "12D3KooWNew".into(),
             public_key: hex::encode(pk),
+            source: String::new(), updated_unix_ms: 0,
         };
         assert!(gated.auto_candidates_from(vec![p.clone()], None, now).tiers.is_empty());
         // This machine's own provider ranks as routing ranks it (hardware-attested), so a floor
@@ -9188,6 +10627,75 @@ mod tests {
 
     /// What `auto` may draw on from imported cards: a non-member gets the public cards (never a
     /// private card of a swarm it isn't in); a swarm member gets its swarms' private cards only,
+    /// A "closed" for one holder card doesn't hold back another card for the same model and
+    /// provider; the wording names a card that works as a key.
+    #[test]
+    fn a_closed_holder_card_holds_back_only_itself() {
+        let (_d, node) = test_node();
+        let t = 1_800_000_000_000;
+        let peer = |k: &str| DiscoveredPeer { libp2p_peer_id: "p".into(), model_id: "m".into(), holder_key: k.into(), ..Default::default() };
+        node.note_closed("p", &closed_key("m", "aa"), 0, t);
+        assert!(node.still_closed(&peer("aa"), t + 1));
+        assert!(!node.still_closed(&peer("bb"), t + 1), "another card is asked");
+        assert!(!node.still_closed(&peer(""), t + 1), "and the model on another route");
+        let e = holder_card_unavailable("m", "closed", &AdapterError::Route(String::new()), vec![]);
+        assert!(e.to_string().contains("cancelled") && !e.to_string().contains("swarm"), "{e}");
+    }
+
+    /// Cards-access L5: a holder card's proof goes only to that card's own provider, on its route;
+    /// never on a public route, never to another provider (even one named by the same key), and a
+    /// holder pin never routes elsewhere, even once expired (D7).
+    #[test]
+    fn a_holder_proof_goes_only_to_its_cards_provider() {
+        use openhydra_network::card::{sign_card, CardLink, HolderSecret, PricingMode};
+        let (dir, node) = test_node();
+        let provider = openhydra_network::identity::Identity::load_or_create(&dir.path().join("provider.key")).unwrap();
+        let other = openhydra_network::identity::Identity::load_or_create(&dir.path().join("other.key")).unwrap();
+        let now = now_unix_ms();
+        let detected = |m: &str| crate::adapter::DetectedModel {
+            engine_ref: m.into(), canonical_id: String::new(), family: String::new(), params: String::new(),
+            quant: String::new(), size_bytes: 0, weight_digest: String::new(),
+            tool_calling: Default::default(),
+            decision: Default::default(),
+        };
+        let secret = HolderSecret::generate();
+        let mut c = crate::cards::build_card(&detected("held"), "held", &provider.openhydra_peer_id, now, 3_600, PricingMode::Reciprocal, None, None);
+        c.holder_key = secret.public_key_hex();
+        let c = sign_card(c, &provider.keypair).unwrap();
+        let cards_path = dir.path().join("cards.json");
+        crate::cards::add_card_link(&cards_path, &CardLink { card: c.clone(), holder_secret: Some(secret.clone()) }, now).unwrap();
+        let node = node.with_cards(Some(crate::cards::CardStore::new(cards_path.clone())));
+        let sel = |libp2p: &str, holder_key: &str| SelectedProvider {
+            libp2p_peer_id: libp2p.into(), peer_id: "p".into(), state_id: "s".into(), public_key: String::new(),
+            model_id: "held".into(), canonical_model_id: String::new(), swarm_public_key: String::new(), holder_key: holder_key.into(),
+        };
+        let me = provider.libp2p_peer_id.to_string();
+        // The card's own provider, on the card's route: a proof that checks out for this request.
+        let req = node.serve_request_for(&sel(&me, &c.holder_key), &[], None, None, &[], None);
+        let proof = req.card_proof.clone().expect("a proof on the card's route");
+        let msg = openhydra_network::card::holder_proof_message(&me, node.net.libp2p_peer_id(), "held", &hex::encode(req.nonce), &c.holder_key).unwrap();
+        assert!(openhydra_network::card::verify_holder_proof(&c.holder_key, &msg, &proof.sig_bytes().unwrap()));
+        // A public route (no key on the candidate): nothing, even to the same provider.
+        assert!(node.serve_request_for(&sel(&me, ""), &[], None, None, &[], None).card_proof.is_none());
+        // Another provider named with this card's key: nothing.
+        assert!(node.serve_request_for(&sel(&other.libp2p_peer_id.to_string(), &c.holder_key), &[], None, None, &[], None).card_proof.is_none());
+        // The pin: only the card's provider, carrying the key; still pinned once expired.
+        let store = node.cards.as_ref().unwrap();
+        match store.pin_for("held", now) {
+            crate::cards::CardPin::Holder { peers, holds_key } => {
+                assert!(holds_key);
+                assert_eq!(peers.len(), 1);
+                assert_eq!((peers[0].libp2p_peer_id.as_str(), peers[0].holder_key.as_str()), (me.as_str(), c.holder_key.as_str()));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(store.pin_for("held", c.expires_at + 1), crate::cards::CardPin::Holder { ref peers, .. } if peers.is_empty()), "still pinned when expired");
+        // Removing the card removes its key.
+        crate::cards::remove_card(&cards_path, &me, "held").unwrap();
+        assert!(store.holder_secret_for(&c.holder_key, &me).is_none());
+        assert!(matches!(store.pin_for("held", now), crate::cards::CardPin::None));
+    }
+
     /// and is marked swarm-only (no public fallback).
     #[test]
     fn auto_candidates_follow_swarm_membership() {
@@ -9201,6 +10709,8 @@ mod tests {
         let detected = |m: &str| crate::adapter::DetectedModel {
             engine_ref: m.into(), canonical_id: String::new(), family: String::new(), params: String::new(),
             quant: String::new(), size_bytes: 0, weight_digest: String::new(),
+            tool_calling: Default::default(),
+            decision: Default::default(),
         };
         let card = |m: &str, swarm: Option<String>| {
             sign_card(crate::cards::build_card(&detected(m), m, &provider.openhydra_peer_id, now, 3_600, PricingMode::Reciprocal, None, swarm), &provider.keypair).unwrap()
@@ -9309,6 +10819,8 @@ mod tests {
         let detected = |m: &str| crate::adapter::DetectedModel {
             engine_ref: m.into(), canonical_id: String::new(), family: String::new(), params: String::new(),
             quant: String::new(), size_bytes: 0, weight_digest: String::new(),
+            tool_calling: Default::default(),
+            decision: Default::default(),
         };
         let card = |m: &str, swarm: Option<String>| {
             let c = crate::cards::build_card(&detected(m), m, &provider.openhydra_peer_id, now, 3_600, PricingMode::Reciprocal, None, swarm);
@@ -9396,6 +10908,22 @@ mod tests {
         assert!(busy.to_string().contains("is busy"), "{busy}");
     }
 
+    /// 18 Dec 2026: a model this machine shares at less than "Everyone" is asked of this machine only,
+    /// never looked up on the network, except by a request that avoids this machine's provider (the
+    /// app's "Ask another computer", which says the question goes to a computer on the network).
+    #[test]
+    fn only_ask_another_computer_looks_on_the_network_for_a_model_kept_here() {
+        assert!(own_provider_alone(true, false, false), "Device or Private: this machine only");
+        assert!(!own_provider_alone(true, false, true), "avoided: the network");
+        assert!(!own_provider_alone(true, true, false) && !own_provider_alone(false, false, false));
+        assert!(!avoided("12D3me"));
+        {
+            let _s = AvoidScope::set(["12D3me".to_string()].into());
+            assert!(avoided("12D3me") && !avoided("12D3other"));
+        }
+        assert!(!avoided("12D3me"));
+    }
+
     #[test]
     fn requests_ask_once_only_when_every_card_provider_just_failed() {
         let card = vec![peer("12D3a", "q"), peer("12D3b", "q")];
@@ -9420,6 +10948,31 @@ mod tests {
         assert!(card_alternatives(&found, &pinned, &[]).is_empty(), "a card stating no version has no fallback");
     }
 
+    /// 18 Dec 2026: "not sharing" only when every card provider said so; a computer that couldn't be
+    /// reached, or that wasn't asked for another reason, is still "offline".
+    #[test]
+    fn a_card_is_not_shared_only_when_every_card_provider_said_so() {
+        let route = AdapterError::Route("no provider for model 'q'".into());
+        let card = vec![peer("12D3a", "q"), peer("12D3b", "q")];
+        assert_eq!(card_reason(&route, &card, &|_| true), "not_sharing");
+        assert_eq!(card_reason(&route, &card, &|p| p.libp2p_peer_id == "12D3a"), "offline", "one of them didn't say so");
+        assert_eq!(card_reason(&route, &[], &|_| true), "offline");
+        assert_eq!(card_reason(&AdapterError::Network("dial failed".into()), &card, &|_| true), "offline", "unreachable now");
+        assert_eq!(card_reason(&AdapterError::Closed("paused".into()), &card, &|_| true), "closed");
+        let e = card_unavailable("q", false, "not_sharing", &route, vec![], 0, crate::cards::CardFallback::Ask, false);
+        assert!(e.to_string().contains("q: the card's provider says it isn't sharing this model now"), "{e}");
+        let held = holder_card_unavailable("q", "not_sharing", &route, vec![]);
+        assert!(held.to_string().contains("isn't taking requests with this card"), "{held}");
+        // The memory it reads: the generic refusal, for this model, not too long ago.
+        let (_d, node) = test_node();
+        let p = peer("12D3a", "q");
+        assert!(!node.said_not_shared(&p, 1_000));
+        node.note_closed_why("12D3a", "qwen", 0, 1_000, false);
+        assert!(!node.said_not_shared(&p, 1_000), "paused is not 'not shared'");
+        node.note_closed_why("12D3a", "qwen", 0, 1_000, true);
+        assert!(node.said_not_shared(&p, 2_000) && !node.said_not_shared(&p, 1_000 + CLOSED_FORGET_MS + 1));
+    }
+
     #[test]
     fn a_card_failure_says_offline_overloaded_or_refused_and_what_can_be_done() {
         assert_eq!(card_failure_reason(&AdapterError::Overloaded("pool full".into())), "overloaded");
@@ -9441,6 +10994,34 @@ mod tests {
         assert!(msg(2, CardFallback::SameVersion, true).0.contains("couldn't serve it either"));
         let busy = card_unavailable("qwen", false, "overloaded", &AdapterError::Overloaded("x".into()), vec![], 0, CardFallback::Ask, false);
         assert!(busy.to_string().contains("is busy"), "{busy}");
+    }
+
+    /// 18 Dec 2026 (L14 defect 6): a model this machine's own provider offered everyone and stopped
+    /// offering (switched off, or found to be a decision model) leaves this gateway's list as soon as
+    /// the provider's answer says so, though its announcement is still known on the network; another
+    /// computer serving it, or offering it again, keeps it.
+    #[test]
+    fn a_model_this_machines_provider_stopped_offering_leaves_the_list_at_once() {
+        let (_dir, node) = test_node();
+        let node = node.with_self_provider(Some("12D3KooWOwnProvider".into()));
+        let now = now_unix_ms();
+        let own = |models: &[&str]| crate::provider::OwnModels { peer_id: "oh-me".into(), models: models.iter().map(|m| m.to_string()).collect(), global: models.iter().map(|m| m.to_string()).collect(), ..Default::default() };
+        let (before, after) = (own(&["d", "x"]), own(&["x"]));
+        *node.own_models.lock().unwrap() = Some((now, after.clone()));
+        node.note_own_withdrawn(&before, &after, now);
+        assert_eq!(node.own_withdrawn(now), ["d"]);
+        assert!(node.recently_withdrawn().unwrap().contains(&"d".to_string()), "the browse list drops it");
+        // A failed ask (no name of its own) is not "nothing shared".
+        node.note_own_withdrawn(&after, &crate::provider::OwnModels::default(), now);
+        assert_eq!(node.own_withdrawn(now), ["d"]);
+        assert!(!node.own_withdrawn(now).contains(&"x".to_string()));
+        // Offered again: forgotten.
+        node.note_own_withdrawn(&after, &before, now);
+        assert!(node.own_withdrawn(now).is_empty());
+        // A device-only model was never announced: nothing to take back.
+        let dev = crate::provider::OwnModels { peer_id: "oh-me".into(), models: vec!["v".into()], ..Default::default() };
+        node.note_own_withdrawn(&dev, &after, now);
+        assert!(node.own_withdrawn(now).is_empty());
     }
 
     #[test]
@@ -9479,6 +11060,26 @@ mod tests {
         assert_eq!(filed + OWN_MODELS_TTL_MS, t0 + 3_000 + OWN_MODELS_RETRY_MS);
     }
 
+    /// Windows run 17 Dec 2026: a model just added here couldn't be chatted with until the list this
+    /// gateway kept ran out.
+    #[test]
+    fn a_model_missing_from_the_own_list_is_looked_for_again_at_once() {
+        let (dir, node) = test_node();
+        let other = openhydra_network::identity::Identity::load_or_create(&dir.path().join("own.key")).unwrap();
+        let node = node.with_self_provider(Some(other.libp2p_peer_id.to_base58()));
+        let at = |n: &ConsumerNode| n.own_models.lock().unwrap().as_ref().map(|(t, _)| *t);
+        let keep = |peer: &str| *node.own_models.lock().unwrap() = Some((1_000_000, crate::provider::OwnModels { peer_id: peer.into(), models: vec!["there".into()], ..Default::default() }));
+        keep("oh-me");
+        assert!(node.own_peer_for("there", 1_000_000 + OWN_MODELS_RETRY_MS).is_some());
+        node.own_peer_for("new", 1_000_000 + OWN_MODELS_RETRY_MS - 1);
+        assert_eq!(at(&node), Some(1_000_000), "not more than every {OWN_MODELS_RETRY_MS} ms");
+        node.own_peer_for("new", 1_000_000 + OWN_MODELS_RETRY_MS);
+        assert_ne!(at(&node), Some(1_000_000), "asked again");
+        keep("");
+        node.own_peer_for("new", 1_000_000 + OWN_MODELS_RETRY_MS);
+        assert_eq!(at(&node), Some(1_000_000), "a failed ask has its own retry");
+    }
+
     #[test]
     fn auto_sees_every_model_this_machine_shares_not_just_the_announced_ones() {
         use openhydra_network::types::KnownProvider;
@@ -9487,6 +11088,7 @@ mod tests {
             openhydra_peer_id: format!("oh-{peer}"),
             libp2p_peer_id: peer.into(),
             public_key: format!("pk-{peer}"),
+            source: String::new(), updated_unix_ms: 0,
         };
         // The network knows our Global model and someone else's model of the same name.
         let mut providers = vec![kp("qwen2.5:0.5b", "12D3Me"), kp("qwen2.5:0.5b", "12D3Other")];
@@ -9496,6 +11098,8 @@ mod tests {
             // Global (already known), Private and Device (never announced).
             models: vec!["qwen2.5:0.5b".into(), "qwen2.5-coder:1.5b".into(), "device-only:7b".into()],
             global: vec!["qwen2.5:0.5b".into()],
+            sources: Default::default(),
+            decision: Vec::new(),
         };
         add_own_models(&mut providers, "12D3Me", &own);
         let mine: Vec<&str> = providers.iter().filter(|k| k.libp2p_peer_id == "12D3Me").map(|k| k.model_id.as_str()).collect();
@@ -9527,6 +11131,8 @@ mod tests {
             public_key: "pk-me".into(),
             models: vec!["qwen2.5-coder:1.5b".into(), "qwen2.5:0.5b".into()],
             global: vec!["qwen2.5:0.5b".into()],
+            sources: Default::default(),
+            decision: Vec::new(),
         }));
         let own = node.own_peer_for("qwen2.5-coder:1.5b", now).expect("shared here");
         assert_eq!((own.libp2p_peer_id.as_str(), own.peer_id.as_str(), own.model_id.as_str()), (me.as_str(), "oh-me", "qwen2.5-coder:1.5b"));
@@ -9542,6 +11148,37 @@ mod tests {
         assert!(!node.own_pinned_serves("qwen2.5:0.5b"), "a Global model keeps the network as its fallback");
     }
 
+    /// Decision models (18 Dec 2026): the gateway beside a provider that names a decision model of
+    /// its engine knows it as one (so a chat naming it is answered plainly, not looked for on the
+    /// network), and doesn't list it, route to it or let `openhydra/auto` take it, however large.
+    #[test]
+    fn a_decision_model_of_this_machine_is_known_as_one_and_never_offered() {
+        let (dir, node) = test_node();
+        let me = openhydra_network::identity::Identity::load_or_create(&dir.path().join("me.key")).unwrap().libp2p_peer_id.to_base58();
+        assert!(!node.decision_here("nemotron-3.5-decision:8b"), "no provider beside it: nothing known");
+        let node = node.with_self_provider(Some(me.clone()));
+        let now = now_unix_ms();
+        *node.own_models.lock().unwrap() = Some((now, crate::provider::OwnModels {
+            peer_id: "oh-me".into(),
+            public_key: "pk-me".into(),
+            models: vec!["qwen2.5:0.5b".into()],
+            global: vec!["qwen2.5:0.5b".into()],
+            sources: Default::default(),
+            decision: vec!["nemotron-3.5-decision:8b".into()],
+        }));
+        assert!(node.decision_here("nemotron-3.5-decision:8b"));
+        assert!(!node.decision_here("qwen2.5:0.5b") && !node.decision_here("llama3.1:70b"));
+        let (_, local) = node.known_models_by_source().unwrap();
+        assert_eq!(local, vec!["qwen2.5:0.5b".to_string()], "not listed");
+        assert!(node.own_peer_for("nemotron-3.5-decision:8b", now).is_none(), "not routed here");
+        let c = node.auto_candidates(None).unwrap();
+        assert_eq!(crate::gateway::pick_auto_model(&c, None).as_deref(), Some("qwen2.5:0.5b"), "auto takes the chat model, not the larger decision one");
+        // An older provider (no `decision` field) says none.
+        let old: crate::provider::OwnModels = serde_json::from_str(r#"{"peer_id":"p","public_key":"k","models":["a"],"global":[]}"#).unwrap();
+        assert!(old.decision.is_empty());
+        assert!(!serde_json::to_string(&crate::provider::OwnModels::default()).unwrap().contains("decision"), "nothing more on the wire when there is none");
+    }
+
     #[test]
     fn a_request_held_to_the_pinned_own_provider_gets_one_pass() {
         let (dir, node) = test_node();
@@ -9554,6 +11191,124 @@ mod tests {
         let wider: std::collections::HashSet<String> = [me, "12D3KooWOther".to_string()].into();
         assert!(!node.own_provider_only(Some(&wider)), "other providers too: the usual retries");
         assert!(!node.own_provider_only(None));
+    }
+
+    #[test]
+    fn avoided_providers_are_left_out_and_all_avoided_fails_at_once() {
+        let peer = |id: &str| DiscoveredPeer { libp2p_peer_id: id.into(), ..Default::default() };
+        let avoid: std::collections::HashSet<String> = ["A".to_string()].into();
+        let mut peers = vec![peer("A"), peer("B")];
+        assert!(drop_avoided(&mut peers, &avoid, "m").is_none());
+        assert_eq!(peers.iter().map(|p| p.libp2p_peer_id.as_str()).collect::<Vec<_>>(), ["B"]);
+        let mut only = vec![peer("A")];
+        let e = drop_avoided(&mut only, &avoid, "m").expect("nobody else");
+        assert!(only.is_empty());
+        assert_eq!(crate::gateway::error_class(&e).1, "no_provider");
+        assert!(e.to_string().contains("other than the computer this request avoids"));
+        let mut none: Vec<DiscoveredPeer> = vec![];
+        assert!(drop_avoided(&mut none, &avoid, "m").is_none(), "nobody found at all is the usual path");
+    }
+
+    #[test]
+    fn an_answers_receipt_outcome_is_what_the_provider_did() {
+        let tier = openhydra_protocol::weight::cost_tier_for_handle("qwen2.5:7b");
+        let failed: Result<openhydra_protocol::receipts::CoSignedReceipt, ReceiptFailure> = Err(ReceiptFailure::Failed(AdapterError::Http("provider rejected receipt: rate".into())));
+        let (state, reason, credits) = answer_receipt_outcome(&failed, false, tier, tier, 100);
+        assert_eq!(state, "not_co_signed");
+        assert!(reason.unwrap().contains("rejected receipt"));
+        assert_eq!(credits, None, "nothing counted");
+        let (state, reason, credits) = answer_receipt_outcome(&failed, true, tier, tier, 100);
+        assert_eq!((state, reason), ("co_signed", None), "settled earlier: it was co-signed then");
+        assert_eq!(credits, Some(openhydra_protocol::weight::credits_at_tier(tier, 100)));
+    }
+
+    #[test]
+    fn the_avoid_set_is_scoped_to_the_request() {
+        let a: std::collections::HashSet<String> = ["X".to_string()].into();
+        {
+            let _s = AvoidScope::set(a.clone());
+            assert!(AVOID.with(|v| v.borrow().contains("X")));
+            {
+                let _inner = AvoidScope::set(Default::default());
+                assert!(AVOID.with(|v| v.borrow().is_empty()));
+            }
+            assert!(AVOID.with(|v| v.borrow().contains("X")), "restored after a nested request");
+        }
+        assert!(AVOID.with(|v| v.borrow().is_empty()), "gone after the request");
+        let other = std::thread::spawn(|| AVOID.with(|v| v.borrow().is_empty()));
+        assert!(other.join().unwrap());
+    }
+
+    /// A request asked not to use the only provider of its model (an imported card's) fails at once,
+    /// saying so, instead of retrying for ~30 s.
+    #[test]
+    fn complete_avoiding_the_only_provider_fails_at_once() {
+        use openhydra_network::card::{sign_card, PricingMode};
+        let dir = tempfile::tempdir().unwrap();
+        let provider = openhydra_network::identity::Identity::load_or_create(&dir.path().join("provider.key")).unwrap();
+        let now = now_unix_ms();
+        let detected = crate::adapter::DetectedModel {
+            engine_ref: "solo-model".into(), canonical_id: String::new(), family: String::new(), params: String::new(),
+            quant: String::new(), size_bytes: 0, weight_digest: String::new(),
+            tool_calling: Default::default(),
+            decision: Default::default(),
+        };
+        let card = sign_card(crate::cards::build_card(&detected, "solo-model", &provider.openhydra_peer_id, now, 3_600, PricingMode::Reciprocal, None, None), &provider.keypair).unwrap();
+        let cards_path = dir.path().join("cards.json");
+        crate::cards::add_card(&cards_path, &card).unwrap();
+        let (_d, node) = test_node();
+        let node = Arc::new(node.with_cards(Some(crate::cards::CardStore::new(cards_path))));
+        let avoid: std::collections::HashSet<String> = [provider.libp2p_peer_id.to_string()].into();
+        let started = std::time::Instant::now();
+        let msgs = vec![ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }];
+        let r = node.complete_avoiding("solo-model", msgs, Some(4), None, Vec::new(), None, None, None, Some(crate::cards::CardFallback::Never), false, &avoid, &|| false, &mut |_| {});
+        assert!(r.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5), "no retries: {:?}", started.elapsed());
+        assert!(AVOID.with(|v| v.borrow().is_empty()), "the set doesn't outlive the request");
+    }
+
+    /// A conversation held to this computer (the app's chat, 18 Dec 2026): when this computer's own
+    /// provider fails, also for a model it shares with everyone, the request never goes on to another
+    /// computer that has it, here a card's.
+    #[test]
+    fn a_request_held_to_this_computer_never_goes_to_a_cards_computer() {
+        use openhydra_network::card::{sign_card, PricingMode};
+        let dir = tempfile::tempdir().unwrap();
+        let provider = openhydra_network::identity::Identity::load_or_create(&dir.path().join("provider.key")).unwrap();
+        let now = now_unix_ms();
+        let detected = crate::adapter::DetectedModel {
+            engine_ref: "solo-model".into(), canonical_id: String::new(), family: String::new(), params: String::new(),
+            quant: String::new(), size_bytes: 0, weight_digest: String::new(),
+            tool_calling: Default::default(),
+            decision: Default::default(),
+        };
+        let card = sign_card(crate::cards::build_card(&detected, "solo-model", &provider.openhydra_peer_id, now, 3_600, PricingMode::Reciprocal, None, None), &provider.keypair).unwrap();
+        let cards_path = dir.path().join("cards.json");
+        crate::cards::add_card(&cards_path, &card).unwrap();
+        let (d, node) = test_node();
+        let me = openhydra_network::identity::Identity::load_or_create(&d.path().join("me.key")).unwrap().libp2p_peer_id.to_base58();
+        let node = node.with_self_provider(Some(me.clone())).with_cards(Some(crate::cards::CardStore::new(cards_path)));
+        *node.own_models.lock().unwrap() = Some((now, crate::provider::OwnModels {
+            peer_id: "oh-me".into(),
+            public_key: "pk-me".into(),
+            models: vec!["solo-model".into()],
+            global: vec!["solo-model".into()],
+            sources: Default::default(),
+            decision: Vec::new(),
+        }));
+        // Its provider doesn't answer (nothing listens there).
+        node.net.pin_peer_addrs(&me, &["/ip4/127.0.0.1/tcp/9".to_string()]).unwrap();
+        let node = Arc::new(node);
+        let only: std::collections::HashSet<String> = [me].into();
+        let msgs = vec![ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }];
+        let r = node.complete_avoiding("solo-model", msgs, Some(4), None, Vec::new(), None, None, Some(&only), Some(crate::cards::CardFallback::SameVersion), false, &Default::default(), &|| false, &mut |_| {});
+        let e = r.expect_err("nobody here answers");
+        // The card's computer is left out of the pass (`restrict_to(only, …)`), and no other
+        // computer of the same version is offered or used either.
+        if let AdapterError::CardUnavailable(c) = &e {
+            assert_eq!(c.alternatives, 0, "{e}");
+        }
+        assert!(!e.to_string().contains("couldn't serve it either"), "no second pass elsewhere: {e}");
     }
 
     fn test_node() -> (tempfile::TempDir, ConsumerNode) {
@@ -9611,11 +11366,11 @@ mod tests {
         assert!(matches!(failed_pass_outcome(unreachable(), false, false), AttemptOutcome::Retryable(_)));
         // The client left: no more waits.
         let mut waits = UNREACHABLE_RETRY_WAITS.iter();
-        assert_eq!(next_unreachable_wait(&mut waits, std::time::Duration::ZERO, true), None);
+        assert_eq!(next_unreachable_wait(&mut waits, std::time::Duration::ZERO, true, UNREACHABLE_RETRY_BUDGET), None);
         // Every wait fits the budget, and then they stop.
         let mut waits = UNREACHABLE_RETRY_WAITS.iter();
         let (mut total, mut n) = (std::time::Duration::ZERO, 0);
-        while let Some(w) = next_unreachable_wait(&mut waits, total, false) {
+        while let Some(w) = next_unreachable_wait(&mut waits, total, false, UNREACHABLE_RETRY_BUDGET) {
             total += w;
             n += 1;
         }
@@ -9623,7 +11378,7 @@ mod tests {
         assert_eq!(n, UNREACHABLE_RETRY_WAITS.len());
         // Late in the budget, a wait that wouldn't fit isn't taken.
         let mut waits = UNREACHABLE_RETRY_WAITS.iter();
-        assert_eq!(next_unreachable_wait(&mut waits, UNREACHABLE_RETRY_BUDGET, false), None);
+        assert_eq!(next_unreachable_wait(&mut waits, UNREACHABLE_RETRY_BUDGET, false, UNREACHABLE_RETRY_BUDGET), None);
     }
 
     /// A scripted run of [`run_passes`]: each pass returns the next outcome; waits advance a fake
@@ -9633,6 +11388,15 @@ mod tests {
         pass_ms: u64,
         gone_after: Option<usize>,
     ) -> (Result<ServeSummary, AdapterError>, Vec<bool>, Vec<std::time::Duration>) {
+        scripted_passes_within(outcomes, pass_ms, gone_after, UNREACHABLE_RETRY_BUDGET)
+    }
+
+    fn scripted_passes_within(
+        outcomes: Vec<AttemptOutcome>,
+        pass_ms: u64,
+        gone_after: Option<usize>,
+        budget: std::time::Duration,
+    ) -> (Result<ServeSummary, AdapterError>, Vec<bool>, Vec<std::time::Duration>) {
         use std::cell::{Cell, RefCell};
         let clock = Cell::new(std::time::Duration::ZERO);
         let script = RefCell::new(std::collections::VecDeque::from(outcomes));
@@ -9641,6 +11405,7 @@ mod tests {
         let cancel = || gone_after.is_some_and(|n| passes.borrow().len() >= n);
         let result = run_passes(
             "m",
+            budget,
             &mut |fresh| {
                 passes.borrow_mut().push(fresh);
                 clock.set(clock.get() + std::time::Duration::from_millis(pass_ms));
@@ -9656,6 +11421,25 @@ mod tests {
             &mut || 0.5,
         );
         (result, passes.into_inner(), waits.into_inner())
+    }
+
+    /// Linux confirm run 11 Dec (B2): a card's computer that can't be reached is reported after the
+    /// short card patience, not the 30 s a provider found by discovery gets; one that comes up within
+    /// it is still served.
+    #[test]
+    fn live1211_a_cards_unreachable_computer_gets_a_short_patience() {
+        let unreachable = || AttemptOutcome::NotReachableYet(AdapterError::Network(format!("proxy_forward: {}", openhydra_network::event_loop::DIAL_FAILED_UNREACHABLE)));
+        let (r, passes, waits) = scripted_passes_within((0..20).map(|_| unreachable()).collect(), 200, None, CARD_UNREACHABLE_RETRY_BUDGET);
+        assert!(r.is_err());
+        let waited: std::time::Duration = waits.iter().sum();
+        assert!(waited <= CARD_UNREACHABLE_RETRY_BUDGET, "{waited:?}");
+        assert!(waited + std::time::Duration::from_millis(200) * passes.len() as u32 <= std::time::Duration::from_secs(10), "reported within seconds");
+        // One that becomes reachable a few seconds in is served.
+        let (r, _, _) = scripted_passes_within(vec![unreachable(), unreachable(), unreachable(), served()], 200, None, CARD_UNREACHABLE_RETRY_BUDGET);
+        assert!(r.is_ok());
+        // A provider found by discovery keeps its 30 s.
+        let (_, _, waits) = scripted_passes_within((0..20).map(|_| unreachable()).collect(), 200, None, UNREACHABLE_RETRY_BUDGET);
+        assert!(waits.iter().sum::<std::time::Duration>() > std::time::Duration::from_secs(20));
     }
 
     fn shed() -> AttemptOutcome {
@@ -9759,6 +11543,116 @@ mod tests {
         assert!(failure_costs_reputation(false, false, false, false, false, false));
     }
 
+    /// A provider's answer to "what do you charge?" is read only as far as it makes sense: quotes
+    /// for models it is known to serve, in the x402 shape; an older provider's reply is no prices.
+    #[test]
+    fn a_price_answer_is_read_only_for_models_the_provider_serves() {
+        let price = crate::prices::Price { in_micros: 100_000, out_micros: 400_000 };
+        let serves: std::collections::BTreeSet<String> = ["m".to_string()].into();
+        let answer = serde_json::json!({ "quotes": {
+            "m": crate::prices::payment_required("p", "m", price, None, None),
+            "not-served": crate::prices::payment_required("p", "not-served", price, None, None),
+        } });
+        let got = read_price_answer(answer.to_string().as_bytes(), &serves);
+        assert_eq!(got.keys().collect::<Vec<_>>(), vec!["m"]);
+        assert_eq!(got["m"].price, price);
+        // A quote filed under another model's name isn't taken for it.
+        let swapped = serde_json::json!({ "quotes": { "m": crate::prices::payment_required("p", "other", price, None, None) } });
+        assert!(read_price_answer(swapped.to_string().as_bytes(), &serves).is_empty());
+        for junk in [&b""[..], b"\x03unknown method", b"[]", b"{\"quotes\": 5}", b"{\"quotes\": {\"m\": \"free\"}}"] {
+            assert!(read_price_answer(junk, &serves).is_empty(), "{junk:?}");
+        }
+        assert!(read_price_answer(&vec![b' '; MAX_PRICE_ANSWER_BYTES + 1], &serves).is_empty(), "too large to be a price list");
+        // Nobody known: nothing asked, and the list is empty.
+        let (_dir, node) = test_node();
+        assert_eq!(node.refresh_prices(1_000), 0);
+        assert!(node.price_list().is_empty() && !node.prices_refreshing());
+    }
+
+    /// Sharing scheduler, stage 1: a provider's "closed" at admission is its own kind of error (not
+    /// busy, not a fault), keeps its reason, and maps to the API's `provider_closed`. The same words
+    /// later in a stream are just an error from the provider.
+    /// Live run 10 Dec, defect 6: a provider's one generic refusal ("not shared": every key-card
+    /// failure, an unknown or unshared model, byte for byte the same) is said as an unknown model is,
+    /// never as "paused, or doesn't share it at this hour"; a real pause keeps its own words.
+    #[test]
+    fn live1210_the_generic_refusal_reads_as_no_provider() {
+        let e = closed_outcome("held:1b", &["not shared"]);
+        assert_eq!(e.to_string(), AdapterError::Route("no provider for model 'held:1b'".into()).to_string());
+        assert_eq!(crate::gateway::error_class(&e).1, "no_provider");
+        assert_eq!(closed_outcome("m", &["not shared", "not shared"]).to_string(), AdapterError::Route("no provider for model 'm'".into()).to_string());
+        let paused = closed_outcome("m", &["paused"]);
+        assert!(paused.to_string().contains("paused") && crate::gateway::error_class(&paused).1 == "provider_closed");
+        assert!(closed_outcome("m", &["not shared", "paused"]).to_string().contains("2 providers"), "one is really paused");
+    }
+
+    #[test]
+    fn a_closed_reply_is_its_own_error_and_api_code() {
+        let closed = crate::serve::closed_reply("paused");
+        match provider_error(closed.clone(), true) {
+            AdapterError::Closed(reason) => assert_eq!(reason, "paused"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(provider_error(closed, false), AdapterError::Provider(_)), "only as the first frame");
+        assert!(matches!(provider_error(crate::serve::BUSY_REPLY.into(), true), AdapterError::Overloaded(_)));
+        assert!(matches!(provider_error("the model said closed: no".into(), true), AdapterError::Provider(_)), "a prefix, not a word anywhere");
+        let all = all_closed_error("m", 3);
+        assert_eq!(crate::gateway::error_class(&all).1, "provider_closed");
+        assert!(all.to_string().contains("3 providers"), "{all}");
+        assert!(all_closed_error("m", 1).to_string().contains("the only provider"));
+        assert_eq!(card_failure_reason(&AdapterError::Closed("paused".into())), "closed");
+        // A request says it understands the reply.
+        let (_dir, node) = test_node();
+        assert!(node.serve_request_for(&selected("A"), &[], None, None, &[], None).accepts_closed());
+    }
+
+    /// Review finding 2 (c): every serve asks for the provider's statement, so asking tells a
+    /// public card's maker nothing about who holds its card; what comes back is kept only for a
+    /// computer this node holds a card from, and only as it may travel (no "not supported").
+    #[test]
+    fn review2_every_serve_asks_and_only_a_card_holder_keeps_the_answer() {
+        let (_dir, node) = test_node();
+        assert!(node.serve_request_for(&selected("A"), &[], None, None, &[], None).wants_statement(), "no card held, asked all the same");
+        let said = crate::card_drift::ModelStatement { weight_hash: "sha256:aa".into(), tool_calling: crate::adapter::ToolEvidence::NotSupported, ..Default::default() };
+        node.note_statement("A", "m", said, now_unix_ms());
+        assert!(node.statements.lock().unwrap().is_empty(), "not kept: no card from that computer");
+    }
+
+    /// A provider that said "closed" is left alone for that model until it announces again; one
+    /// known only from a card (no announcement time), for a little over a re-announce interval; and
+    /// none is shut out for good.
+    #[test]
+    fn a_closed_provider_is_skipped_until_it_announces_again() {
+        let (_dir, node) = test_node();
+        let t = 10_000_000;
+        let at = |announced_ms: u64| DiscoveredPeer { libp2p_peer_id: "p".into(), model_id: "m".into(), announced_ms, ..Default::default() };
+        assert!(!node.still_closed(&at(500), t), "never told closed");
+        node.note_closed("p", "m", 500, t);
+        assert!(node.still_closed(&at(500), t + 1_000), "the same announcement");
+        assert!(node.still_closed(&at(400), t + 1_000), "an older record of it, from another source");
+        assert!(!node.still_closed(&DiscoveredPeer { model_id: "other".into(), ..at(500) }, t), "per model");
+        assert!(!node.still_closed(&at(501), t + 2_000), "it announced again: asked again");
+        assert!(!node.still_closed(&at(500), t + 2_000), "and that forgot the refusal");
+        // Whatever its record says, not for good.
+        node.note_closed("p", "m", 500, t);
+        assert!(node.still_closed(&at(500), t + CLOSED_FORGET_MS));
+        assert!(!node.still_closed(&at(500), t + CLOSED_FORGET_MS + 1));
+        // No announcement time on either side: a fixed, short while.
+        node.note_closed("p", "m", 0, t);
+        assert!(node.still_closed(&at(700), t + CLOSED_UNDATED_MS));
+        assert!(!node.still_closed(&at(700), t + CLOSED_UNDATED_MS + 1));
+        node.note_closed("p", "m", 500, t);
+        assert!(node.still_closed(&at(0), t + CLOSED_UNDATED_MS));
+        assert!(!node.still_closed(&at(0), t + CLOSED_UNDATED_MS + 1));
+        // Bounded: old entries go first.
+        for i in 0..MAX_TOLD_CLOSED {
+            node.note_closed(&format!("q{i}"), "m", 1, t);
+        }
+        node.note_closed("late", "m", 1, t + CLOSED_FORGET_MS + 1);
+        assert!(node.told_closed.lock().unwrap().len() <= MAX_TOLD_CLOSED);
+        assert!(node.still_closed(&DiscoveredPeer { libp2p_peer_id: "late".into(), model_id: "m".into(), announced_ms: 1, ..Default::default() }, t + CLOSED_FORGET_MS + 2));
+    }
+
     /// Round 8 T8-3/T8-5: a shed or a missed provider goes last for a minute and only a second miss
     /// within ten minutes counts; a recent completed serve shows its engine works.
     #[test]
@@ -9857,6 +11751,7 @@ mod tests {
             canonical_model_id: String::new(),
             public_key: String::new(),
             swarm_public_key: String::new(),
+            holder_key: String::new(),
         }
     }
 
@@ -9888,6 +11783,86 @@ mod tests {
         assert_eq!(v["max_tokens"], 300);
         assert_eq!(v["think"], true);
         assert_eq!(v["settlement_peg"], 10);
+    }
+
+    /// Live run 10 Dec, defect 1: a request routed by a card that works as a key is never kept for
+    /// replay, never shapes probes, and its provider is never audited, probed or score-checked; an
+    /// audit request never carries the card's proof.
+    #[test]
+    fn live1210_a_key_card_route_is_never_audited_replayed_or_probed() {
+        use openhydra_network::card::{sign_card, CardLink, HolderSecret, PricingMode};
+        let (dir, node) = test_node();
+        let provider = openhydra_network::identity::Identity::load_or_create(&dir.path().join("provider.key")).unwrap();
+        let now = now_unix_ms();
+        let detected = crate::adapter::DetectedModel {
+            engine_ref: "held".into(), canonical_id: String::new(), family: String::new(), params: String::new(),
+            quant: String::new(), size_bytes: 0, weight_digest: String::new(),
+            tool_calling: Default::default(),
+            decision: Default::default(),
+        };
+        let secret = HolderSecret::generate();
+        let mut c = crate::cards::build_card(&detected, "held", &provider.openhydra_peer_id, now, 3_600, PricingMode::Reciprocal, None, None);
+        c.holder_key = secret.public_key_hex();
+        let c = sign_card(c, &provider.keypair).unwrap();
+        let cards_path = dir.path().join("cards.json");
+        crate::cards::add_card_link(&cards_path, &CardLink { card: c.clone(), holder_secret: Some(secret) }, now).unwrap();
+        let mut node = node.with_cards(Some(crate::cards::CardStore::new(cards_path))).with_audit_replay(true);
+        node.provider_logprob = Some(Arc::new(empty_logprob()));
+        let node = Arc::new(node);
+        let held = SelectedProvider {
+            libp2p_peer_id: provider.libp2p_peer_id.to_string(), peer_id: "p".into(), state_id: "held-state".into(), public_key: String::new(),
+            model_id: "held".into(), canonical_model_id: String::new(), swarm_public_key: String::new(), holder_key: c.holder_key.clone(),
+        };
+        // The person's prompt is never kept for replay (it would go to other providers).
+        assert!(!node.replay_eligible(&held, Some(0.0), &user("my private question")));
+        // An audit request never carries the proof, even toward the card's own computer.
+        let audit = AuditRequest { messages: user("probe"), max_tokens: Some(8), tools: Vec::new(), think: None };
+        assert!(node.audit_request_for(&held, &audit).card_proof.is_none());
+        // Its provider isn't audited: nothing is sent (no discovery, no serve).
+        match node.audit("held", &held, true, true) {
+            Err(AdapterError::Route(m)) => assert!(m.contains("works as a key"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        node.spawn_audit("held", &held, Duration::ZERO, true, "test");
+        assert_eq!(node.audits_in_flight.load(std::sync::atomic::Ordering::SeqCst), 0, "no audit slot taken");
+        node.maybe_logprob_check(&held, "held");
+        assert!(node.provider_logprob.as_ref().unwrap().inflight.lock().unwrap().is_empty(), "no score check sent");
+        // The public route of the same provider is still audited as before (the control).
+        let public = SelectedProvider { holder_key: String::new(), ..held.clone() };
+        assert!(node.replay_eligible(&public, Some(0.0), &user("x")));
+        assert!(!audit_exempt(&public) && audit_exempt(&held));
+    }
+
+    /// Linux confirm run 11 Dec (B2): a key card whose computer is off was reported after 60–80 s in
+    /// the app's chat (the first request to it waits patiently; one right after, once it is known to
+    /// be down, answers at once). The first report comes in a few seconds now.
+    #[test]
+    fn live1211_an_offline_key_cards_computer_is_reported_in_seconds() {
+        use openhydra_network::card::{sign_card, CardLink, HolderSecret, PricingMode};
+        let (dir, node) = test_node();
+        let off = openhydra_network::identity::Identity::load_or_create(&dir.path().join("off.key")).unwrap();
+        let now = now_unix_ms();
+        let detected = crate::adapter::DetectedModel {
+            engine_ref: "held".into(), canonical_id: String::new(), family: String::new(), params: String::new(),
+            quant: String::new(), size_bytes: 0, weight_digest: String::new(),
+            tool_calling: Default::default(),
+            decision: Default::default(),
+        };
+        let secret = HolderSecret::generate();
+        let mut c = crate::cards::build_card(&detected, "held", &off.openhydra_peer_id, now, 3_600, PricingMode::Reciprocal, None, None);
+        c.holder_key = secret.public_key_hex();
+        let c = sign_card(c, &off.keypair).unwrap();
+        let cards = dir.path().join("cards.json");
+        crate::cards::add_card_link(&cards, &CardLink { card: c, holder_secret: Some(secret) }, now).unwrap();
+        let node = Arc::new(node.with_cards(Some(crate::cards::CardStore::new(cards))));
+        let t = std::time::Instant::now();
+        let r = node.complete("held", user("hi"), Some(8), None, Vec::new(), None, None, None, None, false, &|| false, &mut |_| {});
+        let took = t.elapsed();
+        match r {
+            Err(AdapterError::CardUnavailable(u)) => assert!(u.message.contains("offline"), "{}", u.message),
+            other => panic!("{other:?}"),
+        }
+        assert!(took < Duration::from_secs(12), "reported after {took:?}");
     }
 
     #[test]
@@ -10553,4 +12528,271 @@ mod tests {
         }
     }
 
+
+    /// Item 1 follow-up (11 Dec 2026): an audit with nobody to compare the subject against sends the
+    /// subject nothing. It used to probe the subject first and only then find no partner, so the
+    /// gateway paid for a probe that could never become an audit (a public model with one provider,
+    /// a public card's computer the network doesn't list).
+    #[test]
+    fn an_audit_with_no_partner_sends_the_subject_nothing() {
+        use crate::adapter::{DetectedModel, EngineAdapter, InferenceRequest, ServeOutcome};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counted(Arc<AtomicUsize>);
+        impl EngineAdapter for Counted {
+            fn engine_name(&self) -> &'static str {
+                "stub"
+            }
+            fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
+                Ok(vec![])
+            }
+            fn serve_stream(&self, _req: &InferenceRequest, on_delta: &mut dyn FnMut(&str)) -> Result<ServeOutcome, AdapterError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                on_delta("x");
+                Ok(ServeOutcome { tokens: 1, done: true, engine: Default::default(), tool_calls: Vec::new(), hit_token_limit: false })
+            }
+        }
+        openhydra_network::node::disable_mdns();
+        let net = |dir: &std::path::Path, bootstrap: Vec<String>| {
+            openhydra_network::handle::NetworkHandle::start(openhydra_network::node::NodeConfig {
+                identity_path: dir.join("id.key"),
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".into()],
+                bootstrap_peers: bootstrap,
+                enable_peer_relay: false,
+                enable_connection_reversal: false,
+                pcp_gateway: None,
+                public_relays: openhydra_network::relay::PublicRelays::Off,
+                reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+                consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+                provides: false,
+            })
+            .unwrap()
+        };
+        let serves = Arc::new(AtomicUsize::new(0));
+        let pdir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(crate::provider::Provider::new(Counted(Arc::clone(&serves)), net(pdir.path(), vec![])).with_shared_models(["m"]));
+        let provider_id = provider.net().libp2p_peer_id().to_string();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let addr = loop {
+            if let Some(a) = provider.net().status().unwrap().listen_addrs.into_iter().find(|a: &String| a.starts_with("/ip4/127.0.0.1/tcp/")) {
+                break a;
+            }
+            assert!(std::time::Instant::now() < deadline, "no listen address");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        {
+            let p = Arc::clone(&provider);
+            std::thread::spawn(move || p.run_inbound(Duration::from_millis(20), Duration::from_secs(3600), 4));
+        }
+        let cdir = tempfile::tempdir().unwrap();
+        let cnet = net(cdir.path(), vec![format!("{addr}/p2p/{provider_id}")]);
+        cnet.pin_peer_addrs(&provider_id, std::slice::from_ref(&addr)).unwrap();
+        let node = Arc::new(ConsumerNode::new(cnet));
+        let subject = SelectedProvider {
+            libp2p_peer_id: provider_id.clone(),
+            peer_id: "p".into(),
+            state_id: "p".into(),
+            public_key: hex::encode(provider.net().public_key_bytes().unwrap()),
+            model_id: "m".into(),
+            canonical_model_id: String::new(),
+            swarm_public_key: String::new(),
+            holder_key: String::new(),
+        };
+        // The control: the subject does serve this consumer.
+        let out = node.audit_serve(&subject, &AuditRequest { messages: user("hi"), max_tokens: Some(4), tools: Vec::new(), think: None });
+        assert!(out.is_ok(), "{out:?}");
+        let before = serves.load(Ordering::SeqCst);
+        assert_eq!(before, 1);
+        let probe = AuditRequest { messages: user("what is 2+2?"), max_tokens: Some(4), tools: Vec::new(), think: None };
+        match node.audit_model("m", &probe, &subject, None, false, None) {
+            Err(AdapterError::Route(m)) => assert!(m.contains("needs ≥2 providers"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(serves.load(Ordering::SeqCst), before, "no probe sent with nobody to compare it against");
+    }
+
+    /// Paying after each answer, end to end: a buyer's node and a seller's node on this machine,
+    /// talking over libp2p, with the money on a real test chain. The buyer reads the seller's quote,
+    /// opens a channel through it (the seller co-signs and sends), gets an answer, pays for it in the
+    /// answer's receipt with a voucher its node key signs, the seller claims and pays itself out, and
+    /// the buyer closes the channel through the seller and gets the rest back.
+    #[test]
+    #[ignore = "needs a test Solana node: set OPENHYDRA_SVM_TEST_RPC"]
+    fn a_buyer_pays_a_seller_after_each_answer_over_the_network_on_a_test_chain() {
+        use crate::adapter::{DetectedModel, EngineAdapter, EngineMetrics, InferenceRequest, ServeOutcome};
+        use crate::paychan::{buyer::Buyer, chain_test, seller, svm, wallet::Wallet};
+        let Ok(url) = std::env::var("OPENHYDRA_SVM_TEST_RPC") else { return };
+        struct Engine;
+        impl EngineAdapter for Engine {
+            fn engine_name(&self) -> &'static str {
+                "stub"
+            }
+            fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
+                Ok(vec![DetectedModel { engine_ref: "priced".into(), canonical_id: String::new(), family: String::new(), params: String::new(), quant: String::new(), size_bytes: 0, weight_digest: String::new(), tool_calling: Default::default(), decision: Default::default() }])
+            }
+            fn serve_stream(&self, _req: &InferenceRequest, on_delta: &mut dyn FnMut(&str)) -> Result<ServeOutcome, AdapterError> {
+                for word in ["paid ", "after ", "the ", "answer "] {
+                    on_delta(word);
+                }
+                Ok(ServeOutcome { tokens: 4, done: true, engine: EngineMetrics { prompt_eval_count: 1_234, eval_count: 4, ..Default::default() }, tool_calls: Vec::new(), hit_token_limit: false })
+            }
+        }
+        openhydra_network::node::disable_mdns();
+        let w = chain_test::world_with(&url, false);
+        let rpc = || crate::paychan::rpc::Rpc::new(url.clone(), crate::http::ReqwestClient::new().unwrap());
+        let net = |dir: &std::path::Path| {
+            openhydra_network::handle::NetworkHandle::start(openhydra_network::node::NodeConfig {
+                identity_path: dir.join("id.key"),
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".into()],
+                bootstrap_peers: vec![],
+                enable_peer_relay: false,
+                enable_connection_reversal: false,
+                pcp_gateway: None,
+                public_relays: openhydra_network::relay::PublicRelays::Off,
+                reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+                consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+                provides: false,
+            })
+            .unwrap()
+        };
+
+        // The seller's node: priced at 0.10 in / 0.40 out a million tokens, paid to an address with
+        // no token account yet, claiming whatever it is owed.
+        let pdir = tempfile::tempdir().unwrap();
+        let prices = pdir.path().join("prices.json");
+        std::fs::write(&prices, r#"{"version":1,"models":{"priced":{"in_per_mtok":"0.10","out_per_mtok":"0.40"}}}"#).unwrap();
+        let pay_to = chain_test::addr(&chain_test::fresh_key());
+        let offer = seller::Offer { network: svm::NETWORK_MAINNET.into(), asset: w.mint, pay_to: Some(pay_to), withdraw_delay: 900, min_deposit: 100_000, claim_at: 1 };
+        let desk = seller::Seller::new(offer, Wallet::from_key(w.fee_payer.clone()), rpc(), Some(pdir.path().join("seller.json"))).unwrap();
+        let provider = crate::provider::Provider::new(Engine, net(pdir.path()))
+            .with_shared_models(["priced"])
+            .with_prices(crate::prices::Prices::start(prices).unwrap())
+            .with_payment_channels(desk);
+        let provider = Arc::new(provider);
+        provider.announce_models().unwrap();
+        let provider_id = provider.net().libp2p_peer_id().to_string();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let addr = loop {
+            if let Some(a) = provider.net().status().unwrap().listen_addrs.into_iter().find(|a: &String| a.starts_with("/ip4/127.0.0.1/tcp/")) {
+                break a;
+            }
+            assert!(std::time::Instant::now() < deadline, "no listen address");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        {
+            let p = Arc::clone(&provider);
+            std::thread::spawn(move || p.run_inbound(std::time::Duration::from_millis(20), std::time::Duration::from_secs(3600), 4));
+        }
+
+        // The buyer's node: its wallet holds the tokens; its node key signs the vouchers.
+        let cdir = tempfile::tempdir().unwrap();
+        let cnet = net(cdir.path());
+        cnet.pin_peer_addrs(&provider_id, &[addr]).unwrap();
+        cnet.proxy_forward_timeout(provider_id.clone(), vec![crate::provider::OWN_MODELS_REQUEST], std::time::Duration::from_secs(10)).unwrap();
+        let me = svm::Address(cnet.public_key_bytes().unwrap().try_into().unwrap());
+        let consumer_id = cnet.libp2p_peer_id().to_string();
+        let buyer = Buyer::new(Wallet::from_key(w.buyer.clone()), me, rpc(), Some(cdir.path().join("buyer.json")), svm::NETWORK_MAINNET.into(), w.mint).unwrap();
+        let consumer = Arc::new(ConsumerNode::new(cnet).with_payment_channels(buyer));
+
+        // Its quote: the price, and an offer of channels.
+        let answer = consumer.net.proxy_forward_timeout(provider_id.clone(), vec![crate::provider::PRICE_REQUEST], std::time::Duration::from_secs(5)).unwrap();
+        let quotes = read_price_answer(&answer, &["priced".to_string()].into_iter().collect());
+        assert!(quotes["priced"].channel_offer.is_some(), "{quotes:?}");
+        consumer.prices.lock().unwrap().insert(provider_id.clone(), (now_unix_ms(), quotes));
+
+        let request = |nonce: u8| crate::serve::ServeRequest {
+            reply_to: consumer_id.clone(),
+            model_ref: "priced".into(),
+            messages: vec![crate::adapter::ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }],
+            max_tokens: Some(64),
+            temperature: None,
+            tools: Vec::new(),
+            think: None,
+            nonce: [nonce; 16],
+            credential: None,
+            deterministic: None,
+            settlement_peg: None,
+            settlement_domain: None,
+            settlement_wallet: None,
+            stream_hold_ms: None,
+            stream_whole: false,
+            accepts: Vec::new(), card_proof: None,
+        };
+        // Without a channel, its priced model isn't served to us.
+        let refused = consumer.exchange(&provider_id, &request(70), &|| false, &mut |_| {});
+        let err = format!("{:?}", refused.result.expect_err("refused"));
+        assert!(err.contains("open a payment channel"), "{err}");
+
+        // Open a channel with 0.10 in it, through the seller.
+        let view = consumer.open_channel(&provider_id, 100_000).unwrap();
+        assert_eq!((view.deposit, view.spent), (100_000, 0));
+        let channel = svm::Address::parse(&view.channel).unwrap();
+        assert_eq!(w.tokens(&chain_test::addr(&w.buyer)), 900_000);
+
+        // An answer, then its payment: 1,234 input and 4 output tokens, 125 micro-USDC.
+        let mut text = String::new();
+        let out = consumer.exchange(&provider_id, &request(77), &|| false, &mut |d| text.push_str(d));
+        let summary = out.result.expect("served");
+        assert_eq!(text, "paid after the answer ");
+        consumer.note_input(out.nonce, crate::serve::input_tokens(&summary.metrics));
+        let provider_pub = hex::encode(provider.net().public_key_bytes().unwrap());
+        let selected = SelectedProvider {
+            libp2p_peer_id: provider_id.clone(),
+            peer_id: "p".into(),
+            state_id: "p".into(),
+            public_key: provider_pub,
+            model_id: "priced".into(),
+            canonical_model_id: String::new(),
+            swarm_public_key: String::new(),
+            holder_key: String::new(),
+        };
+        assert!(consumer.settle_paid(&selected, summary.tokens, out.nonce, SettlePurpose::User), "a paid answer");
+        let charge = crate::prices::Price { in_micros: 100_000, out_micros: 400_000 }.charge(1_234, summary.tokens).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while consumer.channels().unwrap()[0].spent != charge {
+            assert!(std::time::Instant::now() < deadline, "not paid: {:?}", consumer.channels());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        println!("E2E | answer of 1,234 in and {} out tokens paid: {charge}", summary.tokens);
+        assert_eq!(provider.channel_claim(&channel).map(|c| c.max_claimable), Some(charge));
+
+        // A second answer whose co-signed reply never reaches the buyer: the provider counts it, the
+        // buyer doesn't know.
+        let out = consumer.exchange(&provider_id, &request(78), &|| false, &mut |_| {});
+        let second = out.result.expect("served").tokens;
+        let sign_voucher = |m: &[u8]| -> Result<[u8; 64], String> { consumer.net.sign(m)?.try_into().map_err(|_| "size".to_string()) };
+        let (ch, lost_total, voucher) = consumer.buyer().unwrap().pay(&provider_id, charge, &sign_voucher).unwrap();
+        let priced = openhydra_protocol::receipts::PricedCharge { in_per_mtok: 100_000, out_per_mtok: 400_000, charge, channel: ch, voucher };
+        let sign = |m: &[u8]| consumer.net.sign(m).unwrap_or_default();
+        let lost = crate::receipt::sign_receipt_request(&sign, &hex::decode(&selected.public_key).unwrap(), &consumer.net.public_key_bytes().unwrap(), "priced", 1_234 + second, out.nonce, now_unix_ms(), "", Some(lost_total), None, None, Some(crate::receipt::PaidAnswer { completion_tokens: second, priced }), None).unwrap();
+        let reply = consumer.net.proxy_forward_timeout(provider_id.clone(), lost.framed, std::time::Duration::from_secs(20)).unwrap();
+        assert_eq!(reply[0], 0x00, "the provider co-signed it");
+        assert_eq!((consumer.channels().unwrap()[0].spent, consumer.channels().unwrap()[0].at_risk), (charge, charge), "the buyer thinks it unpaid");
+        // A third answer: the buyer pays on top of what it knows, the provider says it is behind,
+        // and the buyer catches up (its own voucher is the proof) and pays on top of that.
+        let out = consumer.exchange(&provider_id, &request(79), &|| false, &mut |_| {});
+        let third = out.result.expect("served");
+        consumer.note_input(out.nonce, crate::serve::input_tokens(&third.metrics));
+        assert!(consumer.settle_paid(&selected, third.tokens, out.nonce, SettlePurpose::User));
+        let expected = lost_total + charge;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while consumer.channels().unwrap()[0].spent != expected {
+            assert!(std::time::Instant::now() < deadline, "not caught up: {:?}", consumer.channels());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(consumer.channels().unwrap()[0].at_risk, 0);
+        assert_eq!(provider.channel_claim(&channel).map(|c| c.max_claimable), Some(expected));
+        println!("E2E | a lost reply caught up: the buyer and the provider both count {expected}");
+        let charge = expected;
+
+        // The seller's round claims it and pays itself out.
+        provider.look_after_channels();
+        let paid_out = w.rpc.token_account(&svm::associated_token_account(&pay_to, &w.mint, &svm::Address::parse(svm::TOKEN_PROGRAM).unwrap())).unwrap().map_or(0, |t| t.2);
+        assert_eq!(paid_out, charge);
+
+        // The buyer closes the channel through the seller and has the rest back.
+        consumer.close_channel(&provider_id).unwrap();
+        assert_eq!(consumer.channels().unwrap(), vec![]);
+        assert_eq!(w.tokens(&chain_test::addr(&w.buyer)), 1_000_000 - charge);
+        println!("E2E | closed: the buyer has {} back", 100_000 - charge);
+    }
 }

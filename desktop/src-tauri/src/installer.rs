@@ -80,6 +80,31 @@ pub enum Health {
     Manual { note: String },
 }
 
+/// A model offered together with an engine: its name there, and how much is downloaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct FirstModel {
+    pub name: &'static str,
+    pub bytes: u64,
+}
+
+/// Offered with Ollama. The size is the sum of the layers in the Ollama library's own list for this
+/// name (registry.ollama.ai, read 17 Dec 2026); it is the same on every system.
+pub const OLLAMA_FIRST_MODEL: FirstModel = FirstModel { name: "qwen2.5:7b", bytes: 4_683_087_332 };
+
+/// The model to download after the engine is installed: the offered one, only when asked for.
+pub fn model_to_download(recipe: &Recipe, asked: bool) -> Option<FirstModel> {
+    recipe.first_model.filter(|_| asked)
+}
+
+/// The question before anything is downloaded, outside the page.
+pub fn install_question(engine: &str, model: Option<FirstModel>) -> String {
+    let mut q = format!("Download and install {engine}? It's fetched from its official source and installed on this machine.");
+    if let Some(m) = model {
+        q.push_str(&format!(" The model {} ({:.1} GB) is downloaded from Ollama's library after that.", m.name, m.bytes as f64 / 1e9));
+    }
+    q
+}
+
 /// A resolved install plan for one (engine, os, accel).
 #[derive(Debug, Clone)]
 pub struct Recipe {
@@ -88,19 +113,19 @@ pub struct Recipe {
     pub summary: String,
     pub steps: Vec<Step>,
     pub health: Health,
-    /// Optional model to pull + warm once the engine is healthy (roadmap D.5).
-    pub default_model: Option<&'static str>,
+    /// A first model the person may have downloaded too: offered, never fetched unasked.
+    pub first_model: Option<FirstModel>,
     /// True when the recipe's exact commands are verified on this OS; false = structured but
     /// needs a real-target check before it can be trusted end-to-end (surfaced to the UI).
     pub verified: bool,
 }
 
 impl Recipe {
-    /// The terminal success message for a recipe with no `default_model` to pull — tailored to
-    /// how "done" reads for this engine (serving vs installed-binary vs manual GUI step).
+    /// The terminal success message — tailored to how "done" reads for this engine (serving vs
+    /// installed-binary vs manual GUI step). The page adds what comes next where there is no model.
     pub fn completion_message(&self) -> String {
         match &self.health {
-            Health::Http { .. } => format!("{} installed and serving", self.engine),
+            Health::Http { .. } => format!("{} is installed and running.", if self.engine == "ollama" { "Ollama" } else { self.engine }),
             Health::ProgramOnPath { .. } => {
                 format!("{} installed — ready to configure", self.engine)
             }
@@ -164,6 +189,62 @@ const VLLM_IMAGE: &str = "vllm/vllm-openai:latest";
 /// Official SGLang Docker image (CUDA + Python + SGLang baked in); `latest` as for vLLM.
 const SGLANG_IMAGE: &str = "lmsysorg/sglang:latest";
 
+/// The command that downloads `model` into the person's Hugging Face cache with the engine's own
+/// image, **as the person**: run as root, the image's usual user, it left files of root's there, and
+/// no other program could then write in those folders (Linux run 17 Dec 2026). The folder is made
+/// first: Docker makes a missing one as root.
+/// `hf` is Hugging Face's own command, in both images (vLLM 0.35 needs huggingface_hub 2, SGLang's
+/// `latest` has its whole environment). `original/` holds a second copy of some models' weights.
+pub fn docker_download_command(image: &str, model: &str) -> String {
+    format!(
+        "mkdir -p ~/.cache/huggingface && docker run --rm --user \"$(id -u):$(id -g)\" -v ~/.cache/huggingface:/hf \
+         -e HF_HOME=/hf -e HOME=/tmp --entrypoint hf {image} download {model} --exclude \"original/*\""
+    )
+}
+
+/// The command that serves `model`, which is in the Hugging Face cache already, with the engine's
+/// image: the cache read-only and nothing asked of the internet, so nothing is written there (both
+/// engines start and answer that way, Linux run 17 Dec 2026). The engines' present commands:
+/// `vllm serve` (the image's own start) takes the model first and drops `--model`; SGLang replaced
+/// `python3 -m sglang.launch_server` with `sglang serve` (vLLM 0.35.0, SGLang 1.0.0).
+pub fn docker_serve_command(engine: &str, model: &str) -> Option<String> {
+    let run = |more: &str, port: u16, serve: &str| {
+        format!("docker run -d --gpus all --ipc=host {more}-p 127.0.0.1:{port}:{port} -e HF_HUB_OFFLINE=1 -v ~/.cache/huggingface:/root/.cache/huggingface:ro {serve}")
+    };
+    match normalize_engine(engine) {
+        // Unless told not to, vLLM sends its makers usage statistics at each start (its documentation,
+        // "Usage Stats Collection"; seen in the Linux run of 17 Dec 2026). SGLang sends none.
+        "vllm" => Some(run("-e VLLM_NO_USAGE_STATS=1 ", 8000, &format!("{VLLM_IMAGE} {model}"))),
+        "sglang" => Some(run("--shm-size 16g ", 30000, &format!("{SGLANG_IMAGE} sglang serve {model} --host 0.0.0.0 --port 30000"))),
+        _ => None,
+    }
+}
+
+/// The command that starts `engine` with a model, when it is here only as its Docker image (there is
+/// no `vllm` or `sglang` command then).
+pub fn docker_only_command(engine: &str) -> Option<String> {
+    let native = match normalize_engine(engine) {
+        "vllm" => {
+            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+            has_program("vllm") || home.join(".venv-vllm-metal/bin/vllm").exists() || install_dir("vllm").join("venv/bin/vllm").exists()
+        }
+        "sglang" => install_dir("sglang").join("venv/bin/python").exists(),
+        _ => true,
+    };
+    (!native && installed_on_disk(engine)).then(|| docker_serve_command(engine, "<hf-model>")).flatten()
+}
+
+/// What to do next with an engine installed as a Docker image: the model, then the engine.
+fn docker_next_steps(engine: &str, image: &str) -> String {
+    const MODEL: &str = "<hf-model>";
+    format!(
+        "1. Have the model on this computer: download it in Models › Discover, or run `{}`. 2. Start it: `{}`. \
+         The engine only reads your Hugging Face folder, so it leaves no files there that belong to another user.",
+        docker_download_command(image, MODEL),
+        docker_serve_command(engine, MODEL).unwrap_or_default()
+    )
+}
+
 /// The hardcoded v1 recipe for `(engine, os, accel)`, or an error when unsupported.
 ///
 /// **Confidence markers** are honest: `verified: true` only where the exact command is a
@@ -222,8 +303,10 @@ pub fn recipe_for_variant(engine: &str, os: Os, _accel: Accel, variant: Variant)
 ///   2. **Docker present → pull the official image** (CUDA+Python+vLLM baked in — most reliable);
 ///   3. else **`uv` present → isolated venv + `uv pip install vllm`** (guided, may take minutes);
 ///   4. else → block ("install Docker or uv").
+///
 /// vLLM is a server needing a `--model` at launch, so success = "installed" (`Health::Manual`
-/// with the exact launch command incl. the T4/Turing runtime flags), not an HTTP probe.
+/// with the exact launch command incl. the T4/Turing flags: vLLM picks its attention there by itself
+/// since 0.32, and no longer reads `VLLM_ATTENTION_BACKEND`), not an HTTP probe.
 fn vllm_recipe(os: Os) -> Result<Recipe, String> {
     match os {
         Os::Linux => vllm_plan(os, &crate::hostinfo::probe_prereqs()),
@@ -269,7 +352,7 @@ fn vllm_metal_recipe() -> Result<Recipe, String> {
                    --port 8000`; this card flips to running once it serves."
                 .into(),
         },
-        default_model: None,
+        first_model: None,
         verified: false,
     })
 }
@@ -287,7 +370,7 @@ fn vllm_plan(_os: Os, p: &crate::hostinfo::Prereqs) -> Result<Recipe, String> {
         format!(
             "vLLM installed (NVIDIA driver {driver}). Launch it with a model to serve an \
              OpenAI API on :{port}, e.g. `vllm serve <hf-model> --port {port}`. On a Turing/T4 \
-             GPU add `--enforce-eager` and set `VLLM_ATTENTION_BACKEND=TRITON_ATTN`. This card \
+             GPU add `--dtype half --enforce-eager`. This card \
              flips to running once it serves."
         )
     };
@@ -306,15 +389,13 @@ fn vllm_plan(_os: Os, p: &crate::hostinfo::Prereqs) -> Result<Recipe, String> {
             }],
             health: Health::Manual {
                 note: format!(
-                    "vLLM installed as a Docker image (NVIDIA driver {driver}). Launch it with a model \
-                     to serve an OpenAI API on :8000: `docker run -d --gpus all --ipc=host -p \
-                     127.0.0.1:8000:8000 -v ~/.cache/huggingface:/root/.cache/huggingface \
-                     {VLLM_IMAGE} --model <hf-model>`. On a Turing/T4 GPU add `-e \
-                     VLLM_ATTENTION_BACKEND=TRITON_ATTN` before the image name and `--enforce-eager` \
-                     after the model. This card flips to running once it serves."
+                    "vLLM installed as a Docker image (NVIDIA driver {driver}). It serves an OpenAI API on \
+                     :8000. {} On a Turing/T4 GPU add `--dtype half --enforce-eager` at \
+                     the end. This card flips to running once it serves.",
+                    docker_next_steps("vllm", VLLM_IMAGE)
                 ),
             },
-            default_model: None,
+            first_model: None,
             verified: false,
         });
     }
@@ -342,7 +423,7 @@ fn vllm_plan(_os: Os, p: &crate::hostinfo::Prereqs) -> Result<Recipe, String> {
             },
         ],
         health: Health::Manual { note: launch_note("8000") },
-        default_model: None,
+        first_model: None,
         verified: false,
     })
 }
@@ -373,9 +454,9 @@ fn sglang_plan(p: &crate::hostinfo::Prereqs) -> Result<Recipe, String> {
     // The uv path's next step; the Docker path has its own (a `docker run` of the image).
     let launch_note = format!(
         "SGLang installed (NVIDIA driver {driver}). Launch it with a model to serve an OpenAI API \
-         on :30000: `{venv_python} -m sglang.launch_server --model-path <hf-model> --port 30000`. \
+         on :30000: `{sglang} serve <hf-model> --port 30000`. \
          This card flips to running once it serves.",
-        venv_python = install_dir("sglang").join("venv").join("bin").join("python").display()
+        sglang = install_dir("sglang").join("venv").join("bin").join("sglang").display()
     );
     if p.docker {
         return Ok(Recipe {
@@ -390,15 +471,12 @@ fn sglang_plan(p: &crate::hostinfo::Prereqs) -> Result<Recipe, String> {
             }],
             health: Health::Manual {
                 note: format!(
-                    "SGLang installed as a Docker image (NVIDIA driver {driver}). Launch it with a \
-                     model to serve an OpenAI API on :30000: `docker run -d --gpus all --ipc=host \
-                     --shm-size 16g -p 127.0.0.1:30000:30000 -v \
-                     ~/.cache/huggingface:/root/.cache/huggingface {SGLANG_IMAGE} python3 -m \
-                     sglang.launch_server --model-path <hf-model> --host 0.0.0.0 --port 30000`. This \
-                     card flips to running once it serves."
+                    "SGLang installed as a Docker image (NVIDIA driver {driver}). It serves an OpenAI API \
+                     on :30000. {} This card flips to running once it serves.",
+                    docker_next_steps("sglang", SGLANG_IMAGE)
                 ),
             },
-            default_model: None,
+            first_model: None,
             verified: false,
         });
     }
@@ -424,7 +502,7 @@ fn sglang_plan(p: &crate::hostinfo::Prereqs) -> Result<Recipe, String> {
             },
         ],
         health: Health::Manual { note: launch_note },
-        default_model: None,
+        first_model: None,
         verified: false,
     })
 }
@@ -462,7 +540,7 @@ fn lm_studio_recipe(os: Os) -> Recipe {
                    open LM Studio → Developer → Start Server."
                 .into(),
         },
-        default_model: None,
+        first_model: None,
         // Official verified URL; the OS code-signature gate verifies the installer at launch.
         verified: true,
     }
@@ -481,7 +559,7 @@ fn ollama_recipe(os: Os) -> Recipe {
                 args: vec!["-c".into(), "curl -fsSL --proto '=https' --tlsv1.2 https://ollama.com/install.sh | sh".into()],
             }],
             health,
-            default_model: Some("qwen2.5:7b"),
+            first_model: Some(OLLAMA_FIRST_MODEL),
             verified: true,
         },
         // macOS: use the SAME official `install.sh` — Ollama's README documents it as
@@ -497,7 +575,7 @@ fn ollama_recipe(os: Os) -> Recipe {
                 args: vec!["-c".into(), "curl -fsSL --proto '=https' --tlsv1.2 https://ollama.com/install.sh | sh".into()],
             }],
             health,
-            default_model: Some("qwen2.5:7b"),
+            first_model: Some(OLLAMA_FIRST_MODEL),
             verified: false,
         },
         // Windows: Ollama's **official PowerShell one-liner** (per its README). Replaces the
@@ -511,7 +589,7 @@ fn ollama_recipe(os: Os) -> Recipe {
                 args: vec!["-Command".into(), "irm https://ollama.com/install.ps1 | iex".into()],
             }],
             health,
-            default_model: Some("qwen2.5:7b"),
+            first_model: Some(OLLAMA_FIRST_MODEL),
             verified: false,
         },
     }
@@ -524,8 +602,9 @@ fn ollama_recipe(os: Os) -> Recipe {
 /// Key difference from Ollama: llama.cpp is a **server binary, not a model manager** — after
 /// install, `llama-server` is on PATH but serves nothing until launched with a GGUF model. So
 /// success is "the binary is present" ([`Health::ProgramOnPath`]), there is **no**
-/// `default_model` to pull, and the summary tells the user the next step. Windows has no
-/// equivalent one-liner → routed to Guided install.
+/// `first_model` to offer, and the summary tells the user the next step. Windows has no
+/// its own command, which llama.cpp documents (`docs/install.md`): the person runs it, as winget asks
+/// them to agree to its terms.
 fn llama_cpp_recipe(os: Os) -> Result<Recipe, String> {
     match os {
         Os::Macos | Os::Linux => Ok(Recipe {
@@ -540,13 +619,13 @@ fn llama_cpp_recipe(os: Os) -> Result<Recipe, String> {
             // No HTTP endpoint right after install (no model loaded) — success = the binary
             // is callable. Retried briefly for PATH propagation.
             health: Health::ProgramOnPath { program: "llama-server".into() },
-            default_model: None,
+            first_model: None,
             // Homebrew is authoritative, but flag pending a real-macOS/-Linux end-to-end run.
             verified: false,
         }),
         Os::Windows => Err(
-            "llama.cpp has no one-click Windows installer — use the Guided install (download a \
-             prebuilt release from github.com/ggml-org/llama.cpp)"
+            "To install llama.cpp, run this command in a terminal, then press Rescan: \
+             `winget install llama.cpp`"
                 .to_string(),
         ),
     }
@@ -600,7 +679,7 @@ fn comfyui_mac_app_recipe() -> Result<Recipe, String> {
                    (Stable Diffusion / Flux); this card flips to running once it serves."
                 .into(),
         },
-        default_model: None,
+        first_model: None,
         verified: false,
     })
 }
@@ -655,7 +734,7 @@ fn comfyui_plan(os: Os, p: &crate::hostinfo::Prereqs) -> Result<Recipe, String> 
                    it serves."
                 .into(),
         },
-        default_model: None,
+        first_model: None,
         verified: false,
     })
 }
@@ -703,7 +782,7 @@ fn exo_mac_app_recipe() -> Result<Recipe, String> {
                    cluster; this card flips to running once it serves."
                 .into(),
         },
-        default_model: None,
+        first_model: None,
         verified: false,
     })
 }
@@ -750,7 +829,7 @@ fn exo_plan(_os: Os, p: &crate::hostinfo::Prereqs) -> Result<Recipe, String> {
                 Step::Run { program: "uv".into(), args: vec!["pip".into(), "install".into(), "--python".into(), py, src] },
             ],
             health: Health::Manual { note: note.into() },
-            default_model: None,
+            first_model: None,
             verified: false,
         })
     } else if python_is_313(&p.python) {
@@ -767,7 +846,7 @@ fn exo_plan(_os: Os, p: &crate::hostinfo::Prereqs) -> Result<Recipe, String> {
                 Step::Run { program: py, args: vec!["-m".into(), "pip".into(), "install".into(), src] },
             ],
             health: Health::Manual { note: note.into() },
-            default_model: None,
+            first_model: None,
             verified: false,
         })
     } else {
@@ -783,17 +862,20 @@ fn exo_plan(_os: Os, p: &crate::hostinfo::Prereqs) -> Result<Recipe, String> {
 /// matching absolute install dir. A GUI-launched macOS app inherits a minimal PATH
 /// (`/usr/bin:/bin:/usr/sbin:/sbin`) that excludes Homebrew — so `Command::new("ollama")` fails with
 /// `No such file or directory (os error 2)` even when Ollama is installed. Spawning the returned
-/// absolute path sidesteps that. On Windows we only trust `where` (no fixed install dir).
+/// absolute path sidesteps that. On Windows we only trust `where` (no fixed install dir), asked again
+/// with the folders an installer added since the app started.
 pub fn resolve_program(program: &str) -> Option<PathBuf> {
     let probe = if cfg!(windows) { "where" } else { "which" };
-    let on_path = crate::proc::command(probe)
-        .arg(program)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if on_path {
+    let on_path = || {
+        crate::proc::command(probe)
+            .arg(program)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    if on_path() || (openhydra_agent::proc::refresh_path() && on_path()) {
         return Some(PathBuf::from(program));
     }
     #[cfg(not(windows))]
@@ -1223,15 +1305,11 @@ fn wait_healthy(app: &AppHandle, engine: &str, health: &Health) -> Result<(), St
 /// long to wait for the CLI to appear (longer just after install, ~0 for an on-demand "Run").
 fn start_lm_studio_core(wait_cli_secs: u64) -> Result<(), String> {
     use openhydra_agent::adapter::HttpClient;
-    let candidate = std::env::var("HOME").map(|h| format!("{h}/.lmstudio/bin/lms")).unwrap_or_default();
-    let mut lms: Option<String> = None;
+    let mut lms: Option<PathBuf> = None;
     for _ in 0..wait_cli_secs.max(1) {
-        if !candidate.is_empty() && Path::new(&candidate).exists() {
-            lms = Some(candidate.clone());
-            break;
-        }
-        if has_program("lms") {
-            lms = Some("lms".to_string());
+        // Where LM Studio puts it (also on Windows, where it may not be on the path), else on the path.
+        lms = openhydra_agent::lmstudio::lms_binary().or_else(|| resolve_program("lms"));
+        if lms.is_some() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -1290,7 +1368,7 @@ pub fn installed_on_disk(engine: &str) -> bool {
             }
             #[cfg(not(target_os = "macos"))]
             {
-                has_program("lms")
+                openhydra_agent::lmstudio::lms_binary().is_some() || has_program("lms")
             }
         }
         // comfy-cli (source) clones ComfyUI INTO the workspace root (not a ComfyUI/ subdir), so the
@@ -1326,6 +1404,16 @@ pub fn installed_on_disk(engine: &str) -> bool {
     }
 }
 
+/// How Exo is started in a terminal: the `exo` command, or the one of the app's own install. `None`
+/// when only Exo's desktop app is here (it has no command).
+pub fn exo_program() -> Option<String> {
+    if has_program("exo") {
+        return Some("exo".into());
+    }
+    let own = install_dir("exo").join("venv").join("bin").join("exo");
+    own.exists().then(|| format!("'{}'", own.display()))
+}
+
 /// Has Docker already pulled `image`? False when Docker is missing, the image isn't local, or
 /// Docker doesn't answer within a few seconds. The engines screen polls every 10 s: a "yes" and a
 /// timeout are kept for a minute (a hung daemon, Docker Desktop starting, can't pile up blocked
@@ -1348,11 +1436,6 @@ fn docker_image_present(image: &str) -> bool {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash on each poll
-        }
         let Ok(mut child) = cmd.spawn() else { return false };
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1400,6 +1483,11 @@ pub fn is_runnable(engine: &str) -> bool {
 pub fn run_engine(engine: &str) -> Result<(), String> {
     match normalize_engine(engine) {
         "ollama" => {
+            // Linux: Ollama installed as a system service (its own installer's way) is never started
+            // a second time beside it ([`ollama_run_plan`]).
+            if !ollama_run_plan(openhydra_agent::engine_service::probe(openhydra_agent::engine_service::OLLAMA_UNIT))? {
+                return Ok(());
+            }
             // Resolve to an absolute path first: a GUI-launched macOS app has a minimal PATH that
             // excludes Homebrew/`/usr/local/bin`, so a bare `ollama` spawns `os error 2` even when
             // it's installed. See `resolve_program`.
@@ -1423,9 +1511,56 @@ pub fn run_engine(engine: &str) -> Result<(), String> {
         "comfyui" => Err("Start ComfyUI from its folder — `comfy launch` (serves :8188).".to_string()),
         "exo" => Err("Start Exo from its folder — run `exo` in the Exo venv.".to_string()),
         "vllm" => Err("vLLM needs a model — run `vllm serve <model>`.".to_string()),
-        "sglang" => Err("SGLang needs a model — run `python3 -m sglang.launch_server --model-path <model>`.".to_string()),
+        "sglang" => Err("SGLang needs a model — run `sglang serve <model>`.".to_string()),
         other => Err(format!("Don't know how to start {other} automatically.")),
     }
+}
+
+/// Whether Run starts `ollama serve` itself, from the state of Ollama's system service (12 Dec
+/// 2026, Linux; always absent on macOS and Windows, which start it as before). A stopped service is
+/// not started beside: a second copy as this user would take the service's address with an empty
+/// model folder, and the service then couldn't start. The person is told how to start the service
+/// instead. A running one only needs a moment to answer: nothing is started.
+fn ollama_run_plan(service: openhydra_agent::engine_service::SystemService) -> Result<bool, String> {
+    use openhydra_agent::engine_service::{stopped_message, SystemService, OLLAMA_UNIT};
+    match service {
+        SystemService::Absent => Ok(true),
+        SystemService::Running => Ok(false),
+        SystemService::Stopped => Err(stopped_message("Ollama", OLLAMA_UNIT)),
+    }
+}
+
+/// An engine installed as a system service, as the Engines screen shows it (12 Dec 2026, after the
+/// Linux run, finding 2: the card said "can be started for you" beside a stopped service, and Start
+/// then refused). `state`: `stopped` (the person starts it with `command`) or `running` (it is
+/// starting; it answers in a moment). `text`: what the card says, in plain words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EngineServiceView {
+    pub state: &'static str,
+    pub text: String,
+    pub command: Option<String>,
+}
+
+/// The card's view of `label`'s system service `unit` in `service`; `None` when there is none
+/// (macOS, Windows, a Linux without the unit): the card is as before.
+pub fn engine_service_view(label: &str, unit: &str, service: openhydra_agent::engine_service::SystemService) -> Option<EngineServiceView> {
+    use openhydra_agent::engine_service::{start_command, starting_reason, stopped_reason, SystemService};
+    match service {
+        SystemService::Absent => None,
+        SystemService::Stopped => Some(EngineServiceView { state: "stopped", text: stopped_reason(label), command: Some(start_command(unit)) }),
+        SystemService::Running => Some(EngineServiceView { state: "running", text: starting_reason(label), command: None }),
+    }
+}
+
+/// The engines installed as a system service here, by the Engines screen's id (`ollama`): the same
+/// check autostart and Run use ([`openhydra_agent::engine_service::probe`]). Empty off Linux.
+/// Blocking (it may ask `systemctl`); call from `spawn_blocking`.
+pub fn engine_services() -> std::collections::BTreeMap<String, EngineServiceView> {
+    use openhydra_agent::engine_service::{label_of, probe, OLLAMA_UNIT};
+    [("ollama", OLLAMA_UNIT)]
+        .into_iter()
+        .filter_map(|(id, unit)| engine_service_view(label_of(unit), unit, probe(unit)).map(|v| (id.to_string(), v)))
+        .collect()
 }
 
 /// Execute a resolved recipe end-to-end, emitting progress. Blocking.
@@ -1442,8 +1577,8 @@ pub fn run_recipe(app: &AppHandle, recipe: &Recipe) -> Result<(), String> {
     Ok(())
 }
 
-/// After the engine is healthy, pull + warm its `default_model` (roadmap D.5) so it shows in
-/// Share immediately. Ollama-specific (its `/api/pull` + `keep_alive`); a no-op for engines
+/// After the engine is healthy, pull + warm the first model the person asked for (roadmap D.5), so it
+/// shows in Share immediately. Ollama-specific (its `/api/pull` + `keep_alive`); a no-op for engines
 /// without a pull API. Streams pull progress as log events; best-effort warm.
 pub fn pull_and_warm(app: &AppHandle, engine: &str, model: &str) -> Result<(), String> {
     if engine != "ollama" {
@@ -1457,13 +1592,13 @@ pub fn pull_and_warm(app: &AppHandle, engine: &str, model: &str) -> Result<(), S
     let body = serde_json::json!({ "name": model, "stream": true }).to_string();
     let lines = client
         .post_stream("http://127.0.0.1:11434/api/pull", &body)
-        .map_err(|e| format!("pull {model}: {e}"))?;
+        .map_err(|e| e.to_string())?;
     let mut last = String::new();
     for line in lines {
         let Ok(line) = line else { break };
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
             if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-                return Err(format!("pull {model}: {err}"));
+                return Err(err.to_string());
             }
             if let Some(status) = v.get("status").and_then(|s| s.as_str()) {
                 if status != last {
@@ -1473,6 +1608,10 @@ pub fn pull_and_warm(app: &AppHandle, engine: &str, model: &str) -> Result<(), S
             }
         }
     }
+    // Ollama ends a pull that worked with this; the stream can also just end.
+    if last != "success" {
+        return Err("the download stopped before it had finished".into());
+    }
     // Warm the model into VRAM and pin it there (keep_alive=-1) so the first real request is fast.
     emit(app, engine, "phase", format!("warming {model}"));
     let warm = serde_json::json!({
@@ -1481,7 +1620,7 @@ pub fn pull_and_warm(app: &AppHandle, engine: &str, model: &str) -> Result<(), S
     })
     .to_string();
     let _ = client.post_json("http://127.0.0.1:11434/api/chat", &warm);
-    emit(app, engine, "done", format!("{engine} ready — {model} pulled and warm"));
+    emit(app, engine, "done", format!("Ollama is installed and running, with {model}."));
     Ok(())
 }
 
@@ -1500,12 +1639,73 @@ mod tests {
         assert_eq!(gatekeeper_origin(true, unnotarized), None, "signed but not notarized");
     }
 
+    /// 17 Dec 2026 (Windows run W11, defect 3): installing Ollama also downloaded 4.7 GB of a model
+    /// nobody had asked for or been told about, on every system.
     #[test]
-    fn ollama_linux_recipe_is_verified_and_pulls_a_default_model() {
+    fn a_model_is_downloaded_only_when_asked_for() {
+        for os in [Os::Macos, Os::Linux, Os::Windows] {
+            let r = recipe_for("ollama", os, Accel::Auto).unwrap();
+            assert_eq!(r.first_model, Some(OLLAMA_FIRST_MODEL), "offered");
+            assert_eq!(model_to_download(&r, false), None, "{os:?}");
+            assert_eq!(model_to_download(&r, true), Some(OLLAMA_FIRST_MODEL));
+            assert!(!r.summary.contains(OLLAMA_FIRST_MODEL.name));
+            assert_eq!(r.completion_message(), "Ollama is installed and running.");
+        }
+        // The other engines never offer one: asking for it changes nothing.
+        for e in ["lm-studio", "llama.cpp"] {
+            let r = recipe_for(e, Os::Macos, Accel::Auto).unwrap();
+            assert!(r.first_model.is_none() && model_to_download(&r, true).is_none());
+        }
+        assert_eq!(install_question("Ollama", None), "Download and install Ollama? It's fetched from its official source and installed on this machine.");
+        assert_eq!(install_question("Ollama", Some(OLLAMA_FIRST_MODEL)), "Download and install Ollama? It's fetched from its official source and installed on this machine. The model qwen2.5:7b (4.7 GB) is downloaded from Ollama's library after that.");
+    }
+
+    /// 17 Dec 2026 (Linux run L11, finding 6): the engines' containers run as root and left files of
+    /// root's in the person's Hugging Face cache, where no other program could then write.
+    #[test]
+    fn a_docker_engine_never_writes_into_the_cache_as_root() {
+        use crate::hostinfo::Prereqs;
+        let p = Prereqs { nvidia_driver: Some("580.1".into()), docker: true, uv: true, ..Default::default() };
+        for (r, serve, port) in [
+            (vllm_plan(Os::Linux, &p).unwrap(), format!("{VLLM_IMAGE} <hf-model>"), "127.0.0.1:8000:8000"),
+            (sglang_plan(&p).unwrap(), format!("{SGLANG_IMAGE} sglang serve <hf-model> --host 0.0.0.0 --port 30000"), "127.0.0.1:30000:30000"),
+        ] {
+            let note = r.completion_message();
+            let commands: Vec<&str> = note.split('`').skip(1).step_by(2).filter(|c| c.contains("docker run")).collect();
+            assert_eq!(commands.len(), 2, "{note}");
+            // 1: the download, as the person, into a folder that is theirs. No graphics card is needed.
+            let get = commands[0];
+            assert!(get.starts_with("mkdir -p ~/.cache/huggingface && docker run --rm --user \"$(id -u):$(id -g)\" "), "{get}");
+            assert!(get.contains("-v ~/.cache/huggingface:/hf -e HF_HOME=/hf -e HOME=/tmp --entrypoint hf ") && get.ends_with(" download <hf-model> --exclude \"original/*\""), "{get}");
+            assert!(!get.contains("--gpus"));
+            // 2: the engine, which can only read there and asks nobody.
+            let run = commands[1];
+            assert!(run.contains(" -v ~/.cache/huggingface:/root/.cache/huggingface:ro ") && run.contains(" -e HF_HUB_OFFLINE=1 "), "{run}");
+            assert!(run.contains(port) && run.ends_with(&serve), "{run}");
+            assert_eq!(run.contains(" -e VLLM_NO_USAGE_STATS=1 "), run.contains(VLLM_IMAGE), "{run}");
+            // Every mount of the cache is one of those two.
+            assert_eq!(note.matches("-v ~/.cache/huggingface:").count(), 2);
+            // What the engines warned about, and what vLLM no longer reads.
+            for old in ["--model ", "--model-path", "launch_server", "VLLM_ATTENTION_BACKEND"] {
+                assert!(!note.contains(old), "{old}: {note}");
+            }
+        }
+        let v = vllm_plan(Os::Linux, &p).unwrap().completion_message();
+        assert!(v.contains("`--dtype half --enforce-eager`"), "{v}");
+        // Without Docker nothing is mounted, and the commands are the engines' present ones.
+        let uv = Prereqs { docker: false, ..p };
+        let v = vllm_plan(Os::Linux, &uv).unwrap().completion_message();
+        assert!(v.contains("vllm serve <hf-model> --port 8000") && v.contains("`--dtype half --enforce-eager`") && !v.contains("VLLM_ATTENTION_BACKEND"), "{v}");
+        let s = sglang_plan(&uv).unwrap().completion_message();
+        assert!(s.contains(&format!("{}sglang serve <hf-model> --port 30000`", std::path::MAIN_SEPARATOR)) && !s.contains("launch_server"), "{s}");
+        assert!(run_engine("sglang").unwrap_err().contains("`sglang serve <model>`"));
+    }
+
+    #[test]
+    fn ollama_linux_recipe_is_verified_and_offers_a_first_model() {
         let r = recipe_for("ollama", Os::Linux, Accel::Auto).unwrap();
         assert_eq!(r.engine, "ollama");
         assert!(r.verified, "the Linux install.sh path is the verified flagship");
-        assert_eq!(r.default_model, Some("qwen2.5:7b"));
         assert!(matches!(&r.health, Health::Http { url, .. } if url.contains(":11434")));
         assert!(matches!(r.steps.first(), Some(Step::Run { .. })));
     }
@@ -1516,7 +1716,7 @@ mod tests {
             // The UI spelling `llama-cpp` must normalise to the recipe.
             let r = recipe_for("llama-cpp", os, Accel::Auto).unwrap();
             assert_eq!(r.engine, "llama.cpp");
-            assert!(r.default_model.is_none(), "llama.cpp is a server, not a model manager");
+            assert!(r.first_model.is_none(), "llama.cpp is a server, not a model manager");
             assert!(
                 matches!(&r.health, Health::ProgramOnPath { program } if program == "llama-server"),
                 "success = the binary is on PATH (no model loaded yet)"
@@ -1525,8 +1725,10 @@ mod tests {
         }
         assert!(
             recipe_for("llama.cpp", Os::Windows, Accel::Auto).is_err(),
-            "no one-click llama.cpp installer on Windows → guided"
+            "no one-click llama.cpp installer on Windows"
         );
+        let says = recipe_for("llama.cpp", Os::Windows, Accel::Auto).unwrap_err();
+        assert!(says.ends_with("`winget install llama.cpp`"), "{says}");
     }
 
     #[test]
@@ -1535,7 +1737,7 @@ mod tests {
         // code-signature gate verifies it at launch). Verified stable "latest" redirects.
         let mac = recipe_for("lm-studio", Os::Macos, Accel::Auto).unwrap();
         assert_eq!(mac.engine, "lm-studio");
-        assert!(mac.default_model.is_none());
+        assert!(mac.first_model.is_none());
         assert!(matches!(&mac.health, Health::Manual { .. }));
         assert!(mac.verified);
         match mac.steps.first() {
@@ -1571,7 +1773,7 @@ mod tests {
         assert!(matches!(r.steps.first(), Some(Step::Run { program, args })
             if program == "docker" && args.iter().any(|a| a.contains("vllm/vllm-openai"))));
         assert!(matches!(&r.health, Health::Manual { note }
-            if note.contains("TRITON_ATTN") && note.contains("docker run") && note.contains(VLLM_IMAGE)));
+            if note.contains("--dtype half") && note.contains("docker run") && note.contains(VLLM_IMAGE)));
         assert!(!r.verified);
 
         // GPU + uv (no Docker) → uv venv + pip install path.
@@ -1707,6 +1909,53 @@ mod tests {
             assert!(r.is_err(), "{e} must not silently 'start'");
             assert!(!r.unwrap_err().is_empty());
         }
+    }
+
+    /// 12 Dec 2026 (Linux): Run never starts Ollama beside its system service. Stopped: refused, with
+    /// the command that starts the service; running: nothing started; no service: started as before.
+    #[test]
+    fn run_defers_to_ollamas_system_service() {
+        use openhydra_agent::engine_service::SystemService;
+        let err = ollama_run_plan(SystemService::Stopped).unwrap_err();
+        assert!(err.contains("sudo systemctl start ollama") && err.contains("system service"), "{err}");
+        assert_eq!(ollama_run_plan(SystemService::Running), Ok(false));
+        assert_eq!(ollama_run_plan(SystemService::Absent), Ok(true));
+    }
+
+    /// 12 Dec 2026, after the Linux run (finding 2): the Engines card is told when Ollama is a system
+    /// service. Stopped: what is the matter and the command to start it; running (starting): that it
+    /// answers in a moment, no command; none: nothing, so the card is as before.
+    #[test]
+    fn the_engines_card_is_told_about_ollamas_system_service() {
+        use openhydra_agent::engine_service::SystemService;
+        let v = engine_service_view("Ollama", "ollama", SystemService::Stopped).unwrap();
+        assert_eq!(v.state, "stopped");
+        assert_eq!(v.command.as_deref(), Some("sudo systemctl start ollama"));
+        assert_eq!(v.text, "Ollama is installed on this computer as a system service, and that service is stopped. OpenHydra doesn't start a second copy of Ollama beside it.");
+        assert!(!v.text.contains("can be started for you"));
+        let v = engine_service_view("Ollama", "ollama", SystemService::Running).unwrap();
+        assert_eq!(v.state, "running");
+        assert_eq!(v.command, None);
+        assert!(v.text.contains("system service") && v.text.contains("once it answers"), "{}", v.text);
+        assert_eq!(engine_service_view("Ollama", "ollama", SystemService::Absent), None);
+        let j = serde_json::to_value(engine_service_view("Ollama", "ollama", SystemService::Stopped)).unwrap();
+        assert_eq!(j["state"], "stopped");
+        assert_eq!(j["command"], "sudo systemctl start ollama");
+    }
+
+    /// Off Linux there is no system service to tell the card about: the card is as before.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn no_engine_service_off_linux() {
+        assert!(engine_services().is_empty());
+    }
+
+    /// Off Linux Ollama is never a system service here, so Run behaves as before.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn run_starts_ollama_as_before_off_linux() {
+        use openhydra_agent::engine_service::{probe, OLLAMA_UNIT};
+        assert_eq!(ollama_run_plan(probe(OLLAMA_UNIT)), Ok(true));
     }
 
     #[test]

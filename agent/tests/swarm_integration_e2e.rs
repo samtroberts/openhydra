@@ -126,7 +126,7 @@ impl Peer {
     fn run(&self, model: &'static str) {
         let models: Arc<dyn Fn(&str, bool) -> Vec<String> + Send + Sync> = Arc::new(move |_, _| vec![model.to_string()]);
         let load = || Identity::load_or_create(&self.key).unwrap();
-        let role = SyncRole { consumer: Some(load()), provider: Some((load(), models)) };
+        let role = SyncRole { consumer: Some(load()), provider: Some((load(), models)), ..Default::default() };
         spawn_every(self.dir.clone(), self.net.swarm_client(), self.directory.clone(), role, TICK);
     }
 

@@ -32,7 +32,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -185,7 +185,7 @@ enum Failure {
 /// `codex debug models` with the config at `config`: its output.
 fn debug_models(codex: &Path, config: &Path) -> Result<String, Failure> {
     let home = config.parent().ok_or_else(|| Failure::NotRun("the Codex config has no folder".into()))?;
-    let mut cmd = Command::new(codex);
+    let mut cmd = crate::proc::command(codex);
     cmd.args(["debug", "models"])
         .env("CODEX_HOME", home)
         .env("PATH", child_path(codex))
@@ -195,11 +195,6 @@ fn debug_models(codex: &Path, config: &Path) -> Result<String, Failure> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashing up from the app
-    }
     // Its own process group, so a timeout ends `node` as well as the script that started it.
     #[cfg(unix)]
     {
@@ -227,17 +222,13 @@ fn debug_models(codex: &Path, config: &Path) -> Result<String, Failure> {
             None if Instant::now() >= deadline => {
                 // On Windows `codex` is a `.cmd` shim: kill its whole tree, not just the shell.
                 #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    let _ = Command::new("taskkill")
-                        .args(["/T", "/F", "/PID", &child.id().to_string()])
-                        .creation_flags(0x0800_0000)
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
+                let _ = crate::proc::command("taskkill")
+                    .args(["/T", "/F", "/PID", &child.id().to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
                 #[cfg(unix)]
-                let _ = Command::new("kill")
+                let _ = crate::proc::command("kill")
                     .args(["-KILL", &format!("-{}", child.id())])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())

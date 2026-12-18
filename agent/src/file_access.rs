@@ -18,6 +18,37 @@
 
 use std::path::Path;
 
+/// Write `bytes` to `path` as this user's file only, from the first byte (a temporary file beside it,
+/// made owner-only before anything is written, then renamed into place).
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}-{nanos}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let written = (|| {
+        let mut f = o.open(&tmp)?;
+        // Windows: the access list is cut down before any byte goes in.
+        #[cfg(windows)]
+        restrict_to_user(&tmp).map_err(std::io::Error::other)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
 /// Let only the current user read or write `path`. Unix: `0600`. Windows: an access list with the
 /// current user alone.
 pub fn restrict_to_user(path: &Path) -> Result<(), String> {
@@ -107,6 +138,35 @@ mod windows_acl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Linux confirm run 11 Dec (B2): every data-folder file the agent writes is this user's only
+    /// from the first byte, under a permissive umask too (it came out 0664 under umask 002).
+    #[cfg(unix)]
+    #[test]
+    fn data_folder_files_are_written_owner_only_under_a_permissive_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: umask only changes this process's file-creation mask; restored below.
+        let old = unsafe { libc::umask(0o002) };
+        let cards = dir.path().join("cards.json");
+        let r1 = crate::cards::add_card(&cards, &crate::Card::new_unsigned("p", "m", 1, u64::MAX));
+        let prefs = crate::cards::set_card_fallback(&cards, "m", Some(crate::cards::CardFallback::Never));
+        let found = dir.path().join("model-sources.json");
+        let r3 = crate::source_links::write_file(&found, &[("ollama".to_string(), [("m".to_string(), "ollama:library/m@1".to_string())].into())].into());
+        let policy = dir.path().join("share-policy.json");
+        let r4 = crate::SharePolicy::share_all().write_atomic(&policy);
+        let plain = dir.path().join("plain.json");
+        let r5 = write_private(&plain, b"{}");
+        unsafe { libc::umask(old) };
+        r1.unwrap();
+        prefs.unwrap();
+        r3.unwrap();
+        r4.unwrap();
+        r5.unwrap();
+        for f in [cards.clone(), crate::cards::prefs_path(&cards), found, policy, plain] {
+            assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600, "{}", f.display());
+        }
+    }
 
     /// Fix plan I (D10): the file ends up readable by this user only (Unix: no group or other bits;
     /// Windows: the call succeeds, and the file stays readable by its owner).

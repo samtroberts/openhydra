@@ -26,7 +26,7 @@
 #                        the download host and GitHub's address, for a mirror
 #                        (default: https://dl.openhydra.co, https://github.com)
 #
-# Windows: use the .msi / -setup.exe installer or the desktop app instead.
+# Windows: use the .msi installer (the desktop app, which also puts `openhydra` on PATH) instead.
 #
 # Everything runs from `main`, called on the last line: a download cut off part way runs nothing.
 set -eu
@@ -79,7 +79,7 @@ main() {
   case "$os" in
     Darwin) os_name="macOS"; os_key="macos" ;;
     Linux)  os_name="Linux"; os_key="linux" ;;
-    *) err "unsupported OS '$os'. On Windows, use the .msi/-setup.exe installer or the desktop app." ;;
+    *) err "unsupported OS '$os'. On Windows, install the desktop app (.msi): it puts openhydra on PATH." ;;
   esac
 
   triple=""

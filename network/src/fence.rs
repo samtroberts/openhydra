@@ -38,11 +38,15 @@ pub struct Fenced {
 
 impl Fenced {
     /// OpenHydra's own bootstraps and relays.
+    /// With a list known only to keep away from ([`crate::bootstrap_list::set_fence_only`]): its
+    /// bootstraps too.
     pub fn openhydra() -> Self {
-        Self {
-            ips: crate::relay::BOOTSTRAP_RELAY_IPS.iter().filter_map(|ip| ip.parse().ok()).collect(),
-            peers: crate::relay::bootstrap_relay_peer_ids().into_iter().collect(),
-        }
+        Self::of(crate::relay::openhydra_bootstrap_ips(), crate::relay::openhydra_bootstrap_peer_ids_to_avoid())
+    }
+
+    /// These IP addresses and peer ids (tests give their own).
+    pub(crate) fn of(ips: Vec<IpAddr>, peers: Vec<PeerId>) -> Self {
+        Self { ips: ips.into_iter().collect(), peers: peers.into_iter().collect() }
     }
 
     /// Whether `peer` is one of them.
@@ -115,6 +119,63 @@ impl Transport for FenceTransport {
     }
 }
 
+fn no_hop(addr: &Multiaddr) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("{addr} goes through one of OpenHydra's relays, which this node doesn't use (--no-openhydra-relays)"),
+    )
+}
+
+/// Wraps a node's transport for `--no-openhydra-relays` ([`crate::relay::disable_openhydra_relays`]):
+/// a reservation on (a listen through) or a dial through one of OpenHydra's relays fails at once,
+/// before any packet leaves. Direct dials to them (as bootstraps) go through unchanged.
+pub struct NoOpenHydraHopTransport {
+    inner: BoxedTransport,
+    relays: Box<dyn Fn() -> Vec<PeerId> + Send + Sync>,
+}
+
+impl NoOpenHydraHopTransport {
+    /// OpenHydra's relays as the node knows them at each dial ([`crate::relay::bootstrap_relay_peer_ids`]:
+    /// the built-in ones and the signed list's).
+    pub fn new(inner: BoxedTransport) -> Self {
+        Self::with_relays(inner, Box::new(crate::relay::bootstrap_relay_peer_ids))
+    }
+
+    /// With its own list of relays to avoid (tests).
+    pub(crate) fn with_relays(inner: BoxedTransport, relays: Box<dyn Fn() -> Vec<PeerId> + Send + Sync>) -> Self {
+        Self { inner, relays }
+    }
+}
+
+impl Transport for NoOpenHydraHopTransport {
+    type Output = <BoxedTransport as Transport>::Output;
+    type Error = <BoxedTransport as Transport>::Error;
+    type ListenerUpgrade = <BoxedTransport as Transport>::ListenerUpgrade;
+    type Dial = <BoxedTransport as Transport>::Dial;
+
+    fn listen_on(&mut self, id: ListenerId, addr: Multiaddr) -> Result<(), TransportError<Self::Error>> {
+        if crate::relay::relay_hop_in(&addr, &(self.relays)()) {
+            return Err(TransportError::Other(no_hop(&addr)));
+        }
+        self.inner.listen_on(id, addr)
+    }
+
+    fn remove_listener(&mut self, id: ListenerId) -> bool {
+        self.inner.remove_listener(id)
+    }
+
+    fn dial(&mut self, addr: Multiaddr, opts: DialOpts) -> Result<Self::Dial, TransportError<Self::Error>> {
+        if crate::relay::relay_hop_in(&addr, &(self.relays)()) {
+            return Err(TransportError::Other(no_hop(&addr)));
+        }
+        self.inner.dial(addr, opts)
+    }
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransportEvent<Self::ListenerUpgrade, Self::Error>> {
+        Pin::new(&mut self.inner).poll(cx)
+    }
+}
+
 /// The process-wide peer allowlist ([`set_allowed_peers`]); unset = every peer may connect.
 static ALLOWED_PEERS: std::sync::OnceLock<HashSet<PeerId>> = std::sync::OnceLock::new();
 
@@ -140,6 +201,58 @@ pub fn allowed_peers() -> Option<&'static HashSet<PeerId>> {
 static CREDENTIAL_PEERS: std::sync::RwLock<Option<HashSet<PeerId>>> = std::sync::RwLock::new(None);
 /// Bumped on every change to [`CREDENTIAL_PEERS`], so each fence re-checks its open connections.
 static CREDENTIAL_PEERS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Peers this node's user has blocked ("Block this computer"): no connection with them is made or
+/// taken, on any transport, and open ones are closed within one poll of the fence. It applies with
+/// or without an allowlist, and changes while the node runs.
+static BLOCKED_PEERS: std::sync::RwLock<Option<HashSet<PeerId>>> = std::sync::RwLock::new(None);
+/// Bumped on every change to [`BLOCKED_PEERS`], so each fence re-checks its open connections.
+static BLOCKED_PEERS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Replace the blocked peers.
+pub fn set_blocked_peers(peers: HashSet<PeerId>) {
+    let mut slot = BLOCKED_PEERS.write().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref() != Some(&peers) {
+        *slot = Some(peers);
+        BLOCKED_PEERS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Block `peer` (true if it wasn't blocked already).
+pub fn block_peer(peer: PeerId) -> bool {
+    let mut slot = BLOCKED_PEERS.write().unwrap_or_else(|e| e.into_inner());
+    let added = slot.get_or_insert_with(HashSet::new).insert(peer);
+    if added {
+        BLOCKED_PEERS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    added
+}
+
+/// Stop blocking `peer` (true if it was blocked).
+pub fn unblock_peer(peer: &PeerId) -> bool {
+    let mut slot = BLOCKED_PEERS.write().unwrap_or_else(|e| e.into_inner());
+    let removed = slot.as_mut().is_some_and(|s| s.remove(peer));
+    if removed {
+        BLOCKED_PEERS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    removed
+}
+
+/// The blocked peers, as base58 ids, sorted.
+pub fn blocked_peers() -> Vec<String> {
+    let mut out: Vec<String> = BLOCKED_PEERS.read().unwrap_or_else(|e| e.into_inner()).iter().flatten().map(|p| p.to_base58()).collect();
+    out.sort();
+    out
+}
+
+fn blocked(peer: &PeerId) -> bool {
+    BLOCKED_PEERS.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(peer))
+}
+
+/// Whether `peer` (base58) is blocked. A string that isn't a peer id isn't.
+pub fn peer_blocked(peer: &str) -> bool {
+    peer.parse::<PeerId>().is_ok_and(|p| blocked(&p))
+}
 
 /// Replace the peers the node's credentials allow ([`CREDENTIAL_PEERS`]).
 pub fn set_credential_peers(peers: HashSet<PeerId>) {
@@ -203,6 +316,18 @@ impl std::fmt::Display for NotAllowed {
 
 impl std::error::Error for NotAllowed {}
 
+/// Refused connection with a peer this node's user blocked.
+#[derive(Debug)]
+pub struct Blocked;
+
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("blocked on this node")
+    }
+}
+
+impl std::error::Error for Blocked {}
+
 /// Refused connection to or from one of OpenHydra's own peers.
 #[derive(Debug)]
 pub struct FencedPeer;
@@ -226,6 +351,8 @@ pub struct Behaviour {
     open: std::collections::HashMap<ConnectionId, PeerId>,
     /// The [`CREDENTIAL_PEERS_GENERATION`] the open connections were last checked against.
     checked_generation: u64,
+    /// The [`BLOCKED_PEERS_GENERATION`] they were last checked against.
+    checked_blocked: u64,
     /// Connections to close, found by that check.
     to_close: std::collections::VecDeque<(PeerId, ConnectionId)>,
 }
@@ -244,6 +371,7 @@ impl Behaviour {
             credentials: false,
             open: std::collections::HashMap::new(),
             checked_generation: CREDENTIAL_PEERS_GENERATION.load(std::sync::atomic::Ordering::SeqCst),
+            checked_blocked: BLOCKED_PEERS_GENERATION.load(std::sync::atomic::Ordering::SeqCst),
             to_close: std::collections::VecDeque::new(),
         }
     }
@@ -257,6 +385,9 @@ impl Behaviour {
 
     fn check_peer(&self, peer: Option<PeerId>) -> Result<(), ConnectionDenied> {
         let Some(p) = peer else { return Ok(()) };
+        if blocked(&p) {
+            return Err(ConnectionDenied::new(Blocked));
+        }
         if self.fenced.as_ref().is_some_and(|f| f.peer(&p)) {
             return Err(ConnectionDenied::new(FencedPeer));
         }
@@ -319,7 +450,8 @@ impl NetworkBehaviour for Behaviour {
 
     fn on_swarm_event(&mut self, event: FromSwarm) {
         match event {
-            FromSwarm::ConnectionEstablished(e) if self.credentials && self.allowed.is_some() => {
+            // Every open connection is kept: a peer may be blocked, or its credential lapse, later.
+            FromSwarm::ConnectionEstablished(e) => {
                 self.open.insert(e.connection_id, e.peer_id);
             }
             FromSwarm::ConnectionClosed(e) => {
@@ -345,6 +477,13 @@ impl NetworkBehaviour for Behaviour {
                     self.open.iter().filter(|(_, p)| !self.allows(p)).map(|(c, p)| (*p, *c)).collect();
                 self.to_close.extend(gone);
             }
+        }
+        // The blocklist changed: close every open connection with a peer blocked since.
+        let now = BLOCKED_PEERS_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+        if now != self.checked_blocked {
+            self.checked_blocked = now;
+            let gone: Vec<(PeerId, ConnectionId)> = self.open.iter().filter(|(_, p)| blocked(p)).map(|(c, p)| (*p, *c)).collect();
+            self.to_close.extend(gone);
         }
         if let Some((peer_id, connection)) = self.to_close.pop_front() {
             self.open.remove(&connection);
@@ -388,6 +527,36 @@ mod tests {
         assert!(!f.addr(&m("/dns4/notopenhydra.co/tcp/4001")));
     }
 
+    /// Review 7 Dec (B2): with a list (the signed one, or one known only to keep away from), its
+    /// bootstraps are fenced by peer id and by IP, as `Fenced::openhydra` builds it.
+    #[test]
+    fn a_lists_bootstraps_are_fenced_too() {
+        let extra = PeerId::random();
+        let list = crate::bootstrap_list::BootstrapList {
+            format: crate::bootstrap_list::FORMAT,
+            sequence: 1,
+            issued_ms: 1,
+            bootstraps: vec![crate::bootstrap_list::Bootstrap {
+                peer_id: extra.to_string(),
+                addrs: vec![format!("/ip4/1.2.3.4/tcp/4001/p2p/{extra}")],
+                region: "eu".into(),
+                label: String::new(),
+            }],
+        };
+        let ips = crate::bootstrap_list::list_ips(&list);
+        let m = |s: &str| s.parse::<Multiaddr>().unwrap();
+        let without = Fenced::of(crate::relay::bootstrap_ips_from(&[None, None]), crate::relay::bootstrap_peer_ids_from(&[None, None]));
+        assert!(!without.peer(&extra) && !without.addr(&m("/ip4/1.2.3.4/udp/4001/quic-v1")));
+        let with = Fenced::of(crate::relay::bootstrap_ips_from(&[None, Some(&ips)]), crate::relay::bootstrap_peer_ids_from(&[None, Some(&list)]));
+        assert!(with.peer(&extra));
+        assert!(with.addr(&m("/ip4/1.2.3.4/udp/4001/quic-v1")), "by IP, under any port or transport");
+        assert!(with.addr(&m(&format!("/ip4/5.6.7.8/tcp/4001/p2p/{extra}"))), "by peer id, at any address");
+        assert!(with.peer(&bootstrap_us().1), "and the built-in ones still");
+        // No list set in this process: Fenced::openhydra is the built-in ones.
+        let f = Fenced::openhydra();
+        assert_eq!((f.ips.len(), f.peers.len()), (without.ips.len(), without.peers.len()));
+    }
+
     #[test]
     fn the_behaviour_refuses_openhydras_peers_only_when_on() {
         let (_, pid) = bootstrap_us();
@@ -414,6 +583,26 @@ mod tests {
         }
         // Anything else goes to the inner transport as before (here: a local port nobody listens on).
         assert!(t.dial("/ip4/127.0.0.1/tcp/9".parse().unwrap(), opts).is_ok());
+    }
+
+    #[tokio::test]
+    async fn no_openhydra_relays_refuses_their_relay_hop_but_still_dials_them_directly() {
+        let key = libp2p::identity::Keypair::generate_ed25519();
+        let (_, relay) = bootstrap_us();
+        let mut t = NoOpenHydraHopTransport::new(crate::transport::build_tcp_transport(&key).unwrap());
+        let opts = DialOpts { role: Endpoint::Dialer, port_use: PortUse::New };
+        let m = |s: String| s.parse::<Multiaddr>().unwrap();
+        let other = PeerId::random();
+        let refused = |r: Result<_, TransportError<std::io::Error>>| matches!(r, Err(TransportError::Other(e)) if e.kind() == std::io::ErrorKind::PermissionDenied);
+        // A dial through it, and a reservation on it (a listen through it), fail at once.
+        assert!(refused(t.dial(m(format!("/ip4/127.0.0.1/tcp/9/p2p/{relay}/p2p-circuit/p2p/{other}")), opts)));
+        let listened = t.listen_on(ListenerId::next(), m(format!("/ip4/127.0.0.1/tcp/9/p2p/{relay}/p2p-circuit")));
+        assert!(matches!(listened, Err(TransportError::Other(e)) if e.kind() == std::io::ErrorKind::PermissionDenied));
+        // Dialled directly (as a bootstrap: discovery and announcing go through it) it isn't refused.
+        assert!(t.dial(m(format!("/ip4/127.0.0.1/tcp/9/p2p/{relay}")), opts).is_ok());
+        // Another relay's hop (the user's own bootstrap) isn't either: it goes to the inner transport
+        // (plain TCP here, which can't dial a circuit itself and says so, not this refusal).
+        assert!(!refused(t.dial(m(format!("/ip4/127.0.0.1/tcp/9/p2p/{other}/p2p-circuit/p2p/{relay}")), opts)));
     }
 }
 
@@ -461,6 +650,39 @@ mod allowlist_tests {
         }
         assert!(fence.poll(&mut cx).is_pending(), "nothing else to close");
         assert!(fence.check_peer(Some(member)).is_err(), "and it can't come back");
+    }
+
+    /// "Block this computer": refused both ways whatever else is set, its open connections closed,
+    /// and let in again once unblocked.
+    #[test]
+    fn a_blocked_peer_is_refused_and_cut_off_until_unblocked() {
+        let (bad, good) = (PeerId::random(), PeerId::random());
+        let mut fence = Behaviour::with_allowlist(None, None);
+        assert!(fence.check_peer(Some(bad)).is_ok());
+        let (cb, cg) = (ConnectionId::new_unchecked(11), ConnectionId::new_unchecked(12));
+        fence.open.insert(cb, bad);
+        fence.open.insert(cg, good);
+        assert!(block_peer(bad));
+        assert!(!block_peer(bad), "already blocked");
+        assert!(peer_blocked(&bad.to_base58()) && !peer_blocked(&good.to_base58()) && !peer_blocked("not a peer id"));
+        assert!(blocked_peers().contains(&bad.to_base58()));
+        assert!(fence.check_peer(Some(bad)).is_err(), "no new connection with it, in or out");
+        assert!(fence.check_peer(Some(good)).is_ok());
+        // On an allowlist too: blocking wins.
+        assert!(Behaviour::with_allowlist(None, Some(HashSet::from([bad]))).check_peer(Some(bad)).is_err());
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match fence.poll(&mut cx) {
+            Poll::Ready(ToSwarm::CloseConnection { peer_id, connection: libp2p::swarm::CloseConnection::One(c) }) => {
+                assert_eq!((peer_id, c), (bad, cb));
+            }
+            _ => panic!("the blocked peer's open connection wasn't closed"),
+        }
+        assert!(fence.poll(&mut cx).is_pending(), "the other peer's connection is kept");
+        assert!(unblock_peer(&bad));
+        assert!(!unblock_peer(&bad));
+        assert!(fence.check_peer(Some(bad)).is_ok(), "unblocked: it may connect again");
+        assert!(!blocked_peers().contains(&bad.to_base58()));
     }
 
     #[test]

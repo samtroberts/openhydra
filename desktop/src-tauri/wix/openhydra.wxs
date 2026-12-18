@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  OpenHydra's own part of the .msi (tauri.conf.json `bundle.windows.wix.fragmentPaths`). Its
+  components join Tauri's "External" feature through `componentRefs`, which also brings in the
+  searches and the custom action below. Tauri renders this file with Handlebars before candle runs
+  it, so it holds no double braces. Why each part: docs/plans-2026-12-11/windows-msi-only.md.
+
+  The app and its helpers are stopped before files are replaced or removed by Windows Installer's own
+  Restart Manager (Windows run 10 Dec: upgrade over a running app and uninstall both stopped the app
+  and its agents), so nothing here does that.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <!-- 1. The `openhydra` command, for every user: openhydra.exe beside the app (a copy of the
+         openhydra-agent.exe sidecar, made by Windows Installer at install time, so the package carries
+         the file once) and the install folder at the end of the system PATH. Both are removed on
+         uninstall. `Bin_openhydra_agent.exe` is the File id Tauri gives the sidecar (tauri-bundler
+         msi/mod.rs: "Bin_" + the name with "-" as "_"). -->
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="OhCommandOnPath" Guid="C56C1889-96A9-513F-8636-7C312A6619A3">
+        <CreateFolder />
+        <CopyFile Id="OhCommandExe" FileId="Bin_openhydra_agent.exe" DestinationName="openhydra.exe" />
+        <Environment Id="OhPathEntry" Name="PATH" Value="[INSTALLDIR]" Action="set" Part="last" System="yes" Permanent="no" />
+      </Component>
+    </DirectoryRef>
+
+    <!-- 2. A setup .exe install of OpenHydra for the person installing (per user, in AppData\Local,
+         from 0.3.25 or earlier): removed by its own uninstaller, silently, before this install writes
+         anything, so one OpenHydra is left. The uninstaller keeps the app's data (it deletes it only
+         when its own "Delete app data" box is ticked, and a silent run has no box), stops that copy's
+         app and agents, takes its folder off the user PATH and removes its link handler, file type,
+         Add/Remove entry and shortcuts. `_?=` runs it in place, so this waits for it; it leaves its
+         own uninstall.exe in that folder. A failure doesn't stop this install. -->
+    <Property Id="OH_NSIS_UNINSTALL">
+      <RegistrySearch Id="OhNsisUninstallString" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenHydra" Name="UninstallString" Type="raw" />
+    </Property>
+    <Property Id="OH_NSIS_PUBLISHER">
+      <RegistrySearch Id="OhNsisPublisher" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenHydra" Name="Publisher" Type="raw" />
+    </Property>
+    <Property Id="OH_NSIS_DIR">
+      <RegistrySearch Id="OhNsisDir" Root="HKCU" Key="Software\openhydra\OpenHydra" Type="raw" />
+    </Property>
+    <SetProperty Id="OhRemoveSetupExeInstall" Value="[OH_NSIS_UNINSTALL] /S _?=[OH_NSIS_DIR]" Before="OhRemoveSetupExeInstall" Sequence="execute">
+      <![CDATA[OH_NSIS_UNINSTALL ~>< "\uninstall.exe" AND OH_NSIS_PUBLISHER = "openhydra" AND OH_NSIS_DIR AND NOT REMOVE]]>
+    </SetProperty>
+    <CustomAction Id="OhRemoveSetupExeInstall" BinaryKey="WixCA" DllEntry="WixQuietExec" Execute="deferred" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence>
+      <!-- After the previous .msi is removed (RemoveExistingProducts, after InstallInitialize) and
+           before this one's registry and files: the uninstaller deletes HKCU\Software\openhydra\OpenHydra,
+           where this install then writes its own values. -->
+      <Custom Action="OhRemoveSetupExeInstall" Before="RemoveRegistryValues"><![CDATA[OH_NSIS_UNINSTALL ~>< "\uninstall.exe" AND OH_NSIS_PUBLISHER = "openhydra" AND OH_NSIS_DIR AND NOT REMOVE]]></Custom>
+    </InstallExecuteSequence>
+
+    <!-- 3. What a setup .exe install leaves in this person's settings, removed when it is ours (it runs
+         after the uninstaller above, in RemoveRegistryValues). A key in HKCU\Software\Classes hides
+         this install's own (HKLM) one, so a leftover would keep links and .openhydra files away from
+         it. Each is removed only when it is OpenHydra's: -->
+    <!-- `.openhydra`: Tauri's setup .exe uninstall leaves the key with an empty default and an empty
+         "OpenHydra Card_backup" (Windows confirm run 11 Dec). Removed when the default and the backup
+         are each empty or "OpenHydra Card"; a default naming another program keeps it. -->
+    <Property Id="OH_CU_EXT">
+      <RegistrySearch Id="OhCuExt" Root="HKCU" Key="Software\Classes\.openhydra" Type="raw" />
+    </Property>
+    <Property Id="OH_CU_EXT_BACKUP">
+      <RegistrySearch Id="OhCuExtBackup" Root="HKCU" Key="Software\Classes\.openhydra" Name="OpenHydra Card_backup" Type="raw" />
+    </Property>
+    <!-- The `openhydra:` link handler and the "OpenHydra Card" file class: removed when they start an
+         openhydra-desktop.exe (this .msi writes neither in HKCU). -->
+    <Property Id="OH_CU_LINK_CMD">
+      <RegistrySearch Id="OhCuLinkCmd" Root="HKCU" Key="Software\Classes\openhydra\shell\open\command" Type="raw" />
+    </Property>
+    <Property Id="OH_CU_CARD_CMD">
+      <RegistrySearch Id="OhCuCardCmd" Root="HKCU" Key="Software\Classes\OpenHydra Card\shell\open\command" Type="raw" />
+    </Property>
+    <!-- The sign-in entry the app writes (Settings, "Start OpenHydra when you sign in"): moved to this
+         install's app when it starts the setup .exe's copy, so it doesn't point at a removed file. A
+         permanent component, so a later update or uninstall of this .msi leaves the value to the app
+         (which owns it), as for every other install. -->
+    <Property Id="OH_CU_RUN">
+      <RegistrySearch Id="OhCuRun" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="co.openhydra.desktop" Type="raw" />
+    </Property>
+
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="OhSetupExeFileType" Guid="C3713313-D317-5587-BF4E-368BD7BFB26D">
+        <Condition><![CDATA[(NOT OH_CU_EXT OR OH_CU_EXT = "OpenHydra Card") AND (NOT OH_CU_EXT_BACKUP OR OH_CU_EXT_BACKUP = "OpenHydra Card")]]></Condition>
+        <CreateFolder />
+        <RemoveRegistryKey Id="OhRemoveCuExt" Root="HKCU" Key="Software\Classes\.openhydra" Action="removeOnInstall" />
+      </Component>
+      <Component Id="OhSetupExeLink" Guid="F0634EA5-A23A-5734-94D0-B5683CFC54AE">
+        <Condition><![CDATA[OH_CU_LINK_CMD ~>< "\openhydra-desktop.exe"]]></Condition>
+        <CreateFolder />
+        <RemoveRegistryKey Id="OhRemoveCuLink" Root="HKCU" Key="Software\Classes\openhydra" Action="removeOnInstall" />
+      </Component>
+      <Component Id="OhSetupExeCardType" Guid="A1EA731B-72EB-529D-A6D9-59018E8A180F">
+        <Condition><![CDATA[OH_CU_CARD_CMD ~>< "\openhydra-desktop.exe"]]></Condition>
+        <CreateFolder />
+        <RemoveRegistryKey Id="OhRemoveCuCardType" Root="HKCU" Key="Software\Classes\OpenHydra Card" Action="removeOnInstall" />
+      </Component>
+      <!-- The setup .exe's record of its folder (the default value of HKCU\Software\openhydra\OpenHydra;
+           only the setup .exe writes it, and its uninstaller leaves it): removed when no setup .exe
+           install is left (an uninstall from before 11 Dec left it), or when this install removes the
+           one there is (section 2: its uninstaller finds its folder from its own place and `_?=`, not
+           from this value). Component conditions are decided while costing, before that uninstaller
+           runs, so "no install left" can't be seen then: the condition names the same install section
+           2 removes (Windows run 11 Dec, D2: with "AND NOT OH_NSIS_UNINSTALL" alone it stayed). The
+           removal runs in RemoveRegistryValues, after section 2's action. Only the default value goes;
+           the key and this install's own values stay. -->
+      <Component Id="OhSetupExeFolder" Guid="225EEEF1-49AC-5406-B79E-97271DC9722B">
+        <Condition><![CDATA[OH_NSIS_DIR AND (NOT OH_NSIS_UNINSTALL OR (OH_NSIS_UNINSTALL ~>< "\uninstall.exe" AND OH_NSIS_PUBLISHER = "openhydra"))]]></Condition>
+        <CreateFolder />
+        <RemoveRegistryValue Id="OhRemoveNsisDir" Root="HKCU" Key="Software\openhydra\OpenHydra" />
+      </Component>
+      <!-- Its key path is the value itself (no folder: a permanent component's folder would stay
+           after an uninstall). The value is the app's own format (login_item.rs `run_value`). -->
+      <Component Id="OhSetupExeSignIn" Guid="2A52407F-A0E0-5D22-9ECF-4D0697D2B4AE" Permanent="yes">
+        <Condition><![CDATA[OH_NSIS_DIR AND OH_CU_RUN ~>< "\openhydra-desktop.exe" AND OH_CU_RUN ~>< OH_NSIS_DIR]]></Condition>
+        <RegistryValue Id="OhSignInEntry" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="co.openhydra.desktop" Type="string" Value="&quot;[INSTALLDIR]openhydra-desktop.exe&quot; --hidden" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>

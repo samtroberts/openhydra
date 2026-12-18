@@ -313,6 +313,13 @@ impl<H: HttpClient> EngineAdapter for ComfyUiAdapter<H> {
         "comfyui"
     }
 
+    /// `GET /system_stats`: the system's memory and each device's (18 Dec 2026). One request, with the
+    /// same client and timeout as detection; any failure is "not reported".
+    fn memory_report(&self) -> Option<crate::engine_memory::EngineMemory> {
+        let json = crate::http::probing(|| self.http.get(&format!("{}/system_stats", self.base_url))).ok()?;
+        crate::engine_memory::comfyui_memory(&json)
+    }
+
     fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
         // BYO-workflow: advertise the provider's templates by filename (no dependency on
         // CheckpointLoaderSimple, so Flux — which isn't a single checkpoint — is detectable).
@@ -330,6 +337,8 @@ impl<H: HttpClient> EngineAdapter for ComfyUiAdapter<H> {
                     quant: String::new(),
                     size_bytes: 0,
                     weight_digest: String::new(),
+                    tool_calling: crate::adapter::ToolEvidence::NotReported,
+                    decision: Default::default(),
                 })
                 .collect());
         }
@@ -347,6 +356,8 @@ impl<H: HttpClient> EngineAdapter for ComfyUiAdapter<H> {
                 quant: String::new(),
                 size_bytes: 0,
                 weight_digest: String::new(),
+                tool_calling: crate::adapter::ToolEvidence::NotReported,
+                decision: Default::default(),
             })
             .collect())
     }
@@ -668,4 +679,25 @@ mod tests {
         assert_eq!(parse_history_failure(&history_done("test-prompt-id"), "test-prompt-id"), None, "done with an image");
     }
 
+
+    // ── engine memory (18 Dec 2026) ──
+
+    #[test]
+    fn memory_is_read_from_system_stats() {
+        let answer = r#"{"system":{"os":"linux","ram_total":68719476736,"ram_free":1,"comfyui_version":"0.4.0","python_version":"3.12","pytorch_version":"2.7","embedded_python":false,"argv":[]},
+            "devices":[{"name":"cuda:0 NVIDIA GeForce RTX 4090 : cudaMallocAsync","type":"cuda","index":0,"vram_total":25393692672,"vram_free":1,"torch_vram_total":0,"torch_vram_free":0}]}"#;
+        let http = crate::engine_memory::OneAnswer::new("/system_stats", Ok(answer.into()));
+        let adapter = ComfyUiAdapter::new(DEFAULT_COMFYUI_URL, http);
+        let m = adapter.memory_report().unwrap();
+        assert_eq!((m.ram_bytes, m.cards.len(), m.cards[0].vram_bytes), (68719476736, 1, 25393692672));
+        assert_eq!(adapter.http.calls(), 1, "one request");
+    }
+
+    #[test]
+    fn memory_not_reported_on_a_failure_or_an_old_comfyui() {
+        for answer in [Err(AdapterError::Http("connection refused".into())), Err(AdapterError::Http("HTTP 404".into())), Ok("<html>".into()), Ok("{}".into())] {
+            let adapter = ComfyUiAdapter::new(DEFAULT_COMFYUI_URL, crate::engine_memory::OneAnswer::new("/system_stats", answer));
+            assert_eq!(adapter.memory_report(), None);
+        }
+    }
 }

@@ -28,7 +28,10 @@ pub fn init() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     let registry = tracing_subscriber::registry()
         .with(filter)
-        .with(fmt::layer().with_writer(std::io::stderr));
+        // A log line that can't be written (no reader on the output pipe: see
+        // `openhydra_protocol::quiet_out`) is dropped; with this on, tracing would report the failed
+        // write with `eprintln!`, which panics in the thread that logged.
+        .with(fmt::layer().with_writer(std::io::stderr).log_internal_errors(false));
 
     #[cfg(feature = "otel")]
     {

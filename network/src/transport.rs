@@ -356,6 +356,44 @@ pub fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     }
 }
 
+static TAKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The listening address another program holds, as `ip:port`, when that is why this process's node
+/// didn't start.
+pub fn address_taken() -> Option<&'static str> {
+    TAKEN.get().map(String::as_str)
+}
+
+/// Remember `addr` for [`address_taken`] if `err` says it is taken (by the error's kind: the system's
+/// words are in its own language).
+pub(crate) fn note_taken(addr: &libp2p::Multiaddr, err: &(dyn std::error::Error + 'static)) {
+    if let Some(a) = taken(addr, err) {
+        let _ = TAKEN.set(a);
+    }
+}
+
+fn taken(addr: &libp2p::Multiaddr, err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut in_use = false;
+    walk_errors(err, &mut |e| {
+        // A QUIC error stands for the system's error it holds, and doesn't give it as its source.
+        let io = match e.downcast_ref::<libp2p::quic::Error>() {
+            Some(libp2p::quic::Error::Io(io)) => Some(io),
+            _ => e.downcast_ref::<std::io::Error>(),
+        };
+        in_use |= io.is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse);
+    });
+    let (mut ip, mut port) = (None, None);
+    for p in addr.iter() {
+        match p {
+            libp2p::multiaddr::Protocol::Ip4(a) => ip = Some(std::net::IpAddr::from(a)),
+            libp2p::multiaddr::Protocol::Ip6(a) => ip = Some(std::net::IpAddr::from(a)),
+            libp2p::multiaddr::Protocol::Udp(p) | libp2p::multiaddr::Protocol::Tcp(p) => port = Some(p),
+            _ => {}
+        }
+    }
+    in_use.then(|| ip.zip(port).map(|(i, p)| std::net::SocketAddr::new(i, p).to_string()))?
+}
+
 /// Visit `err` and everything it wraps, including errors inside an `io::Error` (whose own
 /// `source()` skips the error it wraps).
 pub(crate) fn walk_errors<'a>(err: &'a (dyn std::error::Error + 'static), f: &mut dyn FnMut(&'a (dyn std::error::Error + 'static))) {
@@ -641,6 +679,50 @@ mod dial_failure_tests {
         with_setup_timeouts(either_transport(quic, tcp), OUTBOUND_SETUP_TIMEOUT, INBOUND_SETUP_TIMEOUT)
     }
 
+    #[tokio::test]
+    async fn a_listening_address_another_program_holds_is_told_by_its_kind() {
+        let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = held.local_addr().unwrap();
+        let addr: Multiaddr = format!("/ip4/127.0.0.1/udp/{}/quic-v1", at.port()).parse().unwrap();
+        let err = transport().listen_on(libp2p::core::transport::ListenerId::next(), addr.clone()).unwrap_err();
+        assert_eq!(taken(&addr, &err), Some(at.to_string()));
+        assert_eq!(taken(&addr, &std::io::Error::from(std::io::ErrorKind::PermissionDenied)), None);
+    }
+
+    /// Windows run 17 Dec 2026: an engine the sharing process had started kept its QUIC socket, and the
+    /// next start couldn't listen. (The patched libp2p-quic isn't a workspace member, so its test is here.)
+    #[tokio::test]
+    async fn a_started_program_does_not_keep_the_listening_port() {
+        use futures::StreamExt as _;
+        let mut t = transport();
+        t.listen_on(libp2p::core::transport::ListenerId::next(), "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()).unwrap();
+        let port = loop {
+            if let libp2p::core::transport::TransportEvent::NewAddress { listen_addr, .. } = t.select_next_some().await {
+                break listen_addr.iter().find_map(|p| match p { libp2p::multiaddr::Protocol::Udp(p) => Some(p), _ => None }).unwrap();
+            }
+        };
+        assert!(std::net::UdpSocket::bind(("127.0.0.1", port)).is_err(), "held while it listens");
+        let (program, args): (_, &[&str]) = if cfg!(windows) { ("ping", &["-n", "60", "127.0.0.1"]) } else { ("sleep", &["60"]) };
+        let mut child = std::process::Command::new(program).args(args).stdout(std::process::Stdio::null()).spawn().unwrap();
+        drop(t);
+        let mut free = false;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            free = std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok();
+            if free {
+                break;
+            }
+        }
+        let alive = matches!(child.try_wait(), Ok(None));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(free && alive, "free {free}, the program ran {alive}");
+        // Every copy of a socket is made by the one function that takes care of this.
+        for text in [include_str!("../patched-deps/libp2p-quic/src/transport.rs"), include_str!("../patched-deps/libp2p-quic/src/hole_punching.rs"), include_str!("../patched-deps/libp2p-quic/src/provider/tokio.rs")] {
+            assert!(!text.contains(".try_clone()"));
+        }
+    }
+
     /// Dial `addr` and classify how it failed (from the real error, not a constructed one).
     async fn failure(addr: &str) -> AddrFailure {
         let mut t = transport();
@@ -740,7 +822,12 @@ mod dial_failure_tests {
         let _guard = rt.enter();
         let err = t.listen_on(libp2p::core::transport::ListenerId::next(), addr).err().map(|e| error_chain(&e));
         match err {
-            Some(msg) => assert!(msg.to_lowercase().contains("in use"), "message: {msg:?}"),
+            // Windows says a port another socket holds is forbidden by its access permissions (os
+            // error 10013) rather than "in use" (Windows run 10 Dec): its own words, still not empty.
+            Some(msg) => assert!(
+                msg.to_lowercase().contains("in use") || (cfg!(windows) && msg.contains("os error 10013")),
+                "message: {msg:?}"
+            ),
             // Some platforms report the bind failure asynchronously, as a listener event.
             None => {}
         }

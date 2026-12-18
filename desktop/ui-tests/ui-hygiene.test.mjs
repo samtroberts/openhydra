@@ -11,7 +11,11 @@ const here = dirname(fileURLToPath(import.meta.url));
 const uiDir = join(here, "..", "ui");
 // bridge.js is the browser-preview mock (never part of the app's data path); html.js is the one
 // module that writes markup.
-const files = readdirSync(uiDir).filter((n) => n.endsWith(".js") && n !== "bridge.js");
+// The interface's modules live in ui/ and ui/app/ (the screens); both are held to the same rules.
+const files = [
+  ...readdirSync(uiDir).filter((n) => n.endsWith(".js") && n !== "bridge.js"),
+  ...readdirSync(join(uiDir, "app")).filter((n) => n.endsWith(".js")).map((n) => "app/" + n),
+];
 const src = Object.fromEntries(files.map((f) => [f, readFileSync(join(uiDir, f), "utf8")]));
 const lineOf = (text, index) => text.slice(0, index).split("\n").length;
 

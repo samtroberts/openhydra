@@ -72,6 +72,12 @@ serde_yaml = "0.9"
 # Engine detection (detect_engines / MultiAdapter's probe) + the blocking HTTP client
 # used for the gateway health check. The GUI never runs the swarm in-process.
 openhydra-agent = { path = "../../agent" }
+# The Network screen's city-level regions: reads DB-IP's "IP to City Lite" file (MMDB format) when
+# the user has fetched it. Memory-mapped: the file is about 130 MB and only the pages a lookup
+# touches are read.
+maxminddb = { version = "0.33", features = ["mmap"] }
+# Unpacks the city list, which DB-IP serves gzipped (already in the tree through Tauri's updater).
+flate2 = "1"
 
 # Signal-safe child cleanup (kill registered agent pids on SIGTERM/SIGINT/SIGHUP).
 [target.'cfg(unix)'.dependencies]

@@ -76,7 +76,6 @@ struct ToolSpec {
     /// Args prepended before the user's forwarded `--` args; a `{model}` token is replaced with the
     /// `--model` value. Lets a config tool select the OpenHydra provider on the CLI (Pi).
     default_args: &'static [&'static str],
-    install_hint: &'static str,
 }
 
 /// The supported tools. Kept deliberately small + accurate — an entry asserts a real wiring
@@ -92,7 +91,6 @@ const TOOLS: &[ToolSpec] = &[
         wiring: Wiring::Env(Api::Anthropic),
         sets_model: true,
         default_args: &[],
-        install_hint: "npm install -g @anthropic-ai/claude-code",
     },
     ToolSpec {
         key: "opencode",
@@ -100,7 +98,6 @@ const TOOLS: &[ToolSpec] = &[
         wiring: Wiring::Env(Api::OpenAi),
         sets_model: false,
         default_args: &[],
-        install_hint: "see https://opencode.ai",
     },
     ToolSpec {
         // Hermes reads ~/.hermes/config.yaml (no endpoint env var); `connect` writes the OpenHydra
@@ -110,7 +107,6 @@ const TOOLS: &[ToolSpec] = &[
         wiring: Wiring::Config,
         sets_model: false,
         default_args: &[],
-        install_hint: "see https://github.com/NousResearch/hermes",
     },
     ToolSpec {
         // Pi reads ~/.pi/agent/models.json; `connect` writes the `openhydra` provider, then we select
@@ -120,7 +116,6 @@ const TOOLS: &[ToolSpec] = &[
         wiring: Wiring::Config,
         sets_model: false,
         default_args: &["--provider", "openhydra", "--model", "{model}"],
-        install_hint: "curl -fsSL https://pi.dev/install.sh | sh",
     },
     ToolSpec {
         // Codex reads ~/.codex/config.toml (or $CODEX_HOME); `connect` writes the OpenHydra provider
@@ -130,7 +125,6 @@ const TOOLS: &[ToolSpec] = &[
         wiring: Wiring::Config,
         sets_model: false,
         default_args: &[],
-        install_hint: "npm install -g @openai/codex",
     },
 ];
 
@@ -282,7 +276,7 @@ pub fn run(args: LaunchArgs) -> Result<(), String> {
     }
 
     let bin = connect::resolve_tool_bin(spec.bins).ok_or_else(|| {
-        format!("'{tool}' is not installed / not on PATH. Install it: {}", spec.install_hint)
+        format!("'{tool}' is not installed / not on PATH. Install it: {}", connect::install_hint(spec.key))
     })?;
 
     if !gateway_reachable(&origin) {
@@ -377,6 +371,15 @@ fn exec_tool(bin: &Path, args: &[String], env: &[(String, String)]) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every tool `launch` runs says how to install it (the hints live in `connect`, which the app's
+    /// Connect screen reads too).
+    #[test]
+    fn every_launch_tool_has_an_install_hint() {
+        for t in TOOLS {
+            assert!(!connect::install_hint(t.key).is_empty(), "{}", t.key);
+        }
+    }
 
     #[test]
     fn spec_lookup_is_case_insensitive() {

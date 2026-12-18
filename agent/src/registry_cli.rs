@@ -29,6 +29,7 @@ use ed25519_dalek::SigningKey;
 use openhydra_agent::prompt_score::load_reference;
 use openhydra_agent::registry_client::pack_reply;
 use openhydra_agent::seed_list;
+use openhydra_network::bootstrap_list::{Bootstrap, BootstrapList};
 use openhydra_agent::tokenizer_index::{self, TokenizerIndex};
 use openhydra_protocol::logprob::{normalize_weights_digest, ModelIdentity};
 use openhydra_protocol::refpool::{sign_pack, BatchStatus, PoolError, RefPool};
@@ -71,6 +72,68 @@ enum RegistryAction {
     /// Build and sign the seed list: the providers OpenHydra runs, whose models `openhydra/auto`
     /// may pick for a user with no history yet (gateways fetch it from the CDN).
     Seeds(SeedsArgs),
+    /// Build and sign the bootstrap list: OpenHydra's own bootstraps, with each one's region (nodes
+    /// fetch it from the CDN and start from it; a region's nodes spread over its bootstraps).
+    Bootstraps(BootstrapsArgs),
+}
+
+#[derive(Args)]
+struct BootstrapsArgs {
+    #[command(subcommand)]
+    action: BootstrapsAction,
+}
+
+#[derive(Subcommand)]
+enum BootstrapsAction {
+    /// Add a bootstrap (or change one's addresses, region or label) in the working file (created if
+    /// missing).
+    Add(BootstrapsAddArgs),
+    /// Remove a bootstrap from the working file.
+    Remove(BootstrapsRemoveArgs),
+    /// Sign the working file with the registry key (raising its sequence) into the file to publish.
+    Sign(BootstrapsSignArgs),
+}
+
+#[derive(Args)]
+struct BootstrapsFileArg {
+    /// The working (unsigned) bootstrap list.
+    #[arg(long)]
+    file: PathBuf,
+}
+
+#[derive(Args)]
+struct BootstrapsAddArgs {
+    #[command(flatten)]
+    file: BootstrapsFileArg,
+    /// An address it listens on, ending in /p2p/<its peer id> (repeatable; at least one).
+    #[arg(long = "addr", required = true)]
+    addrs: Vec<String>,
+    /// The region it serves (`us`, `eu`, `ap`): lower-case letters, digits and `-`.
+    #[arg(long)]
+    region: String,
+    /// What it is ("bootstrap-eu, London").
+    #[arg(long, default_value = "")]
+    label: String,
+}
+
+#[derive(Args)]
+struct BootstrapsRemoveArgs {
+    #[command(flatten)]
+    file: BootstrapsFileArg,
+    /// Its peer id.
+    #[arg(long)]
+    peer_id: String,
+}
+
+#[derive(Args)]
+struct BootstrapsSignArgs {
+    #[command(flatten)]
+    dir: DirArg,
+    #[command(flatten)]
+    file: BootstrapsFileArg,
+    /// The signed list to write (publish this file).
+    #[arg(long)]
+    out: PathBuf,
 }
 
 #[derive(Args)]
@@ -383,6 +446,7 @@ pub fn run(args: RegistryArgs) -> Result<(), String> {
         RegistryAction::Serve(a) => serve(a),
         RegistryAction::Index(i) => index(i.action),
         RegistryAction::Seeds(a) => seeds(a.action),
+        RegistryAction::Bootstraps(a) => bootstraps(a.action),
     }
 }
 
@@ -443,8 +507,9 @@ fn index(action: IndexAction) -> Result<(), String> {
             let idx = read_working_index(&a.file.file)?;
             let mut models = a.models.clone();
             if let Some(gw) = &a.gateway {
-                let client = reqwest::blocking::Client::new();
-                let mut req = client.get(format!("{}/v1/models", gw.trim_end_matches('/')));
+                let url = format!("{}/v1/models", gw.trim_end_matches('/'));
+                let client = openhydra_agent::http::builder_for(&url).build().map_err(|e| format!("{gw}: {e}"))?;
+                let mut req = client.get(&url);
                 if let Ok(k) = std::env::var("OPENHYDRA_API_KEY") {
                     req = req.bearer_auth(k.trim());
                 }
@@ -519,6 +584,65 @@ fn seeds(action: SeedsAction) -> Result<(), String> {
                 eprintln!("registry: note — this key ({pinned}) isn't the one this build pins; gateways will refuse the list");
             }
             eprintln!("registry: signed seed list #{} ({} seeds) → {}", list.sequence, list.seeds.len(), a.out.display());
+            Ok(())
+        }
+    }
+}
+
+// ── bootstrap list ──
+
+fn read_working_bootstraps(path: &Path) -> Result<BootstrapList, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BootstrapList::empty()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn bootstraps(action: BootstrapsAction) -> Result<(), String> {
+    match action {
+        BootstrapsAction::Add(a) => {
+            let peer_id = a
+                .addrs
+                .first()
+                .and_then(|x| openhydra_network::fence::peer_id_in(x))
+                .ok_or("the first --addr must end in /p2p/<peer id>")?
+                .to_base58();
+            let mut list = read_working_bootstraps(&a.file.file)?;
+            list.upsert(Bootstrap { peer_id: peer_id.clone(), addrs: a.addrs, region: a.region, label: a.label })?;
+            write_json(&a.file.file, &serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)?;
+            eprintln!("registry: {peer_id} added; {} bootstrap(s) in {}", list.bootstraps.len(), a.file.file.display());
+            Ok(())
+        }
+        BootstrapsAction::Remove(a) => {
+            let mut list = read_working_bootstraps(&a.file.file)?;
+            if !list.remove(&a.peer_id) {
+                return Err(format!("{} lists no bootstrap {}", a.file.file.display(), a.peer_id));
+            }
+            write_json(&a.file.file, &serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)?;
+            eprintln!(
+                "registry: removed. If it was dropped for being unsafe, also raise MIN_SEQUENCE in agent/src/bootstrap_list.rs to the sequence you sign next"
+            );
+            Ok(())
+        }
+        BootstrapsAction::Sign(a) => {
+            let key = load_key(&a.dir.dir)?;
+            let mut list = read_working_bootstraps(&a.file.file)?;
+            // Always above what was published last: nodes never take a lower sequence.
+            let published = std::fs::read_to_string(&a.out)
+                .ok()
+                .and_then(|t| openhydra_network::bootstrap_list::verify(&t, &hex::encode(key.verifying_key().to_bytes())).ok())
+                .map_or(0, |p| p.sequence);
+            list.sequence = list.sequence.max(published) + 1;
+            list.issued_ms = now_ms();
+            let signed = openhydra_network::bootstrap_list::sign(&list, &key)?;
+            write_json(&a.file.file, &serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)?;
+            write_json(&a.out, &signed)?;
+            let pinned = hex::encode(key.verifying_key().to_bytes());
+            if pinned != tokenizer_index::PINNED_INDEX_KEY {
+                eprintln!("registry: note — this key ({pinned}) isn't the one this build pins; nodes will refuse the list");
+            }
+            eprintln!("registry: signed bootstrap list #{} ({} bootstraps) → {}", list.sequence, list.bootstraps.len(), a.out.display());
             Ok(())
         }
     }
@@ -806,5 +930,45 @@ mod tests {
             assert!(good.fetch_pack(id.as_ref(), None, "x").is_ok());
             assert!(matches!(good.fetch_pack(id.as_ref(), None, "x"), Err(RegistryError::Request(e)) if e.contains("429")));
         });
+    }
+
+    /// Review 7 Dec (A5): `registry bootstraps`: an added bootstrap whose second address names
+    /// another peer is refused (nothing written); signing always goes above the list already in the
+    /// output file; removing the last bootstrap leaves a working list that can't be signed (an empty
+    /// list would leave every node that took it nowhere to start), and the published file stays.
+    #[test]
+    fn bootstraps_add_sign_and_remove_keep_the_list_safe() {
+        const US: &str = "12D3KooWEL5wEL3foSWUk1E1rXHLbveqTahoHKhAsEYhDsLUkyWb";
+        const EU: &str = "12D3KooWEzegXr4qcj37EWF2aQo9vp121MGrCaCwYcJF2oTkW3WT";
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[13; 32]);
+        std::fs::write(key_path(dir.path()), key.to_bytes()).unwrap();
+        let pinned = hex::encode(key.verifying_key().to_bytes());
+        let (file, out) = (dir.path().join("bootstraps.json"), dir.path().join("bootstrap-list.json"));
+        let fa = || BootstrapsFileArg { file: file.clone() };
+        let add = |addrs: Vec<String>| bootstraps(BootstrapsAction::Add(BootstrapsAddArgs { file: fa(), addrs, region: "us".into(), label: String::new() }));
+        let sign = || bootstraps(BootstrapsAction::Sign(BootstrapsSignArgs { dir: DirArg { dir: dir.path().to_path_buf() }, file: fa(), out: out.clone() }));
+        let published = || openhydra_network::bootstrap_list::verify(&std::fs::read_to_string(&out).unwrap(), &pinned).unwrap().sequence;
+
+        let err = add(vec![format!("/ip4/45.79.190.172/tcp/4001/p2p/{US}"), format!("/ip4/45.79.190.173/tcp/4001/p2p/{EU}")]).unwrap_err();
+        assert!(err.contains("must end in"), "{err}");
+        assert!(!file.exists(), "nothing written");
+        add(vec![format!("/ip4/45.79.190.172/tcp/4001/p2p/{US}")]).unwrap();
+
+        // The output file already holds #41 (published from another checkout): the next is #42.
+        let mut l41 = BootstrapList::empty();
+        l41.sequence = 41;
+        l41.upsert(Bootstrap { peer_id: US.into(), addrs: vec![format!("/ip4/45.79.190.172/tcp/4001/p2p/{US}")], region: "us".into(), label: String::new() }).unwrap();
+        std::fs::write(&out, openhydra_network::bootstrap_list::sign(&l41, &key).unwrap()).unwrap();
+        sign().unwrap();
+        assert_eq!(published(), 42);
+        sign().unwrap();
+        assert_eq!(published(), 43);
+
+        bootstraps(BootstrapsAction::Remove(BootstrapsRemoveArgs { file: fa(), peer_id: US.into() })).unwrap();
+        let err = sign().unwrap_err();
+        assert!(err.contains("no bootstrap"), "{err}");
+        assert_eq!(published(), 43, "the published list stays");
+        assert!(bootstraps(BootstrapsAction::Remove(BootstrapsRemoveArgs { file: fa(), peer_id: US.into() })).unwrap_err().contains("lists no bootstrap"));
     }
 }

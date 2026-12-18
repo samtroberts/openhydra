@@ -1,0 +1,11 @@
+/* Styles only s-prefs.js needs. */
+/* A setting the search box found, listed under its section. */
+.nv.prefhit{min-height:23px;padding-left:34px;font-size:12px;color:var(--ink3)}
+.prefnone{padding:6px 9px}
+/* Peer ids and release notes are long unbroken text. */
+.pfid{overflow-wrap:anywhere}
+.pfnotes{white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow-y:auto;margin-top:6px}
+.pfwarn{color:var(--warn)}
+.lnk.pfleft{align-self:flex-start;text-align:left}
+/* Help and about: the ways to contribute, two columns of rows where there is room, one when narrow. */
+.pfgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1px 10px}

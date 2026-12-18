@@ -15,7 +15,9 @@ trap 'rm -rf "$WORK"' EXIT
 "$PY" scorer/notices.py cargo desktop/src-tauri/Cargo.toml openhydra-desktop "$WORK/desktop.txt" --target "$TRIPLE" --own-root "$ROOT"
 "$PY" scorer/notices.py cargo Cargo.toml openhydra-agent "$WORK/agent.txt" --target "$TRIPLE" --own-root "$ROOT"
 # agent/vendor/codex: the Codex model prompt the agent's Codex connector writes into its model catalog.
-PARTS=("$WORK/desktop.txt" "$WORK/agent.txt" "agent/vendor/codex/NOTICE.txt")
+# desktop/ui/public/fonts: the Geist typefaces the app's interface is set in.
+# desktop/src-tauri/data: the IP-to-country list behind the Network screen's regions (DB-IP, CC BY 4.0).
+PARTS=("$WORK/desktop.txt" "$WORK/agent.txt" "agent/vendor/codex/NOTICE.txt" "desktop/ui/public/fonts/NOTICE.txt" "desktop/src-tauri/data/NOTICE.txt")
 for bin in openhydra-scorer openhydra-mlx-scorer; do
   B="desktop/src-tauri/binaries/$bin-$TRIPLE"
   [[ -f "$B" || -f "$B.exe" ]] || continue

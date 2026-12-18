@@ -1,0 +1,30 @@
+==============================================================================
+IP to Country Lite: where the Network screen says computers are
+Licence: Creative Commons Attribution 4.0 International (CC BY 4.0)
+Source: https://db-ip.com/db/download/ip-to-country-lite (the December 2026 list)
+==============================================================================
+
+desktop/src-tauri/data/ip-country.bin is built from DB-IP's free "IP to Country Lite" database by
+ops/geo/build_ip_country.py: the same address ranges and country codes, in a compact form. It is
+bundled in the desktop app and searched on the user's own computer; no address is sent anywhere.
+
+IP Geolocation by DB-IP (https://db-ip.com)
+
+The licence text: https://creativecommons.org/licenses/by/4.0/legalcode
+
+==============================================================================
+IP to City Lite: which city the Network screen says a computer is in
+Licence: Creative Commons Attribution 4.0 International (CC BY 4.0)
+Source: https://db-ip.com/db/download/ip-to-city-lite
+==============================================================================
+
+Not bundled. Unless "City-level locations" is switched off (Settings, Privacy and data), or the
+app is in a private deployment, the app downloads DB-IP's free "IP to City Lite" database (MMDB,
+about 59 MB compressed) from download.db-ip.com after install and again when a newer month's list
+is out, keeps it in ~/.openhydra/geo/, and searches it on the user's own computer; no address is
+sent anywhere. The dotted world map on the Network screen is drawn from the same database's
+coordinates.
+
+IP Geolocation by DB-IP (https://db-ip.com)
+
+The licence text: https://creativecommons.org/licenses/by/4.0/legalcode

@@ -240,7 +240,7 @@ impl<P: Provider> Transport for GenTransport<P> {
         let server_config = self.quinn_config.server_config.clone();
         let socket = self.create_socket(socket_addr).map_err(Self::Error::from)?;
 
-        let socket_c = socket.try_clone().map_err(Self::Error::from)?;
+        let socket_c = crate::provider::copy_socket(&socket).map_err(Self::Error::from)?;
         let endpoint = Self::new_endpoint(endpoint_config, Some(server_config), socket)?;
         let listener = Listener::new(
             listener_id,
@@ -595,7 +595,7 @@ impl<P: Provider> Listener<P> {
 
     /// Clone underlying socket (for hole punching).
     fn try_clone_socket(&self) -> std::io::Result<UdpSocket> {
-        self.socket.try_clone()
+        crate::provider::copy_socket(&self.socket)
     }
 
     fn socket_addr(&self) -> SocketAddr {

@@ -116,6 +116,16 @@ pub const OWN_MODELS_REQUEST: u8 = 0x1A;
 /// `offset` arrived, so the provider may drop them (a pushed frame is otherwise kept, in case the
 /// stream breaks and the consumer polls for it), and the consumer is still reading. Never answered.
 pub const STREAM_ACK: u8 = 0x1C;
+/// Method code: "what do you charge?" (no body). The reply is JSON: `{"quotes": {<model name>:
+/// <x402 v2 PaymentRequired>}}` for each model this provider shares with everyone and has a price
+/// for ([`crate::prices`]); `{"quotes": {}}` when it prices nothing. A provider from before prices
+/// answers with something that isn't that JSON, which an asker reads as "no prices".
+pub const PRICE_REQUEST: u8 = 0x1D;
+/// libp2p proxy method byte for a payment-channel message (consumer → provider): an x402
+/// `PaymentPayload` as JSON (`deposit`: open or top up a channel; `refund`: close it now), answered
+/// with an x402 `SettlementResponse` as JSON. Answered only by a provider that takes payment from
+/// channels.
+pub const PAYCHAN_REQUEST: u8 = 0x1E;
 
 /// The hold a push stream's provider uses when its open asked for none: how long it waits with
 /// nothing new before it pushes an empty reply, which tells the consumer the stream is alive.
@@ -146,6 +156,15 @@ pub struct OwnModels {
     /// which reads as "this machine only" (the private side).
     #[serde(default)]
     pub global: Vec<String>,
+    /// The source link this provider states for each shared model (model-source-link §4: this
+    /// computer's own link wins the per-name pick). An older provider sends none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sources: std::collections::BTreeMap<String, String>,
+    /// The models on this computer its engine reports as decision models only, by network name: in
+    /// none of the lists above, so the gateway beside it can say what they are instead of looking
+    /// for them on the network (18 Dec 2026). An older provider sends none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision: Vec<String>,
 }
 
 /// How long a completed (or in-flight) serve result stays fetchable. Must comfortably exceed
@@ -415,6 +434,19 @@ impl PublicNames {
         names
     }
 
+    /// Models shared under a name their engine has changed since (`old`: the old name, the engine's
+    /// name now) keep the old one on the network, so cards and records made with it still lead to
+    /// the same model ([`crate::SharePolicy::renamed`]).
+    pub fn keep_old<'a>(&mut self, old: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        for (old, now) in old {
+            let public = assign_public_ids([old]).into_iter().next().map_or_else(|| old.to_string(), |(_, p)| p);
+            if public != now && !self.engine_of.contains_key(&public) {
+                self.engine_of.insert(public.clone(), now.to_string());
+                self.public_of.insert(now.to_string(), public);
+            }
+        }
+    }
+
     /// The engine id a request names. A public name maps to its engine id; any other name is taken
     /// as the engine id itself (a model whose names agree, or a raw engine id from a local tool).
     /// Unambiguous: a public name is always a valid name, and a valid engine id is its own public
@@ -432,6 +464,21 @@ impl PublicNames {
     pub fn renamed(&self) -> &BTreeMap<String, String> {
         &self.public_of
     }
+}
+
+/// The network name of each of `engine_refs`, sorted and without repeats (the share view's
+/// `served_models`).
+fn served_names<'a>(engine_refs: impl Iterator<Item = &'a str>, names: &PublicNames) -> Vec<String> {
+    engine_refs.map(|r| names.public(r).to_string()).collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+/// What [`Provider::withdraw`] did with one withdrawal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Withdrawal {
+    Sent,
+    /// The agent is leaving: its departure covers it.
+    Skipped,
+    Failed,
 }
 
 /// M6/F2: decide which models' `MODEL_WITHDRAWN` tombstones to (re)publish this announce pass, and
@@ -543,6 +590,9 @@ fn ledger_receipt(store: Option<&Store>, accepted: Option<&CoSignedReceipt>) {
 struct ServeCommitment {
     model_id: String,
     tokens: u64,
+    /// The input (prompt) tokens the engine counted for this serve, by our own count; None when it
+    /// reported none. What a receipt priced on input tokens must count (receipt v6).
+    input_tokens: Option<u64>,
     recorded_ms: u64,
     /// The libp2p-authenticated peer the serve came from: only it may settle the receipt.
     served_peer: String,
@@ -1025,7 +1075,7 @@ const CONTROL_WORKERS: usize = 2;
 fn is_control_message(method: Option<u8>) -> bool {
     matches!(
         method,
-        Some(FETCH_CHUNKS) | Some(STREAM_CLOSE) | Some(FETCH_RESULT) | Some(RECEIPT_REQUEST) | Some(RECEIPT_BATCH) | Some(OWN_MODELS_REQUEST)
+        Some(FETCH_CHUNKS) | Some(STREAM_CLOSE) | Some(FETCH_RESULT) | Some(RECEIPT_REQUEST) | Some(RECEIPT_BATCH) | Some(OWN_MODELS_REQUEST) | Some(PRICE_REQUEST)
     )
 }
 
@@ -1353,6 +1403,7 @@ struct StreamBilling {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Fetched {
     tokens: u64,
+    input_tokens: Option<u64>,
     model_id: String,
     wallet: Option<[u8; 20]>,
 }
@@ -1364,6 +1415,9 @@ struct Fetched {
 /// this way says so in its `Done` (`stopped`), so a consumer that comes back late isn't shown a
 /// cut-off answer as complete (review round 4 H8).
 const STREAM_ABANDON_MS: u64 = 180_000;
+/// A finished answer its consumer hasn't read to the end counts as in flight (a pause shows it, a
+/// stop waits for it) while that consumer read from it within this long.
+const UNREAD_WAIT_MS: u64 = 15_000;
 
 /// F1: whether a serve request's `reply_to` is allowed, i.e. equals the libp2p-authenticated
 /// sender. A legitimate consumer always sets `reply_to = its own peer id`, which is the
@@ -1441,6 +1495,14 @@ fn scope_gate_named(
                     false,
                 ))
             }
+        }
+        // Holder-only (cards-access §2.6): until the holder gate (step L4) exists, only this machine
+        // and the groups the model is explicitly bound to; an unbound holder model reaches no group.
+        // Card holders are not admitted yet (no proof is checked), so nobody else is served.
+        Scope::Holder => {
+            let none = std::collections::BTreeSet::new();
+            let bound = allowed_swarms.unwrap_or(&none);
+            scope_gate_named(Scope::Private, model_ref, source_peer, own_peers, Some(bound), credential, authorizer, now_ms, alias)
         }
         Scope::Private | Scope::Unknown => {
             if own {
@@ -1549,12 +1611,17 @@ fn generate_guarded(
     keep_going: &mut dyn FnMut(u64) -> bool,
     still_wanted: Option<&(dyn Fn() -> bool + Sync)>,
     load_now: Option<&dyn Fn() -> crate::serve::ProviderLoad>,
+    statement: Option<crate::card_drift::ModelStatement>,
 ) -> ServeSummary {
-    // The terminal `Done` carries this provider's load, read as the serve ends. Other frames pass
-    // through untouched (and undecoded).
-    let mut stamped = |chunk: &[u8]| match load_now {
-        Some(load_now) if crate::serve::is_done_frame(chunk) => on_chunk(&stamp_load(chunk, load_now())),
-        _ => on_chunk(chunk),
+    // The terminal `Done` carries this provider's load, read as the serve ends, and (asked for by a
+    // card's holder) its statement about the model. Other frames pass through untouched (and
+    // undecoded).
+    let mut stamped = |chunk: &[u8]| {
+        if (load_now.is_some() || statement.is_some()) && crate::serve::is_done_frame(chunk) {
+            on_chunk(&stamp_done(chunk, load_now.map(|l| l()), statement.clone()))
+        } else {
+            on_chunk(chunk)
+        }
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         crate::serve::handle_serve_request_watched(req, adapter, &mut stamped, keep_going, still_wanted)
@@ -1567,11 +1634,17 @@ fn generate_guarded(
     }
 }
 
-/// `chunk` with `load` written into it when it is the terminal `Done` frame; any other frame unchanged.
-fn stamp_load(chunk: &[u8], load: crate::serve::ProviderLoad) -> Vec<u8> {
+/// `chunk` with `load` and `statement` (each when given) written into it when it is the terminal
+/// `Done` frame; any other frame unchanged.
+fn stamp_done(chunk: &[u8], load: Option<crate::serve::ProviderLoad>, statement: Option<crate::card_drift::ModelStatement>) -> Vec<u8> {
     match ServeChunk::decode(chunk) {
         Ok(ServeChunk::Done { tokens, mut metrics }) => {
-            metrics.load = Some(load);
+            if load.is_some() {
+                metrics.load = load;
+            }
+            if statement.is_some() {
+                metrics.statement = statement;
+            }
             ServeChunk::Done { tokens, metrics }.encode()
         }
         _ => chunk.to_vec(),
@@ -1596,6 +1669,10 @@ impl AdvertLoad {
         record.throughput_tok_s = self.throughput_tok_s;
     }
 }
+
+/// How long reopening (after a pause, an Off hour or a rule letting go) waits for the engine's
+/// warm-up before announcing anyway.
+const REOPEN_WARM_UP: Duration = Duration::from_secs(120);
 
 /// Counts a serve request as waiting for a serve worker for as long as it lives: made when the
 /// request is queued, moved into its job, and dropped when the job starts (or with the job, when
@@ -1830,6 +1907,7 @@ fn fetch_chunks_at(
         buf.fetched_hi = have_hi;
         Fetched {
             tokens: buf.tally.billable(buf.billing.max_tokens),
+            input_tokens: buf.tally.input_tokens(),
             model_id: buf.billing.model_id.clone(),
             wallet: buf.billing.wallet,
         }
@@ -1931,6 +2009,18 @@ pub struct Provider<A: EngineAdapter> {
     /// credential it passed with: it may attest the model while still entitled to it (an attestation
     /// challenge carries no credential).
     private_members: Mutex<HashMap<(String, String), (u64, Option<openhydra_network::membership::MembershipCredential>)>>,
+    /// Holder cards (cards-access §2.5): the keys accepted (from the made-cards list, read-only).
+    holders: Arc<crate::holder_gate::HolderTable>,
+    /// Tests: every reply this provider sent (request id, bytes), to compare refusals byte for byte.
+    #[cfg(test)]
+    sent_replies: Mutex<Vec<(String, Vec<u8>)>>,
+    /// Their use counts (`card-uses.json`, D13).
+    card_uses: Arc<crate::holder_gate::CardUses>,
+    /// `(peer, engine_ref)` → when that peer last passed the holder gate, and with which card: it may
+    /// attest the model while the card still opens it (D12).
+    holder_members: Mutex<HashMap<(String, String), (u64, String)>>,
+    /// The source links found on this computer (`model-sources.json`, written by `main.rs`).
+    found_sources: crate::source_links::FoundSources,
     /// Paid serves generating now, per consumer: each one's token reservation (credit window).
     paid_generating: Arc<Mutex<HashMap<String, Vec<Running>>>>,
     /// The next [`PaymentReservation::id`].
@@ -1941,8 +2031,24 @@ pub struct Provider<A: EngineAdapter> {
     /// Serves running right now, and how many run at once, for the load each serve reports.
     running: std::sync::atomic::AtomicU32,
     serve_slots: std::sync::atomic::AtomicU32,
+    /// The serve gate when this provider has no shared stats (tests, embedders); with stats, the
+    /// stats' own gate is used, so the status API and the scheduler set the same one.
+    own_gate: crate::gate::Gate,
+    /// The sharing timetable and rules (`--schedule-file`), applied to the gate on every pass of the
+    /// serve loop. None: sharing follows the Share switch, pause and stop alone.
+    scheduler: Option<crate::schedule::Scheduler>,
+    /// What this provider asks for its models (`--prices-file`); None: it prices nothing.
+    prices: Option<crate::prices::Prices>,
+    /// Payment channels (x402 `batch-settlement` on Solana): this provider's seller desk, which
+    /// opens the channels buyers ask for, takes each answer's voucher and claims. None: it takes no
+    /// payment from channels.
+    payment_channels: Option<crate::paychan::seller::Seller<crate::http::ReqwestClient>>,
     /// Serve requests waiting for a serve worker (queued behind the running ones).
     queued_serves: Arc<std::sync::atomic::AtomicU32>,
+    /// Serve requests given to a serve worker and not finished: from the moment the serve loop
+    /// takes one on to the end of its job. What "every worker is taken" is judged by (`running`
+    /// and `queued_serves` each miss the moment between a job starting and its generation starting).
+    admitted: Arc<std::sync::atomic::AtomicU32>,
     /// Recent decode speed across serves, tokens a second (a moving average; 0 until one is seen).
     recent_tok_s: std::sync::atomic::AtomicU32,
     /// The on-chain claim kept with each `settled_receipts` entry (same key), on a settlement chain.
@@ -2130,11 +2236,22 @@ impl<A: EngineAdapter> Provider<A> {
             self_consumer: None,
             running: std::sync::atomic::AtomicU32::new(0),
             serve_slots: std::sync::atomic::AtomicU32::new(1),
+            own_gate: crate::gate::Gate::default(),
+            scheduler: None,
+            prices: None,
+            payment_channels: None,
             queued_serves: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            admitted: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             recent_tok_s: std::sync::atomic::AtomicU32::new(0),
             paid_generating: Arc::new(Mutex::new(HashMap::new())),
             next_reservation: std::sync::atomic::AtomicU64::new(0),
             private_members: Mutex::new(HashMap::new()),
+            holders: Arc::new(crate::holder_gate::HolderTable::none()),
+            #[cfg(test)]
+            sent_replies: Mutex::new(Vec::new()),
+            card_uses: Arc::new(crate::holder_gate::CardUses::none()),
+            holder_members: Mutex::new(HashMap::new()),
+            found_sources: crate::source_links::FoundSources::none(),
             payment_defaults: Mutex::new(HashMap::new()),
             settlement_peg: None,
             receipt_rl: Arc::new(RateLimiter::new(RateLimitConfig {
@@ -2362,12 +2479,35 @@ impl<A: EngineAdapter> Provider<A> {
         }
     }
 
+    /// The payment-channel gate: a provider that takes payment from channels serves a model it
+    /// prices only to a consumer that can pay for the answer, from an open channel with it holding
+    /// at least what the request could cost at that price: its prompt's bytes as input tokens (a
+    /// token is at least a byte) and its output limit (or [`DEFAULT_RESERVE_TOKENS`] without one).
+    /// Its own consumer, and models it doesn't price, pass. `Some` is the refusal.
+    fn channel_gate(&self, req: &ServeRequest, source_peer: &str) -> Option<String> {
+        let seller = self.seller()?;
+        if self.is_own_consumer(source_peer) {
+            return None;
+        }
+        let price = self.prices.as_ref()?.book().price_of(&self.engine_ref_of(&req.model_ref))?;
+        let Ok(key) = self.net.ed25519_pubkey_from_peer_id(source_peer) else {
+            return Some("this model is paid from a payment channel, which needs an Ed25519 node key".into());
+        };
+        let input: u64 = req.messages.iter().map(|m| m.content.len() as u64).sum::<u64>() + req.tools.iter().map(|t| t.to_string().len() as u64).sum::<u64>();
+        let output = req.max_tokens.map_or(DEFAULT_RESERVE_TOKENS, u64::from);
+        let needed = price.charge(input, output).unwrap_or(u64::MAX);
+        seller.can_pay(&crate::paychan::svm::Address(key), needed, now_unix_ms()).err()
+    }
+
     /// The payment gate of a provider that charges (a settlement peg is configured): the request
     /// must offer to pay at our peg (on our deployment), and its consumer must be within the credit
     /// window ([`payment_window`]). An admitted paid serve holds a [`PaymentReservation`] while it
     /// runs, grown as it generates ([`Self::grow_reservation`]). Our own (co-located) consumer never settles
     /// with us and is exempt. `Err` is the refusal.
     fn payment_gate(&self, req: &ServeRequest, source_peer: &str) -> Result<Option<PaymentReservation>, Vec<u8>> {
+        if let Some(refusal) = self.channel_gate(req, source_peer) {
+            return Err(frame_response(&[ServeChunk::Error(format!("{}{refusal}", crate::serve::PAYMENT_REFUSAL)).encode()]));
+        }
         let Some(peg) = self.settlement_peg else {
             return Ok(None);
         };
@@ -2548,6 +2688,8 @@ impl<A: EngineAdapter> Provider<A> {
             public_key: self.net.public_key_hex().to_string(),
             models: Vec::new(),
             global: Vec::new(),
+            sources: std::collections::BTreeMap::new(),
+            decision: Vec::new(),
         };
         if !self.own_peers().contains(&source_peer) {
             return reply;
@@ -2562,9 +2704,63 @@ impl<A: EngineAdapter> Provider<A> {
             detected.iter().filter(|e| self.policy.announce_globally(e)).map(|e| names.public(e).to_string()).collect();
         global.sort();
         global.dedup();
+        reply.sources = detected
+            .iter()
+            .filter(|e| self.policy.is_shared(e))
+            .filter_map(|e| Some((names.public(e).to_string(), self.source_link_of(e)?)))
+            .collect();
+        let mut decision: Vec<String> = self
+            .detected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|m| m.decision_only())
+            .map(|m| names.public(&m.engine_ref).to_string())
+            .collect();
+        decision.sort();
+        decision.dedup();
         reply.models = models;
         reply.global = global;
+        reply.decision = decision;
         reply
+    }
+
+    /// Keep the models the engine reports as decision models only ([`DetectedModel::decision_only`])
+    /// out of every way this provider shares (the share policy's [`SharePolicy::decision_only`]),
+    /// from `models`, a fresh detection. What was known stands until the engine is read and says
+    /// otherwise:
+    /// * a model whose description wasn't read this pass (`decision.only == None`: Ollama busy, a
+    ///   timeout) takes what was read of it before, written into `models` so everything that reads
+    ///   the detected models (this machine's own list, the gateway's answer) says the same;
+    /// * one replaced under the same name meanwhile (its listed digest changed) is held from sharing
+    ///   until it is read, and so is one held already; neither is called a decision model;
+    /// * one that vanished for a pass (an engine's probe failed) stays as it was.
+    /// A model never read is not marked, as before.
+    fn note_decision_only(&self, models: &mut [DetectedModel]) {
+        let before = self.policy.snapshot().decision_only;
+        let known: HashMap<String, crate::adapter::DecisionReport> =
+            self.detected.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, m)| (k.clone(), m.decision.clone())).collect();
+        let replaced = |was: &crate::adapter::DecisionReport, now: &crate::adapter::DecisionReport| {
+            !was.listed_as.is_empty() && !now.listed_as.is_empty() && was.listed_as != now.listed_as
+        };
+        let mut now = BTreeSet::new();
+        for m in models.iter_mut() {
+            let was = known.get(&m.engine_ref);
+            if m.decision.only.is_none() {
+                if let Some(was) = was.filter(|w| !replaced(w, &m.decision)) {
+                    m.decision.only = was.only;
+                }
+            }
+            let held = m.decision.only.is_none() && (before.contains(&m.engine_ref) || was.is_some_and(|w| replaced(w, &m.decision)));
+            if m.decision_only() || held {
+                now.insert(m.engine_ref.clone());
+            }
+        }
+        now.extend(before.iter().filter(|e| !models.iter().any(|m| &m.engine_ref == *e)).cloned());
+        for m in models.iter().filter(|m| m.decision_only() && !before.contains(&m.engine_ref)) {
+            eprintln!("openhydra-agent: {} is a decision model: it doesn't chat, so it isn't shared", m.engine_ref.escape_debug());
+        }
+        self.policy.set_decision_only(now);
     }
 
     fn own_peers(&self) -> Vec<&str> {
@@ -2639,6 +2835,7 @@ impl<A: EngineAdapter> Provider<A> {
         let mut map = self.serve_commitments.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = map.get_mut(&nonce).filter(|c| c.served_peer == peer) {
             c.tokens = fetched.tokens;
+            c.input_tokens = fetched.input_tokens.or(c.input_tokens);
             c.recorded_ms = now;
             return;
         }
@@ -2649,6 +2846,7 @@ impl<A: EngineAdapter> Provider<A> {
             ServeCommitment {
                 model_id: fetched.model_id,
                 tokens: fetched.tokens,
+                input_tokens: fetched.input_tokens,
                 recorded_ms: now,
                 served_peer: peer.to_string(),
                 delivered: true,
@@ -2713,13 +2911,25 @@ impl<A: EngineAdapter> Provider<A> {
     /// The scope `engine_ref` is gated at, and whether our engine serves it under that name (see
     /// [`Self::scope_refusal`]).
     fn gated_scope(&self, engine_ref: &str) -> (crate::share_policy::Scope, bool) {
-        let known = self.detected.lock().map(|d| d.contains_key(engine_ref)).unwrap_or(false);
+        let p = self.policy.snapshot();
+        let (known, unagreed_uncensored) = self
+            .detected
+            .lock()
+            .map(|d| {
+                // A shared model named as uncensored that the operator hasn't agreed to share with
+                // everyone (its scope reads Device): a name the gate doesn't recognise could be an
+                // alias for it, so such a name is kept to this machine too.
+                let unagreed = d.keys().any(|e| p.unagreed_uncensored(e));
+                (d.contains_key(engine_ref), unagreed)
+            })
+            .unwrap_or((false, true));
+        let unknown_scope = || if unagreed_uncensored { crate::share_policy::Scope::Device } else { self.policy.strictest_scope() };
         let scope = match known.then(|| self.policy.scope_of(engine_ref)) {
             // Global without the operator's consent to publish isn't public yet: gated as an unknown
             // name would be (round 9 C9-6).
-            Some(crate::share_policy::Scope::Global) if !self.policy.announce_globally(engine_ref) => self.policy.strictest_scope(),
+            Some(crate::share_policy::Scope::Global) if !self.policy.announce_globally(engine_ref) => unknown_scope(),
             Some(scope) => scope,
-            None => self.policy.strictest_scope(),
+            None => unknown_scope(),
         };
         (scope, known)
     }
@@ -2733,7 +2943,7 @@ impl<A: EngineAdapter> Provider<A> {
         let cred = req.credential.as_ref()?;
         self.stats.as_ref()?;
         let (scope, _) = self.gated_scope(engine_ref);
-        if !matches!(scope, crate::share_policy::Scope::Private | crate::share_policy::Scope::Unknown) || self.own_peers().contains(&source_peer) {
+        if !matches!(scope, crate::share_policy::Scope::Private | crate::share_policy::Scope::Unknown | crate::share_policy::Scope::Holder) || self.own_peers().contains(&source_peer) {
             return None;
         }
         Some((cred.swarm_public_key.clone(), cred.quota_class.clone()))
@@ -2745,7 +2955,47 @@ impl<A: EngineAdapter> Provider<A> {
         }
     }
 
-    fn scope_refusal(&self, req: &ServeRequest, engine_ref: &str, source_peer: &str) -> Option<Vec<u8>> {
+    /// The reach gate. `Ok(Some(holder_key))` when a holder card admitted the request, `Ok(None)` when
+    /// it passes otherwise, `Err(frames)` when refused. For a holder-only model (§2.5): this machine;
+    /// else a valid holder proof; else a member of a group the model is bound to explicitly; else
+    /// the one generic refusal (D21), byte for byte the "not shared" reply, whatever went wrong.
+    fn scope_refusal(&self, req: &ServeRequest, engine_ref: &str, source_peer: &str) -> Result<Option<String>, Vec<u8>> {
+        let (scope, known) = self.gated_scope(engine_ref);
+        // A holder model read as this machine only because it is named as uncensored and has no
+        // agreement (D10): to anyone else, the same refusal as any holder failure (review 1, L4).
+        let unagreed_holder = known && scope == crate::share_policy::Scope::Device && self.policy.snapshot().written_scope(engine_ref) == crate::share_policy::Scope::Holder;
+        if (scope != crate::share_policy::Scope::Holder && !unagreed_holder) || self.own_peers().contains(&source_peer) {
+            return match self.scope_refusal_inner(req, engine_ref, source_peer, true) {
+                Some(r) => Err(r),
+                None => Ok(None),
+            };
+        }
+        if unagreed_holder {
+            if let Some(proof) = &req.card_proof {
+                self.holders.decoy(proof, self.net.libp2p_peer_id(), source_peer, &req.model_ref, &req.nonce, now_unix_ms());
+            }
+            return Err(Self::generic_refusal(req));
+        }
+        // A name the gate doesn't recognise could be an alias: no card names it (its model is the
+        // card's public name), but the proof is still checked once, so it takes the same time.
+        let public = if known { self.public_names.lock().unwrap_or_else(|e| e.into_inner()).public(engine_ref).to_string() } else { String::new() };
+        let now = now_unix_ms();
+        let admitted = self.holders.admit(req.card_proof.as_ref(), self.net.libp2p_peer_id(), source_peer, &req.model_ref, &public, &req.nonce, now);
+        if let Some(key) = admitted.filter(|_| known) {
+            let mut m = self.holder_members.lock().unwrap_or_else(|e| e.into_inner());
+            note_private_member_in(&mut m, source_peer, engine_ref, now, key.clone());
+            return Ok(Some(key));
+        }
+        // A group the model is bound to explicitly (the scope gate's holder arm), with its claims.
+        if req.credential.is_some() && self.scope_refusal_inner(req, engine_ref, source_peer, false).is_none() {
+            return Ok(None);
+        }
+        Err(Self::generic_refusal(req))
+    }
+
+    /// The reach gate for any model but a holder-only one reached by a stranger (see
+    /// [`Self::scope_refusal`]). `count`: bump the swarm refusal counter (never for holder models).
+    fn scope_refusal_inner(&self, req: &ServeRequest, engine_ref: &str, source_peer: &str, count: bool) -> Option<Vec<u8>> {
         // Resolve the effective scope. A `model_ref` that names a model our engine serves (detected)
         // uses that model's own scope: a private model is never announced globally, so the
         // announced set alone would gate it at the strictest scope (round 8 N8-1).
@@ -2774,13 +3024,13 @@ impl<A: EngineAdapter> Provider<A> {
         ) {
             Ok(()) => {
                 // Credentials v2: what the credential's claims allow (its models, its teams).
-                if matches!(scope, crate::share_policy::Scope::Private | crate::share_policy::Scope::Unknown)
+                if matches!(scope, crate::share_policy::Scope::Private | crate::share_policy::Scope::Unknown | crate::share_policy::Scope::Holder)
                     && !self.own_peers().contains(&source_peer)
                 {
                     let (names, digest) = self.model_names(engine_ref, &req.model_ref);
                     let teams = if known { self.policy.teams_of(engine_ref) } else { None };
                     if let Err(reason) = claims_gate(req.credential.as_ref(), known, &names, &digest, teams.as_ref(), self.policy.any_teams()) {
-                        if let Some(stats) = &self.stats {
+                        if let Some(stats) = self.stats.as_ref().filter(|_| count) {
                             stats.swarm_refusals.fetch_add(1, Ordering::Relaxed);
                         }
                         tracing::debug!(model = %req.model_ref, peer = %source_peer, reason, "refused by the credential's claims");
@@ -2790,7 +3040,7 @@ impl<A: EngineAdapter> Provider<A> {
                 // Only a model our engine serves, under its own name: an alias let through at the
                 // strictest scope could be any string, and isn't a model a challenge names.
                 if known
-                    && matches!(scope, crate::share_policy::Scope::Private | crate::share_policy::Scope::Unknown)
+                    && matches!(scope, crate::share_policy::Scope::Private | crate::share_policy::Scope::Unknown | crate::share_policy::Scope::Holder)
                     && engine_ref.len() <= crate::attest::MAX_MODEL_ID_LEN
                 {
                     self.note_private_member(source_peer, engine_ref, req.credential.clone());
@@ -2798,7 +3048,7 @@ impl<A: EngineAdapter> Provider<A> {
                 None
             }
             Err((reason, is_swarm_refusal)) => {
-                if is_swarm_refusal {
+                if is_swarm_refusal && count {
                     if let Some(stats) = &self.stats {
                         stats.swarm_refusals.fetch_add(1, Ordering::Relaxed);
                     }
@@ -2842,6 +3092,18 @@ impl<A: EngineAdapter> Provider<A> {
     fn private_attestable(&self, peer: &str, model: &str) -> bool {
         use crate::share_policy::Scope;
         let now = now_unix_ms();
+        // D12: a peer that passed the holder gate within a day may attest a holder-only model while
+        // its card still opens it.
+        if self.model_shared(model) && self.policy.scope_of(model) == Scope::Holder {
+            let card = {
+                let m = self.holder_members.lock().unwrap_or_else(|e| e.into_inner());
+                private_member_in(&m, peer, model, now).cloned()
+            };
+            let public = self.public_names.lock().unwrap_or_else(|e| e.into_inner()).public(model).to_string();
+            if card.is_some_and(|k| self.holders.opens(&k, &public, now)) {
+                return true;
+            }
+        }
         let credential = {
             let m = self.private_members.lock().unwrap_or_else(|e| e.into_inner());
             match private_member_in(&m, peer, model, now) {
@@ -2851,7 +3113,7 @@ impl<A: EngineAdapter> Provider<A> {
         };
         let scope = self.policy.scope_of(model);
         self.model_shared(model)
-            && matches!(scope, Scope::Private | Scope::Unknown)
+            && matches!(scope, Scope::Private | Scope::Unknown | Scope::Holder)
             && scope_gate(
                 scope,
                 model,
@@ -2887,15 +3149,345 @@ impl<A: EngineAdapter> Provider<A> {
         self
     }
 
+    /// Accept holder cards from the made-cards list at `path` (read-only, re-read when it changes;
+    /// cards signed by this node only), counting their use in `uses` (`card-uses.json`).
+    pub fn with_made_cards_file(mut self, path: PathBuf, uses: PathBuf) -> Self {
+        self.holders = Arc::new(crate::holder_gate::HolderTable::from_file(path, self.net.libp2p_peer_id()));
+        // Kept current off the request path (review 1, M1).
+        self.holders.start_watcher();
+        self.card_uses = Arc::new(crate::holder_gate::CardUses::from_file(uses));
+        self
+    }
+
+    /// State the source links found on this computer (`model-sources.json`, kept by `main.rs`),
+    /// unless the share policy has a typed one.
+    pub fn with_found_sources_file(mut self, path: PathBuf) -> Self {
+        self.found_sources = crate::source_links::FoundSources::from_file(path);
+        self
+    }
+
+    /// The source link this provider states for `engine_ref`: the one typed in the share policy,
+    /// else the one found on this computer; never a guess (S10).
+    pub fn source_link_of(&self, engine_ref: &str) -> Option<String> {
+        let typed = self.policy.snapshot().source_of(engine_ref).map(str::to_string);
+        // Found: the link of the file the serving engine has (live run 10 Dec, defect 2).
+        let found = self.found_sources.get(self.adapter.serving_engine(engine_ref), engine_ref);
+        crate::source_links::pick(typed.as_deref(), found.as_deref())
+    }
+
+    /// What this provider says, now, about the model it serves as `engine_ref` (cards contract,
+    /// 11 Dec 2026 §5): the facts a card made now would carry. Sent only to a consumer that asks
+    /// ([`crate::serve::ACCEPTS_STATEMENT`]). Names no engine.
+    fn model_statement(&self, engine_ref: &str) -> crate::card_drift::ModelStatement {
+        let m = self.detected.lock().unwrap_or_else(|e| e.into_inner()).get(engine_ref).cloned();
+        match m {
+            Some(m) => crate::card_drift::ModelStatement::of(&m, self.source_link_of(engine_ref).as_deref()),
+            None => Default::default(),
+        }
+    }
+
+    /// What this provider states about `engine_ref` on the answer to `req` (review finding 2, 11 Dec
+    /// 2026), when the consumer asks ([`crate::serve::ACCEPTS_STATEMENT`]):
+    /// * every fact, to a request admitted with a key card's proof (`by_card`), with a group's
+    ///   credential for a model only its members reach, or from this machine itself;
+    /// * to anyone else, for a model announced to everyone, only what the provider already publishes
+    ///   about it ([`crate::card_drift::ModelStatement::public_part`]): the record's description and
+    ///   source, and the weights fingerprint only when its model-info answer gives that to anyone;
+    /// * otherwise nothing.
+    ///
+    /// Tool-calling leaves only as "supported" ([`crate::card_drift::ModelStatement::for_wire`]).
+    fn statement_for(&self, req: &ServeRequest, engine_ref: &str, source_peer: &str, by_card: bool) -> Option<crate::card_drift::ModelStatement> {
+        if !req.wants_statement() {
+            return None;
+        }
+        let by_group = req.credential.is_some() && self.gated_scope(engine_ref).0 != crate::share_policy::Scope::Global;
+        let statement = self.model_statement(engine_ref).for_wire();
+        let statement = if by_card || by_group || self.own_peers().contains(&source_peer) {
+            statement
+        } else if self.policy.announce_globally(engine_ref) {
+            statement.public_part(self.prompt_scoring)
+        } else {
+            return None;
+        };
+        (!statement.is_empty()).then_some(statement)
+    }
+
+    /// The record announced for `model` under `public`: [`build_peer_record`] with this node's ids,
+    /// and its source link in the record's already-signed, unused `runtime_model_id` (S4).
+    fn announced_record(&self, model: &DetectedModel, public: &str) -> PeerRecord {
+        let mut record = build_peer_record(model, public, self.net.openhydra_peer_id(), self.net.libp2p_peer_id(), self.net.public_key_hex(), &self.host, self.port);
+        if let Some(link) = self.source_link_of(&model.engine_ref).and_then(|l| openhydra_network::source_link::parse(&l)) {
+            record.runtime_model_id = openhydra_network::source_link::to_record_value(&link);
+        }
+        record
+    }
+
+    /// A serve failed because the engine that had the model is gone ([`ServeSummary::engine_gone`]):
+    /// look at this computer's engines again now ("Announce now"), not at the next regular pass, so
+    /// the model leaves what this computer offers, here and to others, within a moment (18 Dec 2026).
+    /// At most once per [`crate::status::ENGINE_GONE_LOOK_EVERY`].
+    fn after_engine_gone(&self, summary: &ServeSummary, engine_ref: &str) {
+        if !summary.engine_gone {
+            return;
+        }
+        if let Some(stats) = &self.stats {
+            if stats.announce_requests.look_soon(std::time::Instant::now()) {
+                eprintln!("openhydra-agent: the engine that had {engine_ref} doesn't answer: looking at this computer's engines again");
+            }
+        }
+    }
+
+    /// Whether any holder card made here is active (then this node wants a relay reservation, even
+    /// when it announces nothing: §2.5).
+    pub fn has_active_holder_cards(&self) -> bool {
+        self.holders.any_active(now_unix_ms())
+    }
+
+    /// Write the holder cards' use counts now (at a stop), after dropping cards no longer listed.
+    pub fn flush_card_uses(&self) {
+        let now = now_unix_ms();
+        self.card_uses.prune(&self.holders, now);
+        self.card_uses.flush(now);
+    }
+
+    /// The bytes of the one refusal (D21) for a model this provider won't serve this sender: the
+    /// same as for a model it doesn't share, for every holder-card failure.
+    fn generic_refusal(req: &ServeRequest) -> Vec<u8> {
+        frame_response(&[req.refusal("not shared").encode()])
+    }
+
+    /// The refusal for a model this provider doesn't share. A request carrying a holder proof
+    /// costs the same work as one refused at the holder gate (review 1, M1).
+    fn not_shared_refusal(&self, req: &ServeRequest, source_peer: &str) -> Vec<u8> {
+        if let Some(proof) = &req.card_proof {
+            self.holders.decoy(proof, self.net.libp2p_peer_id(), source_peer, &req.model_ref, &req.nonce, now_unix_ms());
+        }
+        Self::generic_refusal(req)
+    }
+
     /// Whether `model_ref` (an engine handle) is shared under the current (possibly hot-reloaded)
     /// policy. Fail-closed (share-nothing) on a poisoned lock — matters for the serve gate.
     fn model_shared(&self, model_ref: &str) -> bool {
-        self.policy.is_shared(model_ref)
+        self.policy.is_shared(model_ref) && self.within_memory_cap(model_ref)
     }
 
     /// The engine id behind a model name from the network (see [`PublicNames::engine_ref`]).
     fn engine_ref_of(&self, name: &str) -> String {
         self.public_names.lock().unwrap_or_else(|e| e.into_inner()).engine_ref(name).to_string()
+    }
+
+    /// The largest size weight an answer of `model_id` (a receipt's model) may be credited at here:
+    /// the size its name states (the tier credits were booked at before receipts stated one), or the
+    /// size of the model this provider declares for it if that is larger (a name that states no
+    /// size, a wider quantisation). The declared model is the one a model-info reply states: the
+    /// engine's parameter count, else the name's; the engine's quantisation, else `--declare-quant`,
+    /// else a quantisation tag in the name — whether or not the engine reported the model at all
+    /// (most adapters report no parameter count). A buyer's node may price a verified model by what
+    /// it verified, which is this model when it is honestly served.
+    fn credit_ceiling(&self, model_id: &str) -> openhydra_protocol::weight::CostTier {
+        use openhydra_protocol::weight::{cost_tier_for_handle, cost_tier_for_params_quant};
+        let engine_ref = self.engine_ref_of(model_id);
+        let by_name = cost_tier_for_handle(model_id).max(cost_tier_for_handle(&engine_ref));
+        let (engine_params, engine_quant) = self
+            .detected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&engine_ref)
+            .map(|m| (m.params.trim().to_string(), m.quant.trim().to_string()))
+            .unwrap_or_default();
+        let name_params = |name: &str| {
+            let base = name.rsplit(['/', '\\']).next().unwrap_or(name).replace(':', "-");
+            openhydra_protocol::model_id::parse_hf_model_name(&base).1
+        };
+        let quant = if engine_quant.is_empty() {
+            self.declared_quant.clone().or_else(|| quant_hint_from_name(&engine_ref)).unwrap_or_default()
+        } else {
+            engine_quant
+        };
+        let declared = [engine_params, name_params(&engine_ref), name_params(model_id)]
+            .iter()
+            .filter(|p| !p.is_empty())
+            .find_map(|p| cost_tier_for_params_quant(p, &quant));
+        declared.map_or(by_name, |d| d.max(by_name))
+    }
+
+    /// A receipt's credited tier ([`ReceiptPayload::credit_tier`]) must not be above
+    /// [`Self::credit_ceiling`]: the buyer may count our answer at less than our model's size (its
+    /// trust in us caps it), never at more. A receipt stating none passes (a buyer that predates it).
+    fn check_credit_tier(&self, p: &openhydra_protocol::receipts::ReceiptPayload) -> Result<(), String> {
+        check_credit_tier_against(p.credit_tier, self.credit_ceiling(&p.model_id))
+    }
+
+    /// State prices for this provider's models (see [`crate::prices`]). Nothing is charged by this.
+    pub fn with_prices(mut self, prices: crate::prices::Prices) -> Self {
+        self.prices = Some(prices);
+        self
+    }
+
+    /// Take payment from payment channels (x402 `batch-settlement` on Solana) through `seller`:
+    /// answers at this provider's prices are then paid by the buyer's voucher in each answer's
+    /// receipt, and its quotes offer channels.
+    pub fn with_payment_channels(mut self, seller: crate::paychan::seller::Seller<crate::http::ReqwestClient>) -> Self {
+        self.payment_channels = Some(seller);
+        self
+    }
+
+    /// Its network handle, for tests in other modules.
+    #[cfg(test)]
+    pub(crate) fn net(&self) -> &NetworkHandle {
+        &self.net
+    }
+
+    /// Whether this provider takes payment from channels.
+    pub fn takes_channel_payments(&self) -> bool {
+        self.payment_channels.is_some()
+    }
+
+    fn seller(&self) -> Option<&crate::paychan::seller::Seller<crate::http::ReqwestClient>> {
+        self.payment_channels.as_ref()
+    }
+
+    /// A priced receipt's voucher (receipt v6), checked by this provider's seller desk against the
+    /// channel it names: the channel is this consumer's (its voucher key is the consumer's node
+    /// key), and the voucher is for exactly what the channel has been charged so far plus this
+    /// answer's charge, within the deposit, signed by that key
+    /// ([`crate::paychan::seller::Seller::check_paid`], which reads the chain when its copy is old).
+    fn check_channel_payment(
+        &self,
+        p: &openhydra_protocol::receipts::ReceiptPayload,
+        priced: &openhydra_protocol::receipts::PricedCharge,
+    ) -> Result<crate::paychan::ledger::Paid, BindRejection> {
+        let seller = self.seller().ok_or("this provider takes no payment from channels")?;
+        let total = p.cumulative_amount.ok_or("a priced receipt carries the channel's running total")?;
+        let channel = crate::paychan::svm::Address(priced.channel);
+        if let Some(signer) = seller.voucher_signer(&channel) {
+            if signer.0 != p.consumer.to_bytes() {
+                return Err("that channel pays for another node's answers".into());
+            }
+        }
+        seller.check_paid(&channel, priced.charge, total, &priced.voucher, now_unix_ms()).map_err(|refusal| match refusal.behind {
+            // The buyer missed a co-signed reply: tell it where the channel stands, with its own
+            // voucher as proof, so it can pay again on top of it.
+            Some((state, voucher)) => BindRejection::PaidBehind(serde_json::to_vec(&serde_json::json!({ "channelState": state, "voucherState": voucher })).unwrap_or_default()),
+            None => BindRejection::Reject(refusal.reason),
+        })
+    }
+
+    /// Count a checked voucher, once its receipt is co-signed.
+    fn count_channel_payment(&self, paid: crate::paychan::ledger::Paid) {
+        if let Some(seller) = self.seller() {
+            if let Err(e) = seller.count_paid(paid) {
+                eprintln!("openhydra-agent: payment channels: {e}");
+            }
+        }
+    }
+
+    /// What a channel paying this provider can be claimed for on chain now (the newest counted
+    /// voucher), if anything.
+    pub fn channel_claim(&self, channel: &crate::paychan::svm::Address) -> Option<crate::paychan::ledger::Claim> {
+        self.seller()?.claim(channel)
+    }
+
+    /// A payment-channel message ([`PAYCHAN_REQUEST`]): an x402 `PaymentPayload`, a `deposit`
+    /// (open or top up a channel; this provider co-signs and sends the buyer's transaction) or a
+    /// `refund` (close it now; only its buyer may ask). Answered with an x402 `SettlementResponse`.
+    fn paychan_message(&self, source_peer: &str, body: &[u8]) -> Vec<u8> {
+        use crate::paychan::wire::{code, Payload, PaymentPayload, Refusal, SettlementResponse};
+        let refuse = |code: &'static str, detail: &str| SettlementResponse {
+            success: false,
+            error_reason: Some(Refusal::new(code, detail).to_string()),
+            payer: None,
+            transaction: String::new(),
+            network: String::new(),
+            amount: None,
+            extra: None,
+        };
+        let answer = match (self.seller(), serde_json::from_slice::<PaymentPayload>(body)) {
+            (None, _) => refuse(code::UNSUPPORTED_SCHEME, "this provider takes no payment from channels"),
+            (_, Err(_)) => refuse(code::INVALID_PAYLOAD, "not an x402 payment payload"),
+            (Some(seller), Ok(payload)) => match &payload.payload {
+                Payload::Deposit { .. } => seller.deposit(&payload, now_unix_ms()),
+                Payload::Refund { channel_config, .. } => {
+                    let checked = payload.accepted.check().ok().and_then(|t| channel_config.check(&t).ok());
+                    match checked {
+                        None => refuse(code::INVALID_PAYLOAD, "that isn't a channel description"),
+                        Some(config) => {
+                            // The asker is the channel's buyer when its node key is the channel's voucher key.
+                            let asker = seller.voucher_signer(&config.id).filter(|k| self.net.peer_id_from_ed25519_pubkey(&k.0).ok().as_deref() == Some(source_peer));
+                            match asker {
+                                Some(k) => seller.refund(&config.id, &k, now_unix_ms()),
+                                None => refuse(code::VOUCHER_SIGNATURE, "only the channel's buyer can close it"),
+                            }
+                        }
+                    }
+                }
+                _ => refuse(code::PAYLOAD_TYPE, "this provider is paid after each answer, in its receipt: send a deposit or a refund"),
+            },
+        };
+        serde_json::to_vec(&answer).unwrap_or_default()
+    }
+
+    /// One round of looking after the channels paying this provider (claims, closes, rent): see
+    /// [`crate::paychan::seller::Seller::look_after`]. Run every minute or so.
+    pub fn look_after_channels(&self) {
+        let Some(seller) = self.seller() else { return };
+        for action in seller.look_after(now_unix_ms()) {
+            match action {
+                crate::paychan::seller::Action::Failed { channel, error } => eprintln!("openhydra-agent: payment channel {channel}: {error}"),
+                other => tracing::info!(action = ?other, "payment channel"),
+            }
+        }
+    }
+
+    /// The answer to a [`PRICE_REQUEST`] from `source_peer`: an x402 v2 `PaymentRequired` for each
+    /// model this provider shares and prices, by the name the network knows it under. Models shared
+    /// with everyone are quoted to anyone; this machine's own gateway is quoted every shared one
+    /// (so the app can show its owner what it charges). A private model's price isn't told to a
+    /// stranger: it would say the model exists.
+    fn price_quotes_for(&self, source_peer: &str) -> serde_json::Value {
+        let mut quotes = serde_json::Map::new();
+        if let Some(prices) = &self.prices {
+            let book = prices.book();
+            if !book.is_empty() {
+                let own = self.is_own_consumer(source_peer);
+                let names = self.public_names.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let detected: Vec<String> = self.detected.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+                let me = self.net.libp2p_peer_id().to_string();
+                for engine in detected {
+                    let visible = self.model_shared(&engine) && (own || self.policy.announce_globally(&engine));
+                    if let (true, Some(price)) = (visible, book.price_of(&engine)) {
+                        let name = names.public(&engine).to_string();
+                        let mut quote = crate::prices::payment_required(&me, &name, price, book.pay_to.as_deref(), None);
+                        if let Some(seller) = self.seller() {
+                            crate::prices::offer_channels(&mut quote, seller.requirements());
+                        }
+                        quotes.insert(name.clone(), quote);
+                    }
+                }
+            }
+        }
+        serde_json::json!({ "quotes": quotes })
+    }
+
+    /// Run this provider by a sharing timetable and its rules (sharing scheduler, stage 2).
+    pub fn with_scheduler(mut self, scheduler: crate::schedule::Scheduler) -> Self {
+        self.scheduler = Some(scheduler);
+        self
+    }
+
+    /// One look at the timetable and the rules, set on the gate. True when the engine should be
+    /// warmed now because the timetable opens soon. Call it once before the first announce, so a
+    /// provider started in an Off hour announces nothing; the serve loop calls it on every pass.
+    pub fn schedule_pass(&self) -> bool {
+        self.scheduler.as_ref().is_some_and(|s| s.pass(self.gate(), now_unix_ms()))
+    }
+
+    /// Whether `engine_ref` fits the schedule's memory cap ("use up to … GB": a larger model isn't
+    /// offered). A model whose size the engine doesn't report always fits.
+    fn within_memory_cap(&self, engine_ref: &str) -> bool {
+        let Some(cap) = self.scheduler.as_ref().and_then(|s| s.memory_cap_bytes()) else { return true };
+        let size = self.detected.lock().unwrap_or_else(|e| e.into_inner()).get(engine_ref).map_or(0, |m| m.size_bytes);
+        size <= cap
     }
 
     /// Attach shared transfer counters (P0 introspection — the `--status-bind` server
@@ -2939,11 +3531,13 @@ impl<A: EngineAdapter> Provider<A> {
     /// B-S1: record what we just served under the consumer's committed nonce, so the
     /// settlement receipt can be validated against it. Prunes expired commitments and
     /// enforces a hard cap so the map stays bounded (B-S7).
+    #[allow(clippy::too_many_arguments)] // one commitment's fields; a struct for them would be a refactor
     fn record_commitment(
         &self,
         nonce: [u8; 16],
         model_id: String,
         tokens: u64,
+        input_tokens: Option<u64>,
         served_peer: &str,
         delivered: bool,
         wallet: Option<[u8; 20]>,
@@ -2961,7 +3555,7 @@ impl<A: EngineAdapter> Provider<A> {
         insert_commitment(
             &mut map,
             nonce,
-            ServeCommitment { model_id, tokens, recorded_ms: now, served_peer: served_peer.to_string(), delivered, wallet },
+            ServeCommitment { model_id, tokens, input_tokens, recorded_ms: now, served_peer: served_peer.to_string(), delivered, wallet },
         );
     }
 
@@ -3116,6 +3710,8 @@ impl<A: EngineAdapter> Provider<A> {
     /// the reply reached, whose reply goes the same way: until the stream is over (or gone, or not
     /// the consumer's), or the push stream has ended, when it is ended here.
     fn reply(&self, request_id: String, bytes: Vec<u8>) {
+        #[cfg(test)]
+        self.sent_replies.lock().unwrap_or_else(|e| e.into_inner()).push((request_id.clone(), bytes.clone()));
         let mut next = Some((request_id, bytes));
         while let Some((id, bytes)) = next.take() {
             if !openhydra_network::push::is_push_id(&id) {
@@ -3344,18 +3940,23 @@ impl<A: EngineAdapter> Provider<A> {
         // Per-model share gate: the real enforcement point (a consumer could learn the id via
         // cache/PEX/guess), refused before the engine.
         if !self.model_shared(&engine_ref) {
-            let framed = frame_response(&[ServeChunk::Error(format!(
-                "model '{}' is not shared by this provider",
-                req.model_ref
-            ))
-            .encode()]);
-            respond_done(framed, 1);
+            // Not a fault, and it costs this provider nothing: "closed" to a consumer that
+            // understands it, "busy" to any other (sharing scheduler, stage 1).
+            respond_done(self.not_shared_refusal(&req, &source_peer), 1);
             return;
         }
         // M4-base reach gate: a `Private` model needs a valid swarm credential bound to this sender;
         // a `Device` model is loopback-only. Runs after `is_shared` (which-models) — orthogonal.
         let swarm_use = self.swarm_use_of(&req, &engine_ref, &source_peer);
-        if let Some(refusal) = self.scope_refusal(&req, &engine_ref, &source_peer) {
+        let holder = match self.scope_refusal(&req, &engine_ref, &source_peer) {
+            Ok(h) => h,
+            Err(refusal) => {
+                respond_done(self.free_refusal(&req, refusal), 1);
+                return;
+            }
+        };
+        // The serve gate: paused, stopping, off by schedule, held by a rule.
+        if let Some(refusal) = self.gate_refusal(&req, &engine_ref, &source_peer) {
             respond_done(refusal, 1);
             return;
         }
@@ -3374,6 +3975,10 @@ impl<A: EngineAdapter> Provider<A> {
         };
         // Every gate passed: the network may dial this consumer's IPv6 back (A4).
         self.net.serve_accepted(&source_peer);
+        // A holder card's use, counted only now that the request is admitted (D13).
+        if let Some(key) = &holder {
+            self.card_uses.record(key, &source_peer, now_unix_ms());
+        }
         // Capture the small fields needed after `req` is moved into the serve (which consumes
         // `messages`), for the ack, buffer, commitment, and stats.
         let nonce = req.nonce;
@@ -3435,6 +4040,7 @@ impl<A: EngineAdapter> Provider<A> {
         // Asked between deltas, and (for the consumer still polling) from a watcher while none flow.
         let streams = &self.streams;
         let still_wanted = move || stream_wanted_in(streams, &nonce);
+        let statement = self.statement_for(&req, &engine_ref, &source_peer, holder.is_some());
         let running = ServeSlot::start(&self.running);
         let summary = generate_guarded(
             req,
@@ -3443,8 +4049,10 @@ impl<A: EngineAdapter> Provider<A> {
             &mut |sent| self.stream_wanted(&nonce) && budget(sent),
             Some(&still_wanted),
             Some(&|| self.load_now()),
+            statement,
         );
         drop(running);
+        self.after_engine_gone(&summary, &engine_ref);
         // B-S1: the serve's commitment (what its settlement receipt is checked against) is what the
         // consumer's polls returned, recorded as they return it (`commit_fetched`): a stream it read
         // only part of is owed for that part, and one it read nothing of is owed nothing.
@@ -3486,11 +4094,13 @@ impl<A: EngineAdapter> Provider<A> {
         if map.get(&p.nonce).map(|c| c.tokens) != floor_tokens {
             return Err("the serve's count changed while this receipt was checked; retry".into());
         }
+        // A priced receipt's `tokens` are input and output together; the serve's count is output.
+        let counted = if p.priced.is_some() { p.completion_tokens.unwrap_or(u64::MAX) } else { p.tokens };
         validate_and_consume_commitment(
             &mut map,
             &p.nonce,
             &p.model_id,
-            p.tokens,
+            counted,
             p.ts_unix_ms,
             now_unix_ms(),
             &consumer_peer,
@@ -3500,6 +4110,14 @@ impl<A: EngineAdapter> Provider<A> {
             streams.remove(&p.nonce);
         }
         Ok(())
+    }
+
+    /// A priced receipt (v6) must carry the price this provider asks for its model now, and count
+    /// exactly the input and output it served by its own count ([`crate::prices::check_priced_receipt`]).
+    fn check_receipt_price(&self, p: &openhydra_protocol::receipts::ReceiptPayload) -> Result<(), String> {
+        let ours = self.prices.as_ref().and_then(|prices| prices.book().price_of(&self.engine_ref_of(&p.model_id)));
+        let served = self.committed_tokens(&p.nonce).map(|output| (output, self.committed_input(&p.nonce)));
+        crate::prices::check_priced_receipt(ours, p, served)
     }
 
     /// The `(consumer, model)` key for the provider-side settled-cumulative map (review F2), scoped to
@@ -3541,6 +4159,12 @@ impl<A: EngineAdapter> Provider<A> {
     /// the commitment is still open. Read without consuming it.
     fn committed_tokens(&self, nonce: &[u8; 16]) -> Option<u64> {
         self.serve_commitments.lock().unwrap_or_else(|e| e.into_inner()).get(nonce).map(|c| c.tokens)
+    }
+
+    /// The input tokens the engine counted for the serve under this receipt's nonce, if the
+    /// commitment is still open and the engine reported them.
+    fn committed_input(&self, nonce: &[u8; 16]) -> Option<u64> {
+        self.serve_commitments.lock().unwrap_or_else(|e| e.into_inner()).get(nonce).and_then(|c| c.input_tokens)
     }
 
     /// On success, the commitment the floor was taken from (`None`: there was none).
@@ -3734,12 +4358,12 @@ impl<A: EngineAdapter> Provider<A> {
             Ok(id) => id,
             Err(_) => return,
         };
-        // Credit-tiering: the cost-weighted "credits earned" is weighted by the model the provider
-        // ACTUALLY served — its own validated engine **handle** (`payload.model_id`, bound to the
-        // serve commitment) — NOT the consumer-supplied `canonical_model_id` (which no commitment
-        // check validates: a malicious consumer could downgrade it to underpay us — review H1/H3).
-        // The handle-implied tier is conservative (assumes cheapest quant) and is the honest ceiling
-        // until model-authenticity fingerprinting lands. Uses the signed completion split if present.
+        // Credit-tiering: "credits earned" is what the buyer counts for the answer, at the credited
+        // tier its receipt states (its trust in us caps our model's size; checked to be at most our
+        // model's before co-signing), so both sides hold the same number. A receipt from a buyer
+        // that predates the field is weighted as before by the model we ACTUALLY served — our own
+        // validated engine **handle** (`payload.model_id`, bound to the serve commitment), never the
+        // consumer-supplied `canonical_model_id` (review H1/H3). See `receipt_credits`.
         let earned = receipt_credits(accepted);
         if let Some(stats) = &self.stats {
             stats.add_credits_earned(earned);
@@ -3831,7 +4455,8 @@ impl<A: EngineAdapter> Provider<A> {
     /// after `deadline`: a load then could push out one the operator is using (review 2026-10-29).
     pub fn warm_up_engine(&self, deadline: std::time::Instant) -> usize {
         let engine = self.adapter.engine_name();
-        let Ok(models) = self.adapter.detect_models() else { return 0 };
+        let Ok(mut models) = self.adapter.detect_models() else { return 0 };
+        self.note_decision_only(&mut models);
         let policy = self.policy.snapshot();
         let mut warmed = 0;
         for m in models
@@ -3869,25 +4494,167 @@ impl<A: EngineAdapter> Provider<A> {
         self.policy.reload_if_changed()
     }
 
+    /// The serve gate (sharing scheduler): pause, stop, the timetable's mode, the rules.
+    pub fn gate(&self) -> &crate::gate::Gate {
+        self.stats.as_ref().map_or(&self.own_gate, |s| &s.gate)
+    }
+
+    /// Nothing is being served and nothing waits for a worker (a stop may now exit).
+    pub fn idle(&self) -> bool {
+        self.admitted.load(Ordering::SeqCst) == 0
+    }
+
+    /// Requests in flight: running, waiting for a worker, or finished but not yet read to the end
+    /// by a consumer that is still reading. What a pause shows as finishing and a stop waits for.
+    fn in_flight(&self) -> u32 {
+        let now = now_unix_ms();
+        let unread = self.streams.lock().map_or(0, |m| {
+            m.values()
+                .filter(|b| {
+                    b.done && !b.closed && b.fetched_hi < b.base_offset.saturating_add(b.chunks.len() as u32) && now.saturating_sub(b.last_poll_ms) < UNREAD_WAIT_MS
+                })
+                .count()
+        });
+        self.admitted.load(Ordering::SeqCst).saturating_add(u32::try_from(unread).unwrap_or(u32::MAX))
+    }
+
+    /// Every worker the gate allows now is taken: a new request is told "busy" at once instead of
+    /// waiting in a queue (sharing scheduler, stage 1).
+    fn serve_full(&self) -> bool {
+        let slots = self.gate().slots(self.serve_slots.load(Ordering::SeqCst).max(1));
+        self.admitted.load(Ordering::SeqCst) >= slots
+    }
+
+    /// The gate's refusal of a serve request (`data`, with its first byte) that has no worker yet,
+    /// if the gate refuses it: asked on the serve loop itself, before "busy", so a paused provider
+    /// whose workers are all taken still says "closed" at once (told "busy", a consumer would wait
+    /// and ask it again). Costs a decode of the request, so only when the gate isn't open to all.
+    fn early_gate_refusal(&self, data: &[u8], source_peer: &str) -> Option<Vec<u8>> {
+        if self.gate().open_to_all(now_unix_ms()) {
+            return None;
+        }
+        let req = ServeRequest::decode(data.get(1..)?).ok()?;
+        self.gate_refusal(&req, &self.engine_ref_of(&req.model_ref), source_peer)
+    }
+
+    /// Why the gate refuses this request now, as the frames to send, if it does. `source_peer` is
+    /// the authenticated sender; a request that passed a private model's membership gate, or comes
+    /// from this user's own node, counts as private.
+    fn gate_refusal(&self, req: &ServeRequest, engine_ref: &str, source_peer: &str) -> Option<Vec<u8>> {
+        // The gate is about sharing. This machine's own gateway (its user's own chats and tools)
+        // is served whatever the gate says, until the agent is stopping.
+        if self.is_own_consumer(source_peer) && !self.gate().stopping() {
+            return None;
+        }
+        let (scope, _) = self.gated_scope(engine_ref);
+        let private = !matches!(scope, crate::share_policy::Scope::Global);
+        let why = self.gate().closed_for(engine_ref, private, now_unix_ms())?;
+        tracing::debug!(model = %req.model_ref, peer = %source_peer, reason = why.reason(), "refused at the serve gate");
+        Some(frame_response(&[req.refusal(why.reason()).encode()]))
+    }
+
+    /// A refusal that is the provider's choice, not a fault (the model isn't shared, the private
+    /// group's gate said no): sent as "closed" to a consumer that understands it, so it moves on at
+    /// once and scores nothing; unchanged for any other.
+    fn free_refusal(&self, req: &ServeRequest, framed: Vec<u8>) -> Vec<u8> {
+        if !req.accepts_closed() {
+            return framed;
+        }
+        match crate::serve::parse_response(&framed).ok().and_then(|c| c.into_iter().next()) {
+            // Already a "closed" reply (the generic refusal): unchanged, never closed twice.
+            Some(ServeChunk::Error(reason)) if crate::serve::closed_reason(&reason).is_none() => {
+                frame_response(&[ServeChunk::Error(crate::serve::closed_reply(&reason)).encode()])
+            }
+            _ => framed,
+        }
+    }
+
+    /// The gate is shut: withdraw what the network knows of this provider, from the last announced
+    /// set, without asking the engine (it may be down), and republish the withdrawals over the next
+    /// passes as an un-share does. Nothing is announced.
+    fn closed_pass(&self) -> Result<usize, AdapterError> {
+        let policy = self.policy.snapshot();
+        if let Some(stats) = &self.stats {
+            let names = self.public_names.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            // The engine isn't asked while shut: what it reported last is still what it serves.
+            let detected = self.detected.lock().unwrap_or_else(|e| e.into_inner());
+            stats.publish_share(crate::share_policy::ShareStatusView {
+                share_mode: policy.mode,
+                shared_models: policy.models.iter().cloned().collect(),
+                announced_models: Vec::new(),
+                public_ids: names.renamed().clone(),
+                served_models: served_names(detected.keys().map(String::as_str), &names),
+            });
+        }
+        let mut last = self.last_announced.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending_withdrawals.lock().unwrap_or_else(|e| e.into_inner());
+        let none = BTreeSet::new();
+        for model in plan_withdrawals(&last, &none, &mut pending, WITHDRAW_REPUBLISH_PASSES) {
+            self.withdraw(&model);
+        }
+        *last = none;
+        // A stopping agent tells the network it is leaving only after this (`Gate::withdrawn`).
+        self.gate().note_withdrawn();
+        Ok(0)
+    }
+
+    /// Publish `model`'s withdrawal (`MODEL_WITHDRAWN`). Once the agent is telling the network it is
+    /// leaving, nothing is sent: its node takes no more commands (12 Dec 2026, Linux run L6 finding
+    /// 6: "MODEL_WITHDRAWN … failed: swarm event loop not running" on every stop), and the departure
+    /// withdraws every model at once. A stop sends the withdrawals before the departure
+    /// (`Gate::withdrawn`); only a later re-publish is skipped here.
+    fn withdraw(&self, model: &str) -> Withdrawal {
+        if self.gate().departing() {
+            return Withdrawal::Skipped;
+        }
+        match self.net.withdraw_model(model.to_string()) {
+            Ok(()) => Withdrawal::Sent,
+            // The departure began while it was being sent: the same as above, nothing to say.
+            Err(_) if self.gate().departing() => Withdrawal::Skipped,
+            Err(e) => {
+                eprintln!("openhydra-agent: MODEL_WITHDRAWN for {model} failed: {e}");
+                Withdrawal::Failed
+            }
+        }
+    }
+
     /// The models this provider serves to the private swarm `swarm_public_key` (private swarms v2):
     /// shared, Private, and bound to that swarm; an unbound Private model only when the swarm is this
     /// node's own (`owned`), as the serve gate allows. Their network names, for the swarm's adverts.
     pub fn swarm_models(&self, swarm_public_key: &str, owned: bool) -> Vec<String> {
         let swarm = swarm_public_key.to_ascii_lowercase();
+        let (gate, now) = (self.gate(), now_unix_ms());
         let detected = self.detected.lock().unwrap_or_else(|e| e.into_inner());
         let names = self.public_names.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut out: Vec<String> = detected
             .keys()
-            .filter(|e| self.policy.is_shared(e) && self.policy.scope_of(e) == crate::share_policy::Scope::Private)
+            // Private, or holder-only with this swarm bound explicitly (§2.6: an unbound holder model
+            // reaches no group, so it is never advertised to one).
+            .filter(|e| self.policy.is_shared(e) && matches!(self.policy.scope_of(e), crate::share_policy::Scope::Private | crate::share_policy::Scope::Holder))
             .filter(|e| match self.policy.swarms_of(e) {
                 Some(set) => set.contains(&swarm),
                 None => owned,
             })
+            // Paused, off by schedule or held by a rule: no advert, so members stop asking.
+            .filter(|e| gate.adverts(e, now) && self.within_memory_cap(e))
             .map(|e| names.public(e).to_string())
             .collect();
         out.sort();
         out.dedup();
         out
+    }
+
+    /// The source links to state in this provider's advert to `swarm_public_key` (S13): for each model
+    /// [`Self::swarm_models`] lists that has one, typed or found, never a guess.
+    pub fn swarm_sources(&self, swarm_public_key: &str, owned: bool) -> std::collections::BTreeMap<String, String> {
+        let listed = self.swarm_models(swarm_public_key, owned);
+        let detected: Vec<String> = self.detected.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+        let names = self.public_names.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        detected
+            .iter()
+            .filter(|e| listed.iter().any(|l| l == names.public(e)))
+            .filter_map(|e| Some((names.public(e).to_string(), self.source_link_of(e)?)))
+            .collect()
     }
 
     /// How many detected models this provider shares at any reach (Global, Private or Device): what
@@ -3923,10 +4690,24 @@ impl<A: EngineAdapter> Provider<A> {
     }
 
     fn announce_models_inner(&self) -> Result<usize, AdapterError> {
+        // Shut (paused, stopping, off by schedule, held by a rule, or warming up): withdraw from
+        // the last announced set. The engine isn't asked: it may be down, and a withdrawal must
+        // not wait for it.
+        let (gate, now_ms) = (self.gate(), now_unix_ms());
+        if gate.shut(now_ms) {
+            return self.closed_pass();
+        }
         let mut models = self.adapter.detect_models()?;
+        // Decision models are shared with nobody (before the snapshot, so all below sees it): one
+        // known as such since the last pass is withdrawn now, as an unshared model is.
+        self.note_decision_only(&mut models);
         // Snapshot the policy ONCE so the loop filter and the published view see one consistent
         // policy (also the source for `shared_models` below).
         let policy = self.policy.snapshot();
+        // The old name of a renamed model isn't a model of its own, should the engine still list it.
+        let found: BTreeSet<String> = models.iter().map(|m| m.engine_ref.clone()).collect();
+        let old: Vec<(&str, &str)> = policy.old_names(&found).collect();
+        models.retain(|m| !old.iter().any(|(o, _)| *o == m.engine_ref));
         // The weights digest log-prob references are matched to, for engines whose adapter reveals
         // where the weights are but not their digest (LM Studio): hashed in the background (cached)
         // and only for the models actually shared — never for everything an engine has on disk.
@@ -3941,7 +4722,8 @@ impl<A: EngineAdapter> Provider<A> {
             models.iter().map(|m| (m.engine_ref.clone(), m.clone())).collect();
         // The network name of every detected model (shared or not: a private model is reached by its
         // public name too, from a card or a swarm member).
-        let names = PublicNames::from_engine_refs(models.iter().map(|m| m.engine_ref.as_str()));
+        let mut names = PublicNames::from_engine_refs(models.iter().map(|m| m.engine_ref.as_str()));
+        names.keep_old(old);
         *self.public_names.lock().unwrap_or_else(|e| e.into_inner()) = names.clone();
         // M6: the FULL intended global-announce set this pass (policy ∩ detected ∩ globally-shared),
         // computed up-front so it's independent of where the announce loop below might break on a
@@ -3951,9 +4733,11 @@ impl<A: EngineAdapter> Provider<A> {
         // model is still served when reached (the serve gate stays `is_shared`) but is never
         // published to global discovery, so it must not appear here or get an advert/tombstone.
         // Kept in public names: the tombstones below withdraw what the network knows.
+        // The gate filters it too: at a Private-only or Off hour only what the gate still lets
+        // everyone reach is announced (a model marked "always share"); the rest is withdrawn.
         let desired: BTreeSet<String> = models
             .iter()
-            .filter(|m| policy.announce_globally(&m.engine_ref))
+            .filter(|m| policy.announce_globally(&m.engine_ref) && gate.announces(&m.engine_ref, now_ms) && self.within_memory_cap(&m.engine_ref))
             .map(|m| names.public(&m.engine_ref).to_string())
             .collect();
         let mut announced: Vec<String> = Vec::new();
@@ -3964,21 +4748,13 @@ impl<A: EngineAdapter> Provider<A> {
             // announcing only because `SharePolicy::load` materialises a consent record on migration.
             // `private`/`device` models are skipped here but still served if reached — the serve
             // path enforces `is_shared`, the security boundary; this is discovery hygiene.
-            if !policy.announce_globally(&model.engine_ref) {
+            if !policy.announce_globally(&model.engine_ref) || !gate.announces(&model.engine_ref, now_ms) || !self.within_memory_cap(&model.engine_ref) {
                 continue;
             }
             // Load rides each serve's final frame (fresh, for the consumers it served) and the
             // advert (up to one re-announce old), for operators and the app to see. Gateways don't
             // rank on the advert's figures: they are the provider's own unchecked claims.
-            let mut record = build_peer_record(
-                model,
-                names.public(&model.engine_ref),
-                self.net.openhydra_peer_id(),
-                self.net.libp2p_peer_id(),
-                self.net.public_key_hex(),
-                &self.host,
-                self.port,
-            );
+            let mut record = self.announced_record(model, names.public(&model.engine_ref));
             self.advert_load().apply(&mut record);
             if let Err(e) = self.net.announce(record) {
                 outcome = Err(AdapterError::Http(format!("announce: {e}")));
@@ -3998,6 +4774,7 @@ impl<A: EngineAdapter> Provider<A> {
                 shared_models: policy.models.iter().cloned().collect(),
                 announced_models: announced,
                 public_ids: names.renamed().clone(),
+                served_models: served_names(models.iter().map(|m| m.engine_ref.as_str()), &names),
             });
         }
         // M6: publish a per-model tombstone for every model no longer intended (the operator
@@ -4026,9 +4803,7 @@ impl<A: EngineAdapter> Provider<A> {
                 WITHDRAW_ABSENCE_GRACE_PASSES,
             );
             for model in plan_withdrawals(&last, &effective, &mut pending, WITHDRAW_REPUBLISH_PASSES) {
-                if let Err(e) = self.net.withdraw_model(model.clone()) {
-                    eprintln!("openhydra-agent: MODEL_WITHDRAWN for {model} failed: {e}");
-                }
+                self.withdraw(&model);
             }
             *last = effective;
         }
@@ -4107,6 +4882,20 @@ impl<A: EngineAdapter> Provider<A> {
         }
     }
 
+    /// Warm the engine off this thread, then tell the gate: sharing opens (or, warmed ahead of an
+    /// hour that opens, is ready to be listed on the hour). For when [`Self::schedule_pass`] or the
+    /// gate's tick says so.
+    pub fn warm_for_gate(self: &Arc<Self>)
+    where
+        A: Send + Sync + 'static,
+    {
+        let provider = Arc::clone(self);
+        std::thread::spawn(move || {
+            provider.warm_up_engine(std::time::Instant::now() + REOPEN_WARM_UP);
+            provider.gate().warmed();
+        });
+    }
+
     /// [`Self::run_inbound_since`] from now, for a provider that hasn't announced yet.
     pub fn run_inbound(
         self: Arc<Self>,
@@ -4178,6 +4967,7 @@ impl<A: EngineAdapter> Provider<A> {
         }
         // When the last *regular* announcement went out (see `reannounce_due`).
         let mut last_announce = std::time::Instant::now();
+        let mut seen_gate_epoch = self.gate().epoch();
         // #42: track the network generation. The event loop bumps it whenever it
         // rebuilds connectivity after a network change (roam / wake / interface
         // up-down); when it advances we re-announce immediately so the DHT record
@@ -4216,9 +5006,25 @@ impl<A: EngineAdapter> Provider<A> {
                     // request's `reply_to` inside the job so a peer can't attribute streams to
                     // (and evict) a victim via a spoofed `reply_to`.
                     let src = source_peer.clone();
+                    // The serve gate first: closed (paused, off by schedule, stopping) is said before
+                    // busy, and without waiting for a worker.
+                    if let Some(framed) = self.early_gate_refusal(&data, &source_peer) {
+                        self.reply(shed_id, FetchChunksResponse::Chunks { framed, next_offset: 1, done: true }.encode());
+                        continue;
+                    }
+                    // Busy at once: with every worker taken, nothing waits here (it used to queue
+                    // and fail after 30 s as a network error). The consumer tries another provider,
+                    // or waits and retries.
+                    if self.serve_full() {
+                        self.reply(shed_id, FetchChunksResponse::Overloaded.encode());
+                        continue;
+                    }
                     let queued = std::time::Instant::now();
                     let waiting = QueuedServe::start(&self.queued_serves);
+                    let admitted = QueuedServe::start(&self.admitted);
+                    self.gate().note_admitted(now_unix_ms());
                     let accepted = pool.submit(move || {
+                        let _admitted = admitted;
                         drop(waiting);
                         // Its consumer gave up waiting for the open while it queued: generating now
                         // would be for nobody.
@@ -4270,10 +5076,27 @@ impl<A: EngineAdapter> Provider<A> {
                 } else {
                     &pool
                 };
+                // The serve gate, then busy at once (as for a streamed serve): with every worker
+                // taken, a serve request is told so now instead of waiting in the queue.
+                if std::ptr::eq(target, &pool) && data.first() == Some(&SERVE_REQUEST) {
+                    if let Some(framed) = self.early_gate_refusal(&data, &source_peer) {
+                        let _ = self.net.respond(shed_id, framed);
+                        continue;
+                    }
+                }
+                if std::ptr::eq(target, &pool) && data.first() == Some(&SERVE_REQUEST) && self.serve_full() {
+                    let _ = self.net.respond(shed_id, frame_response(&[ServeChunk::Error(crate::serve::BUSY_REPLY.into()).encode()]));
+                    continue;
+                }
                 // A serve request waits for a serve worker; counted in the load serves report.
                 let waiting = (std::ptr::eq(target, &pool) && data.first() == Some(&SERVE_REQUEST))
                     .then(|| QueuedServe::start(&self.queued_serves));
+                let admitted = waiting.is_some().then(|| QueuedServe::start(&self.admitted));
+                if admitted.is_some() {
+                    self.gate().note_admitted(now_unix_ms());
+                }
                 let accepted = target.submit(move || {
+                    let _admitted = admitted;
                     drop(waiting);
                     // F-C5: decode the serve request ONCE here and thread it through
                     // throttle / AUP / dispatch, instead of each re-decoding the (possibly
@@ -4358,6 +5181,24 @@ impl<A: EngineAdapter> Provider<A> {
             if policy_changed {
                 eprintln!("openhydra-agent: share policy changed — re-announcing");
             }
+            // The serve gate (sharing scheduler). A pause that ran out ends here; reopening warms the
+            // engine first, off this thread, and only then announces; any change of the gate
+            // announces or withdraws now.
+            self.gate().report_in_flight(self.in_flight(), now_unix_ms());
+            // The timetable and the rules, then the gate's own clock (a pause that ran out). Either
+            // may say the engine is to be warmed now: before an hour that opens, or on reopening.
+            let prewarm = self.schedule_pass();
+            if self.gate().tick(now_unix_ms()) || prewarm {
+                self.warm_for_gate();
+            }
+            let gate_epoch = self.gate().epoch();
+            let gate_changed = gate_epoch != seen_gate_epoch;
+            if gate_changed {
+                seen_gate_epoch = gate_epoch;
+                let v = self.gate().view(now_unix_ms());
+                eprintln!("openhydra-agent: sharing is now {} — {}", v.state, if self.gate().shut(now_unix_ms()) { "withdrawing" } else { "re-announcing" });
+            }
+            let policy_changed = policy_changed || gate_changed;
             // #42: a network change, or an "Announce now" request → re-announce now (not on the
             // slow interval).
             let generation = self.net.network_generation();
@@ -4368,7 +5209,7 @@ impl<A: EngineAdapter> Provider<A> {
                 eprintln!("openhydra-agent: network change (generation {generation}) — re-announcing");
             }
             if owed.requested {
-                eprintln!("openhydra-agent: announce requested (Announce now) — re-announcing");
+                eprintln!("openhydra-agent: announce requested (Announce now, or a model added here) — re-announcing");
             }
             let (announce, regular) = reannounce_due(policy_changed, owed.due, last_announce.elapsed(), reannounce_every);
             if announce {
@@ -4441,11 +5282,10 @@ impl<A: EngineAdapter> Provider<A> {
             return refuse(format!("bad command signature: {e}"));
         }
         // 4. Parse the requested scope (fail-closed on an unknown string).
-        let scope = match cmd.scope.as_str() {
-            "global" => Scope::Global,
-            "private" => Scope::Private,
-            "device" => Scope::Device,
-            other => return refuse(format!("unknown scope '{other}'")),
+        // `holder` is refused here (decision D11: holder cards are made on the rig itself).
+        let scope = match Scope::from_remote(cmd.scope.as_str()) {
+            Some(s) => s,
+            None => return refuse(format!("unknown scope '{}'", cmd.scope)),
         };
         // Read the FRESHEST policy for the gates below — a control credential grants rig-wide
         // authority over the owner's shared models (not per-swarm/per-model), so both the
@@ -4466,10 +5306,15 @@ impl<A: EngineAdapter> Provider<A> {
         //     when the rig owner has left `allow_remote_publish` on. The owner can switch it off to
         //     forbid any remote publish outright; the CAP_CONTROL grant itself is still the primary
         //     authorisation.
-        if scope == Scope::Global && !self.policy.snapshot().allow_remote_publish {
-            return refuse(
-                "remote publish to Global is disabled on this rig (allow_remote_publish=false)".into(),
-            );
+        // Review 1 (L3): widening (to Global, or from holder to private, or device to private) needs
+        // the owner's publish permission too; only narrowing is always allowed.
+        let current = self.policy.snapshot().written_scope(&engine_ref);
+        if SharePolicy::remote_change_widens(current, scope) && !self.policy.snapshot().allow_remote_publish {
+            return refuse(if scope == Scope::Global {
+                "remote publish to Global is disabled on this rig (allow_remote_publish=false)".into()
+            } else {
+                "making a model less private remotely is disabled on this rig (allow_remote_publish=false)".into()
+            });
         }
         // 5c. Monotonic replay guard: a command must be strictly newer than the last we applied for
         //     this member. Check-and-advance together so two concurrent commands can't both pass; a
@@ -4505,9 +5350,25 @@ impl<A: EngineAdapter> Provider<A> {
         // commitment (so a bad cumulative doesn't burn the single-use nonce).
         // The claim that came with the receipt, kept once it is co-signed.
         let accepted_claim = std::cell::RefCell::new(None);
+        // A priced receipt's voucher, checked, counted once the receipt is co-signed.
+        let accepted_payment = std::cell::RefCell::new(None);
         let bind = |p: &openhydra_protocol::receipts::ReceiptPayload, claim: Option<&crate::receipt::ClaimSig>| {
             // From its own consumer first: nothing (not even a BEHIND reply) for a replay.
             self.check_sender(p, source_peer).map_err(BindRejection::from)?;
+            // The size the buyer counts this answer at may be below our model's (its trust in us
+            // caps it), never above.
+            self.check_credit_tier(p).map_err(BindRejection::from)?;
+            // Paid at the seller's price from a payment channel (receipt v6): at our own price for
+            // the model, for exactly the tokens we counted, with the buyer's voucher for exactly
+            // what the channel owes us after it; then the serve it settles, as for any receipt. The
+            // credit-pegged rail's checks below don't apply: this receipt names its money itself.
+            if let Some(priced) = &p.priced {
+                self.check_receipt_price(p).map_err(BindRejection::from)?;
+                let paid = self.check_channel_payment(p, priced)?;
+                self.check_and_consume_commitment(p, source_peer, self.committed_tokens(&p.nonce)).map_err(BindRejection::from)?;
+                *accepted_payment.borrow_mut() = Some(paid);
+                return Ok(());
+            }
             // The claim first: on Base its signer picks the running total to check against.
             let kept = self.check_settlement_claim(p, claim).map_err(BindRejection::from)?;
             let floor = self.validate_settlement_cumulative(p, kept.as_ref().and_then(|k| k.signer))?;
@@ -4530,9 +5391,15 @@ impl<A: EngineAdapter> Provider<A> {
         ledger_receipt(self.store.as_ref(), accepted.as_ref());
         // M2.3: accrue the consumer's give/take (it consumed `tokens` from us).
         if let Some(receipt) = &accepted {
-            self.record_consumption(receipt);
-            // Review F2: advance our co-signed cumulative high-water mark for this pair.
-            self.record_settlement_cumulative(receipt, accepted_claim.borrow().as_ref());
+            if let Some(paid) = accepted_payment.borrow_mut().take() {
+                // Paid for in money: its voucher counts now. Not also taken as credit, and not a
+                // step of the credit-pegged rail's running total.
+                self.count_channel_payment(paid);
+            } else {
+                self.record_consumption(receipt);
+                // Review F2: advance our co-signed cumulative high-water mark for this pair.
+                self.record_settlement_cumulative(receipt, accepted_claim.borrow().as_ref());
+            }
             if let Some(stats) = &self.stats {
                 stats.receipts_ledgered.fetch_add(1, Ordering::Relaxed);
                 // #5 Ledger: a co-signed receipt is an authoritative "served" transaction
@@ -4570,6 +5437,8 @@ impl<A: EngineAdapter> Provider<A> {
             // M5: an owner-authorised remote-control device flips a model's share scope on this rig.
             Some(&REMOTE_SCOPE_SET) => self.handle_remote_scope_set(source_peer, &data[1..]),
             Some(&OWN_MODELS_REQUEST) => serde_json::to_vec(&self.own_models_for(source_peer)).unwrap_or_default(),
+            Some(&PRICE_REQUEST) => serde_json::to_vec(&self.price_quotes_for(source_peer)).unwrap_or_default(),
+            Some(&PAYCHAN_REQUEST) => self.paychan_message(source_peer, &data[1..]),
             // Device attestation challenge (Phase 0). Rate-limited per authenticated peer before any
             // signing; publicly-announced models are attestable, and a private one by a swarm member
             // that recently passed its gate. Anyone else gets the same refusal as for an unshared
@@ -4703,15 +5572,15 @@ impl<A: EngineAdapter> Provider<A> {
                         // discovery filtering alone wouldn't stop a consumer that learned the id
                         // some other way (cache, PEX, a direct guess).
                         if !self.model_shared(&engine_ref) {
-                            return frame_response(&[ServeChunk::Error(format!(
-                                "model '{}' is not shared by this provider",
-                                req.model_ref
-                            ))
-                            .encode()]);
+                            return self.not_shared_refusal(&req, source_peer);
                         }
                         // M4-base reach gate (buffered twin of the streaming path): a `Private` model
                         // needs a valid swarm credential bound to `source_peer`; `Device` is loopback-only.
-                        if let Some(refusal) = self.scope_refusal(&req, &engine_ref, source_peer) {
+                        let holder = match self.scope_refusal(&req, &engine_ref, source_peer) {
+                            Ok(h) => h,
+                            Err(refusal) => return self.free_refusal(&req, refusal),
+                        };
+                        if let Some(refusal) = self.gate_refusal(&req, &engine_ref, source_peer) {
                             return refusal;
                         }
                         let swarm_use = self.swarm_use_of(&req, &engine_ref, source_peer);
@@ -4727,6 +5596,9 @@ impl<A: EngineAdapter> Provider<A> {
                         };
                         // Every gate passed: the network may dial this consumer's IPv6 back (A4).
                         self.net.serve_accepted(source_peer);
+                        if let Some(key) = &holder {
+                            self.card_uses.record(key, source_peer, now_unix_ms());
+                        }
                         // Capture the small fields we still need after `req` is moved into
                         // the serve (which consumes `messages`), for commitment + stats +
                         // reconnect-and-fetch buffering.
@@ -4745,6 +5617,7 @@ impl<A: EngineAdapter> Provider<A> {
                         // nonce stuck `Generating` until the consumer's serve timeout). The panic
                         // path pushes the terminal into `chunks`, which is stored + returned below.
                         req.model_ref = engine_ref.clone();
+                        let statement = self.statement_for(&req, &engine_ref, source_peer, holder.is_some());
                         let running = ServeSlot::start(&self.running);
                         let summary = generate_guarded(
                             req,
@@ -4753,8 +5626,10 @@ impl<A: EngineAdapter> Provider<A> {
                             &mut self.serve_budget(reservation.as_ref()),
                             None,
                             Some(&|| self.load_now()),
+                            statement,
                         );
                         drop(running);
+                        self.after_engine_gone(&summary, &engine_ref);
                         // B-S1: record what we served under the consumer's committed nonce so
                         // its settlement receipt can be validated (right tokens/model, once). Not
                         // delivered yet: it is once the reply (or a fetch of it by nonce) is sent
@@ -4765,7 +5640,8 @@ impl<A: EngineAdapter> Provider<A> {
                         // counts it (round 8 S8-2).
                         let owed = if summary.ok { summary.tokens } else { failed_serve_billable(&chunks, max_tokens) };
                         if owed > 0 {
-                            self.record_commitment(nonce, model_ref.clone(), owed, &source_peer, false, wallet);
+                            let input = crate::serve::input_tokens(&summary.metrics);
+                            self.record_commitment(nonce, model_ref.clone(), owed, input, source_peer, false, wallet);
                         }
                         // Reconnect-and-fetch: buffer the produced frames under the nonce so a
                         // consumer whose connection dropped can fetch them on a fresh circuit.
@@ -4801,15 +5677,43 @@ impl<A: EngineAdapter> Provider<A> {
     }
 }
 
-/// Cost-weighted credits a co-signed receipt earns this provider: weighted by the model it actually
-/// served (its own engine handle, bound to the serve commitment), not the consumer-supplied canonical
-/// id (review H1/H3), using the signed completion split when present.
+/// Cost-weighted credits a co-signed receipt earns this provider; 0 for an answer paid in money (a
+/// priced receipt: neither side counts it as credit, and its Ledger row says 0, not "unknown").
+///
+/// A receipt that states its credited tier ([`ReceiptPayload::credit_tier`], already checked to be
+/// at most our model's) earns exactly what the buyer counts: 2.5 a token, rounded down, times that
+/// tier's weight ([`openhydra_protocol::weight::credits_at_tier`], the rule the buyer books by). One
+/// from a buyer that predates it is booked as before: by the model it actually served (its own
+/// engine handle, bound to the serve commitment), not the consumer-supplied canonical id (review
+/// H1/H3), using the signed completion split when present.
 fn receipt_credits(r: &CoSignedReceipt) -> u64 {
-    openhydra_protocol::weight::credits_for_receipt(
-        openhydra_protocol::weight::cost_tier_for_handle(&r.payload.model_id).weight(),
-        r.payload.tokens,
-        r.payload.completion_tokens,
-    )
+    if r.payload.priced.is_some() {
+        return 0;
+    }
+    match r.payload.credit_tier {
+        Some(tier) => openhydra_protocol::weight::credits_at_tier(tier, r.payload.tokens),
+        None => openhydra_protocol::weight::credits_for_receipt(
+            openhydra_protocol::weight::cost_tier_for_handle(&r.payload.model_id).weight(),
+            r.payload.tokens,
+            r.payload.completion_tokens,
+        ),
+    }
+}
+
+/// [`Provider::check_credit_tier`]'s rule, apart from the provider: a stated tier at most `ceiling`.
+pub(crate) fn check_credit_tier_against(
+    stated: Option<openhydra_protocol::weight::CostTier>,
+    ceiling: openhydra_protocol::weight::CostTier,
+) -> Result<(), String> {
+    match stated {
+        Some(t) if t > ceiling => Err(format!(
+            "{} the receipt counts the answer at a larger model ({}) than the one served ({})",
+            crate::receipt::CREDIT_TIER_ABOVE_MODEL,
+            t.label(),
+            ceiling.label()
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -5210,6 +6114,8 @@ mod tests {
             quant: "q4_k_m".into(),
             size_bytes: 42,
             weight_digest: String::new(),
+            tool_calling: Default::default(),
+            decision: Default::default(),
         }
     }
 
@@ -5244,6 +6150,23 @@ mod tests {
         let r = build_peer_record(&detected("my model (v2)/7b/int4/abcd0123abcd0123"), "qwen2.5:7b", "oh", "lib", "pk", "", 0);
         assert_eq!(r.model_id, "qwen2.5:7b");
         assert_eq!(r.canonical_model_id, "");
+    }
+
+    /// 17 Dec 2026: a card made for a model must not be answered by another version of it.
+    #[test]
+    fn a_model_its_engine_renamed_is_still_found_under_its_old_name() {
+        let mut names = PublicNames::from_engine_refs(["q@q2", "q@q4", "x"]);
+        names.keep_old([("q", "q@q4"), ("/data/My Model", "x")]);
+        assert_eq!((names.engine_ref("q"), names.public("q@q4")), ("q@q4", "q"));
+        assert_ne!(names.public("q@q2"), "q");
+        // The name the network knew it by, when that was a cleaned-up one.
+        let old = PublicNames::from_engine_refs(["/data/My Model"]).public("/data/My Model").to_string();
+        assert_eq!(names.engine_ref(&old), "x");
+        // Never over another model's name.
+        let mut names = PublicNames::from_engine_refs(["/data/q", "q@q4"]);
+        assert_eq!(names.engine_ref("q"), "/data/q");
+        names.keep_old([("q", "q@q4")]);
+        assert_eq!(names.engine_ref("q"), "/data/q");
     }
 
     #[test]
@@ -5359,6 +6282,28 @@ mod tests {
             assert!(scope_gate(Scope::Unknown, "m", "12D3KooWStranger", &[OWN], None, None, Some(&auth), 4_000).is_err());
         }
 
+        /// Holder-only (§2.6): only groups bound explicitly reach it; unbound (or the D23 sentinel
+        /// alone) reaches no group, while a Private model unbound reaches every owned group.
+        #[test]
+        fn a_holder_model_reaches_only_explicitly_bound_groups() {
+            let owner_dir = tempfile::tempdir().unwrap();
+            let member = Identity::load_or_create(&tempfile::tempdir().unwrap().path().join("id")).unwrap();
+            let swarm = create_swarm(owner_dir.path(), "rig", 1_000).unwrap();
+            let req = build_enrollment_request(&member, &swarm.swarm_public_key, "m", 2_000).unwrap();
+            let approved = approve_member(owner_dir.path(), &swarm.swarm_public_key, &req.magnet, "m", 24 * HOUR, 3_000).unwrap();
+            let member_peer = credential_member_peer_id(&approved.credential).unwrap().to_string();
+            let auth = SwarmAuthorizer::new(owner_dir.path().to_path_buf());
+            let gate = |scope: Scope, allowed: Option<&std::collections::BTreeSet<String>>| {
+                scope_gate(scope, "m", &member_peer, &[OWN], allowed, Some(&approved.credential), Some(&auth), 4_000)
+            };
+            let bound = std::collections::BTreeSet::from([swarm.swarm_public_key.to_ascii_lowercase()]);
+            assert!(gate(Scope::Holder, Some(&bound)).is_ok(), "bound: the member passes");
+            assert!(gate(Scope::Holder, None).is_err(), "unbound holder: no group");
+            assert!(gate(Scope::Holder, Some(&std::collections::BTreeSet::new())).is_err(), "sentinel only: no group");
+            assert!(gate(Scope::Private, None).is_ok(), "control: private unbound reaches owned groups");
+            assert!(scope_gate(Scope::Holder, "m", OWN, &[OWN], None, None, None, 0).is_ok(), "this machine always");
+        }
+
         #[test]
         fn a_model_bound_to_one_swarm_refuses_a_member_of_another() {
             let owner_dir = tempfile::tempdir().unwrap();
@@ -5456,6 +6401,51 @@ mod tests {
         }
     }
 
+    /// 12 Dec 2026 (Linux run L6, finding 6): a stopping provider's withdrawal pass is known to the
+    /// gate (the departure waits for it), and once the departure has begun a withdrawal isn't tried
+    /// on the closed node ("swarm event loop not running"); before, it is tried and its failure said.
+    #[test]
+    fn withdrawals_go_before_the_departure_and_none_is_tried_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = |key: &str| {
+            openhydra_network::handle::NetworkHandle::start(openhydra_network::node::NodeConfig {
+                identity_path: dir.path().join(key),
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".into()],
+                bootstrap_peers: vec![],
+                enable_peer_relay: false,
+                enable_connection_reversal: false,
+                pcp_gateway: None,
+                public_relays: openhydra_network::relay::PublicRelays::Off,
+                reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+                consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+                provides: false,
+            })
+            .unwrap()
+        };
+        // Leaving, its node still up: nothing is sent.
+        let leaving = Provider::new(StubAdapter, node("leaving.key"));
+        leaving.gate().depart_begins();
+        assert_eq!(leaving.withdraw("m"), Withdrawal::Skipped);
+        let net = node("id.key");
+        let depart = net.departure_handle();
+        let provider = Provider::new(StubAdapter, net);
+        let gate = provider.gate();
+        gate.report_in_flight(0, now_unix_ms());
+        provider.last_announced.lock().unwrap().insert("m".into());
+        gate.stop();
+        assert!(!gate.withdrawn(now_unix_ms()), "the stop hasn't withdrawn yet");
+        // The serve loop's pass for the stop: withdrawn (no mesh here: published as "skipped").
+        assert_eq!(provider.withdraw("m"), Withdrawal::Sent);
+        provider.closed_pass().unwrap();
+        assert!(gate.withdrawn(now_unix_ms()), "the departure may go now");
+        // The departure closes the node: a withdrawal tried now fails...
+        depart.depart(Duration::from_secs(5)).unwrap();
+        assert_eq!(provider.withdraw("m"), Withdrawal::Failed);
+        // ...so once the agent says it is leaving, none is tried.
+        gate.depart_begins();
+        assert_eq!(provider.withdraw("m"), Withdrawal::Skipped);
+    }
+
     #[test]
     fn a_paid_serve_grows_its_reservation_until_the_window_is_full() {
         let dir = tempfile::tempdir().unwrap();
@@ -5475,12 +6465,12 @@ mod tests {
         let provider = Provider::new(StubAdapter, net);
         // The consumer owes 56,000 tokens on unsettled serves.
         provider.serve_commitments.lock().unwrap().insert([1; 16], ServeCommitment {
-            model_id: "m".into(), tokens: 56_000, recorded_ms: now_unix_ms(), served_peer: "c".into(), delivered: true, wallet: None,
+            model_id: "m".into(), tokens: 56_000, input_tokens: None, recorded_ms: now_unix_ms(), served_peer: "c".into(), delivered: true, wallet: None,
         });
         // The serve itself is a stream whose consumer has read 3,000 tokens of it so far: its
         // reservation already counts them, so its commitment isn't counted again.
         provider.serve_commitments.lock().unwrap().insert([9; 16], ServeCommitment {
-            model_id: "m".into(), tokens: 3_000, recorded_ms: now_unix_ms(), served_peer: "c".into(), delivered: true, wallet: None,
+            model_id: "m".into(), tokens: 3_000, input_tokens: None, recorded_ms: now_unix_ms(), served_peer: "c".into(), delivered: true, wallet: None,
         });
         let running = |tokens| Running { id: 7, tokens, nonce: [9; 16] };
         provider.paid_generating.lock().unwrap().insert("c".into(), vec![running(4_096)]);
@@ -5504,7 +6494,7 @@ mod tests {
     fn a_finished_streams_unread_output_counts_against_the_window() {
         let mut map = HashMap::new();
         map.insert([1; 16], ServeCommitment {
-            model_id: "m".into(), tokens: 100, recorded_ms: 5, served_peer: "c".into(), delivered: true, wallet: None,
+            model_id: "m".into(), tokens: 100, input_tokens: None, recorded_ms: 5, served_peer: "c".into(), delivered: true, wallet: None,
         });
         let generated: HashMap<[u8; 16], u64> = [([1; 16], 900), ([2; 16], 700), ([3; 16], 50)].into();
         let running = [Running { id: 1, tokens: 64, nonce: [3; 16] }];
@@ -5549,7 +6539,7 @@ mod tests {
         };
         // The serve was requested with wallet 1.
         provider.serve_commitments.lock().unwrap().insert([3; 16], ServeCommitment {
-            model_id: "m".into(), tokens: 10, recorded_ms: now_unix_ms(), served_peer: "c".into(), delivered: true, wallet: Some(a1),
+            model_id: "m".into(), tokens: 10, input_tokens: None, recorded_ms: now_unix_ms(), served_peer: "c".into(), delivered: true, wallet: Some(a1),
         });
         let kept = provider.check_settlement_claim(&payload, Some(&claim_by(&w1))).unwrap().unwrap();
         assert_eq!(kept.signer, Some(a1));
@@ -5589,7 +6579,7 @@ mod tests {
             tools: Vec::new(),
             think: None,
             nonce: [0u8; 16],
-            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false,
+            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
         };
         let mut data = vec![SERVE_REQUEST];
         data.extend_from_slice(&req.encode());
@@ -5698,8 +6688,222 @@ mod tests {
             cumulative_amount: None,
             settlement_asset: None,
             peg_micros_per_credit: None,
+            priced: None,
+            credit_tier: None,
         };
         build_receipt(payload, &consumer, &provider)
+    }
+
+    /// One credit settlement as the two sides run it: the buyer signs a receipt for `tokens` of
+    /// `model` stating `stated`, the seller decodes and checks it (its ceiling being `ceiling`) and
+    /// co-signs; the co-signed receipt, or the seller's refusal.
+    fn settle_credited(
+        model: &str,
+        tokens: u64,
+        stated: Option<openhydra_protocol::weight::CostTier>,
+        ceiling: openhydra_protocol::weight::CostTier,
+    ) -> Result<CoSignedReceipt, String> {
+        use ed25519_dalek::{Signer, SigningKey};
+        let consumer = SigningKey::from_bytes(&[3u8; 32]);
+        let provider = SigningKey::from_bytes(&[5u8; 32]);
+        let request = crate::receipt::sign_credited_receipt_request(
+            &|m: &[u8]| consumer.sign(m).to_bytes().to_vec(),
+            &provider.verifying_key().to_bytes(),
+            &consumer.verifying_key().to_bytes(),
+            model, tokens, [4; 16], 1_700_000_000_000, "", None, None, None, None, None, stated,
+        )
+        .map_err(|e| e.to_string())?;
+        let bind = |p: &openhydra_protocol::receipts::ReceiptPayload, _: Option<&crate::receipt::ClaimSig>| {
+            check_credit_tier_against(p.credit_tier, ceiling).map_err(BindRejection::from)
+        };
+        let (reply, accepted) = crate::receipt::handle_receipt_inbound(
+            &request.framed,
+            &|m: &[u8]| provider.sign(m).to_bytes().to_vec(),
+            &provider.verifying_key().to_bytes(),
+            &bind,
+        );
+        let receipt = accepted.ok_or_else(|| String::from_utf8_lossy(&reply[1..]).into_owned())?;
+        // The buyer checks the co-signature on what it signed, as `read_receipt_response` does.
+        assert_eq!(crate::receipt::read_receipt_response(&request, &reply).map(|r| r.payload.credit_tier).ok(), Some(stated));
+        Ok(receipt)
+    }
+
+    /// The owner's rule ("cap both sides"): for every answer, the credits the seller books as earned
+    /// equal what the buyer books as spent — for a computer new to the buyer (×1), a trusted one
+    /// (at most ×12) and a verified model (its full weight), at every size.
+    #[test]
+    fn both_sides_book_the_same_credits_for_every_answer() {
+        use openhydra_protocol::trust::{max_cost_tier_for_authenticity, AuthenticityTier::*};
+        use openhydra_protocol::weight::{cost_tier_for_handle, credits_at_tier, CostTier};
+        let models = ["m:1b", "m:8b", "m:30b", "m:70b", "m:120b", "m:405b"];
+        assert_eq!(models.map(cost_tier_for_handle), CostTier::ALL, "one model of each size");
+        for model in models {
+            let size = cost_tier_for_handle(model);
+            for (trust, expect) in [
+                (SelfReported, CostTier::Nano),
+                (ReputationRedundant, size.min(CostTier::Medium)),
+                (EnergyFingerprintPossession, size),
+                (HardwareAttested, size),
+            ] {
+                for tokens in [1u64, 3, 642, 10_001] {
+                    // The buyer's side: the tier its node counts the answer at (`ConsumerNode::credited_tier`)
+                    // and what `record_contribution` books for it.
+                    let tier = max_cost_tier_for_authenticity(trust, size);
+                    assert_eq!(tier, expect, "{model} at {trust:?}");
+                    let spent = credits_at_tier(tier, tokens);
+                    // The seller's side, from the receipt both signed.
+                    let receipt = settle_credited(model, tokens, Some(tier), size).unwrap();
+                    assert_eq!(receipt_credits(&receipt), spent, "{model}, {trust:?}, {tokens} tokens");
+                }
+            }
+        }
+        // Lead 1, as it was: a 70B answer from a computer new to the buyer counted 2.5 a token there,
+        // and 75 a token here. Now 2.5 on both.
+        let receipt = settle_credited("m:70b", 100, Some(CostTier::Nano), CostTier::Large).unwrap();
+        assert_eq!(receipt_credits(&receipt), 250);
+    }
+
+    #[test]
+    fn a_stated_tier_above_the_model_served_is_refused() {
+        use openhydra_protocol::weight::CostTier;
+        let refused = settle_credited("m:8b", 100, Some(CostTier::Medium), CostTier::Small).unwrap_err();
+        assert!(refused.contains("larger model"), "{refused}");
+        assert!(settle_credited("m:8b", 100, Some(CostTier::Mega), CostTier::Small).is_err());
+        // At the model's size or below, accepted.
+        assert!(settle_credited("m:8b", 100, Some(CostTier::Small), CostTier::Small).is_ok());
+        assert!(settle_credited("m:8b", 100, Some(CostTier::Nano), CostTier::Small).is_ok());
+    }
+
+    #[test]
+    fn a_receipt_stating_no_tier_verifies_and_is_booked_as_before() {
+        use openhydra_protocol::receipts::verify_receipt;
+        use openhydra_protocol::weight::{cost_tier_for_handle, credits_for_receipt, CostTier};
+        // A 0.3.25 buyer's receipt: no credited tier. Unchanged on the wire, it verifies, and it is
+        // booked at the size the model's name states, uncapped, with its split when it carries one.
+        let old = test_receipt([1; 16], 1_000);
+        assert_eq!(verify_receipt(&old), Ok(()));
+        assert_eq!(old.to_bytes()[0], 2, "still a v2 blob");
+        let tier = cost_tier_for_handle(&old.payload.model_id);
+        assert_eq!(receipt_credits(&old), credits_for_receipt(tier.weight(), 1_000, None));
+        let through = settle_credited("m:70b", 1_000, None, CostTier::Large).unwrap();
+        assert_eq!(through.payload.credit_tier, None);
+        assert_eq!(receipt_credits(&through), 2_500 * 30);
+        let mut split = old.clone();
+        split.payload.completion_tokens = Some(400);
+        assert_eq!(receipt_credits(&split), credits_for_receipt(tier.weight(), 1_000, Some(400)));
+        // A receipt paid in money counts no credits on either side.
+        let mut paid = old;
+        paid.payload.priced = Some(openhydra_protocol::receipts::PricedCharge { in_per_mtok: 1, out_per_mtok: 1, charge: 1, channel: [0; 32], voucher: [0; 64] });
+        assert_eq!(receipt_credits(&paid), 0);
+    }
+
+    /// The real `settle_receipt_message` with a credited tier: a tier above the model is refused
+    /// before the serve commitment is touched (the consumer can settle the same serve again); an
+    /// accepted one is booked by `receipt_credits` in the stats, the durable Ledger row and the
+    /// in-memory row alike, and the consumer's raw-token tally is taken.
+    #[test]
+    fn settle_receipt_message_books_the_stated_tier_and_a_refusal_consumes_nothing() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use openhydra_protocol::weight::{credits_at_tier, CostTier};
+        let stats = Arc::new(TransferStats::default());
+        let (dir, provider) = test_provider(StubAdapter);
+        let store = Store::open(dir.path().join("ledger.redb")).unwrap();
+        let provider = provider.with_stats(Arc::clone(&stats)).with_store(store);
+        let consumer = SigningKey::from_bytes(&[3u8; 32]);
+        let consumer_pub = consumer.verifying_key().to_bytes();
+        let consumer_peer = provider.net.peer_id_from_ed25519_pubkey(&consumer_pub).unwrap();
+        let provider_pub = provider.net.public_key_bytes().unwrap();
+        let model = "m:70b"; // Large by its name; nothing detected
+        provider.serve_commitments.lock().unwrap().insert([1; 16], ServeCommitment {
+            model_id: model.into(), tokens: 100, input_tokens: None, recorded_ms: now_unix_ms(), served_peer: consumer_peer.clone(), delivered: true, wallet: None,
+        });
+        let request = |tier: CostTier| {
+            crate::receipt::sign_credited_receipt_request(
+                &|m: &[u8]| consumer.sign(m).to_bytes().to_vec(), &provider_pub, &consumer_pub, model, 100, [1; 16], now_unix_ms(), "",
+                None, None, None, None, None, Some(tier),
+            )
+            .unwrap()
+        };
+        // Above the model: refused, with the stable prefix, and the commitment is still there.
+        let too_big = request(CostTier::Frontier);
+        let reply = provider.settle_receipt_message(&consumer_peer, &too_big.framed);
+        assert_eq!(reply[0], 0x01);
+        assert!(String::from_utf8_lossy(&reply[1..]).starts_with(crate::receipt::CREDIT_TIER_ABOVE_MODEL));
+        assert!(provider.serve_commitments.lock().unwrap().contains_key(&[1; 16]), "not consumed");
+        assert_eq!(stats.credits_earned.load(Ordering::Relaxed), 0);
+        assert!(provider.credit.lock().unwrap().get(&consumer_peer).is_none(), "no tally taken");
+        // At a computer-new-to-it ×1: co-signed and booked at that, everywhere.
+        let ok = request(CostTier::Nano);
+        let reply = provider.settle_receipt_message(&consumer_peer, &ok.framed);
+        let receipt = crate::receipt::read_receipt_response(&ok, &reply).unwrap();
+        let earned = receipt_credits(&receipt);
+        assert_eq!(earned, credits_at_tier(CostTier::Nano, 100));
+        assert_eq!(earned, 250);
+        assert_eq!(stats.credits_earned.load(Ordering::Relaxed), earned);
+        let rows = provider.store.as_ref().unwrap().recent_ledger_rows(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].kind.as_str(), rows[0].tokens, rows[0].credits), ("served", 100, Some(earned)));
+        assert!(!provider.serve_commitments.lock().unwrap().contains_key(&[1; 16]), "consumed once settled");
+        assert!(provider.credit.lock().unwrap().get(&consumer_peer).is_some(), "the raw-token tally is taken");
+        assert!(stats.receipts_ledgered.load(Ordering::Relaxed) == 1);
+    }
+
+    /// The seller's ceiling is the size the model's name states, or the model the engine reports
+    /// for it when that is larger; a stated tier above it is refused.
+    #[test]
+    fn the_credit_ceiling_is_the_model_this_provider_serves() {
+        use openhydra_protocol::weight::CostTier;
+        let (_dir, provider) = test_provider(StubAdapter);
+        assert_eq!(provider.credit_ceiling("m:8b"), CostTier::Small);
+        assert_eq!(provider.credit_ceiling("m"), CostTier::Nano, "a name with no size, nothing detected");
+        provider.detected.lock().unwrap().insert(
+            "m".into(),
+            DetectedModel {
+                engine_ref: "m".into(), canonical_id: String::new(), family: "llama".into(), params: "70b".into(),
+                quant: "q4_k_m".into(), size_bytes: 0, weight_digest: String::new(),
+                tool_calling: Default::default(),
+                decision: Default::default(),
+            },
+        );
+        assert_eq!(provider.credit_ceiling("m"), CostTier::Large, "the engine's 70B at 4-bit");
+        let mut p = test_receipt([2; 16], 10).payload;
+        p.model_id = "m".into();
+        p.credit_tier = Some(CostTier::Large);
+        assert_eq!(provider.check_credit_tier(&p), Ok(()));
+        p.credit_tier = Some(CostTier::Frontier);
+        assert!(provider.check_credit_tier(&p).is_err());
+        p.credit_tier = None;
+        assert_eq!(provider.check_credit_tier(&p), Ok(()));
+    }
+
+    /// A seller whose engine reports no parameter count (or nothing at all) for its model, serving
+    /// an 8B (Small by its name, at 4-bit) at a declared bf16 (16 GB, Medium): its ceiling is the
+    /// declared model, so a buyer that verified the bf16 is not refused.
+    #[test]
+    fn the_credit_ceiling_uses_the_declared_quant_with_the_names_size() {
+        use openhydra_protocol::weight::CostTier;
+        let (_dir, provider) = test_provider(StubAdapter);
+        assert_eq!(provider.credit_ceiling("llama3:8b"), CostTier::Small, "nothing declared: the name");
+        let provider = provider.with_declared_quant(Some("bf16".into()));
+        assert_eq!(provider.credit_ceiling("llama3:8b"), CostTier::Medium, "nothing detected, bf16 declared");
+        // Detected, but with no parameter count (most adapters).
+        provider.detected.lock().unwrap().insert(
+            "llama3:8b".into(),
+            DetectedModel {
+                engine_ref: "llama3:8b".into(), canonical_id: String::new(), family: String::new(), params: String::new(),
+                quant: String::new(), size_bytes: 0, weight_digest: String::new(),
+                tool_calling: Default::default(),
+                decision: Default::default(),
+            },
+        );
+        assert_eq!(provider.credit_ceiling("llama3:8b"), CostTier::Medium);
+        let mut p = test_receipt([2; 16], 10).payload;
+        p.model_id = "llama3:8b".into();
+        p.credit_tier = Some(CostTier::Medium);
+        assert_eq!(provider.check_credit_tier(&p), Ok(()));
+        // A quant tag in the name counts the same when none is declared.
+        let (_dir2, plain) = test_provider(StubAdapter);
+        assert_eq!(plain.credit_ceiling("llama3:8b-instruct-fp16"), CostTier::Medium);
     }
 
     #[test]
@@ -5729,7 +6933,7 @@ mod tests {
     // ---- B-S1 / B-S7: serve-commitment binding ---------------------------------------
 
     fn commit(map: &mut HashMap<[u8; 16], ServeCommitment>, n: [u8; 16], model: &str, tokens: u64, now: u64) {
-        map.insert(n, ServeCommitment { model_id: model.into(), tokens, recorded_ms: now, served_peer: "c".into(), delivered: true, wallet: None });
+        map.insert(n, ServeCommitment { model_id: model.into(), tokens, input_tokens: None, recorded_ms: now, served_peer: "c".into(), delivered: true, wallet: None });
     }
 
     #[test]
@@ -5814,7 +7018,7 @@ mod tests {
         let req = |model: String, domain: Option<String>| ServeRequest {
             reply_to: "c".into(), model_ref: model, messages: vec![],
             max_tokens: Some(16), temperature: None, tools: Vec::new(), think: None, nonce: [5u8; 16],
-            credential: None, deterministic: None, settlement_peg: Some(10), settlement_domain: domain, settlement_wallet: None, stream_hold_ms: None, stream_whole: false,
+            credential: None, deterministic: None, settlement_peg: Some(10), settlement_domain: domain, settlement_wallet: None, stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
         };
         let (_dir, provider) = test_provider(StubAdapter);
         let chain = ChainDomain::Solana(SolanaDomain { program_id: [1; 32], cluster: [2; 32] });
@@ -5845,6 +7049,8 @@ mod tests {
         let detected = |r: &str| DetectedModel {
             engine_ref: r.into(), canonical_id: String::new(), family: String::new(), params: String::new(),
             quant: String::new(), size_bytes: 0, weight_digest: String::new(),
+            tool_calling: Default::default(),
+            decision: Default::default(),
         };
         let all = ["dev", "priv", "pub", "unshared", "/srv/models/Rig 2"];
         provider.detected.lock().unwrap().extend(all.iter().map(|m| (m.to_string(), detected(m))));
@@ -5914,6 +7120,8 @@ mod tests {
         let detected = |r: &str| DetectedModel {
             engine_ref: r.into(), canonical_id: String::new(), family: String::new(), params: String::new(),
             quant: String::new(), size_bytes: 0, weight_digest: String::new(),
+            tool_calling: Default::default(),
+            decision: Default::default(),
         };
         provider.detected.lock().unwrap().extend([
             ("rig".to_string(), detected("rig")),
@@ -5924,10 +7132,10 @@ mod tests {
         let req = |model: &str| ServeRequest {
             reply_to: "c".into(), model_ref: model.into(), messages: vec![],
             max_tokens: None, temperature: None, tools: Vec::new(), think: None, nonce: [0u8; 16],
-            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false,
+            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
         };
         let refusal = |model: &str, from: &str| {
-            provider.scope_refusal(&req(model), &provider.engine_ref_of(model), from).map(|r| match &parse_response(&r).unwrap()[0] {
+            provider.scope_refusal(&req(model), &provider.engine_ref_of(model), from).err().map(|r| match &parse_response(&r).unwrap()[0] {
                 ServeChunk::Error(e) => e.clone(),
                 other => panic!("{other:?}"),
             })
@@ -5947,6 +7155,99 @@ mod tests {
         assert!(why.contains("private") && !why.contains("device-only"), "{why}");
         assert!(refusal("Rig 2", &own).is_none());
         assert!(provider.private_members.lock().unwrap().keys().any(|(p, m)| *p == own && m == "/srv/models/Rig 2"));
+    }
+
+    /// Share models › uncensored consent (8 Dec): a model named as uncensored, shared with everyone
+    /// without the operator's agreement, is served to nobody but this machine, and neither is a name
+    /// the gate doesn't recognise (it could be an alias for it). With the agreement it is public.
+    #[test]
+    fn an_uncensored_model_without_agreement_is_kept_to_this_machine() {
+        let (_dir, mut provider) = test_provider(StubAdapter);
+        let mut policy = SharePolicy::share_all();
+        policy.default_global_consent = Some(1);
+        provider.policy = PolicyWatcher::r#static(policy.clone());
+        let detected = |r: &str| DetectedModel {
+            engine_ref: r.into(), canonical_id: String::new(), family: String::new(), params: String::new(),
+            quant: String::new(), size_bytes: 0, weight_digest: String::new(),
+            tool_calling: Default::default(),
+            decision: Default::default(),
+        };
+        provider.detected.lock().unwrap().extend([
+            ("qwen3:8b".to_string(), detected("qwen3:8b")),
+            ("huihui/qwen3-abliterated:8b".to_string(), detected("huihui/qwen3-abliterated:8b")),
+        ]);
+        *provider.public_names.lock().unwrap() = PublicNames::from_engine_refs(["qwen3:8b", "huihui/qwen3-abliterated:8b"]);
+        let req = |model: &str| ServeRequest {
+            reply_to: "c".into(), model_ref: model.into(), messages: vec![],
+            max_tokens: None, temperature: None, tools: Vec::new(), think: None, nonce: [0u8; 16],
+            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
+        };
+        let refused = |p: &Provider<StubAdapter>, model: &str, from: &str| p.scope_refusal(&req(model), &p.engine_ref_of(model), from).is_err();
+        let abl = "huihui/qwen3-abliterated:8b";
+        assert!(refused(&provider, abl, "stranger"), "not agreed: a stranger is refused");
+        assert!(refused(&provider, "some-alias", "stranger"), "an unknown name could be it");
+        assert!(!refused(&provider, "qwen3:8b", "stranger"), "the ordinary model stays public");
+        let own = provider.net.libp2p_peer_id().to_string();
+        assert!(!refused(&provider, abl, &own), "this machine still uses it");
+        policy.uncensored_consent.insert(abl.into(), 5);
+        provider.policy = PolicyWatcher::r#static(policy);
+        assert!(!refused(&provider, abl, "stranger"), "agreed: public");
+        assert!(!refused(&provider, "some-alias", "stranger"));
+    }
+
+    /// Windows run 17 Dec 2026, with LM Studio: a second version of a shared model was added, and it
+    /// answered the people who had the first one's card. Through a whole announce pass and serves.
+    #[test]
+    fn the_old_name_of_a_renamed_model_reaches_that_model_and_no_other_version() {
+        struct Versions(Arc<Mutex<Vec<String>>>);
+        impl EngineAdapter for Versions {
+            fn engine_name(&self) -> &'static str {
+                "lm-studio"
+            }
+            fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
+                Ok(["q", "q@q2", "q@q4"].map(|r| DetectedModel {
+                    engine_ref: r.into(), canonical_id: String::new(), family: String::new(), params: String::new(),
+                    quant: String::new(), size_bytes: 0, weight_digest: String::new(), tool_calling: Default::default(),
+                    decision: Default::default(),
+                }).into())
+            }
+            fn serve_stream(&self, req: &InferenceRequest, on_delta: &mut dyn FnMut(&str)) -> Result<ServeOutcome, AdapterError> {
+                self.0.lock().unwrap().push(req.model_ref.clone());
+                on_delta("hi");
+                Ok(ServeOutcome { tokens: 1, done: true, engine: Default::default(), tool_calls: Vec::new(), hit_token_limit: false })
+            }
+        }
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let stats = Arc::new(TransferStats::default());
+        let (_dir, provider) = test_provider(Versions(asked.clone()));
+        let mut provider = provider.with_stats(stats.clone());
+        // "Share everything", as the app's write after the second version leaves it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("share-policy.json");
+        SharePolicy::share_all().write_atomic(&path).unwrap();
+        SharePolicy::hold_new_models(&path, ["q".to_string()].into()).unwrap();
+        SharePolicy::release_new_models(&path, &["q@q2".into(), "q@q4".into()], &[("q".into(), "q@q4".into())]).unwrap();
+        provider.policy = PolicyWatcher::r#static(SharePolicy::load(&path).unwrap());
+        provider.announce_models().unwrap();
+        let view = stats.share_snapshot();
+        assert_eq!(view.announced_models, ["q@q4"], "one model, and not the version that is only for this computer");
+        assert!(view.served_models.contains(&"q".to_string()) && view.served_models.len() == 2, "{:?}", view.served_models);
+        let serve = |model: &str, nonce: u8| {
+            let from = "12D3KooWStranger";
+            let req = ServeRequest {
+                reply_to: from.into(), model_ref: model.into(), messages: vec![crate::adapter::ChatMessage::new("user", "hi")],
+                max_tokens: None, temperature: None, tools: Vec::new(), think: None, nonce: [nonce; 16],
+                credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
+            };
+            let mut data = vec![SERVE_REQUEST];
+            data.extend_from_slice(&req.encode());
+            parse_response(&provider.dispatch(from, &data, Some(req))).unwrap()
+        };
+        let chunks = serve("q", 1);
+        assert!(matches!(chunks.last(), Some(ServeChunk::Done { .. })), "{chunks:?}");
+        assert_eq!(*asked.lock().unwrap(), ["q@q4"], "the file the card was made for");
+        assert!(matches!(serve("q@q2", 2)[0], ServeChunk::Error(_)));
+        assert_eq!(asked.lock().unwrap().len(), 1, "the other version answers nobody");
     }
 
     /// Fix plan J (J6): a serve of a private model to a member is metered under the quota class its
@@ -5982,6 +7283,8 @@ mod tests {
         let detected = |r: &str| DetectedModel {
             engine_ref: r.into(), canonical_id: String::new(), family: String::new(), params: String::new(),
             quant: String::new(), size_bytes: 0, weight_digest: String::new(),
+            tool_calling: Default::default(),
+            decision: Default::default(),
         };
         provider.detected.lock().unwrap().extend([("rig".to_string(), detected("rig")), ("pub".to_string(), detected("pub"))]);
         *provider.public_names.lock().unwrap() = PublicNames::from_engine_refs(["rig", "pub"]);
@@ -5989,7 +7292,7 @@ mod tests {
             let req = ServeRequest {
                 reply_to: from.into(), model_ref: model.into(), messages: vec![],
                 max_tokens: None, temperature: None, tools: Vec::new(), think: None, nonce: [nonce; 16],
-                credential, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false,
+                credential, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
             };
             let mut data = vec![SERVE_REQUEST];
             data.extend_from_slice(&req.encode());
@@ -6006,6 +7309,55 @@ mod tests {
         let own = provider.net.libp2p_peer_id().to_string();
         let _ = serve("rig", &own, Some(cred), 4);
         assert_eq!(stats.swarm_usage_rows(), rows, "nothing else metered");
+    }
+
+    /// Review finding 2 (11 Dec 2026): a group's member asking about a model only the group reaches
+    /// gets the whole statement; the same credential on a public model gets only its public facts.
+    #[test]
+    fn review2_a_group_member_gets_the_whole_statement_for_the_groups_model_only() {
+        use crate::share_policy::Scope;
+        use crate::swarms::{approve_member, build_enrollment_request, create_swarm, SwarmAuthorizer};
+        use openhydra_network::identity::Identity;
+        use openhydra_network::membership::credential_member_peer_id;
+        const H: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let owner_dir = tempfile::tempdir().unwrap();
+        let member = Identity::load_or_create(&tempfile::tempdir().unwrap().path().join("id")).unwrap();
+        let now = now_unix_ms();
+        let swarm = create_swarm(owner_dir.path(), "rig", now).unwrap().swarm_public_key;
+        let enroll = build_enrollment_request(&member, &swarm, "m", now).unwrap().magnet;
+        let cred = approve_member(owner_dir.path(), &swarm, &enroll, "m", 86_400, now).unwrap().credential;
+        let peer = credential_member_peer_id(&cred).unwrap().to_string();
+        let (_dir, provider) = test_provider(StubAdapter);
+        let mut provider = provider.with_swarm_authorizer(SwarmAuthorizer::new(owner_dir.path().to_path_buf()));
+        let mut policy = SharePolicy::share_all();
+        policy.scopes.insert("rig".into(), Scope::Private);
+        policy.default_global_consent = Some(1);
+        provider.policy = PolicyWatcher::r#static(policy);
+        let detected = |r: &str| DetectedModel {
+            engine_ref: r.into(), canonical_id: "qwen2/1b/q4_k_m/abc".into(), family: String::new(), params: String::new(),
+            quant: String::new(), size_bytes: 0, weight_digest: H.into(), tool_calling: crate::adapter::ToolEvidence::Supported,
+            decision: Default::default(),
+        };
+        provider.detected.lock().unwrap().extend([("rig".to_string(), detected("rig")), ("pub".to_string(), detected("pub"))]);
+        *provider.public_names.lock().unwrap() = PublicNames::from_engine_refs(["rig", "pub"]);
+        let stated = |model: &str, nonce: u8| {
+            let req = ServeRequest {
+                reply_to: peer.clone(), model_ref: model.into(), messages: vec![],
+                max_tokens: None, temperature: None, tools: Vec::new(), think: None, nonce: [nonce; 16],
+                credential: Some(cred.clone()), deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false,
+                accepts: vec![crate::serve::ACCEPTS_STATEMENT.into()], card_proof: None,
+            };
+            let mut data = vec![SERVE_REQUEST];
+            data.extend_from_slice(&req.encode());
+            match parse_response(&provider.dispatch(&peer, &data, Some(req))).unwrap().last() {
+                Some(ServeChunk::Done { metrics, .. }) => metrics.statement.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let rig = stated("rig", 1).expect("stated to a member");
+        assert_eq!((rig.weight_hash.as_str(), rig.tool_calling), (H, crate::adapter::ToolEvidence::Supported));
+        let public = stated("pub", 2).expect("the public facts");
+        assert!(public.weight_hash.is_empty() && public.tool_calling.is_unknown(), "a credential opens nothing on a public model: {public:?}");
     }
 
     #[test]
@@ -6048,7 +7400,7 @@ mod tests {
         assert_eq!(paid_reservation(Some(512)), 512);
         // Review S3: one peer can't crowd the commitment map; past its cap its oldest goes.
         let mut map = HashMap::new();
-        let commit = |peer: &str, at: u64| ServeCommitment { model_id: "m".into(), tokens: 1, recorded_ms: at, served_peer: peer.into(), delivered: false, wallet: None };
+        let commit = |peer: &str, at: u64| ServeCommitment { model_id: "m".into(), tokens: 1, input_tokens: None, recorded_ms: at, served_peer: peer.into(), delivered: false, wallet: None };
         for i in 0..(MAX_COMMITMENTS_PER_PEER as u64 + 10) {
             let mut nonce = [0u8; 16];
             nonce[..8].copy_from_slice(&i.to_le_bytes());
@@ -6072,10 +7424,10 @@ mod tests {
         assert_eq!(KeptClaim::from_bytes(&old), None);
         // An expired commitment is a receipt that never came: pruned, and its peer reported.
         let mut map = HashMap::new();
-        map.insert([1u8; 16], ServeCommitment { model_id: "m".into(), tokens: 9, recorded_ms: 0, served_peer: "c".into(), delivered: true, wallet: None });
-        map.insert([2u8; 16], ServeCommitment { model_id: "m".into(), tokens: 9, recorded_ms: now, served_peer: "d".into(), delivered: true, wallet: None });
+        map.insert([1u8; 16], ServeCommitment { model_id: "m".into(), tokens: 9, input_tokens: None, recorded_ms: 0, served_peer: "c".into(), delivered: true, wallet: None });
+        map.insert([2u8; 16], ServeCommitment { model_id: "m".into(), tokens: 9, input_tokens: None, recorded_ms: now, served_peer: "d".into(), delivered: true, wallet: None });
         // A serve its consumer never got (a stream it gave up on) expires without counting against it.
-        map.insert([3u8; 16], ServeCommitment { model_id: "m".into(), tokens: 9, recorded_ms: 0, served_peer: "e".into(), delivered: false, wallet: None });
+        map.insert([3u8; 16], ServeCommitment { model_id: "m".into(), tokens: 9, input_tokens: None, recorded_ms: 0, served_peer: "e".into(), delivered: false, wallet: None });
         assert_eq!(prune_expired_commitments(&mut map, now), vec!["c".to_string()]);
         assert_eq!(map.len(), 1);
     }
@@ -6400,7 +7752,7 @@ mod tests {
             let req = ServeRequest {
                 reply_to: "12D3KooWConsumer".into(), model_ref: "qwen2.5:7b".into(), messages: vec![],
                 max_tokens: Some(8), temperature: None, tools: Vec::new(), think: None, nonce,
-                credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false,
+                credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
             };
             let mut data = vec![SERVE_STREAM];
             data.extend_from_slice(&req.encode());
@@ -6427,7 +7779,7 @@ mod tests {
         let req = ServeRequest {
             reply_to: "12D3KooWConsumer".into(), model_ref: "qwen2.5:7b".into(), messages: vec![],
             max_tokens: Some(8), temperature: None, tools: Vec::new(), think: None, nonce: [202; 16],
-            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: Some(2_000), stream_whole: true,
+            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: Some(2_000), stream_whole: true, accepts: Vec::new(), card_proof: None,
         };
         let mut data = vec![SERVE_STREAM];
         data.extend_from_slice(&req.encode());
@@ -6529,7 +7881,7 @@ mod tests {
             tools: Vec::new(),
             think: None,
             nonce,
-            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false,
+            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
         };
 
         // Collect the frames the engine produces (the buffered result), then reveal them into the
@@ -6622,13 +7974,13 @@ mod tests {
         let req = ServeRequest {
             reply_to: "c".into(), model_ref: "m".into(), messages: vec![],
             max_tokens: None, temperature: None, tools: Vec::new(), think: None, nonce: [0u8; 16],
-            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false,
+            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
         };
         let load = crate::serve::ProviderLoad { in_flight: 1, capacity: 2, decode_tok_s: 40 };
         let calls = std::cell::Cell::new(0);
         let load_now = || { calls.set(calls.get() + 1); load };
         let mut frames = Vec::new();
-        let summary = generate_guarded(req, &Two, &mut |c| frames.push(c.to_vec()), &mut |_| true, None, Some(&load_now));
+        let summary = generate_guarded(req, &Two, &mut |c| frames.push(c.to_vec()), &mut |_| true, None, Some(&load_now), None);
         assert!(summary.ok);
         let decoded: Vec<ServeChunk> = frames.iter().map(|f| ServeChunk::decode(f).unwrap()).collect();
         assert!(matches!(&decoded[..], [ServeChunk::Delta(a), ServeChunk::Delta(b), ServeChunk::Done { tokens: 2, .. }] if a == "a" && b == "b"), "{decoded:?}");
@@ -6640,13 +7992,13 @@ mod tests {
     fn the_terminal_done_frame_carries_the_providers_load() {
         let load = crate::serve::ProviderLoad { in_flight: 3, capacity: 4, decode_tok_s: 61 };
         let done = ServeChunk::Done { tokens: 9, metrics: Default::default() }.encode();
-        match ServeChunk::decode(&stamp_load(&done, load)) {
+        match ServeChunk::decode(&stamp_done(&done, Some(load), None)) {
             Ok(ServeChunk::Done { tokens: 9, metrics }) => assert_eq!(metrics.load, Some(load)),
             other => panic!("{other:?}"),
         }
         // Any other frame passes through untouched.
         let delta = ServeChunk::Delta("hi".into()).encode();
-        assert_eq!(stamp_load(&delta, load), delta);
+        assert_eq!(stamp_done(&delta, Some(load), None), delta);
         // The serve count drops when its slot does.
         let running = std::sync::atomic::AtomicU32::new(0);
         {
@@ -6724,11 +8076,11 @@ mod tests {
         let req = ServeRequest {
             reply_to: "c".into(), model_ref: "m".into(), messages: vec![],
             max_tokens: None, temperature: None, tools: Vec::new(), think: None, nonce: [0u8; 16],
-            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false,
+            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
         };
         let mut frames: Vec<Vec<u8>> = Vec::new();
         // Must NOT propagate the panic; returns a failed summary.
-        let summary = generate_guarded(req, &PanicAdapter, &mut |c| frames.push(c.to_vec()), &mut |_| true, None, None);
+        let summary = generate_guarded(req, &PanicAdapter, &mut |c| frames.push(c.to_vec()), &mut |_| true, None, None, None);
         assert!(!summary.ok);
         assert_eq!(summary.tokens, 0, "no tokens → no commitment recorded");
         let last = frames.last().expect("a terminal frame was appended");
@@ -6770,7 +8122,7 @@ mod tests {
         // A commitment is never replaced by another serve's insert.
         let mut map = HashMap::new();
         let c = |tokens| ServeCommitment {
-            model_id: "m".into(), tokens, recorded_ms: 1, served_peer: "c".into(), delivered: true, wallet: None,
+            model_id: "m".into(), tokens, input_tokens: None, recorded_ms: 1, served_peer: "c".into(), delivered: true, wallet: None,
         };
         insert_commitment(&mut map, [1; 16], c(8_000));
         insert_commitment(&mut map, [1; 16], c(1));
@@ -6852,6 +8204,8 @@ mod tests {
                 let m = |r: &str| DetectedModel {
                     engine_ref: r.into(), canonical_id: String::new(), family: String::new(), params: String::new(),
                     quant: String::new(), size_bytes: 0, weight_digest: String::new(),
+                    tool_calling: Default::default(),
+                    decision: Default::default(),
                 };
                 Ok(vec![m("/data/models/Qwen2.5-7B"), m("qwen2.5:0.5b")])
             }
@@ -6874,6 +8228,9 @@ mod tests {
         let _ = provider.announce_models_inner();
         let view = stats.share_snapshot();
         assert_eq!(view.announced_models, vec![PATH.to_string()], "the Share view lists engine ids");
+        // 12 Dec 2026: every model the engine serves, shared or not, under its network name (what
+        // `card export --model-dir` checks a card's name against).
+        assert_eq!(view.served_models, vec!["Qwen2.5-7B".to_string(), "qwen2.5:0.5b".to_string()]);
         assert_eq!(view.public_ids.get(PATH).map(String::as_str), Some("Qwen2.5-7B"));
         assert!(provider.last_announced.lock().unwrap().contains("Qwen2.5-7B"), "announced under the clean name");
 
@@ -6881,7 +8238,7 @@ mod tests {
             let req = ServeRequest {
                 reply_to: "12D3KooWConsumer".into(), model_ref: model.into(), messages: vec![],
                 max_tokens: None, temperature: None, tools: Vec::new(), think: None, nonce: [nonce; 16],
-                credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false,
+                credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
             };
             let mut data = vec![SERVE_REQUEST];
             data.extend_from_slice(&req.encode());
@@ -6892,11 +8249,28 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec![PATH.to_string()], "the engine is asked for its own id");
         let committed = provider.serve_commitments.lock().unwrap().get(&[1u8; 16]).map(|c| c.model_id.clone());
         assert_eq!(committed.as_deref(), Some("Qwen2.5-7B"), "the receipt settles the name the consumer asked for");
-        // An unshared sibling is refused, echoing the requested name.
+        // An unshared sibling is refused at no cost to this provider (sharing scheduler, stage 1):
+        // "busy" to a consumer that doesn't say it understands "closed" (this one), "closed" to
+        // one that does.
         match &serve("qwen2.5:0.5b", 2)[0] {
-            ServeChunk::Error(e) => assert!(e.contains("'qwen2.5:0.5b' is not shared"), "{e}"),
+            ServeChunk::Error(e) => assert_eq!(e, crate::serve::BUSY_REPLY),
             other => panic!("{other:?}"),
         }
+        let mut req = ServeRequest {
+            reply_to: "12D3KooWConsumer".into(), model_ref: "qwen2.5:0.5b".into(), messages: vec![],
+            max_tokens: None, temperature: None, tools: Vec::new(), think: None, nonce: [3; 16],
+            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false,
+            accepts: vec![crate::serve::ACCEPTS_CLOSED.into()], card_proof: None,
+        };
+        let mut data = vec![SERVE_REQUEST];
+        data.extend_from_slice(&req.encode());
+        match &parse_response(&provider.dispatch("12D3KooWConsumer", &data, Some(req.clone()))).unwrap()[0] {
+            ServeChunk::Error(e) => assert_eq!(crate::serve::closed_reason(e), Some("not shared"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        // An older peer's request (no `accepts` on the wire) still decodes, and reads as not understanding it.
+        req.accepts.clear();
+        assert!(!ServeRequest::decode(&req.encode()).unwrap().accepts_closed());
 
         // Un-sharing withdraws the public name (the network never knew the path).
         SharePolicy::share_nothing().write_atomic(&policy_file).unwrap();
@@ -6915,7 +8289,7 @@ mod tests {
         let req = ServeRequest {
             reply_to: "c".into(), model_ref: "m".into(), messages: vec![],
             max_tokens: None, temperature: None, tools: Vec::new(), think: None, nonce: [3u8; 16],
-            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false,
+            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
         };
         assert!(provider.nonce_refusal(&req, "c").is_none(), "admitted");
         provider.hold_nonce(req.nonce, "c");
@@ -7276,12 +8650,12 @@ mod tests {
             tools: Vec::new(),
             think: None,
             nonce,
-            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false,
+            credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
         };
         let run = |nonce: [u8; 16]| {
             generate_guarded(req(nonce), &provider.adapter, &mut |c| provider.stream_append(nonce, c), &mut |_| {
                 provider.stream_wanted(&nonce)
-            }, None, None)
+            }, None, None, None)
         };
         // Polled recently: it runs to the end.
         let live = [1u8; 16];
@@ -7319,6 +8693,8 @@ mod tests {
             quant: String::new(),
             size_bytes: 0,
             weight_digest: String::new(),
+            tool_calling: Default::default(),
+            decision: Default::default(),
         }
     }
 
@@ -7363,7 +8739,7 @@ mod tests {
     fn a_buffered_reply_counts_as_delivered_only_once_it_reached_its_consumer() {
         let (_dir, provider) = test_provider(StubAdapter);
         let n = [8u8; 16];
-        provider.record_commitment(n, "m".into(), 5, "c", false, None);
+        provider.record_commitment(n, "m".into(), 5, None, "c", false, None);
         // Its reply never went out (or failed): not delivered, so expiring unpaid isn't held against
         // the consumer (`prune_expired_commitments` counts only delivered ones).
         assert!(!provider.serve_commitments.lock().unwrap()[&n].delivered);
@@ -7381,7 +8757,7 @@ mod tests {
     #[test]
     fn a_full_commitment_map_makes_room_from_replies_that_never_arrived() {
         let commit = |peer: &str, at: u64, delivered: bool| ServeCommitment {
-            model_id: "m".into(), tokens: 1, recorded_ms: at, served_peer: peer.into(), delivered, wallet: None,
+            model_id: "m".into(), tokens: 1, input_tokens: None, recorded_ms: at, served_peer: peer.into(), delivered, wallet: None,
         };
         let mut map = HashMap::new();
         for i in 0..MAX_COMMITMENTS {
@@ -7444,7 +8820,7 @@ mod tests {
         // Its commitment, last stamped long ago, is refreshed by its consumer's close (round 8 S8-3).
         provider.serve_commitments.lock().unwrap().insert(
             n,
-            ServeCommitment { model_id: "m".into(), tokens: 1, recorded_ms: 1, served_peer: "c".into(), delivered: true, wallet: None },
+            ServeCommitment { model_id: "m".into(), tokens: 1, input_tokens: None, recorded_ms: 1, served_peer: "c".into(), delivered: true, wallet: None },
         );
         let resp = FetchChunksResponse::decode(&provider.handle_stream_close("c", &close)).unwrap();
         assert!(matches!(resp, FetchChunksResponse::Chunks { done: true, .. }));
@@ -7631,7 +9007,7 @@ mod tests {
             settlement_domain: None,
             settlement_wallet: None,
             stream_hold_ms: Some(10_000),
-            stream_whole: false,
+            stream_whole: false, accepts: Vec::new(), card_proof: None,
         };
         let expected: String = (0..12).map(|i| format!("t{i} ")).collect();
 
@@ -7675,4 +9051,1619 @@ mod tests {
         assert!(matches!(FetchChunksResponse::decode(&reply), Ok(FetchChunksResponse::Chunks { done: true, .. })));
         assert!(provider.pushed.lock().unwrap().is_empty(), "the closed stream's push ended");
     }
+
+    /// Live run 18 Dec 2026 (L14 defect 5, W14 defect 1): an old public card for a model its computer
+    /// no longer shares (switched off, or found to be a decision model) told the holder that computer
+    /// was offline, while it was answering. It says the computer isn't sharing the model now, the
+    /// first time (the refusal itself) and the next (the refusal remembered, nothing asked again);
+    /// the engine is never asked. A computer that can't be reached is still "offline".
+    #[test]
+    fn a_public_card_whose_computer_stopped_sharing_its_model_says_so() {
+        use openhydra_network::card::{sign_card, PricingMode};
+        struct Never(Arc<std::sync::atomic::AtomicUsize>);
+        impl EngineAdapter for Never {
+            fn engine_name(&self) -> &'static str {
+                "stub"
+            }
+            fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
+                Ok(Vec::new())
+            }
+            fn serve_stream(&self, _req: &InferenceRequest, _on_delta: &mut dyn FnMut(&str)) -> Result<ServeOutcome, AdapterError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(ServeOutcome { tokens: 1, done: true, engine: Default::default(), tool_calls: Vec::new(), hit_token_limit: false })
+            }
+        }
+        openhydra_network::node::disable_mdns();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (pdir, provider) = test_provider(Never(Arc::clone(&asked)));
+        let provider = Arc::new(provider.with_shared_models(["another"]));
+        let provider_id = provider.net.libp2p_peer_id().to_string();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let addr = loop {
+            match provider.net.status().unwrap().listen_addrs.into_iter().find(|a| a.starts_with("/ip4/127.0.0.1/tcp/")) {
+                Some(a) => break a,
+                None if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                None => panic!("no loopback listen address within 10 s"),
+            }
+        };
+        {
+            let p = Arc::clone(&provider);
+            std::thread::spawn(move || p.run_inbound(Duration::from_millis(20), Duration::from_secs(3600), 4));
+        }
+        // A public card for "m", made by that computer while it shared it.
+        let id = openhydra_network::identity::Identity::load_or_create(&pdir.path().join("id.key")).unwrap();
+        let detected = DetectedModel { engine_ref: "m".into(), canonical_id: String::new(), family: String::new(), params: String::new(), quant: String::new(), size_bytes: 0, weight_digest: String::new(), tool_calling: Default::default(), decision: Default::default() };
+        let card = sign_card(crate::cards::build_card(&detected, "m", &id.openhydra_peer_id, now_unix_ms(), 3_600, PricingMode::Reciprocal, None, None), &id.keypair).unwrap();
+        let cdir = tempfile::tempdir().unwrap();
+        let cards = cdir.path().join("cards.json");
+        crate::cards::add_card(&cards, &card).unwrap();
+        let cnet = openhydra_network::handle::NetworkHandle::start(openhydra_network::node::NodeConfig {
+            identity_path: cdir.path().join("id.key"),
+            listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".into()],
+            bootstrap_peers: vec![],
+            enable_peer_relay: false,
+            enable_connection_reversal: false,
+            pcp_gateway: None,
+            public_relays: openhydra_network::relay::PublicRelays::Off,
+            reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+            consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+            provides: false,
+        })
+        .unwrap();
+        cnet.pin_peer_addrs(&provider_id, &[addr]).unwrap();
+        let consumer = Arc::new(crate::consumer::ConsumerNode::new(cnet).with_cards(Some(crate::cards::CardStore::new(cards))));
+        let ask = || {
+            let msgs = vec![crate::adapter::ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }];
+            let t = std::time::Instant::now();
+            let e = consumer.complete("m", msgs, Some(4), None, Vec::new(), None, None, None, Some(crate::cards::CardFallback::SameVersion), false, &|| false, &mut |_| {}).expect_err("not shared");
+            (e, t.elapsed())
+        };
+        for (n, (e, took)) in [ask(), ask()].into_iter().enumerate() {
+            let AdapterError::CardUnavailable(c) = &e else { panic!("request {n}: {e:?}") };
+            assert_eq!(c.reason, "not_sharing", "request {n}: {}", c.message);
+            assert!(c.message.contains("the card's provider says it isn't sharing this model now") && !c.message.contains("offline"), "request {n}: {}", c.message);
+            assert!(took < Duration::from_secs(20), "request {n}: {took:?}");
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "the engine was never asked");
+    }
+
+    /// Prices: a provider answers "what do you charge?" with an x402 v2 quote for each model it
+    /// shares with everyone and prices; a model it doesn't share, or shares privately, isn't quoted
+    /// to a stranger; with no prices it quotes nothing.
+    #[test]
+    fn a_provider_quotes_the_models_it_shares_and_prices() {
+        struct Three;
+        impl EngineAdapter for Three {
+            fn engine_name(&self) -> &'static str {
+                "stub"
+            }
+            fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
+                Ok(["priced", "free", "unshared"]
+                    .into_iter()
+                    .map(|r| DetectedModel { engine_ref: r.into(), canonical_id: String::new(), family: String::new(), params: String::new(), quant: String::new(), size_bytes: 0, weight_digest: String::new(), tool_calling: Default::default(), decision: Default::default() })
+                    .collect())
+            }
+            fn serve_stream(&self, _req: &InferenceRequest, _on_delta: &mut dyn FnMut(&str)) -> Result<ServeOutcome, AdapterError> {
+                Ok(ServeOutcome { tokens: 1, done: true, engine: Default::default(), tool_calls: Vec::new(), hit_token_limit: false })
+            }
+        }
+        openhydra_network::node::disable_mdns();
+        let (dir, provider) = test_provider(Three);
+        let policy_file = dir.path().join("share.json");
+        let mut policy = SharePolicy::share_list(["priced", "free"]);
+        policy.default_global_consent = Some(1);
+        policy.write_atomic(&policy_file).unwrap();
+        let prices_file = dir.path().join("prices.json");
+        let provider = provider.with_share_policy_file(policy_file).with_prices(crate::prices::Prices::start(prices_file.clone()).unwrap());
+        provider.announce_models_inner().unwrap();
+        let ask = |p: &Provider<Three>| -> serde_json::Value { serde_json::from_slice(&p.dispatch("12D3KooWStranger", &[PRICE_REQUEST], None)).unwrap() };
+        assert_eq!(ask(&provider), serde_json::json!({ "quotes": {} }), "no prices file: nothing is quoted");
+        std::fs::write(
+            &prices_file,
+            r#"{"version":1,"pay_to":"0x209693Bc6afc0C5328bA36FaF03C514EF312287C","models":{"priced":{"in_per_mtok":"0.10","out_per_mtok":"0.40"},"unshared":{"in_per_mtok":"9","out_per_mtok":"9"}}}"#,
+        )
+        .unwrap();
+        let got = ask(&provider);
+        let quotes = got["quotes"].as_object().unwrap();
+        assert_eq!(quotes.keys().collect::<Vec<_>>(), vec!["priced"], "only what is shared with everyone and has a price");
+        let q = crate::prices::read_quote(&quotes["priced"], "priced").unwrap();
+        assert_eq!(q.price, crate::prices::Price { in_micros: 100_000, out_micros: 400_000 });
+        assert_eq!(q.pay_to.as_deref(), Some("0x209693Bc6afc0C5328bA36FaF03C514EF312287C"));
+        assert!(!q.settlement_live);
+        assert!(quotes["priced"]["resource"]["url"].as_str().unwrap().contains(provider.net.libp2p_peer_id()));
+        assert!(is_control_message(Some(PRICE_REQUEST)), "answered apart from generations");
+    }
+
+    /// Decision models (18 Dec 2026): what was known of a model stands until its engine is read and
+    /// says otherwise. Through the real Ollama and LM Studio adapters over stand-in replies: a known
+    /// decision model whose description fails to arrive once stays out (and this machine's own list
+    /// keeps naming it), then follows the next reading; a model never read isn't marked; a model
+    /// replaced under the same name while it can't be read is held out, not called a decision model.
+    #[test]
+    fn a_failed_reading_keeps_what_was_known() {
+        use std::sync::atomic::AtomicBool;
+        #[derive(Clone, Default)]
+        struct Stand {
+            /// The description request fails (Ollama `/api/show`, LM Studio `/api/v1/models`).
+            fail: Arc<AtomicBool>,
+            /// The engine says the model is a decision model.
+            decides: Arc<AtomicBool>,
+            /// Ollama's manifest digest for it in `/api/tags`.
+            digest: Arc<Mutex<String>>,
+        }
+        impl crate::adapter::HttpClient for Stand {
+            fn get(&self, url: &str) -> Result<String, AdapterError> {
+                if url.ends_with("/api/tags") {
+                    let d = self.digest.lock().unwrap().clone();
+                    return Ok(format!(r#"{{"models":[{{"name":"d3:latest","size":1,"digest":"{d}","details":{{"family":"d3"}}}},{{"name":"qwen3:0.6b","size":1,"digest":"77","details":{{"family":"qwen3"}}}}]}}"#));
+                }
+                if url.ends_with("/api/v1/models") {
+                    if self.fail.load(Ordering::SeqCst) {
+                        return Err(AdapterError::Http("lm-studio: timed out".into()));
+                    }
+                    let kind = if self.decides.load(Ordering::SeqCst) { "decision" } else { "llm" };
+                    return Ok(format!(r#"{{"models":[{{"type":"{kind}","key":"d3"}},{{"type":"llm","key":"qwen3"}}]}}"#));
+                }
+                if url.ends_with("/v1/models") {
+                    return Ok(r#"{"object":"list","data":[{"id":"d3"},{"id":"qwen3"}]}"#.into());
+                }
+                Err(AdapterError::Http(format!("unexpected GET {url}")))
+            }
+            fn post_json(&self, url: &str, body: &str) -> Result<String, AdapterError> {
+                if !url.ends_with("/api/show") || self.fail.load(Ordering::SeqCst) {
+                    return Err(AdapterError::Http("ollama: timed out".into()));
+                }
+                let caps = if body.contains("d3") && self.decides.load(Ordering::SeqCst) { r#"["decision"]"# } else { r#"["completion"]"# };
+                Ok(format!(r#"{{"template":"","capabilities":{caps}}}"#))
+            }
+            fn post_stream(&self, _u: &str, _b: &str) -> Result<Box<dyn Iterator<Item = Result<String, AdapterError>>>, AdapterError> {
+                Err(AdapterError::Http("unused".into()))
+            }
+        }
+        const GATEWAY: &str = "12D3KooWDesktopGateway";
+        openhydra_network::node::disable_mdns();
+        fn rig<A: EngineAdapter>(adapter: A) -> (tempfile::TempDir, Provider<A>, Arc<TransferStats>) {
+            let stats = Arc::new(TransferStats::default());
+            let (dir, provider) = test_provider(adapter);
+            let file = dir.path().join("share.json");
+            let mut policy = SharePolicy::share_all();
+            policy.default_global_consent = Some(1);
+            policy.write_atomic(&file).unwrap();
+            let provider = provider.with_stats(stats.clone()).with_share_policy_file(file).with_self_consumer(Some(GATEWAY.into()));
+            (dir, provider, stats)
+        }
+        // After a pass: is `m` announced, and does this machine's own list name it a decision model?
+        fn pass<A: EngineAdapter>(p: &Provider<A>, stats: &TransferStats, m: &str) -> (bool, bool) {
+            p.announce_models_inner().unwrap();
+            let own = p.own_models_for(GATEWAY);
+            assert_eq!(own.decision.contains(&m.to_string()), p.detected.lock().unwrap()[m].decision_only(), "the list and the detected model agree");
+            (stats.share_snapshot().announced_models.contains(&m.to_string()), own.decision.contains(&m.to_string()))
+        }
+        let stand = Stand::default();
+        *stand.digest.lock().unwrap() = "a1".into();
+
+        // Ollama and LM Studio: read (a decision model) → fails → read (still one) → read (it chats now).
+        fn cycle<A: EngineAdapter>(p: &Provider<A>, stats: &TransferStats, s: &Stand, m: &str) {
+            s.decides.store(true, Ordering::SeqCst);
+            assert_eq!(pass(p, stats, m), (false, true), "{m}: read, a decision model");
+            s.fail.store(true, Ordering::SeqCst);
+            assert_eq!(pass(p, stats, m), (false, true), "{m}: not read: still out, still named one");
+            assert_eq!(pass(p, stats, m), (false, true), "{m}: twice");
+            s.fail.store(false, Ordering::SeqCst);
+            assert_eq!(pass(p, stats, m), (false, true), "{m}: read again");
+            s.decides.store(false, Ordering::SeqCst);
+            assert_eq!(pass(p, stats, m), (true, false), "{m}: read, and it chats: shared");
+            s.fail.store(true, Ordering::SeqCst);
+            assert_eq!(pass(p, stats, m), (true, false), "{m}: a chat model not read stays shared");
+        }
+        let s = Stand { digest: stand.digest.clone(), ..Default::default() };
+        let (_dir, p, stats) = rig(crate::adapters::ollama::OllamaAdapter::new("http://x", s.clone()));
+        cycle(&p, &stats, &s, "d3:latest");
+        let s = Stand { digest: stand.digest.clone(), ..Default::default() };
+        let (_dir, p, stats) = rig(crate::adapters::openai::OpenAiAdapter::lm_studio("http://x", s.clone()));
+        cycle(&p, &stats, &s, "d3");
+
+        // Never read: not marked, as before.
+        let s = Stand { fail: Arc::new(AtomicBool::new(true)), decides: Arc::new(AtomicBool::new(true)), digest: stand.digest.clone() };
+        let (_dir, p, stats) = rig(crate::adapters::ollama::OllamaAdapter::new("http://x", s.clone()));
+        assert_eq!(pass(&p, &stats, "d3:latest"), (true, false));
+
+        // Replaced under the same name while it can't be read: held out, not called a decision model,
+        // until read; then as the engine says.
+        let s = Stand { fail: Default::default(), decides: Default::default(), digest: Arc::new(Mutex::new("a1".into())) };
+        let (_dir, p, stats) = rig(crate::adapters::ollama::OllamaAdapter::new("http://x", s.clone()));
+        assert_eq!(pass(&p, &stats, "d3:latest"), (true, false), "read: a chat model");
+        s.fail.store(true, Ordering::SeqCst);
+        *s.digest.lock().unwrap() = "b2".into();
+        assert_eq!(pass(&p, &stats, "d3:latest"), (false, false), "replaced, not read: held out");
+        assert!(!p.own_models_for(GATEWAY).models.contains(&"d3:latest".to_string()), "nor offered by this machine's gateway");
+        assert_eq!(pass(&p, &stats, "d3:latest"), (false, false), "still not read: still held");
+        s.fail.store(false, Ordering::SeqCst);
+        assert_eq!(pass(&p, &stats, "d3:latest"), (true, false), "read: it chats, shared again");
+        // The same with no new digest: what was read stands (shared).
+        s.fail.store(true, Ordering::SeqCst);
+        assert_eq!(pass(&p, &stats, "d3:latest"), (true, false));
+    }
+
+    /// Decision models (18 Dec 2026), through the provider: a model its engine reports as decision
+    /// only is shared by no way out, under "Share everything" and by its own entry: not announced,
+    /// and withdrawn at once when it becomes known as one while announced (as a model the person
+    /// stopped is); not in this machine's own list (named apart instead), nor a group's advert, the
+    /// price list, the model-info answer or the warm-up; and a request naming it is refused before
+    /// the engine is asked. The saved choice is untouched, and a model the engine says chats again
+    /// is shared again.
+    #[test]
+    fn a_decision_model_is_kept_out_of_every_way_out() {
+        use std::sync::atomic::AtomicBool;
+        struct Engine {
+            decision: Arc<AtomicBool>,
+            asked: Arc<Mutex<Vec<(String, Option<u32>)>>>,
+        }
+        impl EngineAdapter for Engine {
+            fn engine_name(&self) -> &'static str {
+                "ollama"
+            }
+            fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
+                let m = |r: &str, family: &str, only: bool| DetectedModel { decision: crate::adapter::DecisionReport::read(only), ..warm_model(r, family) };
+                Ok(vec![m("qwen3:4b", "qwen3", false), m("d3:2b", "d3", self.decision.load(Ordering::SeqCst))])
+            }
+            fn serve_stream(&self, req: &InferenceRequest, on_delta: &mut dyn FnMut(&str)) -> Result<ServeOutcome, AdapterError> {
+                self.asked.lock().unwrap().push((req.model_ref.clone(), req.max_tokens));
+                on_delta("hi");
+                Ok(ServeOutcome { tokens: 1, done: true, engine: Default::default(), tool_calls: Vec::new(), hit_token_limit: false })
+            }
+        }
+        const D: &str = "d3:2b";
+        const GATEWAY: &str = "12D3KooWDesktopGateway";
+        openhydra_network::node::disable_mdns();
+        let decision = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let stats = Arc::new(TransferStats::default());
+        let (dir, provider) = test_provider(Engine { decision: decision.clone(), asked: asked.clone() });
+        let policy_file = dir.path().join("share.json");
+        // "Share everything", with everyone.
+        let mut policy = SharePolicy::share_all();
+        policy.default_global_consent = Some(1);
+        policy.write_atomic(&policy_file).unwrap();
+        let prices_file = dir.path().join("prices.json");
+        std::fs::write(&prices_file, r#"{"version":1,"models":{"qwen3:4b":{"in_per_mtok":"0.10","out_per_mtok":"0.40"},"d3:2b":{"in_per_mtok":"0.10","out_per_mtok":"0.40"}}}"#).unwrap();
+        let provider = provider
+            .with_stats(stats.clone())
+            .with_share_policy_file(policy_file.clone())
+            .with_prices(crate::prices::Prices::start(prices_file).unwrap())
+            .with_prompt_scoring()
+            .with_self_consumer(Some(GATEWAY.into()));
+        let saved = std::fs::read_to_string(&policy_file).unwrap();
+        let serve = |model: &str, nonce: u8| {
+            let req = ServeRequest {
+                reply_to: "12D3KooWConsumer".into(), model_ref: model.into(), messages: vec![crate::adapter::ChatMessage::new("user", "Is this spam?")],
+                max_tokens: None, temperature: None, tools: Vec::new(), think: None, nonce: [nonce; 16],
+                credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
+            };
+            let mut data = vec![SERVE_REQUEST];
+            data.extend_from_slice(&req.encode());
+            parse_response(&provider.dispatch("12D3KooWConsumer", &data, Some(req))).unwrap()
+        };
+        let quoted = |asker: &str| -> Vec<String> {
+            let v: serde_json::Value = serde_json::from_slice(&provider.dispatch(asker, &[PRICE_REQUEST], None)).unwrap();
+            v["quotes"].as_object().unwrap().keys().cloned().collect()
+        };
+        let info_refused = |model: &str| crate::prompt_score::is_score_refusal(&provider.dispatch("12D3KooWConsumer", &crate::prompt_score::encode_info_request(model).unwrap(), None));
+
+        // While the engine says nothing of it: an ordinary chat model, shared like the other.
+        provider.announce_models_inner().unwrap();
+        assert_eq!(stats.share_snapshot().announced_models, vec!["qwen3:4b".to_string(), D.into()]);
+        assert!(provider.last_announced.lock().unwrap().contains(D));
+        assert_eq!(quoted("12D3KooWStranger"), vec![D.to_string(), "qwen3:4b".into()]);
+
+        // Ollama updated, or the model pulled again: now its engine says it only decides.
+        decision.store(true, Ordering::SeqCst);
+        provider.announce_models_inner().unwrap();
+        assert_eq!(stats.share_snapshot().announced_models, vec!["qwen3:4b".to_string()], "not announced");
+        assert!(!provider.last_announced.lock().unwrap().contains(D));
+        assert!(provider.pending_withdrawals.lock().unwrap().contains_key(D), "withdrawn at once, as a model the person stopped is");
+        assert_eq!(provider.shared_model_count(), 1, "not counted as shared");
+        let own = provider.own_models_for(GATEWAY);
+        assert_eq!((own.models.clone(), own.global.clone(), own.decision.clone()), (vec!["qwen3:4b".to_string()], vec!["qwen3:4b".to_string()], vec![D.to_string()]));
+        assert!(provider.own_models_for("12D3KooWSomeoneElse").decision.is_empty(), "nobody else hears of it");
+        assert_eq!(quoted("12D3KooWStranger"), vec!["qwen3:4b".to_string()], "no price for it");
+        assert_eq!(quoted(GATEWAY), vec!["qwen3:4b".to_string()], "not even to this machine's gateway");
+        assert!(info_refused(D) && !info_refused("qwen3:4b"), "no model-info (token counting) answer for it");
+        // A request naming it from another computer: refused before the engine is asked, in the
+        // words every unshared model gets (no engine named).
+        match &serve(D, 1)[0] {
+            ServeChunk::Error(e) => {
+                assert_eq!(e, crate::serve::BUSY_REPLY);
+                assert!(!e.to_ascii_lowercase().contains("ollama"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(serve("qwen3:4b", 2).last(), Some(ServeChunk::Done { .. })));
+        assert_eq!(asked.lock().unwrap().iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(), vec!["qwen3:4b"], "the engine never heard of the decision model");
+        // The warm-up leaves it alone.
+        asked.lock().unwrap().clear();
+        assert_eq!(provider.warm_up_engine(std::time::Instant::now() + Duration::from_secs(60)), 1);
+        assert_eq!(*asked.lock().unwrap(), vec![("qwen3:4b".to_string(), Some(1))]);
+        // The saved choice is the file, untouched.
+        assert_eq!(std::fs::read_to_string(&policy_file).unwrap(), saved);
+
+        // A private group's, and a card's: its own entries say so, and it still reaches nobody.
+        let g = "ab".repeat(32);
+        let mut listed = SharePolicy::share_list([D, "qwen3:4b"]);
+        listed.scopes.insert(D.into(), crate::share_policy::Scope::Private);
+        listed.scopes.insert("qwen3:4b".into(), crate::share_policy::Scope::Private);
+        listed.swarms.insert(D.into(), BTreeSet::from([g.clone()]));
+        listed.swarms.insert("qwen3:4b".into(), BTreeSet::from([g.clone()]));
+        std::thread::sleep(Duration::from_millis(20));
+        listed.write_atomic(&policy_file).unwrap();
+        assert!(provider.policy.reload_if_changed());
+        provider.announce_models_inner().unwrap();
+        assert_eq!(provider.swarm_models(&g, true), vec!["qwen3:4b".to_string()], "not in the group's advert");
+        let mut holder = SharePolicy::share_list([D]);
+        holder.scopes.insert(D.into(), crate::share_policy::Scope::Holder);
+        std::thread::sleep(Duration::from_millis(20));
+        holder.write_atomic(&policy_file).unwrap();
+        assert!(provider.policy.reload_if_changed());
+        provider.announce_models_inner().unwrap();
+        assert!(matches!(&serve(D, 3)[0], ServeChunk::Error(e) if e == crate::serve::BUSY_REPLY), "a card made before: a plain refusal");
+        assert!(provider.swarm_models(&g, true).is_empty());
+        assert_eq!(asked.lock().unwrap().len(), 1, "the engine still never heard of it");
+
+        // The engine says it chats after all: shared again as the saved choice says.
+        std::thread::sleep(Duration::from_millis(20));
+        policy.write_atomic(&policy_file).unwrap();
+        assert!(provider.policy.reload_if_changed());
+        decision.store(false, Ordering::SeqCst);
+        provider.announce_models_inner().unwrap();
+        assert!(matches!(serve(D, 4).last(), Some(ServeChunk::Done { .. })));
+        assert!(provider.own_models_for(GATEWAY).decision.is_empty());
+    }
+
+    /// Paying after each answer at the seller's price (receipt v6), end to end through the
+    /// provider: a receipt at its price, for exactly the tokens it counted, carrying the buyer's
+    /// voucher for exactly what the channel owes after it, is co-signed and its voucher counted;
+    /// anything else is refused saying why, without counting anything or spending the serve.
+    #[test]
+    fn a_provider_is_paid_after_each_answer_at_its_own_price() {
+        use crate::paychan::{svm, wire};
+        struct One;
+        impl EngineAdapter for One {
+            fn engine_name(&self) -> &'static str {
+                "stub"
+            }
+            fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
+                Ok(vec![DetectedModel { engine_ref: "priced".into(), canonical_id: String::new(), family: String::new(), params: String::new(), quant: String::new(), size_bytes: 0, weight_digest: String::new(), tool_calling: Default::default(), decision: Default::default() }])
+            }
+            fn serve_stream(&self, _req: &InferenceRequest, _on_delta: &mut dyn FnMut(&str)) -> Result<ServeOutcome, AdapterError> {
+                Ok(ServeOutcome { tokens: 1, done: true, engine: Default::default(), tool_calls: Vec::new(), hit_token_limit: false })
+            }
+        }
+        openhydra_network::node::disable_mdns();
+        let (dir, provider) = test_provider(One);
+        let prices_file = dir.path().join("prices.json");
+        std::fs::write(&prices_file, r#"{"version":1,"models":{"priced":{"in_per_mtok":"0.10","out_per_mtok":"0.40"}}}"#).unwrap();
+        // The seller desk: wallet key 11, paid to 10, no chain behind it (the channel is put in by
+        // hand below, fresh, so it is never read).
+        let offer = crate::paychan::seller::Offer { network: svm::NETWORK_DEVNET.into(), asset: svm::Address::parse(svm::USDC_DEVNET).unwrap(), pay_to: Some(wire::tests::who(10)), withdraw_delay: 3_600, min_deposit: 100_000, claim_at: 100_000 };
+        let rpc = crate::paychan::rpc::Rpc::new("http://127.0.0.1:9", crate::http::ReqwestClient::new().unwrap());
+        let seller = crate::paychan::seller::Seller::new(offer, crate::paychan::wallet::Wallet::from_key(wire::tests::key(11)), rpc, Some(dir.path().join("seller.json"))).unwrap();
+        let terms = seller.requirements().check().unwrap();
+        let provider = provider.with_prices(crate::prices::Prices::start(prices_file).unwrap()).with_payment_channels(seller);
+        let consumer = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let consumer_pub = consumer.verifying_key().to_bytes();
+        // The buyer's channel, with 100,000 in it, as the chain shows it; vouchers signed by the
+        // consumer's node key.
+        let channel_config = wire::ChannelConfig::for_terms(&terms, &wire::tests::who(1), &svm::Address(consumer_pub), 42, 341_000_000);
+        let config = channel_config.check(&terms).unwrap();
+        let account = svm::Channel {
+            status: svm::ChannelStatus::Open,
+            salt: config.seeds.salt,
+            deposit: 100_000,
+            settled: 0,
+            payout_watermark: 0,
+            closure_started_at: 0,
+            payer_withdrawn_at: 0,
+            grace_period: terms.withdraw_delay,
+            distribution_hash: svm::whole_to(&terms.pay_to),
+            payer: config.seeds.payer,
+            payee: terms.fee_payer,
+            authorized_signer: config.seeds.payer_authorizer,
+            mint: config.seeds.mint,
+            rent_payer: terms.fee_payer,
+            open_slot: config.seeds.open_slot,
+        };
+        provider.seller().unwrap().observe(&channel_config, &account, now_unix_ms()).unwrap();
+
+        let peer = provider.net.peer_id_from_ed25519_pubkey(&consumer_pub).unwrap();
+        let provider_pub = provider.net.public_key_bytes().unwrap();
+        let ours = crate::prices::Price { in_micros: 100_000, out_micros: 400_000 };
+        // One answer's receipt: `input`/`output` tokens at `price`, the channel's total after it
+        // `total`, its voucher signed by key `signer` over `voucher_total`.
+        // Signer 2 is the consumer's own key (the channel's voucher key); any other is a stranger's.
+        let build = |nonce: u8, price: crate::prices::Price, (input, output): (u64, u64), total: u64, (signer, voucher_total): (u8, u64)| -> Vec<u8> {
+            let sign = |m: &[u8]| ed25519_dalek::Signer::sign(&consumer, m).to_bytes().to_vec();
+            let key = if signer == 2 { consumer.clone() } else { wire::tests::key(signer) };
+            let voucher: [u8; 64] = bs58::decode(svm::sign_voucher(&key, &config.id, voucher_total, 0)).into_vec().unwrap().try_into().unwrap();
+            let priced = openhydra_protocol::receipts::PricedCharge { in_per_mtok: price.in_micros, out_per_mtok: price.out_micros, charge: price.charge(input, output).unwrap(), channel: config.id.0, voucher };
+            let paid = crate::receipt::PaidAnswer { completion_tokens: output, priced };
+            crate::receipt::sign_receipt_request(&sign, &provider_pub, &consumer_pub, "priced", input + output, [nonce; 16], now_unix_ms(), "", Some(total), None, None, Some(paid), None).unwrap().framed
+        };
+        let settle = |nonce, price, tokens, total, voucher| provider.dispatch(&peer, &build(nonce, price, tokens, total, voucher), None);
+        let refused = |reply: Vec<u8>| -> String {
+            assert_eq!(reply[0], 0x01, "refused: {}", String::from_utf8_lossy(&reply[1..]));
+            String::from_utf8_lossy(&reply[1..]).into_owned()
+        };
+        // The serve, by the provider's own count: 1,234 input and 567 output tokens. At 0.10/0.40 a
+        // million, 351 micro-USDC.
+        provider.record_commitment([1; 16], "priced".into(), 567, Some(1_234), &peer, true, None);
+        assert!(refused(settle(1, crate::prices::Price { in_micros: 100_000, out_micros: 100_000 }, (1_234, 567), 181, (2, 181))).contains("isn't this seller's price"));
+        assert!(refused(settle(1, ours, (1_200, 567), 348, (2, 348))).contains("1200 input tokens; the engine counted 1234"));
+        assert!(refused(settle(1, ours, (1_234, 566), 351, (2, 351))).contains("566 output tokens; 567 were served"));
+        assert!(refused(settle(1, ours, (1_234, 567), 352, (2, 352))).contains("cumulative_amount_mismatch"), "a total that isn't what's owed");
+        assert!(refused(settle(1, ours, (1_234, 567), 351, (3, 351))).contains("voucher_signature"), "a voucher from another key");
+        assert!(refused(settle(1, ours, (1_234, 567), 351, (2, 350))).contains("voucher_signature"), "a voucher for another total");
+        assert_eq!(provider.channel_claim(&config.id), None, "nothing counted, and the serve isn't spent:");
+        let good = build(1, ours, (1_234, 567), 351, (2, 351));
+        let reply = provider.dispatch(&peer, &good, None);
+        assert_eq!(reply[0], 0x00, "co-signed: {}", String::from_utf8_lossy(&reply[1..]));
+        let claim = provider.channel_claim(&config.id).unwrap();
+        assert_eq!(claim.max_claimable, 351);
+        assert!(svm::verify_voucher(&claim.signature, &svm::Address(consumer_pub), &config.id, 351, 0), "what the program pays out on");
+        // Saved as it was counted: a restarted desk takes the count and voucher back.
+        let saved = std::fs::read_to_string(dir.path().join("seller.json")).unwrap();
+        assert!(saved.contains("\"charged\": \"351\"") && saved.contains(&claim.signature), "{saved}");
+        // The same request again (a retry): answered from the replay cache, counted once. A new
+        // receipt for the same serve is refused: the serve is settled.
+        assert_eq!(provider.dispatch(&peer, &good, None), reply);
+        // A buyer behind the count (it missed that reply) is told where the channel stands, with
+        // its own newest voucher as proof, so it can pay on top of it.
+        let behind = |reply: Vec<u8>| -> serde_json::Value {
+            assert_eq!(reply[0], 0x03, "behind: {}", String::from_utf8_lossy(&reply[1..]));
+            serde_json::from_slice(&reply[1..]).unwrap()
+        };
+        let corrective = behind(settle(1, ours, (1_234, 567), 351, (2, 351)));
+        assert_eq!(corrective["channelState"]["chargedCumulativeAmount"], "351");
+        assert_eq!(corrective["voucherState"]["signedMaxClaimable"], "351");
+        assert!(svm::verify_voucher(corrective["voucherState"]["signature"].as_str().unwrap(), &svm::Address(consumer_pub), &config.id, 351, 0));
+        assert_eq!(provider.channel_claim(&config.id).unwrap().max_claimable, 351);
+        // The next answer: 50 in, 100 out, 45 more. Its voucher must build on the 351 already owed.
+        provider.record_commitment([2; 16], "priced".into(), 100, Some(50), &peer, true, None);
+        assert_eq!(behind(settle(2, ours, (50, 100), 45, (2, 45)))["channelState"]["chargedCumulativeAmount"], "351", "a total that forgets the first answer");
+        assert_eq!(settle(2, ours, (50, 100), 396, (2, 396))[0], 0x00);
+        assert_eq!(provider.channel_claim(&config.id).unwrap().max_claimable, 396);
+        // An answer with no serve on record: the voucher checks out, the serve doesn't; nothing counted.
+        assert!(refused(settle(3, ours, (50, 100), 441, (2, 441))).contains("serve"));
+        assert_eq!(provider.channel_claim(&config.id).unwrap().max_claimable, 396);
+        // A model it doesn't price, and a channel it doesn't know.
+        assert!(refused(provider.dispatch(&peer, &{
+            let sign = |m: &[u8]| ed25519_dalek::Signer::sign(&consumer, m).to_bytes().to_vec();
+            let priced = openhydra_protocol::receipts::PricedCharge { in_per_mtok: 100_000, out_per_mtok: 400_000, charge: 1, channel: [9; 32], voucher: [0; 64] };
+            crate::receipt::sign_receipt_request(&sign, &provider_pub, &consumer_pub, "other", 5, [4; 16], now_unix_ms(), "", Some(1), None, None, Some(crate::receipt::PaidAnswer { completion_tokens: 1, priced }), None).unwrap().framed
+        }, None)).contains("has no price here"));
+        provider.record_commitment([5; 16], "priced".into(), 567, Some(1_234), &peer, true, None);
+        let sign = |m: &[u8]| ed25519_dalek::Signer::sign(&consumer, m).to_bytes().to_vec();
+        let unknown = openhydra_protocol::receipts::PricedCharge { in_per_mtok: 100_000, out_per_mtok: 400_000, charge: 351, channel: [9; 32], voucher: [0; 64] };
+        let req = crate::receipt::sign_receipt_request(&sign, &provider_pub, &consumer_pub, "priced", 1_801, [5; 16], now_unix_ms(), "", Some(351), None, None, Some(crate::receipt::PaidAnswer { completion_tokens: 567, priced: unknown }), None).unwrap();
+        assert!(refused(provider.dispatch(&peer, &req.framed, None)).contains("doesn't know that channel"));
+    }
+
+    /// The payment-channel gate: a priced model is served only to a consumer whose channel with this
+    /// provider can pay for the request's worst case; a model without a price, and this machine's
+    /// own gateway, aren't gated.
+    #[test]
+    fn a_priced_model_is_served_only_to_a_consumer_whose_channel_can_pay() {
+        use crate::paychan::{svm, wire};
+        let (dir, provider) = test_provider(StubAdapter);
+        let prices_file = dir.path().join("prices.json");
+        std::fs::write(&prices_file, r#"{"version":1,"models":{"priced":{"in_per_mtok":"1.00","out_per_mtok":"2.00"}}}"#).unwrap();
+        let offer = crate::paychan::seller::Offer { network: svm::NETWORK_DEVNET.into(), asset: svm::Address::parse(svm::USDC_DEVNET).unwrap(), pay_to: None, withdraw_delay: 3_600, min_deposit: 1_000, claim_at: 1 };
+        let rpc = crate::paychan::rpc::Rpc::new("http://127.0.0.1:9", crate::http::ReqwestClient::new().unwrap());
+        let seller = crate::paychan::seller::Seller::new(offer, crate::paychan::wallet::Wallet::from_key(wire::tests::key(11)), rpc, None).unwrap();
+        let terms = seller.requirements().check().unwrap();
+        let provider = provider.with_prices(crate::prices::Prices::start(prices_file).unwrap()).with_payment_channels(seller).with_self_consumer(Some("12D3KooWOwnGateway".into()));
+        let consumer = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let key = consumer.verifying_key().to_bytes();
+        let peer = provider.net.peer_id_from_ed25519_pubkey(&key).unwrap();
+        let req = |model: &str, max_tokens: Option<u32>| ServeRequest {
+            reply_to: peer.clone(),
+            model_ref: model.into(),
+            messages: vec![crate::adapter::ChatMessage { role: "user".into(), content: "x".repeat(1_000), ..Default::default() }],
+            max_tokens,
+            temperature: None,
+            tools: Vec::new(),
+            think: None,
+            nonce: [1; 16],
+            credential: None,
+            deterministic: None,
+            settlement_peg: None,
+            settlement_domain: None,
+            settlement_wallet: None,
+            stream_hold_ms: None,
+            stream_whole: false,
+            accepts: Vec::new(), card_proof: None,
+        };
+        let refusal = |r: Result<Option<PaymentReservation>, Vec<u8>>| -> String {
+            let frames = crate::serve::parse_response(&r.err().expect("refused")).unwrap();
+            match &frames[0] {
+                ServeChunk::Error(m) => m.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        // No channel: a priced model is refused (as a payment refusal), an unpriced one isn't.
+        let err = refusal(provider.payment_gate(&req("priced", Some(100)), &peer));
+        assert!(err.starts_with(crate::serve::PAYMENT_REFUSAL) && err.contains("open a payment channel"), "{err}");
+        assert!(provider.payment_gate(&req("free", Some(100)), &peer).is_ok());
+        assert!(provider.payment_gate(&req("priced", Some(100)), "12D3KooWOwnGateway").is_ok(), "this machine's own gateway");
+        // A channel with 2,000 in it: 1,000 prompt bytes and 100 output tokens may cost 1,200; 1,000
+        // output tokens may cost 3,000.
+        let channel_config = wire::ChannelConfig::for_terms(&terms, &wire::tests::who(1), &svm::Address(key), 1, 341_000_000);
+        let config = channel_config.check(&terms).unwrap();
+        let account = svm::Channel {
+            status: svm::ChannelStatus::Open,
+            salt: 1,
+            deposit: 2_000,
+            settled: 0,
+            payout_watermark: 0,
+            closure_started_at: 0,
+            payer_withdrawn_at: 0,
+            grace_period: 3_600,
+            distribution_hash: svm::whole_to(&terms.pay_to),
+            payer: config.seeds.payer,
+            payee: terms.fee_payer,
+            authorized_signer: svm::Address(key),
+            mint: config.seeds.mint,
+            rent_payer: terms.fee_payer,
+            open_slot: config.seeds.open_slot,
+        };
+        provider.seller().unwrap().observe(&channel_config, &account, now_unix_ms()).unwrap();
+        assert!(provider.payment_gate(&req("priced", Some(100)), &peer).is_ok());
+        let err = refusal(provider.payment_gate(&req("priced", Some(1_000)), &peer));
+        assert!(err.contains("has 2000 left") && err.contains("up to 3000") && err.contains("top it up"), "{err}");
+        // Closing: no more serves on it.
+        let mut closing = account;
+        closing.status = svm::ChannelStatus::Closing;
+        provider.seller().unwrap().observe(&channel_config, &closing, now_unix_ms()).unwrap();
+        assert!(refusal(provider.payment_gate(&req("priced", Some(100)), &peer)).contains("has 0 left"));
+    }
+
+    /// Sharing scheduler, stage 1: a paused provider withdraws what it last announced without asking
+    /// its engine (which may be stopped), announces nothing while paused or while its engine is
+    /// being warmed, and announces again only once warmed.
+    #[test]
+    fn a_paused_provider_withdraws_without_its_engine_and_announces_only_once_warm() {
+        struct Flaky {
+            down: Arc<std::sync::atomic::AtomicBool>,
+            asked: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl EngineAdapter for Flaky {
+            fn engine_name(&self) -> &'static str {
+                "stub"
+            }
+            fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                if self.down.load(Ordering::SeqCst) {
+                    return Err(AdapterError::Http("engine stopped".into()));
+                }
+                Ok(vec![DetectedModel {
+                    engine_ref: "m".into(), canonical_id: String::new(), family: String::new(), params: String::new(),
+                    quant: String::new(), size_bytes: 0, weight_digest: String::new(),
+                    tool_calling: Default::default(),
+                    decision: Default::default(),
+                }])
+            }
+            fn serve_stream(&self, _req: &InferenceRequest, _on_delta: &mut dyn FnMut(&str)) -> Result<ServeOutcome, AdapterError> {
+                Ok(ServeOutcome { tokens: 1, done: true, engine: Default::default(), tool_calls: Vec::new(), hit_token_limit: false })
+            }
+        }
+        openhydra_network::node::disable_mdns();
+        let (down, asked) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let stats = Arc::new(TransferStats::default());
+        let (dir, provider) = test_provider(Flaky { down: Arc::clone(&down), asked: Arc::clone(&asked) });
+        let policy_file = dir.path().join("share.json");
+        let mut policy = SharePolicy::share_list(["m"]);
+        policy.default_global_consent = Some(1);
+        policy.write_atomic(&policy_file).unwrap();
+        let provider = provider.with_stats(stats.clone()).with_share_policy_file(policy_file);
+        let now = now_unix_ms;
+
+        provider.announce_models_inner().unwrap();
+        assert_eq!(stats.share_snapshot().announced_models, vec!["m".to_string()]);
+        assert!(provider.last_announced.lock().unwrap().contains("m"));
+        let asked_before = asked.load(Ordering::SeqCst);
+
+        // Paused, with the engine stopped: withdrawn all the same, and the engine isn't asked.
+        down.store(true, Ordering::SeqCst);
+        stats.gate.pause(None);
+        assert_eq!(provider.announce_models_inner().unwrap(), 0);
+        assert_eq!(asked.load(Ordering::SeqCst), asked_before, "a closed pass doesn't ask the engine");
+        assert!(provider.last_announced.lock().unwrap().is_empty(), "nothing is announced");
+        assert!(stats.share_snapshot().announced_models.is_empty(), "and the Share view says so");
+        // 12 Dec 2026: what the engine serves is still what it reported last (`card export --model-dir`).
+        assert_eq!(stats.share_snapshot().served_models, vec!["m".to_string()], "served while shut: the last report");
+        assert!(provider.pending_withdrawals.lock().unwrap().contains_key("m"), "the withdrawal went out, and is repeated");
+        assert!(provider.swarm_models("00", true).is_empty(), "no group advert either");
+        // Later passes while paused announce nothing.
+        provider.announce_models_inner().unwrap();
+        assert!(provider.last_announced.lock().unwrap().is_empty());
+
+        // Resumed: still nothing until the engine has been warmed.
+        down.store(false, Ordering::SeqCst);
+        stats.gate.resume();
+        assert_eq!(provider.announce_models_inner().unwrap(), 0, "resumed but not warm: not announced");
+        assert!(provider.last_announced.lock().unwrap().is_empty());
+        assert_eq!(asked.load(Ordering::SeqCst), asked_before);
+        assert!(stats.gate.tick(now()), "the serve loop is told to warm the engine");
+        assert_eq!(provider.announce_models_inner().unwrap(), 0, "being warmed: still not announced");
+        stats.gate.warmed();
+        provider.announce_models_inner().unwrap();
+        assert!(provider.last_announced.lock().unwrap().contains("m"), "warm: announced again");
+        assert!(!provider.pending_withdrawals.lock().unwrap().contains_key("m"), "re-sharing cancels the pending withdrawal");
+    }
+
+    /// Sharing scheduler, stage 1, end to end over two nodes on this machine. With its one worker
+    /// taken, a provider says "busy" at once. Paused, it tells a consumer that understands it
+    /// "closed: paused" and any other "busy", and the answer it was giving finishes, every token.
+    /// A stop waits for that answer. Resumed, it warms the engine and serves again; stopping, it
+    /// says so.
+    #[test]
+    fn a_paused_provider_says_closed_finishes_what_runs_and_reopens() {
+        struct Slow(Arc<std::sync::atomic::AtomicUsize>);
+        impl EngineAdapter for Slow {
+            fn engine_name(&self) -> &'static str {
+                "stub"
+            }
+            fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
+                Ok(vec![])
+            }
+            fn serve_stream(&self, _req: &InferenceRequest, on_delta: &mut dyn FnMut(&str)) -> Result<ServeOutcome, AdapterError> {
+                for i in 0..12 {
+                    std::thread::sleep(Duration::from_millis(80));
+                    on_delta(&format!("t{i} "));
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(ServeOutcome { tokens: 12, done: true, engine: Default::default(), tool_calls: Vec::new(), hit_token_limit: false })
+            }
+        }
+        openhydra_network::node::disable_mdns();
+        let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stats = Arc::new(TransferStats::default());
+        let (_pdir, provider) = test_provider(Slow(Arc::clone(&made)));
+        let provider = Arc::new(provider.with_shared_models(["m"]).with_stats(Arc::clone(&stats)));
+        let provider_id = provider.net.libp2p_peer_id().to_string();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let addr = loop {
+            let found = provider.net.status().unwrap().listen_addrs.into_iter().find(|a| a.starts_with("/ip4/127.0.0.1/tcp/"));
+            match found {
+                Some(a) => break a,
+                None if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                None => panic!("no loopback listen address within 10 s"),
+            }
+        };
+        {
+            // One worker: a second request while one runs finds every worker taken.
+            let p = Arc::clone(&provider);
+            std::thread::spawn(move || p.run_inbound(Duration::from_millis(20), Duration::from_secs(3600), 1));
+        }
+        let cdir = tempfile::tempdir().unwrap();
+        let cnet = openhydra_network::handle::NetworkHandle::start(openhydra_network::node::NodeConfig {
+            identity_path: cdir.path().join("id.key"),
+            listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".into()],
+            bootstrap_peers: vec![],
+            enable_peer_relay: false,
+            enable_connection_reversal: false,
+            pcp_gateway: None,
+            public_relays: openhydra_network::relay::PublicRelays::Off,
+            reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+            consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+            provides: false,
+        })
+        .unwrap();
+        cnet.pin_peer_addrs(&provider_id, &[addr]).unwrap();
+        cnet.proxy_forward_timeout(provider_id.clone(), vec![OWN_MODELS_REQUEST], Duration::from_secs(10)).unwrap();
+        let consumer_id = cnet.libp2p_peer_id().to_string();
+        let consumer = crate::consumer::ConsumerNode::new(cnet);
+        let request = |nonce: u8, understands_closed: bool| ServeRequest {
+            reply_to: consumer_id.clone(),
+            model_ref: "m".into(),
+            messages: vec![crate::adapter::ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }],
+            max_tokens: Some(64),
+            temperature: None,
+            tools: Vec::new(),
+            think: None,
+            nonce: [nonce; 16],
+            credential: None,
+            deterministic: None,
+            settlement_peg: None,
+            settlement_domain: None,
+            settlement_wallet: None,
+            stream_hold_ms: Some(10_000),
+            stream_whole: false,
+            accepts: if understands_closed { vec![crate::serve::ACCEPTS_CLOSED.to_string()] } else { Vec::new() }, card_proof: None,
+        };
+        let expected: String = (0..12).map(|i| format!("t{i} ")).collect();
+        let now = crate::swarms::now_unix_ms;
+        let gate = &stats.gate;
+        let wait_for = |what: &str, cond: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !cond() {
+                assert!(std::time::Instant::now() < deadline, "{what}: not within 10 s (gate {:?})", gate.view(now()));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| {
+                let mut text = String::new();
+                let out = consumer.exchange(&provider_id, &request(41, true), &|| false, &mut |d| text.push_str(d));
+                (out.result.map(|_| ()), text)
+            });
+            wait_for("the first answer is being given", &|| made.load(Ordering::SeqCst) >= 2);
+            wait_for("the serve loop counts it as in flight", &|| gate.view(now()).in_flight >= 1);
+
+            // Busy at once: the one worker is taken, so the next request is told so now, not queued.
+            let asked = std::time::Instant::now();
+            let out = consumer.exchange(&provider_id, &request(42, true), &|| false, &mut |_| {});
+            assert!(matches!(out.result, Err(AdapterError::Overloaded(_))), "{:?}", out.result);
+            assert!(asked.elapsed() < Duration::from_millis(500), "told at once, not after a wait in a queue ({:?})", asked.elapsed());
+            assert!(made.load(Ordering::SeqCst) < 12, "the first answer was still being given");
+
+            // Paused while it answers.
+            gate.pause(None);
+            let out = consumer.exchange(&provider_id, &request(43, true), &|| false, &mut |_| {});
+            match &out.result {
+                Err(AdapterError::Closed(reason)) => assert_eq!(reason, "paused"),
+                other => panic!("a consumer that understands \"closed\" is told so: {other:?}"),
+            }
+            let out = consumer.exchange(&provider_id, &request(44, false), &|| false, &mut |_| {});
+            assert!(matches!(out.result, Err(AdapterError::Overloaded(_))), "an older consumer is told \"busy\": {:?}", out.result);
+            assert!(!gate.drained(now()), "a stop now would wait for the answer in flight");
+
+            // What was running finishes, every token.
+            let (result, text) = running.join().unwrap();
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(text, expected, "the answer being given when it paused finished");
+        });
+
+        // Nothing in flight once it has been read to the end: a stop would now go through.
+        wait_for("drained", &|| gate.drained(now()));
+        assert_eq!(gate.view(now()).state, "paused");
+
+        // Paused is about sharing: this machine's own gateway is still served.
+        let own = provider.net.libp2p_peer_id().to_string();
+        assert!(provider.gate_refusal(&request(47, true), "m", &consumer_id).is_some());
+        assert!(provider.gate_refusal(&request(47, true), "m", &own).is_none(), "its user's own chats go on while it is paused");
+
+        // Resumed: the engine is warmed, then it serves again.
+        gate.resume();
+        wait_for("open again", &|| gate.view(now()).state == "open");
+        let mut text = String::new();
+        let out = consumer.exchange(&provider_id, &request(45, true), &|| false, &mut |d| text.push_str(d));
+        assert!(out.result.is_ok(), "{:?}", out.result.err());
+        assert_eq!(text, expected);
+
+        // Stopping says so.
+        gate.stop();
+        let out = consumer.exchange(&provider_id, &request(46, true), &|| false, &mut |_| {});
+        match &out.result {
+            Err(AdapterError::Closed(reason)) => assert_eq!(reason, "stopping"),
+            other => panic!("{other:?}"),
+        }
+        assert!(provider.gate_refusal(&request(47, true), "m", &own).is_some(), "stopping refuses its own gateway too");
+    }
+    // ── Holder cards on the provider (cards-access L4, 9 Dec 2026) ──
+    mod holder_tests {
+        use super::*;
+        use openhydra_network::card::HolderSecret;
+
+        const M: &str = "qwen2.5:0.5b";
+        const OTHER: &str = "other:1b";
+        const UNSHARED: &str = "secret:1b";
+        /// A model whose name prices it well above the floor (Large), shared to card holders only.
+        const BIG: &str = "qwen2.5:72b";
+
+        struct Rig {
+            _dir: tempfile::TempDir,
+            provider: Arc<Provider<StubAdapter>>,
+            made: PathBuf,
+            uses: PathBuf,
+            links_key: PathBuf,
+            id: openhydra_network::identity::Identity,
+        }
+
+        fn det(r: &str) -> DetectedModel {
+            DetectedModel { engine_ref: r.into(), canonical_id: String::new(), family: String::new(), params: String::new(), quant: String::new(), size_bytes: 0, weight_digest: String::new(), tool_calling: Default::default(), decision: Default::default() }
+        }
+
+        fn rig() -> Rig {
+            rig_with(|p| p, &[])
+        }
+
+        /// [`rig`] with `wrap` applied to the provider before it is shared, and `public` shared to
+        /// everyone (Global, agreed) beside the holder-only models.
+        fn rig_with(wrap: impl FnOnce(Provider<StubAdapter>) -> Provider<StubAdapter>, public: &[&str]) -> Rig {
+            use crate::share_policy::Scope;
+            let (dir, provider) = test_provider(StubAdapter);
+            let id = openhydra_network::identity::Identity::load_or_create(&dir.path().join("id.key")).unwrap();
+            let made = dir.path().join("made-cards.json");
+            let uses = dir.path().join("card-uses.json");
+            let links_key = dir.path().join("card-links.key");
+            let mut policy = SharePolicy::share_list([M, OTHER, BIG].iter().chain(public).copied());
+            policy.scopes.insert(M.into(), Scope::Holder);
+            policy.scopes.insert(OTHER.into(), Scope::Holder);
+            policy.scopes.insert(BIG.into(), Scope::Holder);
+            // Shared to everyone with the operator's agreement (without it a Global model isn't).
+            for m in public {
+                policy.scopes.insert(m.to_string(), Scope::Global);
+                policy.global_consent.insert(m.to_string(), 1);
+            }
+            policy.normalize_holder_bindings();
+            let mut provider = wrap(provider.with_made_cards_file(made.clone(), uses.clone()));
+            provider.policy = PolicyWatcher::r#static(policy);
+            provider.detected.lock().unwrap().extend([M, OTHER, BIG, UNSHARED].iter().chain(public).map(|m| (m.to_string(), det(m))));
+            *provider.public_names.lock().unwrap() = PublicNames::from_engine_refs([M, OTHER, BIG, UNSHARED].iter().chain(public).copied());
+            Rig { _dir: dir, provider: Arc::new(provider), made, uses, links_key, id }
+        }
+
+        /// A holder card for `model` made by the rig, kept active, valid from `signed_at` for `ttl`.
+        fn card(r: &Rig, model: &str, signed_at: u64, ttl_secs: u64) -> (openhydra_network::card::Card, HolderSecret) {
+            let salt = crate::made_cards::new_card_salt();
+            let secret = crate::made_cards::derive_secret(&r.links_key, &salt).unwrap();
+            let mut c = crate::cards::build_card(&det(model), model, &r.id.openhydra_peer_id, signed_at, ttl_secs, Default::default(), None, None);
+            c.holder_key = secret.public_key_hex();
+            let c = openhydra_network::card::sign_card(c, &r.id.keypair).unwrap();
+            crate::made_cards::record_holder(&r.made, &c, &salt, signed_at).unwrap();
+            // What the watcher does within a quarter of a second.
+            r.provider.holders.refresh();
+            (c, secret)
+        }
+
+        fn consumer() -> String {
+            let d = tempfile::tempdir().unwrap();
+            openhydra_network::identity::Identity::generate(&d.path().join("c.key")).unwrap().libp2p_peer_id.to_string()
+        }
+
+        fn request(model: &str, consumer: &str, nonce: [u8; 16], proof: Option<crate::serve::CardProof>, closed: bool) -> ServeRequest {
+            ServeRequest {
+                reply_to: consumer.into(), model_ref: model.into(), messages: vec![], max_tokens: Some(8), temperature: None, tools: Vec::new(), think: None, nonce,
+                credential: None, deterministic: None, settlement_peg: None, settlement_domain: None, settlement_wallet: None, stream_hold_ms: None, stream_whole: false,
+                accepts: if closed { vec![crate::serve::ACCEPTS_CLOSED.to_string()] } else { Vec::new() },
+                card_proof: proof,
+            }
+        }
+
+        fn proof(secret: &HolderSecret, provider: &str, consumer: &str, model: &str, nonce: &[u8; 16]) -> crate::serve::CardProof {
+            crate::serve::CardProof::sign(secret, provider, consumer, model, nonce).unwrap()
+        }
+
+        /// The buffered reply's bytes.
+        fn buffered(r: &Rig, from: &str, req: &ServeRequest) -> Vec<u8> {
+            let mut data = vec![SERVE_REQUEST];
+            data.extend_from_slice(&req.encode());
+            r.provider.dispatch(from, &data, Some(req.clone()))
+        }
+
+        /// The stream open's reply bytes (what the consumer receives for the open).
+        fn streamed(r: &Rig, from: &str, req: &ServeRequest) -> Vec<u8> {
+            let mut data = vec![SERVE_STREAM];
+            data.extend_from_slice(&req.encode());
+            let id = format!("rid-{}", hex::encode(req.nonce));
+            r.provider.clone().run_stream_job(id.clone(), from.into(), data, 4, std::time::Instant::now());
+            let sent = r.provider.sent_replies.lock().unwrap();
+            sent.iter().rev().find(|(i, _)| *i == id).map(|(_, b)| b.clone()).expect("the open was answered")
+        }
+
+        fn now() -> u64 {
+            now_unix_ms()
+        }
+
+        /// THE refusal-parity test (D21): unknown model, unshared, no proof, unknown card, bad proof,
+        /// cancelled, expired, wrong model and wrong provider all get exactly the same bytes, on the
+        /// streaming and the buffered path, for a consumer that understands "closed" and one that
+        /// doesn't; and they are the bytes of a model this provider doesn't share.
+        #[test]
+        fn every_holder_failure_gets_the_same_bytes_as_an_unshared_model() {
+            let r = rig();
+            let me = r.provider.net.libp2p_peer_id().to_string();
+            let t = now();
+            let (good, key) = card(&r, M, t - 1_000, 3600);
+            let (cancelled, ckey) = card(&r, M, t - 1_000, 3600);
+            crate::made_cards::cancel(&r.made, &cancelled.holder_key, None, t).unwrap();
+            r.provider.holders.refresh();
+            let (_expired, ekey) = card(&r, M, t - 10_000, 2); // expired 8 s ago
+            let (_other, okey) = card(&r, OTHER, t - 1_000, 3600);
+            let stranger_key = HolderSecret::generate();
+            let _ = good;
+            let c = consumer();
+            for closed in [false, true] {
+                let mut n = 0u8;
+                let mut nonce = || {
+                    n += 1;
+                    [n, closed as u8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]
+                };
+                let mut cases: Vec<(&str, ServeRequest)> = Vec::new();
+                let nn = nonce();
+                cases.push(("unknown model", request("nonexistent:1b", &c, nn, None, closed)));
+                let nn = nonce();
+                cases.push(("unshared", request(UNSHARED, &c, nn, Some(proof(&key, &me, &c, UNSHARED, &nn)), closed)));
+                let nn = nonce();
+                cases.push(("no proof", request(M, &c, nn, None, closed)));
+                let nn = nonce();
+                cases.push(("unknown card", request(M, &c, nn, Some(proof(&stranger_key, &me, &c, M, &nn)), closed)));
+                let nn = nonce();
+                let mut bad = proof(&key, &me, &c, M, &nn);
+                bad.sig = proof(&key, &me, &c, M, &[0xee; 16]).sig;
+                cases.push(("bad proof", request(M, &c, nn, Some(bad), closed)));
+                let nn = nonce();
+                cases.push(("cancelled", request(M, &c, nn, Some(proof(&ckey, &me, &c, M, &nn)), closed)));
+                let nn = nonce();
+                cases.push(("expired", request(M, &c, nn, Some(proof(&ekey, &me, &c, M, &nn)), closed)));
+                let nn = nonce();
+                cases.push(("wrong model", request(M, &c, nn, Some(proof(&okey, &me, &c, M, &nn)), closed)));
+                let nn = nonce();
+                cases.push(("wrong provider", request(M, &c, nn, Some(proof(&key, "12D3KooWAnotherProvider", &c, M, &nn)), closed)));
+                let base_req = request("nonexistent:1b", &c, [0; 16], None, closed);
+                let expected_buffered = Provider::<StubAdapter>::generic_refusal(&base_req);
+                let expected_stream = FetchChunksResponse::Chunks { framed: expected_buffered.clone(), next_offset: 1, done: true }.encode();
+                for (what, req) in &cases {
+                    assert_eq!(buffered(&r, &c, req), expected_buffered, "buffered, {what}, closed={closed}");
+                    assert_eq!(streamed(&r, &c, req), expected_stream, "stream, {what}, closed={closed}");
+                }
+                // The control: a valid proof is admitted on both paths.
+                let nn = nonce();
+                let ok = request(M, &c, nn, Some(proof(&key, &me, &c, M, &nn)), closed);
+                let reply = buffered(&r, &c, &ok);
+                assert_ne!(reply, expected_buffered);
+                assert!(parse_response(&reply).unwrap().iter().any(|f| matches!(f, ServeChunk::Delta(d) if d.contains("Hello"))), "served");
+                let nn = nonce();
+                let ok = request(M, &c, nn, Some(proof(&key, &me, &c, M, &nn)), closed);
+                assert_ne!(streamed(&r, &c, &ok), expected_stream);
+                assert!(r.provider.streams.lock().unwrap().contains_key(&nn), "the stream exists");
+            }
+            // No holder refusal counted as a group refusal.
+            assert!(r.provider.stats.as_ref().is_none_or(|s| s.swarm_refusals.load(Ordering::Relaxed) == 0));
+        }
+
+        /// Each field the proof binds, changed, fails; the right one passes.
+        #[test]
+        fn a_proof_is_bound_to_provider_consumer_model_nonce_and_key() {
+            let r = rig();
+            let me = r.provider.net.libp2p_peer_id().to_string();
+            let t = now();
+            let (c1, key) = card(&r, M, t - 1_000, 3600);
+            let c = consumer();
+            let nonce = [9u8; 16];
+            let admit = |p: &crate::serve::CardProof, from: &str, model: &str, nonce: &[u8; 16]| r.provider.holders.admit(Some(p), &me, from, model, M, nonce, t);
+            let good = proof(&key, &me, &c, M, &nonce);
+            assert_eq!(admit(&good, &c, M, &nonce), Some(c1.holder_key.clone()));
+            assert!(admit(&proof(&key, "12D3KooWOther", &c, M, &nonce), &c, M, &nonce).is_none(), "provider");
+            assert!(admit(&good, &consumer(), M, &nonce).is_none(), "consumer (a relay replaying it)");
+            assert!(admit(&proof(&key, &me, &c, "qwen2.5:7b", &nonce), &c, M, &nonce).is_none(), "model as sent");
+            assert!(admit(&good, &c, M, &[8u8; 16]).is_none(), "nonce");
+            let mut swapped = good.clone();
+            swapped.holder_key = HolderSecret::generate().public_key_hex();
+            assert!(admit(&swapped, &c, M, &nonce).is_none(), "key");
+            let mut junk = good.clone();
+            junk.sig = "not base64!".into();
+            assert!(admit(&junk, &c, M, &nonce).is_none(), "a damaged signature");
+            // Exactly one signature check whatever is wrong (an unknown key is checked against a
+            // dummy one), so the time taken tells nothing.
+            let checks = |p: &crate::serve::CardProof| {
+                let before = crate::holder_gate::VERIFIES.with(|v| v.get());
+                let _ = admit(p, &c, M, &nonce);
+                crate::holder_gate::VERIFIES.with(|v| v.get()) - before
+            };
+            assert_eq!(checks(&good), 1);
+            assert_eq!(checks(&swapped), 1, "an unknown card");
+            assert_eq!(checks(&junk), 1, "a damaged signature");
+        }
+
+        /// D8: a cancel takes effect at the next check (one reload); own peers always pass.
+        #[test]
+        fn a_cancelled_card_is_refused_at_once_and_own_peers_pass() {
+            let r = rig();
+            let me = r.provider.net.libp2p_peer_id().to_string();
+            let t = now();
+            let (c1, key) = card(&r, M, t - 1_000, 3600);
+            let c = consumer();
+            let req = |n: u8| {
+                let nonce = [n; 16];
+                request(M, &c, nonce, Some(proof(&key, &me, &c, M, &nonce)), true)
+            };
+            assert_eq!(r.provider.scope_refusal(&req(1), M, &c).ok().flatten(), Some(c1.holder_key.clone()));
+            crate::made_cards::cancel(&r.made, &c1.holder_key, None, t).unwrap();
+            // The watcher reads the change within about a second; requests never read the file.
+            let started = std::time::Instant::now();
+            let mut n = 10u8;
+            while r.provider.scope_refusal(&req(n), M, &c).is_ok() {
+                assert!(started.elapsed() < std::time::Duration::from_millis(1_500), "a cancel takes effect within about a second");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                n += 1;
+            }
+            assert!(r.provider.scope_refusal(&req(2), M, &c).is_err(), "refused from then on");
+            assert!(r.provider.scope_refusal(&request(M, &me, [3; 16], None, true), M, &me).is_ok(), "this machine needs no card");
+            // A list that can't be read: no card is accepted (fail closed), and it is left as it is.
+            std::fs::write(&r.made, "{ damaged").unwrap();
+            r.provider.holders.refresh();
+            assert!(r.provider.scope_refusal(&req(4), M, &c).is_err());
+            assert_eq!(std::fs::read_to_string(&r.made).unwrap(), "{ damaged", "never set aside by the provider");
+        }
+
+        /// Live run 10 Dec, defect 1: greedy requests made with a card that works as a key, by a
+        /// consumer with audits and replay on, over a real connection. Nothing but the person's own
+        /// requests reaches the card's computer with the proof: its use count equals them exactly.
+        #[test]
+        fn live1210_key_card_use_counts_equal_the_persons_requests() {
+            openhydra_network::node::disable_mdns();
+            let r = rig();
+            let provider_id = r.provider.net.libp2p_peer_id().to_string();
+            let (c1, key) = card(&r, M, now() - 1_000, 3600);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let addr = loop {
+                match r.provider.net.status().unwrap().listen_addrs.into_iter().find(|a| a.starts_with("/ip4/127.0.0.1/tcp/")) {
+                    Some(a) => break a,
+                    None if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                    None => panic!("no loopback listen address within 10 s"),
+                }
+            };
+            {
+                let p = Arc::clone(&r.provider);
+                std::thread::spawn(move || p.run_inbound(Duration::from_millis(20), Duration::from_secs(3600), 4));
+            }
+            let cdir = tempfile::tempdir().unwrap();
+            let cnet = openhydra_network::handle::NetworkHandle::start(openhydra_network::node::NodeConfig {
+                identity_path: cdir.path().join("id.key"),
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".into()],
+                bootstrap_peers: vec![],
+                enable_peer_relay: false,
+                enable_connection_reversal: false,
+                pcp_gateway: None,
+                public_relays: openhydra_network::relay::PublicRelays::Off,
+                reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+                consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+                provides: false,
+            })
+            .unwrap();
+            cnet.pin_peer_addrs(&provider_id, &[addr]).unwrap();
+            let cards = cdir.path().join("cards.json");
+            crate::cards::add_card_link(&cards, &openhydra_network::card::CardLink { card: c1.clone(), holder_secret: Some(key) }, now()).unwrap();
+            let consumer = Arc::new(
+                crate::consumer::ConsumerNode::new(cnet).with_cards(Some(crate::cards::CardStore::new(cards))).with_audit_replay(true),
+            );
+            const N: u64 = 24;
+            for i in 0..N {
+                let msg = crate::adapter::ChatMessage { role: "user".into(), content: format!("my private question {i}"), ..Default::default() };
+                consumer
+                    .complete(M, vec![msg], Some(8), Some(0.0), Vec::new(), None, None, None, None, false, &|| false, &mut |_| {})
+                    .unwrap_or_else(|e| panic!("request {i}: {e}"));
+            }
+            // Any audit started in the background has had time to reach the provider.
+            std::thread::sleep(Duration::from_secs(4));
+            let uses = r.provider.card_uses.snapshot();
+            assert_eq!(uses.get(&c1.holder_key).map(|u| u.total), Some(N), "the card's uses are exactly the person's requests");
+        }
+
+        /// A provider that keeps a ledger, answering on loopback, and a gateway (with its own ledger
+        /// and stats) that knows it only through the card `link` (the network announces nothing).
+        /// Returns the provider's stats and the gateway's, with the gateway.
+        fn card_only_pair(
+            public: &[&str],
+        ) -> (Rig, Arc<TransferStats>, tempfile::TempDir, Arc<TransferStats>, impl Fn(openhydra_network::card::CardLink) -> Arc<crate::consumer::ConsumerNode>) {
+            openhydra_network::node::disable_mdns();
+            let pstats = Arc::new(TransferStats::default());
+            let ps = Arc::clone(&pstats);
+            let r = rig_with(move |p| p.with_stats(ps).with_store(Store::open_in_memory().unwrap()), public);
+            let provider_id = r.provider.net.libp2p_peer_id().to_string();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let addr = loop {
+                match r.provider.net.status().unwrap().listen_addrs.into_iter().find(|a| a.starts_with("/ip4/127.0.0.1/tcp/")) {
+                    Some(a) => break a,
+                    None if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                    None => panic!("no loopback listen address within 10 s"),
+                }
+            };
+            {
+                let p = Arc::clone(&r.provider);
+                std::thread::spawn(move || p.run_inbound(Duration::from_millis(20), Duration::from_secs(3600), 4));
+            }
+            let cdir = tempfile::tempdir().unwrap();
+            let cstats = Arc::new(TransferStats::default());
+            let (cpath, cs) = (cdir.path().to_path_buf(), Arc::clone(&cstats));
+            let gateway = move |link: openhydra_network::card::CardLink| {
+                let cnet = openhydra_network::handle::NetworkHandle::start(openhydra_network::node::NodeConfig {
+                    identity_path: cpath.join("id.key"),
+                    listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".into()],
+                    // A network to look the model up on (with none the lookup fails outright): the
+                    // provider's own node, which announces nothing here, so the card is the route.
+                    bootstrap_peers: vec![format!("{addr}/p2p/{provider_id}")],
+                    enable_peer_relay: false,
+                    enable_connection_reversal: false,
+                    pcp_gateway: None,
+                    public_relays: openhydra_network::relay::PublicRelays::Off,
+                    reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+                    consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+                    provides: false,
+                })
+                .unwrap();
+                cnet.pin_peer_addrs(&provider_id, std::slice::from_ref(&addr)).unwrap();
+                let cards = cpath.join("cards.json");
+                crate::cards::add_card_link(&cards, &link, now_unix_ms()).unwrap();
+                Arc::new(
+                    crate::consumer::ConsumerNode::with_store(cnet, Store::open_in_memory().unwrap())
+                        .with_stats(Arc::clone(&cs))
+                        .with_cards(Some(crate::cards::CardStore::new(cards))),
+                )
+            };
+            (r, pstats, cdir, cstats, gateway)
+        }
+
+        /// Wait (10 s at most) until the provider has ledgered `n` receipts and booked them (the
+        /// counters follow the store write).
+        fn ledgered(r: &Rig, n: u64) -> u64 {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let got = r.provider.store.as_ref().unwrap().receipt_count().unwrap();
+                let booked = r.provider.stats.as_ref().unwrap().receipts_ledgered.load(Ordering::Relaxed);
+                if got.min(booked) >= n || std::time::Instant::now() >= deadline {
+                    return got;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        /// Item 1 (11 Dec 2026; live run 10 Dec, report A): an answer through a key card leaves a
+        /// co-signed receipt on both sides and books the same credit on both, as any answer does,
+        /// at the trust-capped size a computer new to the gateway gets. Before the fix the route
+        /// carried no provider key, so the gateway never asked for the receipt.
+        #[test]
+        fn item1_a_key_card_answer_is_receipted_and_credited_on_both_sides() {
+            let (r, pstats, _cdir, cstats, gateway) = card_only_pair(&[]);
+            let (c1, key) = card(&r, M, now() - 1_000, 3600);
+            let consumer = gateway(openhydra_network::card::CardLink { card: c1.clone(), holder_secret: Some(key) });
+            let msg = crate::adapter::ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() };
+            consumer.complete(M, vec![msg], Some(8), Some(0.0), Vec::new(), None, None, None, None, false, &|| false, &mut |_| {}).expect("served");
+            assert_eq!(ledgered(&r, 1), 1, "the provider ledgered the answer's receipt");
+            assert_eq!(pstats.receipts_ledgered.load(Ordering::Relaxed), 1);
+            let earned = pstats.credits_earned.load(Ordering::Relaxed);
+            // Booked at a computer-new-to-it ×1 (the trust cap), on both sides alike.
+            assert_eq!(earned, openhydra_protocol::weight::credits_at_tier(openhydra_protocol::weight::CostTier::Nano, 5));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while cstats.credits_spent.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(cstats.credits_spent.load(Ordering::Relaxed), earned, "the gateway booked what the provider did");
+            assert_eq!(r.provider.credit.lock().unwrap().len(), 1, "the gateway's give/take tally");
+            // Still exactly one use of the card: the receipt is no use.
+            assert_eq!(r.provider.card_uses.snapshot().get(&c1.holder_key).map(|u| u.total), Some(1));
+        }
+
+        /// Review finding 1 (11 Dec 2026): a gateway that trusts a provider on its public route for a
+        /// model (served well, passed audits) and also holds a key card from it for the same name.
+        /// The key card's answers are never audited, so they are paid at the floor (×1, a computer
+        /// new to the gateway) whatever the public route earned, on both sides alike, and they leave
+        /// the public route's record untouched (kept in a record of their own).
+        #[test]
+        fn review1_a_key_card_answer_is_paid_at_the_floor_and_keeps_out_of_the_public_record() {
+            use openhydra_protocol::weight::{credits_at_tier, CostTier};
+            let (r, pstats, _cdir, cstats, gateway) = card_only_pair(&[]);
+            let (c1, key) = card(&r, BIG, now() - 1_000, 3600);
+            let consumer = gateway(openhydra_network::card::CardLink { card: c1.clone(), holder_secret: Some(key) });
+            let state = crate::consumer::provider_state_id(&c1.openhydra_peer_id, &c1.public_key);
+            let seeded_at = now() - 60_000;
+            consumer.earn_public_standing_for_test(&state, BIG, seeded_at);
+            let public_tier = consumer.authenticity_for_test(&state, BIG);
+            assert_eq!(public_tier, openhydra_protocol::trust::AuthenticityTier::ReputationRedundant, "earned on the public route");
+            let public_updated = consumer.standing_updated_at_for_test(&state, BIG);
+            let msg = crate::adapter::ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() };
+            consumer.complete(BIG, vec![msg], Some(8), Some(0.0), Vec::new(), None, None, None, None, false, &|| false, &mut |_| {}).expect("served");
+            assert_eq!(ledgered(&r, 1), 1, "the provider ledgered the answer's receipt");
+            let earned = pstats.credits_earned.load(Ordering::Relaxed);
+            assert_eq!(earned, credits_at_tier(CostTier::Nano, 5),"the provider booked the floor, not the public route's tier");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while cstats.credits_spent.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(cstats.credits_spent.load(Ordering::Relaxed), earned, "the gateway booked what the provider did");
+            // The public route's record didn't move: the unaudited answer counted elsewhere.
+            assert_eq!(consumer.standing_updated_at_for_test(&state, BIG), public_updated, "the public record is untouched");
+            assert_eq!(consumer.authenticity_for_test(&state, BIG), public_tier);
+            let own = crate::consumer::key_card_standing_id(&state);
+            assert!(consumer.standing_updated_at_for_test(&own, BIG).is_some(), "the key card's answers have a record of their own");
+            assert_eq!(consumer.authenticity_for_test(&own, BIG), openhydra_protocol::trust::AuthenticityTier::SelfReported);
+        }
+
+        /// Item 1: a public card's provider the gateway didn't find on the network (a card-only
+        /// route) is receipted and credited too.
+        #[test]
+        fn item1_a_card_only_public_route_is_receipted_and_credited_on_both_sides() {
+            const PUB: &str = "public:1b";
+            let (r, pstats, _cdir, cstats, gateway) = card_only_pair(&[PUB]);
+            let c = crate::cards::build_card(&det(PUB), PUB, &r.id.openhydra_peer_id, now() - 1_000, 3_600, Default::default(), None, None);
+            let c = openhydra_network::card::sign_card(c, &r.id.keypair).unwrap();
+            let consumer = gateway(openhydra_network::card::CardLink { card: c, holder_secret: None });
+            let msg = crate::adapter::ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() };
+            consumer.complete(PUB, vec![msg], Some(8), Some(0.0), Vec::new(), None, None, None, None, false, &|| false, &mut |_| {}).expect("served");
+            assert_eq!(ledgered(&r, 1), 1, "the provider ledgered the answer's receipt");
+            let earned = pstats.credits_earned.load(Ordering::Relaxed);
+            assert!(earned > 0);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while cstats.credits_spent.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // A sampled audit of this public route finds nobody to compare it with (the network
+            // lists no other provider) and so sends nothing: the only serve is the user's. (It used
+            // to probe the provider anyway, a second paid serve that raced this check.)
+            assert_eq!(cstats.credits_spent.load(Ordering::Relaxed), earned, "the gateway booked what the provider did");
+            assert_eq!(r.provider.store.as_ref().unwrap().receipt_count().unwrap(), 1, "one receipt: the user's answer");
+        }
+
+        const H1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        const H2: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+        /// A holder card for `model` describing `described` (its canonical id, digest, tool-calling).
+        fn card_describing(r: &Rig, model: &str, described: &DetectedModel) -> (openhydra_network::card::Card, HolderSecret) {
+            let salt = crate::made_cards::new_card_salt();
+            let secret = crate::made_cards::derive_secret(&r.links_key, &salt).unwrap();
+            let mut c = crate::cards::build_card(described, model, &r.id.openhydra_peer_id, now() - 1_000, 3_600, Default::default(), None, None);
+            c.holder_key = secret.public_key_hex();
+            c.capability.tool_calling = described.tool_calling.card_statement();
+            let c = openhydra_network::card::sign_card(c, &r.id.keypair).unwrap();
+            crate::made_cards::record_holder(&r.made, &c, &salt, now() - 1_000).unwrap();
+            r.provider.holders.refresh();
+            (c, secret)
+        }
+
+        /// Item 7 (11 Dec 2026): the provider states what it now serves under the name only to a
+        /// consumer that asks, on the answer's terminal frame; a request that doesn't ask (every older
+        /// gateway) gets the frame exactly as before.
+        #[test]
+        fn item7_the_statement_rides_the_answer_only_when_asked() {
+            let r = rig();
+            let me = r.provider.net.libp2p_peer_id().to_string();
+            let then = DetectedModel { canonical_id: "qwen2/0.5b/q4_k_m/abc".into(), weight_digest: H1.into(), ..det(M) };
+            let (_c, key) = card_describing(&r, M, &then);
+            r.provider.detected.lock().unwrap().insert(M.into(), DetectedModel { weight_digest: H2.into(), tool_calling: crate::adapter::ToolEvidence::NotReported, ..then.clone() });
+            let c = consumer();
+            let done = |nonce: [u8; 16], ask: bool| {
+                let mut req = request(M, &c, nonce, Some(proof(&key, &me, &c, M, &nonce)), true);
+                if ask {
+                    req.accepts.push(crate::serve::ACCEPTS_STATEMENT.into());
+                }
+                let chunks = crate::serve::parse_response(&buffered(&r, &c, &req)).unwrap();
+                match chunks.last() {
+                    Some(ServeChunk::Done { metrics, .. }) => metrics.clone(),
+                    other => panic!("{other:?}"),
+                }
+            };
+            assert_eq!(done([1u8; 16], false).statement, None, "not asked: not stated");
+            let st = done([2u8; 16], true).statement.expect("asked: stated");
+            assert_eq!(st.weight_hash, H2);
+            assert_eq!(st.canonical_id, "qwen2/0.5b/q4_k_m/abc");
+            // "Not reported" names engines, so it never leaves (review finding 2): not stated.
+            assert_eq!(st.tool_calling, crate::adapter::ToolEvidence::Unknown);
+            assert!(st.source.is_empty(), "no source typed or found");
+            // Never an engine's name: the statement is the facts, nothing else.
+            let wire = serde_json::to_value(&st).unwrap();
+            assert_eq!(wire.as_object().unwrap().keys().cloned().collect::<Vec<_>>(), ["canonical_id", "weight_hash"]);
+        }
+
+        /// Review finding 2 (11 Dec 2026): the statement goes in full only with a key card's proof (or
+        /// a group's credential, or to this machine); anyone else asking about a public model gets
+        /// only what the provider already publishes for it (the announced record's description and
+        /// source, and the weights fingerprint only when the model-info answer gives it to anyone).
+        /// Tool-calling leaves the machine as "supported" or not at all, never "not supported" or
+        /// "not reported" (those name the engine).
+        #[test]
+        fn review2_the_statement_is_scoped_to_who_asks_and_never_names_the_engine() {
+            const PUB: &str = "public:1b";
+            let ask = |r: &Rig, model: &str, from: &str, nonce: [u8; 16], proof: Option<crate::serve::CardProof>| {
+                let mut req = request(model, from, nonce, proof, true);
+                req.accepts.push(crate::serve::ACCEPTS_STATEMENT.into());
+                match crate::serve::parse_response(&buffered(r, from, &req)).unwrap().last() {
+                    Some(ServeChunk::Done { metrics, .. }) => metrics.statement.clone(),
+                    other => panic!("{other:?}"),
+                }
+            };
+            let described = |m: &str, tc| DetectedModel { canonical_id: "qwen2/1b/q4_k_m/abc".into(), weight_digest: H1.into(), tool_calling: tc, ..det(m) };
+            for scoring in [false, true] {
+                let r = rig_with(|p| if scoring { p.with_prompt_scoring() } else { p }, &[PUB]);
+                let me = r.provider.net.libp2p_peer_id().to_string();
+                let (_c, key) = card_describing(&r, M, &described(M, crate::adapter::ToolEvidence::Supported));
+                let c = consumer();
+                for (n, tc) in [crate::adapter::ToolEvidence::NotSupported, crate::adapter::ToolEvidence::NotReported, crate::adapter::ToolEvidence::Supported].into_iter().enumerate() {
+                    r.provider.detected.lock().unwrap().insert(M.into(), described(M, tc));
+                    r.provider.detected.lock().unwrap().insert(PUB.into(), described(PUB, tc));
+                    // A stranger asking about the public model: the announced facts only.
+                    let public = ask(&r, PUB, &c, [n as u8 + 1, scoring as u8, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], None).expect("the public facts");
+                    assert_eq!(public.canonical_id, "qwen2/1b/q4_k_m/abc", "the record carries it");
+                    assert_eq!(public.weight_hash.is_empty(), !scoring, "the fingerprint only where model info gives it to anyone (scoring {scoring})");
+                    assert!(public.tool_calling.is_unknown(), "tool-calling is published nowhere: {public:?}");
+                    // The key card's holder: every fact, tool-calling only as "supported".
+                    let nonce = [n as u8 + 1, scoring as u8, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2];
+                    let held = ask(&r, M, &c, nonce, Some(proof(&key, &me, &c, M, &nonce))).expect("stated to the holder");
+                    assert_eq!(held.weight_hash, H1);
+                    let want = if tc == crate::adapter::ToolEvidence::Supported { tc } else { crate::adapter::ToolEvidence::Unknown };
+                    assert_eq!(held.tool_calling, want, "{tc:?} leaves only as supported or not at all");
+                    for st in [&public, &held] {
+                        let wire = serde_json::to_string(st).unwrap();
+                        assert!(!wire.contains("not_supported") && !wire.contains("not_reported"), "{wire}");
+                    }
+                }
+            }
+        }
+
+        /// Item 7 (11 Dec 2026), end to end over loopback: a gateway holding a key card learns, from
+        /// the answer itself, that the card's computer now describes the model differently, and
+        /// which facts differ. The request is answered as before (never blocked).
+        #[test]
+        fn item7_a_card_holder_learns_that_its_computer_now_describes_the_model_differently() {
+            let (r, _pstats, _cdir, _cstats, gateway) = card_only_pair(&[]);
+            let then = DetectedModel { canonical_id: "qwen2/0.5b/q4_k_m/abc".into(), weight_digest: H1.into(), tool_calling: crate::adapter::ToolEvidence::Supported, ..det(M) };
+            let (c1, key) = card_describing(&r, M, &then);
+            assert_eq!(c1.capability.tool_calling, Some(openhydra_network::card::ToolCalling::Supported));
+            let consumer = gateway(openhydra_network::card::CardLink { card: c1.clone(), holder_secret: Some(key) });
+            let msg = crate::adapter::ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() };
+            // The same model: nothing to warn about.
+            r.provider.detected.lock().unwrap().insert(M.into(), then.clone());
+            consumer.complete(M, vec![msg.clone()], Some(8), Some(0.0), Vec::new(), None, None, None, None, false, &|| false, &mut |_| {}).expect("served");
+            assert!(consumer.card_drift(now()).is_empty(), "the computer describes it as the card does");
+            // Moved to other files (another digest), and the engine now says no to tool-calling: the
+            // holder is never told "not supported" (it names the engine, review finding 2), so only
+            // the fingerprint differs.
+            r.provider.detected.lock().unwrap().insert(M.into(), DetectedModel { weight_digest: H2.into(), tool_calling: crate::adapter::ToolEvidence::NotSupported, ..then.clone() });
+            consumer.complete(M, vec![msg], Some(8), Some(0.0), Vec::new(), None, None, None, None, false, &|| false, &mut |_| {}).expect("still served: never blocked");
+            let drift = consumer.card_drift(now());
+            assert_eq!(drift.len(), 1, "{drift:?}");
+            assert_eq!((drift[0].libp2p_peer_id.as_str(), drift[0].model_id.as_str(), drift[0].signed_at), (c1.libp2p_peer_id.as_str(), M, c1.signed_at));
+            assert_eq!(drift[0].differs, vec!["fingerprint"]);
+            assert!(drift[0].now.tool_calling.is_unknown(), "not stated");
+            assert_eq!(drift[0].now.weight_hash, H2);
+        }
+
+        /// Live run 10 Dec, defect 2: Ollama's library `qwen2.5:0.5b` and a llama.cpp file aliased
+        /// to the same name on one computer. The Ollama provider states Ollama's source (the file it
+        /// serves), never the llama.cpp file's.
+        #[test]
+        fn live1210_a_found_source_belongs_to_the_engine_that_serves_the_model() {
+            struct Named(&'static str);
+            impl EngineAdapter for Named {
+                fn engine_name(&self) -> &'static str {
+                    self.0
+                }
+                fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
+                    Ok(vec![])
+                }
+                fn serve_stream(&self, _r: &InferenceRequest, _d: &mut dyn FnMut(&str)) -> Result<ServeOutcome, AdapterError> {
+                    Err(AdapterError::Http("unused".into()))
+                }
+            }
+            const OLLAMA_LINK: &str = "ollama:library/qwen2.5@0.5b";
+            const LLAMA_LINK: &str = "hf:Qwen/Qwen2.5-0.5B-Instruct-GGUF@9217f5d";
+            let dir = tempfile::tempdir().unwrap();
+            let found = dir.path().join("model-sources.json");
+            let engines = vec![("ollama", vec![M.to_string()]), ("llama.cpp", vec![M.to_string()])];
+            let find = |label: &str, _m: &str| Some(if label == "ollama" { OLLAMA_LINK } else { LLAMA_LINK }.to_string());
+            crate::model_source::refresh_file_with(&found, &engines, &find).unwrap();
+            for (engine, want) in [("ollama", OLLAMA_LINK), ("llama.cpp", LLAMA_LINK)] {
+                let (_d, p) = test_provider(Named(engine));
+                let p = p.with_found_sources_file(found.clone());
+                assert_eq!(p.source_link_of(M).as_deref(), Some(want), "the {engine} provider states its own file's source");
+            }
+            // An engine that doesn't serve the name states nothing found for it.
+            let (_d, p) = test_provider(Named("vllm"));
+            assert_eq!(p.with_found_sources_file(found).source_link_of(M), None);
+        }
+
+        /// D13: a use is counted only when the request is admitted (every gate passed).
+        #[test]
+        fn uses_count_only_admitted_requests() {
+            let r = rig();
+            let me = r.provider.net.libp2p_peer_id().to_string();
+            let t = now();
+            let (_c1, key) = card(&r, M, t - 1_000, 3600);
+            let c = consumer();
+            let nonce = [5u8; 16];
+            // Refused: nothing counted.
+            let _ = buffered(&r, &c, &request(M, &c, [4u8; 16], Some(proof(&key, &me, &c, "x", &[4u8; 16])), true));
+            assert!(r.provider.card_uses.snapshot().is_empty());
+            // Paused: the scope gate admits, the serve gate refuses: still nothing counted.
+            r.provider.gate().pause(None);
+            let _ = buffered(&r, &c, &request(M, &c, nonce, Some(proof(&key, &me, &c, M, &nonce)), true));
+            assert!(r.provider.card_uses.snapshot().is_empty(), "not admitted while paused");
+            // A second rig, never paused, admits (a resumed gate warms the engine first).
+            let r = rig();
+            let me = r.provider.net.libp2p_peer_id().to_string();
+            let (c1, key) = card(&r, M, t - 1_000, 3600);
+            let nonce = [6u8; 16];
+            let reply = buffered(&r, &c, &request(M, &c, nonce, Some(proof(&key, &me, &c, M, &nonce)), true));
+            let u = r.provider.card_uses.snapshot();
+            assert!(u.contains_key(&c1.holder_key), "admitted and counted: {:?}", parse_response(&reply));
+            assert_eq!((u[&c1.holder_key].total, u[&c1.holder_key].devices.len()), (1, 1));
+            assert!(r.uses.exists(), "written (the first use at once)");
+            // The same nonce again: refused by the nonce gate, not counted.
+            let _ = buffered(&r, &c, &request(M, &c, nonce, Some(proof(&key, &me, &c, M, &nonce)), true));
+            assert_eq!(r.provider.card_uses.snapshot()[&c1.holder_key].total, 1);
+        }
+
+        /// D12: a holder that passed the gate may attest while its card opens the model; not once
+        /// cancelled, and a stranger never.
+        #[test]
+        fn a_holder_may_attest_while_its_card_opens_the_model() {
+            let r = rig();
+            let me = r.provider.net.libp2p_peer_id().to_string();
+            let t = now();
+            let (c1, key) = card(&r, M, t - 1_000, 3600);
+            let c = consumer();
+            assert!(!r.provider.private_attestable(&c, M), "not before passing the gate");
+            let nonce = [1u8; 16];
+            r.provider.scope_refusal(&request(M, &c, nonce, Some(proof(&key, &me, &c, M, &nonce)), true), M, &c).unwrap();
+            assert!(r.provider.private_attestable(&c, M));
+            assert!(!r.provider.private_attestable(&consumer(), M));
+            crate::made_cards::cancel(&r.made, &c1.holder_key, None, t).unwrap();
+            r.provider.holders.refresh();
+            assert!(!r.provider.private_attestable(&c, M), "not once cancelled");
+        }
+
+        /// §2.6: holder models are never announced publicly and are advertised to bound groups only;
+        /// reach is wanted while a holder card is active.
+        #[test]
+        fn holder_models_are_never_announced_and_only_bound_groups_get_adverts() {
+            use crate::share_policy::Scope;
+            let r = rig();
+            assert!(!r.provider.policy.announce_globally(M));
+            let g = "ab".repeat(32);
+            assert!(r.provider.swarm_models(&g, true).is_empty(), "unbound holder: no advert even to an owned group");
+            let mut p = r.provider.policy.snapshot();
+            p.swarms.insert(M.into(), std::collections::BTreeSet::from([g.clone()]));
+            p.normalize_holder_bindings();
+            let mut provider = Arc::try_unwrap(r.provider).ok().expect("one owner");
+            provider.policy = PolicyWatcher::r#static(p.clone());
+            assert_eq!(provider.swarm_models(&g, false), vec![M.to_string()], "bound explicitly: advertised");
+            assert!(provider.swarm_models(&"cd".repeat(32), true).is_empty());
+            assert_eq!(p.scope_of(M), Scope::Holder);
+            assert!(!provider.has_active_holder_cards());
+            let r2 = Rig { provider: Arc::new(provider), ..r };
+            let _ = card(&r2, M, now() - 1_000, 3600);
+            assert!(r2.provider.has_active_holder_cards(), "reach wanted");
+        }
+
+        /// S4/S13: the stated link rides the record's signed `runtime_model_id` and verifies under
+        /// v0.3.25's own preimage; typed beats found; adverts carry it for listed models.
+        #[test]
+        fn the_source_link_rides_records_and_adverts_and_old_nodes_verify_it() {
+            /// v0.3.25's `dht::canonical_bytes`, frozen (git show v0.3.25:network/src/dht.rs).
+            fn v0325_canonical_bytes(r: &openhydra_network::types::PeerRecord) -> Vec<u8> {
+                format!(
+                    "openhydra-peer-record-v3\nsig_alg={}\n\
+                     peer_id={}\nmodel_id={}\ncanonical_model_id={}\n\
+                     host={}\nhost_ipv6={}\nport={}\n\
+                     libp2p_peer_id={}\npublic_key={}\n\
+                     relay_address={}\nrequires_relay={}\nnat_type={}\nregion={}\n\
+                     runtime_backend={}\nruntime_model_id={}\n\
+                     layer_start={}\nlayer_end={}\ntotal_layers={}\n\
+                     context_length={}\nmax_output_tokens={}\n\
+                     throughput_tok_s={}\nqueue_depth={}\nload_pct={}\nhardware_class={}\n\
+                     updated_unix_ms={}",
+                    r.sig_alg,
+                    r.peer_id, r.model_id, r.canonical_model_id,
+                    r.host, r.host_ipv6, r.port,
+                    r.libp2p_peer_id, r.public_key,
+                    r.relay_address, r.requires_relay, r.nat_type, r.region.as_deref().unwrap_or(""),
+                    r.runtime_backend, r.runtime_model_id,
+                    r.layer_start, r.layer_end, r.total_layers,
+                    r.context_length, r.max_output_tokens,
+                    r.throughput_tok_s, r.queue_depth, r.load_pct, r.hardware_class,
+                    r.updated_unix_ms,
+                )
+                .into_bytes()
+            }
+            let (dir, mut provider) = test_provider(StubAdapter);
+            let found = dir.path().join("model-sources.json");
+            crate::source_links::write_file(&found, &[("stub".to_string(), [(M.to_string(), "ollama:library/qwen2.5@0.5b".to_string())].into())].into()).unwrap();
+            provider = provider.with_found_sources_file(found);
+            let mut policy = SharePolicy::share_list([M, OTHER]);
+            policy.default_global_consent = Some(1);
+            provider.policy = PolicyWatcher::r#static(policy.clone());
+            assert_eq!(provider.source_link_of(M).as_deref(), Some("ollama:library/qwen2.5@0.5b"), "found");
+            policy.sources.insert(M.into(), "hf:Qwen/Qwen2.5-0.5B-Instruct-GGUF@main".into());
+            provider.policy = PolicyWatcher::r#static(policy);
+            assert_eq!(provider.source_link_of(M).as_deref(), Some("hf:Qwen/Qwen2.5-0.5B-Instruct-GGUF@main"), "typed wins");
+            assert_eq!(provider.source_link_of(OTHER), None);
+            // The record as the announce builds it, signed: it verifies here and under v0.3.25's preimage.
+            let kp = openhydra_network::identity::Identity::generate(&dir.path().join("rec.key")).unwrap().keypair;
+            let mut rec = provider.announced_record(&det(M), M);
+            rec.updated_unix_ms = now();
+            assert_eq!(provider.announced_record(&det(OTHER), OTHER).runtime_model_id, "", "no link: the field stays empty");
+            let signed = openhydra_network::dht::sign_peer_record(&rec, &kp).unwrap();
+            openhydra_network::dht::verify_peer_record(&signed).unwrap();
+            assert_eq!(v0325_canonical_bytes(&signed), openhydra_network::dht::canonical_bytes(&signed), "the same preimage as v0.3.25");
+            let mut pk = [0u8; 32];
+            hex::decode_to_slice(&signed.public_key, &mut pk).unwrap();
+            let ed = ed25519_dalek::VerifyingKey::from_bytes(&pk).unwrap();
+            use base64::Engine;
+            let sig = base64::engine::general_purpose::URL_SAFE.decode(&signed.signature).unwrap();
+            let sig = ed25519_dalek::Signature::from_slice(&sig).unwrap();
+            use ed25519_dalek::Verifier;
+            assert!(ed.verify(&v0325_canonical_bytes(&signed), &sig).is_ok(), "a v0.3.25 node verifies the record");
+            assert_eq!(openhydra_network::source_link::from_record_value(&signed.runtime_model_id).unwrap().to_link(), "hf:Qwen/Qwen2.5-0.5B-Instruct-GGUF@main");
+        }
+
+        /// Review 1, M1: the work a request costs doesn't tell its paths apart. With a proof: exactly
+        /// one signature check and no read of the made-cards list for an unknown model, an unshared
+        /// model, a holder model with a junk proof, a cancelled card and a valid card.
+        #[test]
+        fn every_path_with_a_proof_costs_one_check_and_no_file_read() {
+            let r = rig();
+            let me = r.provider.net.libp2p_peer_id().to_string();
+            let t = now();
+            let (_good, key) = card(&r, M, t - 1_000, 3600);
+            let (cancelled, ckey) = card(&r, M, t - 1_000, 3600);
+            crate::made_cards::cancel(&r.made, &cancelled.holder_key, None, t).unwrap();
+            r.provider.holders.refresh();
+            // Make a reload due, as it would be when a request comes after a quiet second.
+            std::thread::sleep(crate::holder_gate::RELOAD_EVERY);
+            let c = consumer();
+            let mut junk = proof(&key, &me, &c, M, &[1; 16]);
+            junk.holder_key = "ab".repeat(32);
+            junk.sig = "x".into();
+            let cases: Vec<(&str, ServeRequest)> = vec![
+                ("unknown model", request("nonexistent:1b", &c, [31; 16], Some(junk.clone()), true)),
+                ("unshared model", request(UNSHARED, &c, [32; 16], Some(junk.clone()), true)),
+                ("holder model, junk proof", request(M, &c, [33; 16], Some(junk.clone()), true)),
+                ("holder model, cancelled card", request(M, &c, [34; 16], Some(proof(&ckey, &me, &c, M, &[34; 16])), true)),
+                ("holder model, valid card", request(M, &c, [35; 16], Some(proof(&key, &me, &c, M, &[35; 16])), true)),
+            ];
+            for (what, req) in &cases {
+                let (v0, f0) = (crate::holder_gate::VERIFIES.with(|v| v.get()), crate::holder_gate::FILE_READS.with(|v| v.get()));
+                let _ = buffered(&r, &c, req);
+                let (v1, f1) = (crate::holder_gate::VERIFIES.with(|v| v.get()), crate::holder_gate::FILE_READS.with(|v| v.get()));
+                assert_eq!(v1 - v0, 1, "{what}: one signature check");
+                assert_eq!(f1 - f0, 0, "{what}: the list isn't read on the request's path");
+            }
+            // And without a proof, none at all (the requester knows it sent none).
+            let v0 = crate::holder_gate::VERIFIES.with(|v| v.get());
+            let _ = buffered(&r, &c, &request(UNSHARED, &c, [36; 16], None, true));
+            assert_eq!(crate::holder_gate::VERIFIES.with(|v| v.get()) - v0, 0);
+        }
+
+        /// Review 1, L4: a holder model named as uncensored, without the agreement, refuses a stranger
+        /// with the generic bytes (not "device-only"); this computer still uses it.
+        #[test]
+        fn an_unagreed_uncensored_holder_model_refuses_with_the_generic_bytes() {
+            use crate::share_policy::Scope;
+            let (dir, provider) = test_provider(StubAdapter);
+            let u = "llama3-uncensored:8b";
+            let mut policy = SharePolicy::share_list([u]);
+            policy.scopes.insert(u.into(), Scope::Holder);
+            policy.normalize_holder_bindings();
+            let mut provider = provider.with_made_cards_file(dir.path().join("made-cards.json"), dir.path().join("card-uses.json"));
+            provider.policy = PolicyWatcher::r#static(policy);
+            provider.detected.lock().unwrap().insert(u.to_string(), det(u));
+            *provider.public_names.lock().unwrap() = PublicNames::from_engine_refs([u]);
+            let c = consumer();
+            for closed in [false, true] {
+                let req = request(u, &c, [41; 16], None, closed);
+                assert_eq!(provider.scope_refusal(&req, u, &c).unwrap_err(), Provider::<StubAdapter>::generic_refusal(&req));
+                let unknown = request("nonexistent:1b", &c, [42; 16], None, closed);
+                let mut data = vec![SERVE_REQUEST];
+                data.extend_from_slice(&unknown.encode());
+                assert_eq!(provider.scope_refusal(&req, u, &c).unwrap_err(), provider.dispatch(&c, &data, Some(unknown.clone())), "the bytes of an unknown model");
+            }
+            let me = provider.net.libp2p_peer_id().to_string();
+            assert!(provider.scope_refusal(&request(u, &me, [43; 16], None, true), u, &me).is_ok(), "this computer");
+        }
+
+        /// A request with no proof is byte-identical to before (the field left out), and a v0.3.25
+        /// request decodes.
+        #[test]
+        fn requests_without_a_proof_are_unchanged_and_old_ones_decode() {
+            // Frozen: a v0.3.25 consumer's request (its ServeRequest had no `card_proof`).
+            let v0325 = r#"{"reply_to":"12D3KooWConsumer","model_ref":"qwen2.5:0.5b","messages":[{"role":"user","content":"hi"}],"max_tokens":8,"temperature":null,"tools":[],"think":null,"nonce":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],"credential":null,"deterministic":null,"settlement_peg":null,"settlement_domain":null,"stream_hold_ms":1500,"accepts":["closed"]}"#;
+            let req = ServeRequest::decode(v0325.as_bytes()).unwrap();
+            assert!(req.card_proof.is_none());
+            assert_eq!(String::from_utf8(req.encode()).unwrap(), v0325, "re-encoded byte for byte");
+            let with = ServeRequest { card_proof: Some(crate::serve::CardProof { holder_key: "ab".repeat(32), sig: "x".into() }), ..req };
+            assert!(String::from_utf8(with.encode()).unwrap().contains(r#""card_proof":{"holder_key":"#));
+        }
+    }
+
 }

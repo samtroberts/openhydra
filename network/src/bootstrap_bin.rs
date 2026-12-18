@@ -53,6 +53,32 @@
 // The metrics JSON (`serde_json::json!`) has more fields than the macro's default recursion limit.
 #![recursion_limit = "256"]
 
+// Printing never panics in this crate (see `protocol/src/quiet_out.rs`): these shadow `std`'s print macros in every
+// module declared below. Keep them above the first `mod`; `quiet_out_guard` checks it. Not in test
+// builds, so the test harness still captures what tests print.
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! print {
+    ($($arg:tt)*) => { ::openhydra_protocol::quiet_out::out(::std::format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! println {
+    () => { ::openhydra_protocol::quiet_out::out_line(::std::format_args!("")) };
+    ($($arg:tt)*) => { ::openhydra_protocol::quiet_out::out_line(::std::format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! eprint {
+    ($($arg:tt)*) => { ::openhydra_protocol::quiet_out::err(::std::format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+#[cfg(not(test))]
+macro_rules! eprintln {
+    () => { ::openhydra_protocol::quiet_out::err_line(::std::format_args!("")) };
+    ($($arg:tt)*) => { ::openhydra_protocol::quiet_out::err_line(::std::format_args!($($arg)*)) };
+}
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -269,13 +295,13 @@ const VALUE_FLAGS: &[&str] = &[
 /// The value flags that may be given more than once (each adds a value); every other flag once.
 const REPEATABLE_FLAGS: &[&str] = &["--listen", "--peer", "--external"];
 /// The flags that take none.
-const SWITCH_FLAGS: &[&str] = &["--private-network-quic", "--allow-readable-key-file", "--no-relay", "--test-no-swarm-protocol"];
+const SWITCH_FLAGS: &[&str] = &["--private-network-quic", "--allow-readable-key-file", "--no-relay", "--openhydra-public", "--test-no-swarm-protocol"];
 
 const USAGE: &str = "usage: openhydra-bootstrap [--identity <path>] [--listen <multiaddr>]... [--peer <multiaddr>]... \
 [--external <multiaddr>]... [--gossip-mesh-max <n>] [--metrics-bind <127.0.0.1:port>] \
 [--private-network-key-file <path>] [--allow-readable-key-file] [--allow-peers-file <path>] [--private-network-quic] \
 [--state-dir <path>] [--catalogue-warm-up-secs <n>] [--circuit-idle-secs <n>] [--circuit-idle-min-bytes <n>] \
-[--registry-sync-secs <n>] [--soft-max-incoming <n>] [--shed-grace-secs <n>] [--no-relay]\n\
+[--registry-sync-secs <n>] [--soft-max-incoming <n>] [--shed-grace-secs <n>] [--no-relay] [--openhydra-public]\n\
 (a value may also be joined to its flag: --identity=<path>)";
 
 /// Check the command line, and return it with every `--flag=value` split into `--flag value`, the
@@ -511,9 +537,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         // Colour only on a terminal: under systemd the escape codes ended up in the journal.
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        // A log line that can't be written is dropped: with this on (the builder's default),
+        // tracing reports the failed write with `eprintln!`, which panics in the thread that logged
+        // when standard error can't be written either (see `openhydra_protocol::quiet_out`).
+        .log_internal_errors(false)
         .init();
 
     // Parse CLI args (minimal, no clap dependency; checked above).
+    if args.iter().any(|a| a == "--openhydra-public") {
+        OPENHYDRA_PUBLIC.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     let identity_path = parse_flag(&args, "--identity")
         .unwrap_or_else(|| "/opt/openhydra/.libp2p_identity.key".to_string());
     let listen_addrs: Vec<Multiaddr> = parse_flag_multi(&args, "--listen")?
@@ -3037,10 +3070,15 @@ fn maybe_dial_back(swarm: &mut Swarm<BootstrapBehaviour>, dial_back: &mut DialBa
 /// so three blips weeks apart dropped a healthy peer).
 const DIAL_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// Whether this bootstrap is one of OpenHydra's own (its peer id is a production relay's): only then
-/// is it on the public network, whatever addresses it listens on.
+/// `--openhydra-public`: this bootstrap is one of OpenHydra's own though this release doesn't have
+/// its peer id built in (one added through the signed bootstrap list, 7 Dec 2026).
+static OPENHYDRA_PUBLIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this bootstrap is one of OpenHydra's own (its peer id is a production relay's, or it was
+/// started with `--openhydra-public`): only then is it on the public network, whatever addresses it
+/// listens on.
 fn public_bootstrap(peer_id: &libp2p::PeerId) -> bool {
-    openhydra_network::relay::bootstrap_relay_peer_ids().contains(peer_id)
+    OPENHYDRA_PUBLIC.load(std::sync::atomic::Ordering::SeqCst) || openhydra_network::relay::bootstrap_relay_peer_ids().contains(peer_id)
 }
 
 /// Count a failed dial at `now`; true when it's the one that should drop the peer (its count then

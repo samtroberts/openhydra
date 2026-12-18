@@ -45,6 +45,14 @@ struct State {
     /// `RunnerFailed`, `RunnerIdle`, …) is what tells us readiness.
     #[serde(default)]
     runners: HashMap<String, HashMap<String, serde_json::Value>>,
+    /// `nodeId → { ramTotal, ramAvailable, … }`: read for the Engines screen only
+    /// ([`crate::engine_memory::exo_memory`]). Kept as raw JSON so a strange value here can never
+    /// make `/state` unreadable and change the model list.
+    #[serde(rename = "nodeMemory", default)]
+    node_memory: serde_json::Value,
+    /// `nodeId → { chipId, … }`, as `node_memory`.
+    #[serde(rename = "nodeIdentities", default)]
+    node_identities: serde_json::Value,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -106,6 +114,8 @@ fn serving_models(state: &State) -> Vec<String> {
 pub struct ExoAdapter<H: HttpClient> {
     base_url: String,
     http: H,
+    /// What the last `/state` said of memory (no request of its own: [`EngineAdapter::memory_report`]).
+    memory: std::sync::Mutex<Option<crate::engine_memory::EngineMemory>>,
 }
 
 impl<H: HttpClient> ExoAdapter<H> {
@@ -118,7 +128,15 @@ impl<H: HttpClient> ExoAdapter<H> {
             .trim_end_matches("/v1")
             .trim_end_matches('/')
             .to_string();
-        Self { base_url: root, http }
+        Self { base_url: root, http, memory: Default::default() }
+    }
+}
+
+impl<H: HttpClient> ExoAdapter<H> {
+    fn remember_memory(&self, m: Option<crate::engine_memory::EngineMemory>) {
+        if let Ok(mut g) = self.memory.lock() {
+            *g = m;
+        }
     }
 }
 
@@ -127,11 +145,18 @@ impl<H: HttpClient> EngineAdapter for ExoAdapter<H> {
         "exo"
     }
 
+    /// From the `/state` the last detection read: no request of its own.
+    fn memory_report(&self) -> Option<crate::engine_memory::EngineMemory> {
+        self.memory.lock().ok().and_then(|g| g.clone())
+    }
+
     fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
         // /state, not /v1/models: only placed-and-ready instances are serveable.
+        self.remember_memory(None);
         let json = self.http.get(&format!("{}/state", self.base_url))?;
         let state: State =
             serde_json::from_str(&json).map_err(|e| AdapterError::Parse(e.to_string()))?;
+        self.remember_memory(crate::engine_memory::exo_memory(&state.node_memory, &state.node_identities));
         let serving = serving_models(&state);
         // F-C8: /state parsed fine but nothing is serveable while instances exist —
         // surface it, since an empty model list otherwise looks identical to "Exo
@@ -155,6 +180,8 @@ impl<H: HttpClient> EngineAdapter for ExoAdapter<H> {
                 quant: String::new(),
                 size_bytes: 0,
                 weight_digest: String::new(),
+                tool_calling: crate::adapter::ToolEvidence::NotReported,
+                decision: Default::default(),
             })
             .collect())
     }
@@ -352,6 +379,56 @@ mod tests {
         })
         .to_string();
         assert_eq!(detect(state), vec!["m/one", "m/two"]);
+    }
+
+    /// Engine memory (18 Dec 2026): Exo's own fixture state (`app/EXO/EXOTests/Fixtures/state.json`,
+    /// its two nodes' memory and identities) beside a placed, ready model.
+    fn state_with_nodes(node_memory: serde_json::Value, node_identities: serde_json::Value) -> String {
+        let mut v: serde_json::Value = serde_json::from_str(&state_fixture("m/x", &[("r1", true)])).unwrap();
+        v["nodeMemory"] = node_memory;
+        v["nodeIdentities"] = node_identities;
+        v.to_string()
+    }
+
+    #[test]
+    fn memory_comes_from_the_state_detection_read_with_no_request_more() {
+        let state = state_with_nodes(
+            serde_json::json!({
+                "this": { "ramTotal": { "inBytes": 206158430208u64 }, "ramAvailable": { "inBytes": 162135015424u64 }, "swapTotal": { "inBytes": 0 }, "swapAvailable": { "inBytes": 0 }, "gpuWorkingSet": null },
+                "other": { "ramTotal": { "inBytes": 68719476736u64 }, "ramAvailable": { "inBytes": 55834574848u64 }, "swapTotal": { "inBytes": 0 }, "swapAvailable": { "inBytes": 0 }, "gpuWorkingSet": null }
+            }),
+            serde_json::json!({ "this": { "chipId": "Apple M3 Ultra" }, "other": { "chipId": "Apple M4 Pro" } }),
+        );
+        // MockHttp answers /state only: any other request (a /system_stats, a second call) fails.
+        let adapter = ExoAdapter::new(DEFAULT_EXO_URL, MockHttp { state, ..Default::default() });
+        assert_eq!(adapter.memory_report(), None, "nothing before a detection");
+        assert_eq!(adapter.detect_models().unwrap().len(), 1);
+        let m = adapter.memory_report().unwrap();
+        assert_eq!(m.devices.iter().map(|d| (d.ram_bytes, d.chip.as_str())).collect::<Vec<_>>(), [(68719476736, "Apple M4 Pro"), (206158430208, "Apple M3 Ultra")]);
+    }
+
+    #[test]
+    fn a_strange_node_memory_never_changes_the_models() {
+        for odd in [serde_json::json!("lots"), serde_json::json!([1, 2]), serde_json::json!(null), serde_json::json!({ "n": { "ramTotal": -1 } })] {
+            let adapter = ExoAdapter::new(DEFAULT_EXO_URL, MockHttp { state: state_with_nodes(odd.clone(), serde_json::json!(7)), ..Default::default() });
+            assert_eq!(adapter.detect_models().unwrap().into_iter().map(|m| m.engine_ref).collect::<Vec<_>>(), ["m/x"], "{odd}");
+            assert!(adapter.memory_report().is_none_or(|m| m.devices.iter().all(|d| d.ram_bytes == 0)), "{odd}");
+        }
+        // An older Exo with no nodeMemory at all: the models as before, no memory.
+        let adapter = ExoAdapter::new(DEFAULT_EXO_URL, MockHttp { state: state_fixture("m/x", &[("r1", true)]), ..Default::default() });
+        assert_eq!(adapter.detect_models().unwrap().len(), 1);
+        assert_eq!(adapter.memory_report(), None);
+    }
+
+    #[test]
+    fn a_failed_detection_forgets_the_memory() {
+        let good = state_with_nodes(serde_json::json!({ "n": { "ramTotal": { "inBytes": 1024 } } }), serde_json::json!({}));
+        let adapter = ExoAdapter::new(DEFAULT_EXO_URL, MockHttp { state: good, ..Default::default() });
+        adapter.detect_models().unwrap();
+        assert!(adapter.memory_report().is_some());
+        let broken = ExoAdapter { memory: std::sync::Mutex::new(adapter.memory_report()), ..ExoAdapter::new(DEFAULT_EXO_URL, MockHttp { state: "not json".into(), ..Default::default() }) };
+        assert!(broken.detect_models().is_err());
+        assert_eq!(broken.memory_report(), None, "an old figure isn't shown as today's");
     }
 
     #[test]

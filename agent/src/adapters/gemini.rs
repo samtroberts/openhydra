@@ -157,6 +157,8 @@ impl<H: HttpClient> EngineAdapter for GeminiAdapter<H> {
                 quant: String::new(),
                 size_bytes: 0,
                 weight_digest: String::new(),
+                tool_calling: crate::adapter::ToolEvidence::NotReported,
+                decision: Default::default(),
             })
             .collect())
     }

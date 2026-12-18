@@ -61,6 +61,35 @@ struct ModelEntry {
     id: String,
 }
 
+/// LM Studio's own model list (`GET /api/v1/models`, lmstudio-ai/docs `1_developer/2_rest/list.md`):
+/// only each model's `key` and `type` (`"llm"`, `"embedding"` or `"decision"`) are read.
+#[derive(Debug, Default, Deserialize)]
+struct LmsModels {
+    /// Required: an answer without it isn't LM Studio's list (nothing was read).
+    models: Vec<LmsModelEntry>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LmsModelEntry {
+    #[serde(default)]
+    key: String,
+    #[serde(rename = "type", default)]
+    kind: String,
+}
+
+/// The keys LM Studio's own list reports as decision models ([`crate::adapter::decision_only`]);
+/// `None` when the answer isn't that list.
+fn lms_decision_keys(json: &str) -> Option<std::collections::HashSet<String>> {
+    serde_json::from_str::<LmsModels>(json)
+        .ok()
+        .map(|l| l.models.into_iter().filter(|m| !m.key.is_empty() && crate::adapter::decision_only(&[m.kind.as_str()])).map(|m| m.key).collect())
+}
+
+/// Whether the LM Studio model served as `id` (a key, or `key@version`) is among `keys`.
+fn lms_listed(keys: &std::collections::HashSet<String>, id: &str) -> bool {
+    keys.contains(id) || id.split_once('@').is_some_and(|(k, _)| keys.contains(k))
+}
+
 // ── /v1/chat/completions streaming chunk (SSE `data:` lines of JSON) ──
 
 /// Lenient `Option<String>` deserializer for the reasoning-carrying delta keys. A plain
@@ -314,10 +343,23 @@ impl<H: HttpClient> EngineAdapter for OpenAiAdapter<H> {
         let json = self.http.get(&format!("{}/v1/models", self.base_url))?;
         let models: ModelsResponse =
             serde_json::from_str(&json).map_err(|e| AdapterError::Parse(e.to_string()))?;
+        // LM Studio lists a model with several versions as each `name@version`, and may go on listing
+        // `name` beside them (Linux run 17 Dec 2026). Asked for that it answers with any of them, so it
+        // isn't a model of its own.
+        let any_version = |id: &str| self.name == "lm-studio" && models.data.iter().any(|m| m.id.strip_prefix(id).is_some_and(|v| v.starts_with('@')));
+        // LM Studio says which models are decision models only in its own list: one GET more per
+        // detection, on LM Studio only and only when it serves a model, bounded like every request
+        // here. `None` when it wasn't read (failed, refused, unreadable): what was known stands.
+        // Any other OpenAI-compatible engine says nothing, which counts as read.
+        let deciding = if self.name == "lm-studio" && !models.data.is_empty() {
+            self.http.get(&format!("{}/api/v1/models", self.base_url)).ok().and_then(|j| lms_decision_keys(&j))
+        } else {
+            Some(Default::default())
+        };
         Ok(models
             .data
             .iter()
-            .filter(|m| !m.id.trim().is_empty())
+            .filter(|m| !m.id.trim().is_empty() && !any_version(&m.id))
             .map(|m| DetectedModel {
                 engine_ref: m.id.clone(),
                 // The OpenAI API exposes no chat template or quant → uncanonicalised; the
@@ -330,6 +372,8 @@ impl<H: HttpClient> EngineAdapter for OpenAiAdapter<H> {
                 // LM Studio's weights are local, but hashing them is left to the provider, which does
                 // it only for the models it shares (see `weights_path`).
                 weight_digest: String::new(),
+                tool_calling: crate::adapter::ToolEvidence::NotReported,
+                decision: crate::adapter::DecisionReport { only: deciding.as_ref().map(|d| lms_listed(d, &m.id)), listed_as: String::new() },
             })
             .collect())
     }
@@ -633,6 +677,68 @@ mod tests {
         let mut out = String::new();
         let outcome = adapter.serve_stream(&req(), &mut |d| out.push_str(d))?;
         Ok((out, outcome))
+    }
+
+    #[test]
+    fn lm_studios_name_for_any_version_is_not_a_model() {
+        let list = r#"{"data":[{"id":"q"},{"id":"q@q2_k"},{"id":"q@q4_k_m"},{"id":"q-big"},{"id":"other"}]}"#;
+        let of = |name| {
+            let a = OpenAiAdapter::new("http://127.0.0.1:1234", name, MockHttp { models: list.into(), ..Default::default() });
+            a.detect_models().unwrap().into_iter().map(|m| m.engine_ref).collect::<Vec<_>>()
+        };
+        assert_eq!(of("lm-studio"), ["q@q2_k", "q@q4_k_m", "q-big", "other"]);
+        assert_eq!(of("vllm").len(), 5);
+    }
+
+    /// Decision models (18 Dec 2026): LM Studio says which models are decision models only in its
+    /// own list, `GET /api/v1/models` `type: "decision"` (lmstudio-ai/docs `2_rest/list.md`), asked
+    /// once per detection on LM Studio only. vLLM, SGLang and any other OpenAI-compatible engine
+    /// say nothing, so nothing changes there, and an LM Studio that doesn't answer marks nothing.
+    #[test]
+    fn lm_studio_marks_a_decision_model_by_its_own_list_and_nothing_else_does() {
+        struct Lms {
+            own: Result<&'static str, ()>,
+            asked: std::cell::Cell<u32>,
+        }
+        impl HttpClient for Lms {
+            fn get(&self, url: &str) -> Result<String, AdapterError> {
+                if url.ends_with("/api/v1/models") {
+                    self.asked.set(self.asked.get() + 1);
+                    return self.own.map(str::to_string).map_err(|()| AdapterError::Http("lm-studio: 401 Unauthorized".into()));
+                }
+                assert!(url.ends_with("/v1/models"), "{url}");
+                Ok(r#"{"object":"list","data":[{"id":"google/gemma-4-26b-a4b","object":"model"},{"id":"liquid/lfm2-d1","object":"model"},{"id":"text-embedding-nomic-embed-text-v1.5","object":"model"}]}"#.into())
+            }
+            fn post_json(&self, url: &str, _body: &str) -> Result<String, AdapterError> {
+                Err(AdapterError::Http(format!("unexpected POST {url}")))
+            }
+            fn post_stream(&self, _u: &str, _b: &str) -> Result<Box<dyn Iterator<Item = Result<String, AdapterError>>>, AdapterError> {
+                Err(AdapterError::Http("unused".into()))
+            }
+        }
+        // LM Studio's own shape: the fields beside `type` and `key` are read past.
+        const OWN: &str = r#"{"models":[
+            {"type":"llm","publisher":"google","key":"google/gemma-4-26b-a4b","display_name":"Gemma 4 26B A4B","architecture":"gemma4","quantization":{"name":"Q4_K_M","bits_per_weight":4},"size_bytes":17990911801,"loaded_instances":[],"max_context_length":262144,"format":"gguf","capabilities":{"vision":true,"trained_for_tool_use":true}},
+            {"type":"decision","publisher":"liquid","key":"liquid/lfm2-d1","display_name":"LFM2 D1","architecture":"lfm2","size_bytes":1200000000,"loaded_instances":[],"max_context_length":null,"format":"gguf","decision_type":"lfm2-d1","has_vision_adapter":false},
+            {"type":"embedding","publisher":"gaianet","key":"text-embedding-nomic-embed-text-v1.5","display_name":"Nomic Embed Text v1.5","size_bytes":274290560,"loaded_instances":[],"max_context_length":2048,"format":"gguf"}]}"#;
+        let run = |name: &'static str, own| {
+            let a = OpenAiAdapter::new("http://127.0.0.1:1234", name, Lms { own, asked: Default::default() });
+            let found = a.detect_models().unwrap().into_iter().map(|m| (m.engine_ref, m.decision.only)).collect::<Vec<_>>();
+            (found, a.http.asked.get())
+        };
+        let (found, asked) = run("lm-studio", Ok(OWN));
+        assert_eq!(asked, 1, "one request more, per detection");
+        assert_eq!(found, [("google/gemma-4-26b-a4b".to_string(), Some(false)), ("liquid/lfm2-d1".into(), Some(true)), ("text-embedding-nomic-embed-text-v1.5".into(), Some(false))]);
+        // A version of it is the same model.
+        assert!(lms_listed(&lms_decision_keys(OWN).unwrap(), "liquid/lfm2-d1@q8_0"));
+        // A refused or unreadable answer, or one that isn't LM Studio's list, reads nothing: `None`.
+        assert!(run("lm-studio", Err(())).0.iter().all(|(_, d)| d.is_none()));
+        assert!(run("lm-studio", Ok("<html>not found</html>")).0.iter().all(|(_, d)| d.is_none()));
+        assert!(run("lm-studio", Ok(r#"{"object":"list","data":[]}"#)).0.iter().all(|(_, d)| d.is_none()));
+        // Any other OpenAI-compatible engine isn't asked, and says nothing: read, no.
+        let (found, asked) = run("vllm", Ok(OWN));
+        assert_eq!(asked, 0);
+        assert!(found.iter().all(|(_, d)| *d == Some(false)));
     }
 
     #[test]

@@ -8,7 +8,7 @@
 
 use serde::Serialize;
 
-use openhydra_agent::connect::{config_path, config_problem, declared_models, is_connected, kind_str, Kind, ToolSpec, TOOLS};
+use openhydra_agent::connect::{config_path, config_problem, declared_models, install_hint, is_connected, kind_str, Kind, ToolSpec, TOOLS};
 
 use crate::installer::resolve_program;
 
@@ -51,6 +51,9 @@ pub struct ConnectorStatus {
     config_error: Option<String>,
     /// The config file the tool reads (shown with `config_error`).
     config_path: Option<String>,
+    /// How to install the tool: its install command, or "see <its site>" (contract 6). Empty when
+    /// there is none to suggest (Continue, installed from the editor).
+    install_hint: String,
 }
 
 fn detect(spec: &ToolSpec) -> (bool, Option<String>) {
@@ -95,7 +98,22 @@ pub fn statuses() -> Vec<ConnectorStatus> {
                 declared_models: if t.declares_models { declared_models(t.key) } else { vec![] },
                 config_error: config_problem(t.key),
                 config_path: config_path(t.kind).map(|p| p.display().to_string()),
+                install_hint: install_hint(t.key).into(),
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    /// Contract 6: each row carries its tool's install hint, from the table `openhydra launch` uses.
+    #[test]
+    fn rows_carry_the_install_hint() {
+        let rows = super::statuses();
+        let row = |k: &str| serde_json::to_value(rows.iter().find(|r| r.key == k).unwrap()).unwrap();
+        assert_eq!(row("claude")["install_hint"], "npm install -g @anthropic-ai/claude-code");
+        assert_eq!(row("codex")["install_hint"], "npm install -g @openai/codex");
+        assert!(row("opencode")["install_hint"].as_str().unwrap().starts_with("see https://"));
+        assert_eq!(row("continue")["install_hint"], "");
+    }
 }

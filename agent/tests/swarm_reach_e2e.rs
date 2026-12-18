@@ -166,10 +166,10 @@ impl Node {
     /// Its swarm loop: as a gateway (no provider identity), or a provider serving `model`.
     fn run(&self, provider_model: Option<&'static str>) {
         let role = match provider_model {
-            None => SyncRole { consumer: Some(self.id()), provider: None },
+            None => SyncRole { consumer: Some(self.id()), provider: None, ..Default::default() },
             Some(m) => {
                 let models: Arc<dyn Fn(&str, bool) -> Vec<String> + Send + Sync> = Arc::new(move |_, _| vec![m.to_string()]);
-                SyncRole { consumer: Some(self.id()), provider: Some((self.id(), models)) }
+                SyncRole { consumer: Some(self.id()), provider: Some((self.id(), models)), ..Default::default() }
             }
         };
         spawn_every(self.dir.clone(), self.net.swarm_client(), self.directory.clone(), role, TICK);

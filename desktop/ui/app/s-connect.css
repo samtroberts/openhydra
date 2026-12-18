@@ -1,0 +1,6 @@
+/* Styles only s-connect.js needs. */
+/* "How connecting works" opens and closes on its summary line. */
+.pg details>summary{cursor:pointer}
+/* A planned card in the "More ways in" grid fills its cell like the live card beside it. */
+.connmore>.planned{display:flex}
+.connmore>.planned>.panel{flex:1}

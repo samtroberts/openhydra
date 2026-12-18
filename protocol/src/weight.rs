@@ -186,6 +186,12 @@ impl CostTier {
         *Self::ALL.get(index as usize).unwrap_or(&CostTier::Mega)
     }
 
+    /// The tier at `index`, or `None` for an index no tier has. For reading an index off the wire,
+    /// where an out-of-range byte is malformed rather than "the top tier".
+    pub fn from_index_checked(index: u8) -> Option<CostTier> {
+        Self::ALL.get(index as usize).copied()
+    }
+
     /// A stable lower-case label for display / telemetry / the disclosed cost-tier.
     pub fn label(self) -> &'static str {
         match self {
@@ -345,6 +351,15 @@ pub fn receipt_weighted_units(total_tokens: u64, completion_tokens: Option<u64>)
 /// [`crate::award`]). Whole credits, rounded down.
 pub fn credits_for_receipt(weight: f64, total_tokens: u64, completion_tokens: Option<u64>) -> u64 {
     (weight * receipt_weighted_units(total_tokens, completion_tokens) as f64) as u64
+}
+
+/// The credits one answer of `total_tokens` counts at size weight `tier` (already capped by the
+/// buyer's trust in the computer that answered): 2.5 a token, rounded down, then times the weight.
+/// The one rule both sides of a receipt that states its credited tier book by
+/// ([`crate::receipts::ReceiptPayload::credit_tier`]): the buyer as spent, the seller as earned, so
+/// the two always hold the same number. Integer throughout (the weights are whole numbers).
+pub fn credits_at_tier(tier: CostTier, total_tokens: u64) -> u64 {
+    blended_weighted_units(total_tokens).saturating_mul(tier.weight() as u64)
 }
 
 #[cfg(test)]
@@ -560,6 +575,23 @@ mod tests {
         // 100 prompt + 100 completion = 100·1 + 100·4 = 500 weighted units.
         assert_eq!(weighted_token_units(100, 100), 500);
         assert_eq!(weighted_token_units(0, 0), 0);
+    }
+
+    #[test]
+    fn credits_at_tier_rounds_the_two_and_a_half_down_before_the_weight() {
+        // 3 tokens: 2.5 × 3 = 7.5 → 7, then ×12 = 84 (not ⌊7.5 × 12⌋ = 90). The app's
+        // `creditsFor` (desktop/ui/format.js) rounds the same way.
+        assert_eq!(credits_at_tier(CostTier::Medium, 3), 84);
+        assert_eq!(credits_at_tier(CostTier::Nano, 3), 7);
+        assert_eq!(credits_at_tier(CostTier::Frontier, 642), 1_605 * 75);
+        // The same number the older entry point gives for a total-only receipt, at every tier.
+        for tier in CostTier::ALL {
+            for tokens in [0, 1, 3, 641, 642, 1_000_001] {
+                assert_eq!(credits_at_tier(tier, tokens), credits_for_receipt(tier.weight(), tokens, None));
+            }
+        }
+        assert_eq!(CostTier::from_index_checked(5), Some(CostTier::Mega));
+        assert_eq!(CostTier::from_index_checked(6), None);
     }
 
     #[test]

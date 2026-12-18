@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 use libp2p::core::transport::PortUse;
 use libp2p::core::Endpoint;
@@ -31,11 +32,20 @@ struct Entry {
     used: u64,
 }
 
+/// The addresses a provider's signed locator put in the book (and no other source gave), and when
+/// that locator's life ends (review 7 Dec, C2: they stayed for good, a newer locator only adding).
+#[derive(Debug)]
+struct Lent {
+    addrs: Vec<Multiaddr>,
+    until: Instant,
+}
+
 /// The behaviour (see the module docs).
 #[derive(Debug, Default)]
 pub struct Behaviour {
     peers: HashMap<PeerId, Entry>,
     clock: u64,
+    locators: HashMap<PeerId, Lent>,
 }
 
 impl Behaviour {
@@ -48,13 +58,22 @@ impl Behaviour {
         self.clock
     }
 
-    /// Keep `addr` for dials to `peer`. Returns whether it was new.
+    /// Keep `addr` for dials to `peer`. Returns whether it was new. Learned this way (identify, a
+    /// record, mDNS), it stays when a locator that also named it ends.
     pub fn insert(&mut self, peer: PeerId, addr: Multiaddr) -> bool {
         let addr = without_peer_id(addr, &peer);
+        if let Some(lent) = self.locators.get_mut(&peer) {
+            lent.addrs.retain(|a| *a != addr);
+        }
+        self.insert_one(peer, addr)
+    }
+
+    fn insert_one(&mut self, peer: PeerId, addr: Multiaddr) -> bool {
         let now = self.tick();
         if !self.peers.contains_key(&peer) && self.peers.len() >= MAX_PEERS {
             if let Some(oldest) = self.peers.iter().min_by_key(|(_, e)| e.used).map(|(p, _)| *p) {
                 self.peers.remove(&oldest);
+                self.locators.remove(&oldest);
             }
         }
         let entry = self.peers.entry(peer).or_default();
@@ -83,6 +102,55 @@ impl Behaviour {
     /// Forget every address of `peer`.
     pub fn remove_peer(&mut self, peer: &PeerId) {
         self.peers.remove(peer);
+        self.locators.remove(peer);
+    }
+
+    /// Keep `addrs`, from `peer`'s signed locator, for dials to it until `until` (the locator's
+    /// end). They replace those its previous locator put in: an address that one named and this one
+    /// doesn't goes. An address the book had from elsewhere (identify, mDNS, a record) is not the
+    /// locator's: it stays when the locator ends. Returns how many of `addrs` the book holds now.
+    pub fn insert_from_locator(&mut self, peer: PeerId, addrs: Vec<Multiaddr>, until: Instant) -> usize {
+        let addrs: Vec<Multiaddr> = addrs.into_iter().map(|a| without_peer_id(a, &peer)).collect();
+        let before = self.locators.remove(&peer).map(|l| l.addrs).unwrap_or_default();
+        for a in before.iter().filter(|a| !addrs.contains(a)) {
+            self.remove(&peer, a);
+        }
+        let mut lent: Vec<Multiaddr> = Vec::new();
+        for a in addrs {
+            if lent.contains(&a) {
+                continue;
+            }
+            let known = self.addresses(&peer).contains(&a);
+            if !known {
+                self.insert_one(peer, a.clone());
+            }
+            if !known || before.contains(&a) {
+                lent.push(a);
+            }
+        }
+        let held = self.addresses(&peer).len();
+        if !lent.is_empty() {
+            self.locators.insert(peer, Lent { addrs: lent, until });
+        }
+        held
+    }
+
+    /// Drop what `peer`'s locator put in the book (it left the swarm, or its locator ended);
+    /// addresses learned another way stay.
+    pub fn forget_locator(&mut self, peer: &PeerId) {
+        if let Some(lent) = self.locators.remove(peer) {
+            for a in &lent.addrs {
+                self.remove(peer, a);
+            }
+        }
+    }
+
+    /// Drop what each locator that ended by `now` put in the book.
+    pub fn expire_locators(&mut self, now: Instant) {
+        let ended: Vec<PeerId> = self.locators.iter().filter(|(_, l)| l.until <= now).map(|(p, _)| *p).collect();
+        for p in ended {
+            self.forget_locator(&p);
+        }
     }
 
     /// The addresses kept for `peer`, oldest first.
@@ -123,6 +191,10 @@ impl NetworkBehaviour for Behaviour {
         _effective_role: Endpoint,
     ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
         let Some(peer) = maybe_peer else { return Ok(Vec::new()) };
+        // A locator that ended gives no address to a dial.
+        if self.locators.get(&peer).is_some_and(|l| l.until <= Instant::now()) {
+            self.forget_locator(&peer);
+        }
         let now = self.tick();
         Ok(match self.peers.get_mut(&peer) {
             Some(entry) => {
@@ -258,6 +330,40 @@ mod tests {
         let a = addr(9);
         book.on_swarm_event(FromSwarm::NewExternalAddrOfPeer(NewExternalAddrOfPeer { peer_id: p, addr: &a }));
         assert!(book.addresses(&p).is_empty());
+    }
+
+    /// Review 7 Dec (C2): a locator's addresses are the locator's: a newer one replaces them, its
+    /// end or its provider leaving drops them, and an address learned another way stays.
+    #[test]
+    fn a_locators_addresses_go_with_it() {
+        let mut book = Behaviour::new();
+        let p = PeerId::random();
+        let t0 = Instant::now();
+        let hour = Duration::from_secs(3600);
+        // Learned from identify first: never the locator's.
+        book.insert(p, addr(1));
+        book.insert_from_locator(p, vec![addr(1), addr(2), addr(3).with_p2p(p).unwrap()], t0 + hour);
+        assert_eq!(book.addresses(&p), &[addr(1), addr(2), addr(3)]);
+        // A newer locator: what the old one gave and this one doesn't name goes.
+        book.insert_from_locator(p, vec![addr(3), addr(4)], t0 + hour * 2);
+        assert_eq!(book.addresses(&p), &[addr(1), addr(3), addr(4)]);
+        // Learned another way after the locator gave it (identify on a successful dial): it stays.
+        book.insert(p, addr(4));
+        // The locator ends: its own addresses go.
+        book.expire_locators(t0 + hour);
+        assert_eq!(book.addresses(&p).len(), 3, "not ended yet");
+        book.expire_locators(t0 + hour * 2);
+        assert_eq!(book.addresses(&p), &[addr(1), addr(4)]);
+        // The provider leaves: its locator's addresses go, the rest stay.
+        book.insert_from_locator(p, vec![addr(5)], t0 + hour * 3);
+        assert_eq!(book.addresses(&p), &[addr(1), addr(4), addr(5)]);
+        book.forget_locator(&p);
+        assert_eq!(book.addresses(&p), &[addr(1), addr(4)]);
+        // A peer only a locator knew: gone with it, and an ended locator gives a dial nothing.
+        let q = PeerId::random();
+        book.insert_from_locator(q, vec![addr(7)], Instant::now() - Duration::from_secs(1));
+        let got = book.handle_pending_outbound_connection(ConnectionId::new_unchecked(3), Some(q), &[], Endpoint::Dialer).unwrap();
+        assert!(got.is_empty() && book.addresses(&q).is_empty());
     }
 
     fn node() -> Swarm<Behaviour> {

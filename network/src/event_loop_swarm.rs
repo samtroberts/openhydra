@@ -400,6 +400,108 @@ fn get_answered(
     }
 }
 
+/// Phase 3, design note 3 (7 Dec 2026): a swarm provider's own signed "where I am now" (checked by
+/// the agent: its signature, Provide credential and freshness, and that it is a current provider
+/// of the swarm). Its addresses go into the address book: kept for our own dials to it by peer id
+/// (a request's relay dial adds what the behaviours know), never handed out. Returns how many were
+/// kept. They are the locator's until `until` (its end), and replace those its previous locator gave
+/// (review 7 Dec, C2: they stayed for good, a newer locator only adding).
+pub(super) fn provider_addrs(
+    swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
+    state: &LoopState,
+    peer: PeerId,
+    addrs: Vec<Multiaddr>,
+    until: std::time::Instant,
+) -> usize {
+    if peer == *swarm.local_peer_id() {
+        return 0;
+    }
+    let keep = locator_dial_addrs(&peer, &addrs, &state.relays, &trusted_relay_pids(state), state.ipv6_capable);
+    let n = keep.len();
+    let book = &mut swarm.behaviour_mut().address_book;
+    book.expire_locators(std::time::Instant::now());
+    book.insert_from_locator(peer, keep, until);
+    if n > 0 {
+        debug!(%peer, n, "swarm provider's locator addresses kept for dials");
+    }
+    n
+}
+
+/// When a provider locator's addresses stop being dialled: its `expires_at_ms` (unix ms), never
+/// more than [`crate::swarm_blob::PROVIDER_LOCATOR_MAX_LIFE_MS`] on; that long when the caller gave
+/// none (the older `SwarmClient::provider_addrs`). An expired one ends now.
+pub(super) fn locator_until(expires_at_ms: Option<u64>, now_ms: u64, now: std::time::Instant) -> std::time::Instant {
+    let max = crate::swarm_blob::PROVIDER_LOCATOR_MAX_LIFE_MS;
+    let left = expires_at_ms.map_or(max, |e| e.saturating_sub(now_ms).min(max));
+    now + std::time::Duration::from_millis(left)
+}
+
+/// Which of a provider locator's addresses this node dials, in the locator's order (circuits first),
+/// [`crate::address_book::MAX_ADDRS_PER_PEER`] at most (what the address book keeps per peer). A member signed them, but a member is no relay
+/// authority, so they are held to what a peer record's are (`record_circuits`): a circuit only
+/// through a relay this node trusts, rebuilt on the addresses we know that relay at (or, when we know
+/// none, as given if [`crate::relay::safe_injectable_circuit_addr`] passes it), and never naming
+/// another target; a direct address only on a global IP (no LAN, loopback or DNS name: nobody steers
+/// our dials into a network), and IPv6 only when this host has it.
+pub(super) fn locator_dial_addrs(
+    peer: &PeerId,
+    addrs: &[Multiaddr],
+    relays: &[Multiaddr],
+    trusted: &crate::relay::TrustedRelays,
+    ipv6_capable: bool,
+) -> Vec<Multiaddr> {
+    use libp2p::multiaddr::Protocol;
+    let mut out: Vec<Multiaddr> = Vec::new();
+    let push = |a: Multiaddr, out: &mut Vec<Multiaddr>| {
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    };
+    for a in addrs.iter().take(crate::swarm_blob::MAX_LOCATOR_ADDRS) {
+        // Whatever names a peer after the circuit (or at the end of a direct address) must be it.
+        let mut after_circuit = false;
+        let mut wrong_target = false;
+        for p in a.iter() {
+            match p {
+                Protocol::P2pCircuit => after_circuit = true,
+                Protocol::P2p(id) if after_circuit && id != *peer => wrong_target = true,
+                _ => {}
+            }
+        }
+        if wrong_target {
+            continue;
+        }
+        if let Some(relay) = circuit_relay(a) {
+            if !trusted.contains_peer(&relay) {
+                continue;
+            }
+            let id = Protocol::P2p(relay);
+            let known: Vec<Multiaddr> = relays.iter().filter(|r| r.iter().any(|p| p == id)).cloned().collect();
+            if known.is_empty() {
+                if let Some(ma) = crate::relay::safe_injectable_circuit_addr(&a.to_string(), peer, trusted) {
+                    push(ma, &mut out);
+                }
+            } else {
+                for c in relay_circuit_addrs(&known, *peer, ipv6_capable) {
+                    push(c, &mut out);
+                }
+            }
+            continue;
+        }
+        let global = match a.iter().next() {
+            Some(Protocol::Ip4(ip)) => !is_non_global_ip(ip.into()),
+            Some(Protocol::Ip6(ip)) => ipv6_capable && !is_non_global_ip(ip.into()),
+            _ => false,
+        };
+        let names_other = a.iter().any(|p| matches!(p, Protocol::P2p(id) if id != *peer));
+        if global && !names_other {
+            push(a.clone(), &mut out);
+        }
+    }
+    out.truncate(crate::address_book::MAX_ADDRS_PER_PEER);
+    out
+}
+
 pub(super) fn enroll_send(
     swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
     state: &mut LoopState,
@@ -558,5 +660,86 @@ fn response_arrived(
             };
             let _ = reply.send(r);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review 7 Dec (C2): a locator's addresses are kept until its end, an hour at most, an hour
+    /// when the caller gave none.
+    #[test]
+    fn a_locators_addresses_are_kept_until_it_ends() {
+        let t0 = std::time::Instant::now();
+        let now_ms = 1_800_000_000_000;
+        let max = std::time::Duration::from_millis(crate::swarm_blob::PROVIDER_LOCATOR_MAX_LIFE_MS);
+        assert_eq!(locator_until(None, now_ms, t0), t0 + max);
+        assert_eq!(locator_until(Some(now_ms + 600_000), now_ms, t0), t0 + std::time::Duration::from_secs(600));
+        assert_eq!(locator_until(Some(now_ms + 24 * 3600 * 1000), now_ms, t0), t0 + max, "never past the longest life");
+        assert_eq!(locator_until(Some(now_ms - 1), now_ms, t0), t0, "ended already");
+    }
+
+    /// Phase 3 (7 Dec 2026): a provider locator's addresses are dialled only through relays this
+    /// node trusts (rebuilt on the addresses it knows them at), on global IPs, never naming another
+    /// peer.
+    #[test]
+    fn a_provider_locators_addresses_are_held_to_trusted_relays_and_global_ips() {
+        let relay: PeerId = "12D3KooWEL5wEL3foSWUk1E1rXHLbveqTahoHKhAsEYhDsLUkyWb".parse().unwrap();
+        let stranger = libp2p::identity::Keypair::generate_ed25519().public().to_peer_id();
+        let provider = libp2p::identity::Keypair::generate_ed25519().public().to_peer_id();
+        let other = libp2p::identity::Keypair::generate_ed25519().public().to_peer_id();
+        let relays: Vec<Multiaddr> = vec![format!("/ip4/45.79.190.172/tcp/4001/p2p/{relay}").parse().unwrap()];
+        let mut trusted = crate::relay::TrustedRelays::default();
+        for r in &relays {
+            trusted.add(r);
+        }
+        let m = |s: String| -> Multiaddr { s.parse().unwrap() };
+        let given = vec![
+            // Through the trusted relay at an address we don't know it at: rebuilt on ours.
+            m(format!("/ip4/198.51.100.9/tcp/4001/p2p/{relay}/p2p-circuit")),
+            // Through a relay we don't trust: dropped.
+            m(format!("/ip4/203.0.113.5/tcp/4001/p2p/{stranger}/p2p-circuit")),
+            // A circuit to someone else: dropped.
+            m(format!("/ip4/45.79.190.172/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{other}")),
+            // Direct: global kept, LAN, loopback and DNS dropped, IPv6 only with IPv6.
+            m("/ip4/1.2.3.7/udp/4001/quic-v1".into()),
+            m("/ip4/192.168.1.20/tcp/4001".into()),
+            m("/ip4/127.0.0.1/tcp/4001".into()),
+            m("/dns4/example.com/tcp/4001".into()),
+            m("/ip6/2a01:4f8::7/udp/4001/quic-v1".into()),
+            m(format!("/ip4/1.2.3.8/tcp/4001/p2p/{other}")),
+            // Review 7 Dec (C1): multicast, reserved, benchmark and documentation addresses dropped.
+            m("/ip4/224.0.0.251/udp/5353/quic-v1".into()),
+            m("/ip4/239.255.255.250/udp/1900/quic-v1".into()),
+            m("/ip4/255.255.255.255/udp/4001/quic-v1".into()),
+            m("/ip4/240.0.0.1/udp/4001/quic-v1".into()),
+            m("/ip4/0.0.0.1/tcp/4001".into()),
+            m("/ip4/198.18.0.1/tcp/4001".into()),
+            m("/ip4/192.0.0.9/tcp/4001".into()),
+            m("/ip4/203.0.113.7/udp/4001/quic-v1".into()),
+            m("/ip6/ff02::fb/udp/5353/quic-v1".into()),
+            m("/ip6/2001:db8::7/udp/4001/quic-v1".into()),
+            m("/ip6/64:ff9b::e000:fb/udp/5353/quic-v1".into()),
+            m("/ip6/2002:e000:fb::1/udp/5353/quic-v1".into()),
+        ];
+        let got = locator_dial_addrs(&provider, &given, &relays, &trusted, false);
+        assert_eq!(
+            got,
+            vec![m(format!("/ip4/45.79.190.172/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{provider}")), m("/ip4/1.2.3.7/udp/4001/quic-v1".into())]
+        );
+        let with_v6 = locator_dial_addrs(&provider, &given, &relays, &trusted, true);
+        assert!(with_v6.contains(&m("/ip6/2a01:4f8::7/udp/4001/quic-v1".into())));
+        assert_eq!(with_v6.len(), 3, "only the global IPv6 one added: {with_v6:?}");
+        // A trusted relay we know no address for: the given circuit only if it is one that relay is
+        // known at.
+        let mut by_id = crate::relay::TrustedRelays::default();
+        by_id.add_for(relay, m("/ip4/45.79.190.172/tcp/4001".into()));
+        let only = locator_dial_addrs(&provider, &[m(format!("/ip4/45.79.190.172/tcp/4001/p2p/{relay}/p2p-circuit"))], &[], &by_id, false);
+        assert_eq!(only.len(), 1);
+        assert!(locator_dial_addrs(&provider, &[m(format!("/ip4/198.51.100.9/tcp/4001/p2p/{relay}/p2p-circuit"))], &[], &by_id, false).is_empty());
+        // Never more than the address book keeps.
+        let many: Vec<Multiaddr> = (1..=16).map(|i| m(format!("/ip4/1.2.3.{i}/tcp/4001"))).collect();
+        assert_eq!(locator_dial_addrs(&provider, &many, &relays, &trusted, false).len(), crate::address_book::MAX_ADDRS_PER_PEER);
     }
 }

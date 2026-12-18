@@ -6,6 +6,9 @@
 //! - a provider holding a Provide credential for a swarm puts its **advert** (the models it serves the
 //!   swarm, signed, with that credential) on its home bootstrap, sealed with the swarm's key, every
 //!   [`ADVERT_EVERY`];
+//! - Phase 3 (7 Dec 2026): it also puts its **locator** (where it can be reached now, signed by it
+//!   with that credential, sealed the same way) every 10 minutes and at once when its addresses
+//!   move; members dial a provider their directory lists at its newest locator's addresses;
 //! - the newest revocation list and key set this node holds go up again every [`LISTS_EVERY`] (and at
 //!   once when they change): any member keeps them available while the owner is offline (D3);
 //! - the swarm's blobs come back from the bootstrap (or, when it has none, from the swarm's known
@@ -26,12 +29,16 @@ use openhydra_network::identity::Identity;
 use openhydra_network::keyset::{KeyChain, RevocationList, MAX_PUBLISHED_SETS};
 use openhydra_network::membership::{keypair_public_hex, Trust};
 use openhydra_network::swarm_blob::{
-    open_blob, pack, seal_blob, sign_advert, sign_epoch_notice, swarm_keys, unpack, verify_advert, verify_epoch_notice, EpochNotice, SwarmAdvert,
+    open_blob, pack, seal_blob, sign_epoch_notice, swarm_keys, unpack, verify_advert, verify_epoch_notice, EpochNotice, SwarmAdvert,
     ADVERT_MAX_AGE_MS, KIND_ADVERT, KIND_EPOCH, KIND_KEYSET, KIND_REVOCATIONS,
 };
 use openhydra_network::swarm_blob::{locator_keys, sign_locator, sign_locator_key, verify_locator, verify_locator_key, LocatorKeyNotice, OwnerLocator, KIND_LOCATOR, KIND_LOCATOR_KEY};
 use openhydra_network::swarm_blob::{digest_pool, SwarmCatalogue, KIND_CATALOGUE};
 use openhydra_network::swarm_blob::{sign_recovery, verify_recovery, RecoveryNotice, KIND_RECOVERY, RECOVERY_TAG_KINDS};
+use openhydra_network::swarm_blob::{
+    newest_provider_locators, sign_provider_locator, verify_provider_locator, ProviderLocator, KIND_PROVIDER_LOCATOR, LOCATOR_EVERY_MS,
+    PROVIDER_LOCATOR_MAX_LIFE_MS,
+};
 use openhydra_network::types::DiscoveredPeer;
 
 use crate::swarms::{SwarmRecord, SwarmRole};
@@ -65,6 +72,13 @@ pub struct SwarmModel {
     pub model_id: String,
     /// When the advert stops counting (unix ms).
     pub until_ms: u64,
+    /// The source link the advert states for the model (S13), when this build reads it; `""` else.
+    pub source: String,
+}
+
+/// A member key (64 hex) as its 32 bytes; `None` for anything else.
+fn member_key_bytes(hex_key: &str) -> Option<Vec<u8>> {
+    hex::decode(hex_key).ok().filter(|k| k.len() == 32)
 }
 
 /// The models of every swarm this node is in, by who serves them: what the gateway routes a swarm
@@ -86,6 +100,13 @@ pub struct SwarmDirectory {
     /// stays pinned to its swarm while its providers are away (it fails rather than going to anyone
     /// announcing the name), as an expired private card does.
     seen: RwLock<BTreeMap<String, std::collections::BTreeSet<String>>>,
+    /// Phase 3 (7 Dec 2026): the newest provider locator whose addresses went to the network, by
+    /// (swarm, provider peer id): its `seq`. Only a newer one goes again.
+    located: RwLock<HashMap<(String, String), u64>>,
+    /// Review 7 Dec (C2): the providers whose locator addresses went to the network, so they are
+    /// taken back ([`SwarmClient::provider_gone`]) once the provider is no longer a current provider
+    /// of any swarm this node is in.
+    lent: RwLock<HashSet<String>>,
 }
 
 /// Reads one swarm now, for a request (fix plan G); whether it was read.
@@ -113,17 +134,49 @@ pub struct Reconnect {
     pub ok: bool,
 }
 
-/// The on-demand reads under way and the last one done, for the status endpoint.
+/// The on-demand reads under way and the last one done, for the status endpoint; and (fix plan H,
+/// H2) what this process's provider advertises to each swarm now.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ReconnectState {
     pub reconnecting: Vec<String>,
     pub last: Option<Reconnect>,
+    /// By swarm public key: the models of this process's last advert that went to the network, and
+    /// when it was signed; only adverts still counting (younger than `ADVERT_MAX_AGE_MS`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub advertised: BTreeMap<String, Advertised>,
+}
+
+/// One swarm's advert from this process (fix plan H, H2).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Advertised {
+    pub models: Vec<String>,
+    pub at_ms: u64,
+}
+
+/// Fix plan H (H2): the last advert this process put for each swarm.
+static ADVERTISED: RwLock<BTreeMap<String, Advertised>> = RwLock::new(BTreeMap::new());
+
+/// An advert of `models` signed at `at_ms` went to the network for `swarm`.
+fn note_advertised(swarm: &str, models: Vec<String>, at_ms: u64) {
+    ADVERTISED.write().unwrap_or_else(|e| e.into_inner()).insert(swarm.to_string(), Advertised { models, at_ms });
+}
+
+/// The adverts still counting at `now_ms` (fix plan H, H2).
+fn advertised_at(now_ms: u64) -> BTreeMap<String, Advertised> {
+    ADVERTISED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, a)| a.at_ms.saturating_add(ADVERT_MAX_AGE_MS) > now_ms && !a.models.is_empty())
+        .map(|(k, a)| (k.clone(), a.clone()))
+        .collect()
 }
 
 pub fn reconnect_state() -> ReconnectState {
     ReconnectState {
         reconnecting: RECONNECTING.read().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect(),
         last: LAST_RECONNECT.read().unwrap_or_else(|e| e.into_inner()).clone(),
+        advertised: advertised_at(crate::swarms::now_unix_ms()),
     }
 }
 
@@ -213,11 +266,17 @@ impl SwarmDirectory {
     /// Keep only these swarms (the node left the others): their models are no longer pinned either.
     pub fn retain_swarms(&self, keep: &HashSet<String>) {
         self.by_swarm.write().unwrap_or_else(|e| e.into_inner()).retain(|k, _| keep.contains(k));
+        self.located.write().unwrap_or_else(|e| e.into_inner()).retain(|(s, _), _| keep.contains(s));
         let mut seen = self.seen.write().unwrap_or_else(|e| e.into_inner());
         for swarms in seen.values_mut() {
             swarms.retain(|s| keep.contains(s));
         }
         seen.retain(|_, swarms| !swarms.is_empty());
+    }
+
+    /// Every model a swarm has listed (now or earlier in this run), with the swarms listing it.
+    pub fn pinned_models(&self) -> BTreeMap<String, Vec<String>> {
+        self.seen.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(m, s)| (m.clone(), s.iter().cloned().collect())).collect()
     }
 
     /// The swarms that have listed `model_id` (now or earlier in this run): it is pinned to them.
@@ -259,8 +318,17 @@ impl SwarmDirectory {
             .filter(|m| m.model_id == model_id)
             .map(|m| DiscoveredPeer {
                 libp2p_peer_id: m.provider_peer_id.clone(),
+                // Its key and OpenHydra id, as a network record carries them (item 1, 11 Dec 2026):
+                // the answer's receipt is co-signed against the key, and the provider's standing is
+                // kept under its own id. The advert's Provide credential binds the key to the peer id.
+                public_key: if member_key_bytes(&m.provider_key).is_some() { m.provider_key.clone() } else { String::new() },
+                peer_id: member_key_bytes(&m.provider_key).map(|k| openhydra_network::identity::openhydra_peer_id(&k)).unwrap_or_default(),
                 model_id: m.model_id.clone(),
                 swarm_public_key: m.swarm_public_key.clone(),
+                source: m.source.clone(),
+                // When its advert was made: a provider that told us "closed" is used again once a
+                // newer advert arrives.
+                announced_ms: m.until_ms.saturating_sub(ADVERT_MAX_AGE_MS),
                 ..Default::default()
             })
             .collect()
@@ -279,6 +347,40 @@ impl SwarmDirectory {
         self.live(now_ms)
     }
 
+    /// Phase 3 (7 Dec 2026): whether a provider locator of `seq` is newer than the last one taken
+    /// for `provider` in `swarm`, and (review 7 Dec, C2) than the last taken for it in any swarm: the
+    /// network keeps one locator per provider, the last given replacing the one before, so an older
+    /// locator from a second swarm the provider serves must not replace a newer one from the first.
+    /// (A provider's `seq` is its own clock's unix ms, the same across its swarms.)
+    fn locator_is_newer(&self, _swarm_public_key: &str, provider: &str, seq: u64) -> bool {
+        self.located.read().unwrap_or_else(|e| e.into_inner()).iter().filter(|((_, p), _)| p == provider).all(|(_, taken)| seq > *taken)
+    }
+
+    /// Phase 3: the provider locator of `seq` was taken (its addresses reached the network).
+    fn note_locator(&self, swarm_public_key: &str, provider: &str, seq: u64) {
+        let mut m = self.located.write().unwrap_or_else(|e| e.into_inner());
+        let e = m.entry((swarm_public_key.to_string(), provider.to_string())).or_insert(seq);
+        *e = (*e).max(seq);
+        self.lent.write().unwrap_or_else(|e| e.into_inner()).insert(provider.to_string());
+    }
+
+    /// Review 7 Dec (C2): the providers whose locator addresses went to the network and that are no
+    /// longer a current provider of any swarm this node is in (revoked, left, adverts gone), each
+    /// once; their locators are forgotten here too, so one taken again if they come back.
+    fn take_gone_providers(&self, now_ms: u64) -> Vec<String> {
+        let current = self.provider_peer_ids(None, now_ms);
+        let gone: Vec<String> = {
+            let mut lent = self.lent.write().unwrap_or_else(|e| e.into_inner());
+            let gone: Vec<String> = lent.iter().filter(|p| !current.contains(*p)).cloned().collect();
+            lent.retain(|p| current.contains(p));
+            gone
+        };
+        if !gone.is_empty() {
+            self.located.write().unwrap_or_else(|e| e.into_inner()).retain(|(_, p), _| !gone.contains(p));
+        }
+        gone
+    }
+
     /// The swarm's providers' peer ids (the peers a fenced gateway lets in, and whom to ask for the
     /// swarm's blobs when no bootstrap has them).
     pub fn provider_peer_ids(&self, swarm_public_key: Option<&str>, now_ms: u64) -> HashSet<String> {
@@ -290,12 +392,22 @@ impl SwarmDirectory {
     }
 }
 
+/// The source link a provider states for each model it advertises to a swarm, by `(swarm, owned)`.
+pub type SourcesFn = Arc<dyn Fn(&str, bool) -> std::collections::BTreeMap<String, String> + Send + Sync>;
+
 /// What this process does in its swarms.
+#[derive(Default)]
 pub struct SyncRole {
     /// The gateway's identity (the key its Consume credential binds).
     pub consumer: Option<Identity>,
     /// The provider's identity and the models it serves each swarm.
     pub provider: Option<(Identity, Arc<dyn Fn(&str, bool) -> Vec<String> + Send + Sync>)>,
+    /// The source link the provider states for each model it advertises to a swarm (S13), by the
+    /// same `(swarm, owned)` as the models. `None`: adverts carry no sources.
+    pub sources: Option<SourcesFn>,
+    /// Whether the provider has active holder cards: then it wants a relay reservation even when it
+    /// owns no active swarm (cards-access §2.5). This loop stays the only writer of reach.
+    pub holder_reach: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -304,7 +416,16 @@ struct Uploads {
     last: HashMap<(String, u8), (Instant, String)>,
     /// Fix plan G: the tags the network reads at each catalogue pull for this (idle) gateway.
     watching: Vec<String>,
+    /// Review 7 Dec (C4): (swarm, kind) → not before when, after how many puts in a row refused.
+    refused: HashMap<(String, u8), (Instant, u32)>,
 }
+
+/// Review 7 Dec (C4): the least time between two provider locators sent because their addresses (or
+/// credential, or tag) changed: addresses that swing (AutoNAT, IPv6 temporary addresses) would
+/// otherwise send one every pass (10 s).
+const PROVIDER_LOCATOR_MIN_GAP: Duration = Duration::from_secs(60);
+/// Review 7 Dec (C4): after a refused put, the first wait (doubling, to [`LOCATOR_EVERY_MS`]).
+const PROVIDER_LOCATOR_RETRY_FIRST: Duration = Duration::from_secs(30);
 
 impl Uploads {
     fn due(&self, swarm: &str, kind: u8, what: &str, every: Duration, now: Instant) -> bool {
@@ -313,8 +434,58 @@ impl Uploads {
             Some((at, w)) => w != what || now.saturating_duration_since(*at) >= every,
         }
     }
+    /// Review 7 Dec (C4): as [`Self::due`], but a change sends again only `min_gap` after the last
+    /// send, and nothing goes while a refusal's wait ([`Self::refused`]) runs.
+    fn due_with_gap(&self, swarm: &str, kind: u8, what: &str, every: Duration, min_gap: Duration, now: Instant) -> bool {
+        let key = (swarm.to_string(), kind);
+        if self.refused.get(&key).is_some_and(|(until, _)| now < *until) {
+            return false;
+        }
+        match self.last.get(&key) {
+            None => true,
+            Some((at, w)) => {
+                let since = now.saturating_duration_since(*at);
+                since >= every || (w != what && since >= min_gap)
+            }
+        }
+    }
     fn done(&mut self, swarm: &str, kind: u8, what: String, now: Instant) {
+        self.refused.remove(&(swarm.to_string(), kind));
         self.last.insert((swarm.to_string(), kind), (now, what));
+    }
+    /// Review 7 Dec (C4): a put of `kind` for `swarm` was refused (or no bootstrap took it): not
+    /// again for `first`, doubling with each refusal in a row, to `max` at most.
+    fn refused(&mut self, swarm: &str, kind: u8, first: Duration, max: Duration, now: Instant) {
+        let e = self.refused.entry((swarm.to_string(), kind)).or_insert((now, 0));
+        e.1 = e.1.saturating_add(1);
+        e.0 = now + first.saturating_mul(1u32 << e.1.saturating_sub(1).min(16)).min(max);
+    }
+}
+
+/// What the provider-locator code asks of the network ([`SwarmClient`]; tests record the calls).
+trait LocatorNet {
+    fn provider_addrs_until(&self, provider_peer_id: &str, addrs: &[String], expires_at_ms: u64) -> Result<usize, String>;
+    fn provider_gone(&self, provider_peer_id: &str) -> Result<(), String>;
+}
+
+impl LocatorNet for SwarmClient {
+    fn provider_addrs_until(&self, provider_peer_id: &str, addrs: &[String], expires_at_ms: u64) -> Result<usize, String> {
+        SwarmClient::provider_addrs_until(self, provider_peer_id, addrs, expires_at_ms)
+    }
+    fn provider_gone(&self, provider_peer_id: &str) -> Result<(), String> {
+        SwarmClient::provider_gone(self, provider_peer_id)
+    }
+}
+
+/// Review 7 Dec (C2): the network forgets the locator addresses of each provider no longer a current
+/// provider of any swarm this node is in ([`SwarmDirectory::take_gone_providers`]); one still
+/// current in another of its swarms keeps them.
+fn forget_gone_providers(net: &impl LocatorNet, directory: &SwarmDirectory, now_ms: u64) {
+    for p in directory.take_gone_providers(now_ms) {
+        match net.provider_gone(&p) {
+            Ok(()) => tracing::debug!(provider = %p, "no longer a provider of our swarms: its locator's addresses dropped"),
+            Err(e) => tracing::debug!(provider = %p, %e, "provider's locator addresses not dropped"),
+        }
     }
 }
 
@@ -482,7 +653,9 @@ pub fn spawn_every(dir: PathBuf, net: SwarmClient, directory: Arc<SwarmDirectory
             loop {
                 let now = Instant::now();
                 let leader = leadership.tick(crate::swarms::now_unix_ms());
-                let want = usize::from(crate::swarms::owns_active_swarm(&dir, crate::swarms::now_unix_ms()));
+                let want = usize::from(
+                    crate::swarms::owns_active_swarm(&dir, crate::swarms::now_unix_ms()) || role.holder_reach.as_ref().is_some_and(|f| f()),
+                );
                 if reach != Some(want) && net.set_swarm_reach(want).is_ok() {
                     reach = Some(want);
                 }
@@ -494,7 +667,8 @@ pub fn spawn_every(dir: PathBuf, net: SwarmClient, directory: Arc<SwarmDirectory
                 }
                 // Fix plan A: each owner node says where it is, every pass of this loop (seconds),
                 // so a start, a wake or a new relay circuit is published at once, not at the next
-                // full pass; unchanged, every 10 minutes.
+                // full pass; unchanged, every 10 minutes. Phase 3 (7 Dec 2026): each providing
+                // node too, to its swarms' members.
                 publish_locators(&dir, &net, &role, &mut uploads, crate::swarms::now_unix_ms(), Instant::now());
                 // Joins and renewals, by the leader: every JOIN_EVERY while one is under way.
                 if leader {
@@ -555,7 +729,8 @@ fn tick(
                 if let Ok(blobs) = net.get_from_bootstraps(read_tags(&keys, rkeys.as_ref()), Vec::new()) {
                     let (blobs, recovered) = split_recovery(blobs, rkeys.as_ref());
                     let rec = apply_recovery(dir, rec, rkeys.as_ref(), &recovered, now_ms);
-                    apply_answer(dir, rec, &keys, &blobs, directory, now_ms);
+                    let rec = apply_answer(dir, rec, &keys, &blobs, directory, now_ms);
+                    use_provider_locators(net, &rec, &keys, &blobs, directory, now_ms);
                     continue;
                 }
             }
@@ -574,7 +749,8 @@ fn tick(
                         }
                     }
                 }
-                apply_answer(dir, rec, &keys, &mine, directory, now_ms);
+                let rec = apply_answer(dir, rec, &keys, &mine, directory, now_ms);
+                use_provider_locators(net, &rec, &keys, &mine, directory, now_ms);
             }
             continue;
         }
@@ -616,15 +792,27 @@ fn tick(
                 .cloned();
             if let Some(cred) = cred {
                 let models = models_of(&swarm, rec.role == SwarmRole::Owner);
-                let what = models.join("\n");
+                let sources: std::collections::BTreeMap<String, String> = role
+                    .sources
+                    .as_ref()
+                    .map(|f| f(&swarm, rec.role == SwarmRole::Owner))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(m, l)| models.contains(m) && openhydra_network::source_link::is_well_formed(l))
+                    .collect();
+                // A changed link is a changed advert (sent again at once).
+                let what = format!("{}\n{}", models.join("\n"), sources.iter().map(|(m, l)| format!("{m} {l}")).collect::<Vec<_>>().join("\n"));
                 if !models.is_empty() && uploads.due(&swarm, KIND_ADVERT, &what, ADVERT_EVERY, now) {
-                    match sign_advert(&swarm, models, cred, now_ms, &id.keypair)
+                    match openhydra_network::swarm_blob::sign_advert_full(&swarm, models.clone(), std::collections::BTreeMap::new(), sources, cred, now_ms, &id.keypair)
                         .ok()
                         .and_then(|a| serde_json::to_vec(&a).ok())
                         .and_then(|plain| me(KIND_ADVERT, plain))
                         .map(|blob| net.put(blob))
                     {
-                        Some(Ok(v)) if v == "ok" => uploads.done(&swarm, KIND_ADVERT, what, now),
+                        Some(Ok(v)) if v == "ok" => {
+                            uploads.done(&swarm, KIND_ADVERT, what, now);
+                            note_advertised(&swarm, models, now_ms);
+                        }
                         other => tracing::debug!(%swarm, ?other, "swarm advert not put"),
                     }
                 }
@@ -761,6 +949,8 @@ fn tick(
         let rec = apply_recovery(dir, rec, rkeys.as_ref(), &recovered, now_ms);
         let (seen_list, seen_keyset) = list_versions_in(&keys, &blobs);
         let rec = apply_answer(dir, rec, &keys, &blobs, directory, now_ms);
+        // Phase 3: where the swarm's providers say they are now.
+        use_provider_locators(net, &rec, &keys, &blobs, directory, now_ms);
         if leader && member_reuploads(&rec, seen_list, seen_keyset) {
             if let Some(me_id) = uploader(role) {
                 let _ = put_lists(net, &keys, me_id, &rec, now_ms, uploads, &swarm, now);
@@ -768,6 +958,7 @@ fn tick(
         }
     }
     directory.retain_swarms(&present);
+    forget_gone_providers(net, directory, now_ms);
 }
 
 /// Fix plan I (D5): a member's recovery tag and seal, once it has the secret (an owner publishes
@@ -938,8 +1129,10 @@ fn refresh_one(dir: &std::path::Path, net: &SwarmClient, directory: &SwarmDirect
     let Some(keys) = rec.swarm_keys() else { return false };
     match net.get_now(vec![keys.tag.clone()], REFRESH_WAIT) {
         Ok(blobs) => {
-            // Its lists come with it: a revocation since is held before the request routes.
-            apply_answer(dir, rec, &keys, &blobs, directory, now_ms);
+            // Its lists come with it: a revocation since is held before the request routes. And
+            // where its providers are now (Phase 3), before the request dials one.
+            let rec = apply_answer(dir, rec, &keys, &blobs, directory, now_ms);
+            use_provider_locators(net, &rec, &keys, &blobs, directory, now_ms);
             true
         }
         Err(e) => {
@@ -982,54 +1175,74 @@ fn online_enrollment(dir: &std::path::Path, net: &SwarmClient, role: &SyncRole, 
         if !backoff.ready(&swarm, now) {
             continue;
         }
-        if let Some(join) = rec.join.as_ref() {
-            let Some(st) = join.statement.as_ref() else {
-                crate::swarms::note_join(dir, &swarm, "open the invite again to join: this request was made by an older OpenHydra");
-                continue;
-            };
-            // Its invite has expired: say so here (the owner would only say "not approved").
-            if join.invite_expires_at != 0 && now_ms >= join.invite_expires_at {
-                crate::swarms::note_join(dir, &swarm, "this invite has expired; ask the owner for a new one");
+        if let Some(join) = rec.join.clone() {
+            // Third review (M1): a join never stops renewals of passes already held; an ended one
+            // doesn't dial, and goes once the record still holds a pass.
+            if crate::swarms::join_message_ends(&join.last_message) {
+                if crate::swarms::holds_live_pass(&rec, now_ms) {
+                    crate::swarms::clear_ended_join(dir, &swarm, now_ms);
+                }
+            } else {
+                'join: {
+                    let Some(st) = join.statement.as_ref() else {
+                        crate::swarms::note_join(dir, &swarm, crate::swarms::JOIN_TOO_OLD);
+                        break 'join;
+                    };
+                    // Its invite has expired: say so here (the owner would only say "not approved").
+                    if join.invite_expires_at != 0 && now_ms >= join.invite_expires_at {
+                        crate::swarms::note_join(dir, &swarm, crate::swarms::JOIN_INVITE_EXPIRED);
+                        break 'join;
+                    }
+                    // To each owner node in turn until one answers, with a proof made for it (fix plan A, G).
+                    let reply = dial_owner(net, &rec, now_ms, |node| {
+                        let proof = DialProof::sign(node, Some(st), now_ms, &sender.keypair).ok()?;
+                        Some(EnrollWire::Join { requests: join.requests.clone(), roles: join.roles.clone(), statement: Some(st.clone()), proof: Some(proof) })
+                    });
+                    note_reach(dir, &rec, reply.is_ok(), now_ms);
+                    match reply {
+                        Ok(r) if r.status == EnrollStatus::Approved => {
+                            backoff.reached(&swarm);
+                            crate::swarms::note_declined(dir, &swarm, &r.results);
+                            let n = crate::swarms::store_online_credentials(dir, &swarm, &r.credentials, r.keychain.as_ref(), &ids, "", now_ms).unwrap_or(0);
+                            let _ = crate::swarms::apply_fetched_lists(dir, &swarm, &[], &r.revocations);
+                            tracing::info!(%swarm, n, "joined the private swarm online");
+                        }
+                        Ok(r) if r.status == EnrollStatus::Pending => {
+                            backoff.pending(&swarm, now);
+                            crate::swarms::note_join(dir, &swarm, "waiting for the owner to approve")
+                        }
+                        Ok(r) if r.status == EnrollStatus::Busy => {
+                            backoff.reached(&swarm);
+                            backoff.busy(&swarm, r.retry_after_s, now);
+                            crate::swarms::note_join(dir, &swarm, "the owner's node is busy; asking again shortly")
+                        }
+                        Ok(r) => {
+                            backoff.reached(&swarm);
+                            // Third review (M3): a refusal that fixes itself keeps the join asking.
+                            if r.retry_helps() {
+                                backoff.busy(&swarm, Some(JOIN_RETRY_AFTER_S), now);
+                            }
+                            crate::swarms::note_join(dir, &swarm, &join_note_for_refusal(&r))
+                        }
+                        Err(e) => {
+                            backoff.unreachable(&swarm, now);
+                            // Where does the owner say it is now? (The next attempt dials there.)
+                            read_locators(dir, net, &rec, now_ms);
+                            // One line, not the dial's error (which changes from try to try): the record is
+                            // written when the state changes, not at each failed try (fix plan H, H10).
+                            tracing::debug!(%swarm, %e, "swarm owner not reachable for a join");
+                            crate::swarms::note_join(dir, &swarm, "owner not reachable")
+                        }
+                    }
+                }
+            }
+            if join_blocks_renewal(&rec, now_ms) {
                 continue;
             }
-            // To each owner node in turn until one answers, with a proof made for it (fix plan A, G).
-            let reply = dial_owner(net, &rec, now_ms, |node| {
-                let proof = DialProof::sign(node, Some(st), now_ms, &sender.keypair).ok()?;
-                Some(EnrollWire::Join { requests: join.requests.clone(), roles: join.roles.clone(), statement: Some(st.clone()), proof: Some(proof) })
-            });
-            match reply {
-                Ok(r) if r.status == EnrollStatus::Approved => {
-                    backoff.reached(&swarm);
-                    crate::swarms::note_declined(dir, &swarm, &r.results);
-                    let n = crate::swarms::store_online_credentials(dir, &swarm, &r.credentials, r.keychain.as_ref(), &ids, "", now_ms).unwrap_or(0);
-                    let _ = crate::swarms::apply_fetched_lists(dir, &swarm, &[], &r.revocations);
-                    tracing::info!(%swarm, n, "joined the private swarm online");
-                }
-                Ok(r) if r.status == EnrollStatus::Pending => {
-                    backoff.pending(&swarm, now);
-                    crate::swarms::note_join(dir, &swarm, "waiting for the owner to approve")
-                }
-                Ok(r) if r.status == EnrollStatus::Busy => {
-                    backoff.reached(&swarm);
-                    backoff.busy(&swarm, r.retry_after_s, now);
-                    crate::swarms::note_join(dir, &swarm, "the owner's node is busy; asking again shortly")
-                }
-                Ok(r) => {
-                    backoff.reached(&swarm);
-                    crate::swarms::note_join(dir, &swarm, &format!("refused: {}", r.message))
-                }
-                Err(e) => {
-                    backoff.unreachable(&swarm, now);
-                    // Where does the owner say it is now? (The next attempt dials there.)
-                    read_locators(dir, net, &rec, now_ms);
-                    crate::swarms::note_join(dir, &swarm, &format!("owner not reachable: {e}"))
-                }
-            }
-            continue;
         }
         // Renewals: when a credential runs out, or the owner says the secret moved; an hour after a
-        // refusal at the soonest.
-        if now_ms.saturating_sub(rec.renew_refused_at) < 3_600_000 {
+        // refusal at the soonest, unless the app asked to try now since (fix plan H, H10).
+        if !renew_gate_open(&rec, now_ms) {
             continue;
         }
         let held: Vec<&openhydra_network::membership::MembershipCredential> = {
@@ -1058,6 +1271,7 @@ fn online_enrollment(dir: &std::path::Path, net: &SwarmClient, role: &SyncRole, 
             Some(st) => sign_device_renew(creds.clone(), st.clone(), node, now_ms, &sender.keypair).ok(),
             None => sign_renew(creds[0].clone(), node, now_ms, &sender.keypair).ok(),
         });
+        note_reach(dir, &rec, reply.is_ok(), now_ms);
         match reply {
             Ok(r) if r.status == EnrollStatus::Approved => {
                 backoff.reached(&swarm);
@@ -1083,6 +1297,40 @@ fn online_enrollment(dir: &std::path::Path, net: &SwarmClient, role: &SyncRole, 
                 read_locators(dir, net, &rec, now_ms);
             }
         }
+    }
+}
+
+/// Third review (M3): after a refusal that fixes itself, when to ask again.
+const JOIN_RETRY_AFTER_S: u32 = 60;
+
+/// Third review (M3): what a join shows after the owner refused it: a refusal that fixes itself
+/// (by its kind, never by its words) as a plain line the user can act on, still asking; any other
+/// (or one from an older owner, with no kind) as ended, `refused: ` and the owner's words.
+fn join_note_for_refusal(r: &openhydra_network::swarm_enroll::EnrollReply) -> String {
+    use openhydra_network::swarm_enroll::RefusalKind;
+    match r.refusal {
+        Some(RefusalKind::Clock) if r.retry_helps() => crate::swarms::JOIN_CLOCK_OFF.to_string(),
+        Some(RefusalKind::Full) if r.retry_helps() => crate::swarms::JOIN_OWNER_FULL.to_string(),
+        _ => format!("{}{}", crate::swarms::JOIN_REFUSED_PREFIX, r.message),
+    }
+}
+
+/// Third review (M1): a join stops this pass's renewals only while the record holds no live pass.
+fn join_blocks_renewal(rec: &SwarmRecord, now_ms: u64) -> bool {
+    rec.join.is_some() && !crate::swarms::holds_live_pass(rec, now_ms)
+}
+
+/// Fix plan H (H10): whether a member may ask for a renewal now: not within an hour of the owner's
+/// last refusal, unless the app asked to try now (its page opened, or "Try now") after it.
+fn renew_gate_open(rec: &SwarmRecord, now_ms: u64) -> bool {
+    rec.renew_refused_at == 0 || now_ms.saturating_sub(rec.renew_refused_at) >= 3_600_000 || rec.retry_now_at > rec.renew_refused_at
+}
+
+/// Fix plan H (H10/H14): whether the owner answered this dial, saved only when that changed from
+/// what `rec` (read this pass) holds: never a write at each failed try.
+fn note_reach(dir: &std::path::Path, rec: &SwarmRecord, reached: bool, now_ms: u64) {
+    if reached != (rec.owner_unreachable_since == 0) {
+        crate::swarms::note_owner_reachable(dir, &rec.swarm_public_key, reached, now_ms);
     }
 }
 
@@ -1369,9 +1617,126 @@ fn publish_locators(dir: &std::path::Path, net: &SwarmClient, role: &SyncRole, u
     if light_touch(role, dir, now_ms) {
         return;
     }
-    for rec in crate::swarms::read_all_swarms(dir).into_iter().filter(|r| r.role == SwarmRole::Owner && !r.restore_pending) {
-        if let Some(root) = crate::swarms::current_root_secret(&rec).cloned() {
-            publish_locator(dir, net, &rec, &root, me_id, now_ms, uploads, now);
+    let records = crate::swarms::read_all_swarms(dir);
+    for rec in records.iter().filter(|r| r.role == SwarmRole::Owner && !r.restore_pending) {
+        if let Some(root) = crate::swarms::current_root_secret(rec).cloned() {
+            publish_locator(dir, net, rec, &root, me_id, now_ms, uploads, now);
+        }
+    }
+    publish_provider_locators(net, role, &records, uploads, now_ms, now);
+}
+
+/// Phase 3, design note 3 (7 Dec 2026): what a provider's locator for one swarm says that, when it
+/// changes, sends it again at once: the swarm's tag (a new secret: under the new tag), the Provide
+/// credential (renewed), and the addresses (a fail-over to another bootstrap moves the relay
+/// circuit). Unchanged, it goes every [`LOCATOR_EVERY_MS`].
+///
+/// Review 7 Dec (C4): the addresses sorted and each once, so the same set in another order (they come
+/// from a set) isn't a change.
+fn provider_locator_what(tag: &str, credential_signature: &str, addrs: &[String]) -> String {
+    let mut sorted: Vec<&str> = addrs.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    format!("{tag}|{credential_signature}|{}", sorted.join(" "))
+}
+
+/// Phase 3, design note 3 (7 Dec 2026): this provider's locator for each swarm it serves something
+/// to (its Provide credential held and current, models to advertise: the advert's own gating, so a
+/// paused provider or one held by a rule sends none), signed by its identity with that credential,
+/// sealed with the swarm's keys under the swarm's tag: every [`LOCATOR_EVERY_MS`], and at once when
+/// its addresses change ([`provider_locator_what`]), though not within [`PROVIDER_LOCATOR_MIN_GAP`]
+/// of the last; after a refused put, later and later (review 7 Dec, C4). Not while restoring.
+fn publish_provider_locators(net: &SwarmClient, role: &SyncRole, records: &[SwarmRecord], uploads: &mut Uploads, now_ms: u64, now: Instant) {
+    let Some((id, models_of)) = role.provider.as_ref() else { return };
+    let Ok(our_pk) = keypair_public_hex(&id.keypair) else { return };
+    let every = Duration::from_millis(LOCATOR_EVERY_MS);
+    // Read once a pass, and only when some swarm wants it.
+    let mut addrs: Option<Vec<String>> = None;
+    for rec in records.iter().filter(|r| !r.restore_pending) {
+        let Some(keys) = rec.swarm_keys() else { continue };
+        let swarm = &rec.swarm_public_key;
+        let Some(cred) = rec.provide_capable_credential().filter(|c| c.member_public_key.eq_ignore_ascii_case(&our_pk) && now_ms < c.expires_at) else { continue };
+        if models_of(swarm, rec.role == SwarmRole::Owner).is_empty() {
+            continue;
+        }
+        let here = addrs.get_or_insert_with(|| net.reach_addrs(false).unwrap_or_default());
+        if here.is_empty() {
+            return;
+        }
+        let what = provider_locator_what(&keys.tag, &cred.signature, here);
+        if !uploads.due_with_gap(swarm, KIND_PROVIDER_LOCATOR, &what, every, PROVIDER_LOCATOR_MIN_GAP, now) {
+            continue;
+        }
+        let sent = sign_provider_locator(swarm, here.clone(), now_ms, now_ms, PROVIDER_LOCATOR_MAX_LIFE_MS, cred.clone(), &id.keypair)
+            .ok()
+            .and_then(|l| serde_json::to_vec(&l).ok())
+            .and_then(|p| seal_blob(&keys, KIND_PROVIDER_LOCATOR, &id.libp2p_peer_id, now_ms, &p).ok())
+            .map(|b| net.put(b));
+        match sent {
+            Some(Ok(v)) if v == "ok" => uploads.done(swarm, KIND_PROVIDER_LOCATOR, what, now),
+            other => {
+                // Review 7 Dec (C4): not again every pass.
+                uploads.refused(swarm, KIND_PROVIDER_LOCATOR, PROVIDER_LOCATOR_RETRY_FIRST, every, now);
+                tracing::debug!(%swarm, ?other, "provider locator not put");
+            }
+        }
+    }
+}
+
+/// Phase 3, design note 3 (7 Dec 2026): the providers' own locators among `blobs` (under the
+/// swarm's tag) that this member takes: opened with the swarm's keys, filed in their own provider's
+/// slot, verified as adverts are (its signature, its Provide credential chained to the swarm's root,
+/// not revoked) and current (not expired, not dated ahead), from a current provider of the swarm
+/// (one the directory lists by a verified advert), and newer than the last taken; the newest per
+/// provider.
+fn provider_locators_to_take(
+    rec: &SwarmRecord,
+    keys: &openhydra_network::swarm_blob::SwarmKeys,
+    blobs: &[openhydra_network::swarm_blob::SealedBlob],
+    directory: &SwarmDirectory,
+    now_ms: u64,
+) -> Vec<ProviderLocator> {
+    let providers = directory.provider_peer_ids(Some(&rec.swarm_public_key), now_ms);
+    if providers.is_empty() {
+        return Vec::new();
+    }
+    let revoked = rec.all_revoked();
+    let view = rec.keychain.view();
+    let trust = Trust { revoked: &revoked, keys: view.as_ref() };
+    let verified = blobs.iter().filter(|b| b.kind == KIND_PROVIDER_LOCATOR && providers.contains(&b.uploader)).filter_map(|b| {
+        let l: ProviderLocator = serde_json::from_slice(&open_blob(keys, b).ok()?).ok()?;
+        match verify_provider_locator(&l, &rec.swarm_public_key, now_ms, &trust) {
+            Ok(_) if l.peer_id == b.uploader => Some(l),
+            Ok(_) => None,
+            Err(e) => {
+                tracing::debug!(provider = %l.peer_id, %e, "provider locator refused");
+                None
+            }
+        }
+    });
+    newest_provider_locators(verified).into_values().filter(|l| directory.locator_is_newer(&rec.swarm_public_key, &l.peer_id, l.seq)).collect()
+}
+
+/// Phase 3: the addresses of each provider locator taken ([`provider_locators_to_take`]) go to the
+/// network, kept for dials to that provider by peer id (the request's dial, and a member's ask) until
+/// the locator ends (review 7 Dec, C1). One whose addresses the network all dropped (at start-up,
+/// before a relay is trusted) isn't counted as taken, so it is tried again (C3).
+fn use_provider_locators(
+    net: &impl LocatorNet,
+    rec: &SwarmRecord,
+    keys: &openhydra_network::swarm_blob::SwarmKeys,
+    blobs: &[openhydra_network::swarm_blob::SealedBlob],
+    directory: &SwarmDirectory,
+    now_ms: u64,
+) {
+    for l in provider_locators_to_take(rec, keys, blobs, directory, now_ms) {
+        match net.provider_addrs_until(&l.peer_id, &l.addrs, l.expires_at_ms) {
+            Ok(0) => tracing::debug!(swarm = %rec.swarm_public_key, provider = %l.peer_id, "provider locator: no address usable yet; tried again"),
+            Ok(kept) => {
+                directory.note_locator(&rec.swarm_public_key, &l.peer_id, l.seq);
+                tracing::debug!(swarm = %rec.swarm_public_key, provider = %l.peer_id, kept, "provider locator taken");
+            }
+            Err(e) => tracing::debug!(provider = %l.peer_id, %e, "provider locator not taken"),
         }
     }
 }
@@ -1600,6 +1965,7 @@ fn adverts_unfiltered(
                     provider_key: ad.provide_credential.member_public_key.to_ascii_lowercase(),
                     model_id: m.clone(),
                     until_ms: ad.issued_at_ms.saturating_add(ADVERT_MAX_AGE_MS),
+                    source: ad.sources.get(m).and_then(|l| openhydra_network::source_link::parse(l)).map(|l| l.to_link()).unwrap_or_default(),
                 },
                 ad.digests.get(m).cloned().unwrap_or_default(),
             ));
@@ -1662,7 +2028,7 @@ mod tests {
 
     fn advert_blob(dir: &std::path::Path, swarm: &str, who: &Identity, models: &[&str], at: u64) -> SealedBlob {
         let rec = read_swarm(dir, swarm).unwrap().unwrap();
-        let ad = sign_advert(swarm, models.iter().map(|m| m.to_string()).collect(), rec.provide_capable_credential().unwrap().clone(), at, &who.keypair).unwrap();
+        let ad = openhydra_network::swarm_blob::sign_advert(swarm, models.iter().map(|m| m.to_string()).collect(), rec.provide_capable_credential().unwrap().clone(), at, &who.keypair).unwrap();
         seal_blob(&rec.swarm_keys().unwrap(), KIND_ADVERT, &who.libp2p_peer_id, at, &serde_json::to_vec(&ad).unwrap()).unwrap()
     }
 
@@ -2057,8 +2423,8 @@ mod tests {
         let w = world();
         let t = now();
         let models: Arc<dyn Fn(&str, bool) -> Vec<String> + Send + Sync> = Arc::new(|_, _| Vec::new());
-        let gateway = SyncRole { consumer: Some(id()), provider: None };
-        let provider = SyncRole { consumer: None, provider: Some((id(), models)) };
+        let gateway = SyncRole { consumer: Some(id()), provider: None, sources: None, holder_reach: None };
+        let provider = SyncRole { consumer: None, provider: Some((id(), models)), sources: None, holder_reach: None };
         assert!(light_touch(&gateway, w.a.path(), t), "a member's gateway");
         assert!(!light_touch(&provider, w.a.path(), t), "a provider keeps the member ask");
         assert!(!light_touch(&gateway, w.owner.path(), t), "the owner of an active swarm");
@@ -2143,10 +2509,35 @@ mod tests {
         // With no record to read, the lists the loop last saw.
         let d2 = SwarmDirectory::new();
         let rec_b = read_swarm(w.b.path(), &w.swarm).unwrap().unwrap();
-        d2.set_swarm(&w.swarm, vec![SwarmModel { swarm_public_key: w.swarm.clone(), swarm_label: String::new(), provider_peer_id: w.a_id.libp2p_peer_id.to_string(), provider_key: keypair_public_hex(&w.a_id.keypair).unwrap(), model_id: "m".into(), until_ms: t + 60_000 }]);
+        d2.set_swarm(&w.swarm, vec![SwarmModel { swarm_public_key: w.swarm.clone(), swarm_label: String::new(), provider_peer_id: w.a_id.libp2p_peer_id.to_string(), provider_key: keypair_public_hex(&w.a_id.keypair).unwrap(), model_id: "m".into(), until_ms: t + 60_000, source: String::new() }]);
         assert_eq!(d2.providers_for("m", t).len(), 1);
         d2.revoked_seen.write().unwrap().insert(w.swarm.clone(), rec_b.all_revoked());
         assert!(d2.providers_for("m", t).is_empty());
+    }
+
+    /// Item 1 (11 Dec 2026): a group's provider routed from its verified advert carries its key
+    /// (bound to its peer id by the advert's Provide credential) and its OpenHydra id, as a network
+    /// record does: the answer's receipt is co-signed against that key, and two of a group's
+    /// providers keep two standings (with neither, both ranked under one empty id).
+    #[test]
+    fn item1_a_group_advert_route_carries_the_providers_key_and_id() {
+        let w = world();
+        let t = now();
+        let rec_b = read_swarm(w.b.path(), &w.swarm).unwrap().unwrap();
+        let keys = rec_b.swarm_keys().unwrap();
+        let blob = advert_blob(w.a.path(), &w.swarm, &w.a_id, &["qwen3:8b"], t);
+        let d = SwarmDirectory::new();
+        d.set_records_dir(w.b.path().to_path_buf());
+        apply_answer(w.b.path(), rec_b, &keys, &[blob], &d, t);
+        let p = d.providers_for("qwen3:8b", t);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].public_key, keypair_public_hex(&w.a_id.keypair).unwrap());
+        assert_eq!(p[0].peer_id, w.a_id.openhydra_peer_id);
+        // A key that isn't one (never from a verified advert) gives neither.
+        let d2 = SwarmDirectory::new();
+        d2.set_swarm(&w.swarm, vec![SwarmModel { swarm_public_key: w.swarm.clone(), swarm_label: String::new(), provider_peer_id: w.a_id.libp2p_peer_id.to_string(), provider_key: "zz".into(), model_id: "m".into(), until_ms: t + 60_000, source: String::new() }]);
+        let p = d2.providers_for("m", t);
+        assert_eq!((p[0].public_key.as_str(), p[0].peer_id.as_str()), ("", ""));
     }
 
     /// Fix plan D (D2): a member advertising a name outside the catalogue gets nothing routed, and the
@@ -2348,7 +2739,7 @@ mod tests {
             let n = sign_epoch_notice(EpochNotice { swarm_public_key: w.swarm.clone(), epoch: e, issued_at_ms: t, owner_peer_id: peer.to_string(), signer_key: String::new(), signature: String::new() }, by).unwrap();
             seal_blob(&rk, KIND_EPOCH, &peer, t, &serde_json::to_vec(&n).unwrap()).unwrap()
         };
-        let ad = sign_advert(&w.swarm, vec!["m".into()], rec.provide_capable_credential().unwrap().clone(), t, &w.a_id.keypair).unwrap();
+        let ad = openhydra_network::swarm_blob::sign_advert(&w.swarm, vec!["m".into()], rec.provide_capable_credential().unwrap().clone(), t, &w.a_id.keypair).unwrap();
         let advert = seal_blob(&rk, KIND_ADVERT, &peer, t, &serde_json::to_vec(&ad).unwrap()).unwrap();
         let cat = rec.catalogue.clone().unwrap();
         let newer = sign_catalogue(SwarmCatalogue { version: cat.version + 5, entries: vec![openhydra_network::swarm_blob::CatalogueEntry { name: "sneaky".into(), canonical_id: String::new(), digest: String::new() }], signer_key: String::new(), signature: String::new(), ..cat.clone() }, &root).unwrap();
@@ -2426,5 +2817,286 @@ mod tests {
         assert!(!member_reuploads(&behind, 0, 0), "never under an old tag");
         let owner = read_swarm(w.owner.path(), &w.swarm).unwrap().unwrap();
         assert!(!member_reuploads(&owner, 0, 0), "the owner puts its own up anyway");
+    }
+
+    /// Phase 3 (7 Dec 2026): a provider's locator goes out at start, at once when its addresses
+    /// move (a fail-over to another bootstrap's relay), its credential is renewed or the swarm's
+    /// secret (its tag) moves; unchanged, every 10 minutes; and in a slot apart from its advert's.
+    #[test]
+    fn a_provider_locator_goes_out_at_start_and_when_its_addresses_move() {
+        let every = Duration::from_millis(LOCATOR_EVERY_MS);
+        let mut u = Uploads::default();
+        let t0 = Instant::now();
+        let home = vec!["/ip4/45.79.190.172/tcp/4001/p2p/12D3KooWEL5wQfB4e4Yy3XhQb1fJ1v8RKzMZ6pNnA7c6GmvAEqMq/p2p-circuit".to_string()];
+        let w = provider_locator_what("tag1", "sig1", &home);
+        let gap = PROVIDER_LOCATOR_MIN_GAP;
+        let due = |u: &Uploads, what: &str, at: Instant| u.due_with_gap("s", KIND_PROVIDER_LOCATOR, what, every, gap, at);
+        assert!(due(&u, &w, t0), "at start");
+        u.done("s", KIND_PROVIDER_LOCATOR, w.clone(), t0);
+        u.done("s", KIND_ADVERT, "m".into(), t0);
+        assert!(!due(&u, &w, t0 + Duration::from_secs(10)), "unchanged: not yet");
+        // Review 7 Dec (C4): a change goes again once a minute has passed since the last, not at once.
+        let failed_over = vec!["/ip4/85.209.48.209/tcp/4001/p2p/12D3KooWEL5wQfB4e4Yy3XhQb1fJ1v8RKzMZ6pNnA7c6GmvAEqMq/p2p-circuit".to_string()];
+        for what in [provider_locator_what("tag1", "sig1", &failed_over), provider_locator_what("tag1", "sig2", &home), provider_locator_what("tag2", "sig1", &home)] {
+            assert!(!due(&u, &what, t0 + Duration::from_secs(10)), "moved, renewed or a new secret: not within the gap");
+            assert!(due(&u, &what, t0 + gap), "moved, renewed or a new secret: once the gap has passed");
+        }
+        assert!(due(&u, &w, t0 + every), "unchanged: every 10 minutes");
+        assert!(!u.due("s", KIND_ADVERT, "m", ADVERT_EVERY, t0 + Duration::from_secs(10)), "the advert's slot is its own");
+        const { assert!(KIND_PROVIDER_LOCATOR != ASK_SLOT && KIND_PROVIDER_LOCATOR != LOCATOR_READ_SLOT) };
+    }
+
+    /// Phase 3 (7 Dec 2026): a member takes a provider's own locator only from a current provider
+    /// (by a verified advert), filed in its own slot, signed by it with its Provide credential and
+    /// current; the newest per provider, once; none once the provider is revoked.
+    #[test]
+    fn a_member_takes_only_a_current_providers_newest_locator() {
+        let w = world();
+        let t = now();
+        let rec_b = read_swarm(w.b.path(), &w.swarm).unwrap().unwrap();
+        let keys = rec_b.swarm_keys().unwrap();
+        let rec_a = read_swarm(w.a.path(), &w.swarm).unwrap().unwrap();
+        let cred_a = rec_a.provide_capable_credential().unwrap().clone();
+        let locator = |who: &Identity, cred: &openhydra_network::membership::MembershipCredential, seq: u64, issued: u64, addr: &str| {
+            sign_provider_locator(&w.swarm, vec![addr.to_string()], seq, issued, PROVIDER_LOCATOR_MAX_LIFE_MS, cred.clone(), &who.keypair).unwrap()
+        };
+        let seal = |l: &ProviderLocator, slot: &Identity| seal_blob(&keys, KIND_PROVIDER_LOCATOR, &slot.libp2p_peer_id, t, &serde_json::to_vec(l).unwrap()).unwrap();
+        let old = locator(&w.a_id, &cred_a, t, t, "/ip4/203.0.113.4/tcp/4001");
+        let new = locator(&w.a_id, &cred_a, t + 5, t, "/ip4/203.0.113.5/tcp/4001");
+        let blobs = vec![seal(&new, &w.a_id), seal(&old, &w.a_id)];
+
+        // No advert from A yet: A is no provider of the swarm to B, so nothing is taken.
+        let dir = SwarmDirectory::new();
+        assert!(provider_locators_to_take(&rec_b, &keys, &blobs, &dir, t + 1).is_empty());
+        // A's advert read: A's newest locator is taken, once.
+        dir.set_swarm(&w.swarm, adverts_of(&rec_b, &keys, &[advert_blob(w.a.path(), &w.swarm, &w.a_id, &["qwen3:8b"], t)], t + 1));
+        let got = provider_locators_to_take(&rec_b, &keys, &blobs, &dir, t + 1);
+        assert_eq!(got, vec![new.clone()]);
+        dir.note_locator(&w.swarm, &new.peer_id, new.seq);
+        assert!(provider_locators_to_take(&rec_b, &keys, &blobs, &dir, t + 1).is_empty(), "taken already");
+        assert!(provider_locators_to_take(&rec_b, &keys, &[seal(&old, &w.a_id)], &dir, t + 1).is_empty(), "an older one replayed");
+        let newer = locator(&w.a_id, &cred_a, t + 9, t, "/ip4/203.0.113.6/tcp/4001");
+        assert_eq!(provider_locators_to_take(&rec_b, &keys, &[seal(&newer, &w.a_id)], &dir, t + 1), vec![newer.clone()]);
+
+        // Filed in another's slot, signed by another with A's credential, expired, from the future,
+        // or under another swarm's keys: refused.
+        let fresh = SwarmDirectory::new();
+        let both = [advert_blob(w.a.path(), &w.swarm, &w.a_id, &["qwen3:8b"], t), advert_blob(w.b.path(), &w.swarm, &w.b_id, &["llama3:8b"], t)];
+        fresh.set_swarm(&w.swarm, adverts_of(&rec_b, &keys, &both, t + 1));
+        assert_eq!(fresh.provider_peer_ids(Some(&w.swarm), t + 1).len(), 2);
+        // A's locator in B's slot (B a provider too): refused.
+        let misfiled = seal(&new, &w.b_id);
+        let stolen = locator(&w.b_id, &cred_a, t + 5, t, "/ip4/198.51.100.9/tcp/4001");
+        let mut posing = stolen.clone();
+        posing.peer_id = new.peer_id.clone();
+        let future = locator(&w.a_id, &cred_a, t + 5, t + openhydra_network::swarm_blob::LOCATOR_MAX_FUTURE_MS + 60_000, "/ip4/203.0.113.4/tcp/4001");
+        let other_keys = swarm_keys(&openhydra_network::swarm_blob::generate_swarm_secret(), 1, &w.swarm);
+        let elsewhere = seal_blob(&other_keys, KIND_PROVIDER_LOCATOR, &w.a_id.libp2p_peer_id, t, &serde_json::to_vec(&new).unwrap()).unwrap();
+        for (what, b) in [("misfiled", misfiled), ("stolen", seal(&posing, &w.a_id)), ("future", seal(&future, &w.a_id)), ("another secret", elsewhere)] {
+            assert!(provider_locators_to_take(&rec_b, &keys, &[b], &fresh, t + 1).is_empty(), "{what}");
+        }
+        assert!(provider_locators_to_take(&rec_b, &keys, &[seal(&new, &w.a_id)], &fresh, t + PROVIDER_LOCATOR_MAX_LIFE_MS).is_empty(), "expired");
+
+        // A revoked: its locator is refused at once (as its advert is).
+        let mut revoked = rec_b.clone();
+        revoked.revoked.insert(keypair_public_hex(&w.a_id.keypair).unwrap());
+        assert!(provider_locators_to_take(&revoked, &keys, &[seal(&new, &w.a_id)], &fresh, t + 1).is_empty());
+    }
+
+    /// The network side of the provider locators, recorded.
+    #[derive(Default)]
+    struct FakeNet {
+        /// How many addresses each `provider_addrs_until` says it kept.
+        keeps: std::cell::Cell<usize>,
+        given: std::cell::RefCell<Vec<(String, Vec<String>, u64)>>,
+        gone: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl LocatorNet for FakeNet {
+        fn provider_addrs_until(&self, provider_peer_id: &str, addrs: &[String], expires_at_ms: u64) -> Result<usize, String> {
+            self.given.borrow_mut().push((provider_peer_id.to_string(), addrs.to_vec(), expires_at_ms));
+            Ok(self.keeps.get())
+        }
+        fn provider_gone(&self, provider_peer_id: &str) -> Result<(), String> {
+            self.gone.borrow_mut().push(provider_peer_id.to_string());
+            Ok(())
+        }
+    }
+
+    /// B, a member, with A's advert read and A's locator (20 minutes' life) under the swarm's tag.
+    fn b_sees_a(w: &World, t: u64) -> (SwarmRecord, openhydra_network::swarm_blob::SwarmKeys, Vec<SealedBlob>, Arc<SwarmDirectory>, ProviderLocator) {
+        let rec_b = read_swarm(w.b.path(), &w.swarm).unwrap().unwrap();
+        let keys = rec_b.swarm_keys().unwrap();
+        let cred_a = read_swarm(w.a.path(), &w.swarm).unwrap().unwrap().provide_capable_credential().unwrap().clone();
+        let l = sign_provider_locator(&w.swarm, vec!["/ip4/203.0.113.5/tcp/4001".into()], t, t, 20 * 60_000, cred_a, &w.a_id.keypair).unwrap();
+        let blobs = vec![seal_blob(&keys, KIND_PROVIDER_LOCATOR, &w.a_id.libp2p_peer_id, t, &serde_json::to_vec(&l).unwrap()).unwrap()];
+        let dir = SwarmDirectory::new();
+        dir.set_swarm(&w.swarm, adverts_of(&rec_b, &keys, &[advert_blob(w.a.path(), &w.swarm, &w.a_id, &["qwen3:8b"], t)], t + 1));
+        (rec_b, keys, blobs, dir, l)
+    }
+
+    /// Review 7 Dec (C1, C3): a locator's addresses go to the network with the locator's own end;
+    /// one whose addresses the network all dropped (no relay trusted yet) is tried again on the next
+    /// pass, and counts as taken only once an address is kept.
+    #[test]
+    fn a_locator_goes_with_its_own_end_and_again_until_an_address_is_kept() {
+        let w = world();
+        let t = now();
+        let (rec_b, keys, blobs, dir, l) = b_sees_a(&w, t);
+        assert_eq!(l.expires_at_ms, t + 20 * 60_000);
+        let net = FakeNet::default();
+        use_provider_locators(&net, &rec_b, &keys, &blobs, &dir, t + 1);
+        assert_eq!(*net.given.borrow(), vec![(l.peer_id.clone(), l.addrs.clone(), l.expires_at_ms)], "with its own end, not an hour's");
+        use_provider_locators(&net, &rec_b, &keys, &blobs, &dir, t + 2);
+        assert_eq!(net.given.borrow().len(), 2, "none kept: tried again");
+        net.keeps.set(1);
+        use_provider_locators(&net, &rec_b, &keys, &blobs, &dir, t + 3);
+        use_provider_locators(&net, &rec_b, &keys, &blobs, &dir, t + 4);
+        assert_eq!(net.given.borrow().len(), 3, "kept: taken, not given again");
+    }
+
+    /// Review 7 Dec (C2): a provider no longer current in any swarm this node is in has its locator
+    /// addresses dropped, once; one still current in another of its swarms keeps them; back again,
+    /// its locator is taken again.
+    #[test]
+    fn a_provider_gone_from_every_swarm_of_ours_has_its_locator_addresses_dropped() {
+        let w = world();
+        let t = now();
+        let (rec_b, keys, blobs, dir, l) = b_sees_a(&w, t);
+        let a = l.peer_id.clone();
+        // A also serves a second swarm of ours.
+        let ads = adverts_of(&rec_b, &keys, &[advert_blob(w.a.path(), &w.swarm, &w.a_id, &["qwen3:8b"], t)], t + 1);
+        let other: Vec<SwarmModel> = ads.iter().cloned().map(|mut m| {
+            m.swarm_public_key = "other-swarm".into();
+            m
+        }).collect();
+        dir.set_swarm("other-swarm", other);
+        let net = FakeNet::default();
+        net.keeps.set(1);
+        forget_gone_providers(&net, &dir, t + 1);
+        assert!(net.gone.borrow().is_empty(), "nothing lent yet");
+        use_provider_locators(&net, &rec_b, &keys, &blobs, &dir, t + 1);
+        forget_gone_providers(&net, &dir, t + 1);
+        assert!(net.gone.borrow().is_empty(), "still a provider");
+        dir.set_swarm(&w.swarm, Vec::new());
+        forget_gone_providers(&net, &dir, t + 2);
+        assert!(net.gone.borrow().is_empty(), "gone from one swarm, current in the other: kept");
+        dir.retain_swarms(&[w.swarm.clone()].into_iter().collect());
+        forget_gone_providers(&net, &dir, t + 3);
+        assert_eq!(*net.gone.borrow(), vec![a.clone()], "gone from every swarm of ours (here: left the other)");
+        forget_gone_providers(&net, &dir, t + 4);
+        assert_eq!(net.gone.borrow().len(), 1, "once");
+        // Back: its (still current) locator is taken again.
+        dir.set_swarm(&w.swarm, ads);
+        use_provider_locators(&net, &rec_b, &keys, &blobs, &dir, t + 5);
+        assert_eq!(net.given.borrow().len(), 2);
+        // Revoked (as the records say now): dropped, without waiting for its advert to expire.
+        let records = tempfile::tempdir().unwrap();
+        let mut revoked = rec_b.clone();
+        revoked.revoked.insert(keypair_public_hex(&w.a_id.keypair).unwrap());
+        crate::swarms::write_swarm(records.path(), &revoked).unwrap();
+        dir.set_records_dir(records.path().to_path_buf());
+        forget_gone_providers(&net, &dir, t + 6);
+        assert_eq!(net.gone.borrow().len(), 2);
+    }
+
+    /// Review 7 Dec (C2): the network keeps one locator per provider, so across our swarms only a
+    /// locator newer than every one taken for that provider goes (an older one from a second swarm
+    /// would replace a newer address set).
+    #[test]
+    fn only_a_providers_newest_locator_across_our_swarms_goes_to_the_network() {
+        let dir = SwarmDirectory::new();
+        assert!(dir.locator_is_newer("s1", "A", 1));
+        dir.note_locator("s1", "A", 100);
+        assert!(!dir.locator_is_newer("s2", "A", 90), "older than s1's");
+        assert!(!dir.locator_is_newer("s2", "A", 100), "the same");
+        assert!(dir.locator_is_newer("s2", "A", 101));
+        assert!(dir.locator_is_newer("s1", "B", 1), "per provider");
+    }
+
+    /// Review 7 Dec (C4): the same addresses in another order (or twice) are no change; a refused
+    /// put is retried 30 s later, doubling to 10 minutes, and a put that works clears the wait.
+    #[test]
+    fn locator_resends_ignore_order_and_back_off_when_refused() {
+        let a = "/ip4/203.0.113.4/tcp/4001".to_string();
+        let b = "/ip6/2001:db8::1/tcp/4001".to_string();
+        assert_eq!(provider_locator_what("t", "s", &[a.clone(), b.clone()]), provider_locator_what("t", "s", &[b.clone(), a.clone(), a.clone()]));
+        assert_ne!(provider_locator_what("t", "s", std::slice::from_ref(&a)), provider_locator_what("t", "s", &[a.clone(), b.clone()]));
+        let every = Duration::from_millis(LOCATOR_EVERY_MS);
+        let gap = PROVIDER_LOCATOR_MIN_GAP;
+        let mut u = Uploads::default();
+        let t0 = Instant::now();
+        let due = |u: &Uploads, at: Instant| u.due_with_gap("s", KIND_PROVIDER_LOCATOR, "w", every, gap, at);
+        u.refused("s", KIND_PROVIDER_LOCATOR, PROVIDER_LOCATOR_RETRY_FIRST, every, t0);
+        assert!(!due(&u, t0 + Duration::from_secs(10)), "not the next pass");
+        assert!(due(&u, t0 + Duration::from_secs(30)));
+        let mut at = t0 + Duration::from_secs(30);
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            u.refused("s", KIND_PROVIDER_LOCATOR, PROVIDER_LOCATOR_RETRY_FIRST, every, at);
+            let until = u.refused[&("s".to_string(), KIND_PROVIDER_LOCATOR)].0;
+            waits.push(until.duration_since(at).as_secs());
+            at = until;
+        }
+        assert_eq!(waits, vec![60, 120, 240, 480, 600, 600, 600, 600]);
+        u.done("s", KIND_PROVIDER_LOCATOR, "w".into(), at);
+        assert!(!u.refused.contains_key(&("s".to_string(), KIND_PROVIDER_LOCATOR)), "a put that works clears the wait");
+        assert!(due(&u, at + every));
+    }
+
+    /// Fix plan H (H10): after the owner refuses a renewal it is asked again an hour later, or at
+    /// once when the app asked to try now after that refusal.
+    #[test]
+    fn a_refused_renewal_waits_an_hour_unless_the_app_says_try_now() {
+        let mut rec: SwarmRecord = serde_json::from_value(serde_json::json!({"swarm_public_key": "ab".repeat(32), "role": "member", "created_at": 1})).unwrap();
+        let t = 10_000_000;
+        assert!(renew_gate_open(&rec, t), "never refused");
+        rec.renew_refused_at = t;
+        assert!(!renew_gate_open(&rec, t + 60_000));
+        assert!(renew_gate_open(&rec, t + 3_600_000));
+        rec.retry_now_at = t - 1;
+        assert!(!renew_gate_open(&rec, t + 60_000), "a try-now from before the refusal");
+        rec.retry_now_at = t + 1;
+        assert!(renew_gate_open(&rec, t + 60_000), "try now after it");
+    }
+
+    /// Fix plan H (H2): the status reports the adverts this process put that still count.
+    #[test]
+    fn the_status_reports_live_adverts() {
+        let s1 = format!("h2-test-{}", rand::random::<u64>());
+        let s2 = format!("h2-test-{}", rand::random::<u64>());
+        let t = 50_000_000;
+        note_advertised(&s1, vec!["m".into()], t);
+        note_advertised(&s2, vec!["n".into()], t - ADVERT_MAX_AGE_MS);
+        let live = advertised_at(t + 1);
+        assert_eq!(live.get(&s1), Some(&Advertised { models: vec!["m".into()], at_ms: t }));
+        assert!(!live.contains_key(&s2), "older than an advert counts");
+        assert!(!advertised_at(t + ADVERT_MAX_AGE_MS).contains_key(&s1));
+    }
+
+    /// Third review (M3, M1), member side: a refusal that fixes itself (by its kind) keeps the join
+    /// asking with a plain line; a final one (or one from an older owner, with no kind) ends it; a
+    /// join stops renewals only while no live pass is held.
+    #[test]
+    fn a_joins_refusal_ends_it_only_when_final() {
+        use openhydra_network::swarm_enroll::{EnrollReply, RefusalKind};
+        let clock = join_note_for_refusal(&EnrollReply::refused_as("the request isn't from this device, or its clock is more than 5 minutes off", RefusalKind::Clock));
+        assert_eq!(clock, crate::swarms::JOIN_CLOCK_OFF);
+        assert!(!crate::swarms::join_message_ends(&clock));
+        let full = join_note_for_refusal(&EnrollReply::refused_as("too many requests waiting; ask the owner", RefusalKind::Full));
+        assert_eq!(full, crate::swarms::JOIN_OWNER_FULL);
+        assert!(!crate::swarms::join_message_ends(&full));
+        for r in [EnrollReply::refused("not approved"), EnrollReply::refused_as("not approved", RefusalKind::Final), EnrollReply::refused("too many requests waiting; ask the owner")] {
+            let n = join_note_for_refusal(&r);
+            assert!(crate::swarms::join_message_ends(&n), "{n}");
+            assert!(n.starts_with(crate::swarms::JOIN_REFUSED_PREFIX), "{n}");
+        }
+        let mut rec: SwarmRecord = serde_json::from_value(serde_json::json!({"swarm_public_key": "ab".repeat(32), "role": "member", "created_at": 1})).unwrap();
+        rec.join = Some(serde_json::from_value(serde_json::json!({"requests": [], "roles": [], "started_at": 1})).unwrap());
+        assert!(join_blocks_renewal(&rec, 10), "joining, no pass yet");
+        let (_pk, secret) = openhydra_network::membership::generate_group_keypair_hex().unwrap();
+        rec.credential = Some(openhydra_network::membership::sign_credential_with_secret_hex(openhydra_network::membership::MembershipCredential::new_unsigned("ab".repeat(32), "", "x", 1, 1000), &secret).unwrap());
+        assert!(!join_blocks_renewal(&rec, 10), "a live pass: renewals go on");
+        assert!(join_blocks_renewal(&rec, 2000), "only an expired one: the join decides");
     }
 }

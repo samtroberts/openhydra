@@ -18,8 +18,9 @@ use ed25519_dalek::{Signature, Verifier};
 
 use openhydra_protocol::crypto_agility::SigAlg;
 use openhydra_protocol::payout::SettlementAsset;
+use openhydra_protocol::weight::CostTier;
 use openhydra_protocol::receipts::{
-    cosign_bytes, payload_from_bytes, verify_receipt, CoSignedReceipt, ReceiptError, ReceiptPayload,
+    cosign_bytes, payload_from_bytes, verify_receipt, CoSignedReceipt, PricedCharge, ReceiptError, ReceiptPayload,
 };
 
 use crate::adapter::AdapterError;
@@ -32,6 +33,12 @@ const RESP_ERR: u8 = 0x01;
 /// The receipt's cumulative is behind the provider's latest co-signed one for the pair, which
 /// follows ([`encode_latest`]) so the consumer can catch up.
 const RESP_BEHIND: u8 = 0x02;
+/// A receipt paid from a payment channel (v6) whose voucher is behind the provider's count for
+/// that channel (a co-signed receipt whose reply the buyer never got): the provider's view of the
+/// channel and the buyer's own newest voucher on it, as JSON `{"channelState", "voucherState"}`
+/// (x402's corrective objects), follow. The buyer takes its count up to its own signature and pays
+/// again on top of it.
+const RESP_PAID_BEHIND: u8 = 0x03;
 
 /// The latest co-signed receipt a provider holds for a pair, and (on a settlement chain) the
 /// consumer's on-chain claim for it. The claim is what shows the receipt was signed for this
@@ -52,6 +59,9 @@ pub enum BindRejection {
     /// receipt goes back: it carries the consumer's own signature, so the consumer can adopt its
     /// cumulative and sign again on top of it.
     Behind(Box<LatestReceipt>),
+    /// A priced receipt's voucher is behind the provider's count for its channel: the corrective
+    /// JSON sent back ([`RESP_PAID_BEHIND`]).
+    PaidBehind(Vec<u8>),
 }
 
 impl From<String> for BindRejection {
@@ -74,6 +84,9 @@ pub enum ReceiptFailure {
     /// The provider holds a later co-signed receipt for the pair (see [`BindRejection::Behind`]).
     /// Not yet checked: the consumer verifies it is its own before trusting it.
     Behind(Box<LatestReceipt>),
+    /// The provider's count of the channel a priced receipt pays from is ahead of the buyer's (see
+    /// [`RESP_PAID_BEHIND`]): its corrective JSON, not yet checked.
+    PaidBehind(Vec<u8>),
 }
 
 impl From<AdapterError> for ReceiptFailure {
@@ -98,9 +111,19 @@ fn receipt_err(e: ReceiptError) -> AdapterError {
         ReceiptError::BadConsumerSig => "bad_consumer_sig",
         ReceiptError::BadProviderSig => "bad_provider_sig",
         ReceiptError::ReplayedNonce => "replayed_nonce",
+        ReceiptError::BadPricing => "bad_pricing",
         ReceiptError::UnsupportedAlg(_) => "unsupported_sig_alg",
     };
     AdapterError::Http(format!("receipt rejected: {which}"))
+}
+
+/// An answer paid for at the seller's price (receipt v6): the price, its charge and the channel,
+/// and the output tokens of the receipt's `tokens` the charge was worked out on (input being the
+/// rest). See [`openhydra_protocol::receipts::PricedCharge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaidAnswer {
+    pub completion_tokens: u64,
+    pub priced: PricedCharge,
 }
 
 /// A consumer's signature over a paying receipt's on-chain claim (claim format v6,
@@ -147,7 +170,10 @@ fn encode_request_with_claim(payload: &ReceiptPayload, consumer_sig: &Signature,
     b.extend_from_slice(&consumer_sig.to_bytes());
     b.extend_from_slice(&(model.len() as u16).to_le_bytes());
     b.extend_from_slice(model);
-    let emit_sig_alg = payload.sig_alg != SigAlg::Ed25519 || claim.is_some();
+    // A priced receipt (v6) ends the framing with its price block, after the claim trailer, which it
+    // therefore writes explicitly (see below): the sig_alg byte goes out too.
+    let emit_sig_alg =
+        payload.sig_alg != SigAlg::Ed25519 || claim.is_some() || payload.priced.is_some() || payload.credit_tier.is_some();
     let emit_peg = payload.peg_micros_per_credit.is_some() || emit_sig_alg;
     let emit_asset = payload.settlement_asset.is_some() || emit_peg;
     let emit_cumulative = payload.cumulative_amount.is_some() || emit_asset;
@@ -218,14 +244,52 @@ fn encode_request_with_claim(payload: &ReceiptPayload, consumer_sig: &Signature,
     if emit_sig_alg {
         b.push(payload.sig_alg.to_u8()); // bare discriminant
     }
-    // Claim trailer (claim format v6): `expires_at:u64 ‖ sig_len:u8 ‖ sig`, last.
+    // Claim trailer (claim format v6): `expires_at:u64 ‖ sig_len:u8 ‖ sig`. Last, unless a price
+    // block follows; then a receipt with no claim writes an empty one (`0 ‖ 0`), read back as none.
     if let Some(c) = claim {
         b.extend_from_slice(&c.expires_at.to_le_bytes());
         b.push(c.sig.len().min(MAX_CLAIM_SIG) as u8);
         b.extend_from_slice(&c.sig[..c.sig.len().min(MAX_CLAIM_SIG)]);
+    } else if payload.priced.is_some() || payload.credit_tier.is_some() {
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.push(0);
+    }
+    // The seller's price binding (receipt v6), last: `0x06 ‖ in_per_mtok:u64 ‖ out_per_mtok:u64 ‖
+    // charge:u64 ‖ channel[32] ‖ voucher[64]`. The consumer signs it into `canonical_bytes()`, so it must travel.
+    // A request without one is framed exactly as before; a provider predating it finds bytes after
+    // the claim and refuses the request (it couldn't rebuild the signed preimage anyway).
+    if let Some(p) = &payload.priced {
+        b.push(PRICED_TRAILER);
+        b.extend_from_slice(&p.in_per_mtok.to_le_bytes());
+        b.extend_from_slice(&p.out_per_mtok.to_le_bytes());
+        b.extend_from_slice(&p.charge.to_le_bytes());
+        b.extend_from_slice(&p.channel);
+        b.extend_from_slice(&p.voucher);
+    }
+    // The credited tier (receipt tag 7), very last: `0x07 ‖ tier index`. The consumer signs it, so
+    // it must travel. A request without one is framed exactly as before. A provider predating it
+    // (0.3.25) finds bytes after the claim and refuses with "trailing bytes" before anything is
+    // consumed; the consumer then sends the receipt again without it (`ConsumerNode::conclude_settlement`).
+    if let Some(t) = payload.credit_tier {
+        b.push(CREDIT_TIER_TRAILER);
+        b.push(t.index());
     }
     b
 }
+
+/// The first byte of a receipt request's price block (it carries the receipt's preimage tag).
+const PRICED_TRAILER: u8 = 6;
+/// The stable start of a provider's refusal of a receipt whose credited tier is above the model it
+/// served (`provider::check_credit_tier`). A consumer recognises it by this, not by the wording
+/// after it, and settles again at the size the model's name states. Only a provider that reads the
+/// credited tier sends it, and only to a consumer that stated one, so no older node ever sees it.
+pub const CREDIT_TIER_ABOVE_MODEL: &str = "credit-tier-above-model:";
+
+/// The first byte of a receipt request's credited-tier trailer (the receipt's preimage tag 7); the
+/// tier's index follows. After the price block when there is one, else after the claim.
+const CREDIT_TIER_TRAILER: u8 = 7;
+/// The price block after that byte: three u64, the 32-byte channel and the 64-byte voucher.
+const PRICED_LEN: usize = 8 + 8 + 8 + 32 + 64;
 
 /// Read an optional `has_x:u8 [+ u64-LE]` trailer at `*pos`, advancing `*pos`. No bytes remaining →
 /// `None`; flag `0` → `None`; flag `1` → the following `u64`; any other flag or a truncated value is
@@ -357,7 +421,37 @@ fn decode_request_with_claim(data: &[u8]) -> Result<(ReceiptPayload, Signature, 
         }
         let sig = data[pos..pos + len].to_vec();
         pos += len;
-        Some(ClaimSig { expires_at, sig })
+        // The empty claim a priced request writes when it has none.
+        (expires_at != 0 || len != 0).then_some(ClaimSig { expires_at, sig })
+    };
+    let priced = if pos == data.len() || data[pos] == CREDIT_TIER_TRAILER {
+        None
+    } else {
+        if data[pos] != PRICED_TRAILER || data.len() < pos + 1 + PRICED_LEN {
+            return Err(AdapterError::Parse("receipt request has trailing bytes".into()));
+        }
+        let at = |i: usize| u64::from_le_bytes(data[pos + 1 + i * 8..pos + 9 + i * 8].try_into().expect("8 bytes"));
+        let priced = PricedCharge {
+            in_per_mtok: at(0),
+            out_per_mtok: at(1),
+            charge: at(2),
+            channel: data[pos + 25..pos + 57].try_into().expect("32 bytes"),
+            voucher: data[pos + 57..pos + 121].try_into().expect("64 bytes"),
+        };
+        pos += 1 + PRICED_LEN;
+        Some(priced)
+    };
+    // The credited tier (receipt tag 7), last: `0x07 ‖ tier index`.
+    let credit_tier = if pos == data.len() {
+        None
+    } else {
+        if data[pos] != CREDIT_TIER_TRAILER || data.len() != pos + 2 {
+            return Err(AdapterError::Parse("receipt request has trailing bytes".into()));
+        }
+        let tier = CostTier::from_index_checked(data[pos + 1])
+            .ok_or_else(|| AdapterError::Parse(format!("receipt request credited tier: {}", data[pos + 1])))?;
+        pos += 2;
+        Some(tier)
     };
     if pos != data.len() {
         return Err(AdapterError::Parse("receipt request has trailing bytes".into()));
@@ -370,6 +464,8 @@ fn decode_request_with_claim(data: &[u8]) -> Result<(ReceiptPayload, Signature, 
     // `payload_from_bytes` is the classical Ed25519 constructor; stamp the wire-declared algorithm so
     // the co-sign preimage matches the consumer's exactly (the v5 asset/peg are threaded as params).
     payload.sig_alg = sig_alg;
+    payload.priced = priced;
+    payload.credit_tier = credit_tier;
     let consumer_sig = to_sig(&data[96..160])?;
     Ok((payload, consumer_sig, claim))
 }
@@ -433,6 +529,9 @@ pub struct SignedReceiptRequest {
     pub framed: Vec<u8>,
 }
 
+/// A settlement claim's expiry and the function that signs it.
+pub type ClaimSigner<'a> = (u64, &'a dyn Fn(&openhydra_protocol::settlement::SettlementClaim) -> Vec<u8>);
+
 /// Consumer side, first half of [`request_receipt`]: build the receipt and sign it (and, on a
 /// settlement chain, its claim), ready to send.
 #[allow(clippy::too_many_arguments)]
@@ -448,9 +547,37 @@ pub fn sign_receipt_request(
     cumulative_amount: Option<u64>,
     settlement_asset: Option<SettlementAsset>,
     peg_micros_per_credit: Option<u64>,
-    claim_signer: Option<(u64, &dyn Fn(&openhydra_protocol::settlement::SettlementClaim) -> Vec<u8>)>,
+    paid: Option<PaidAnswer>,
+    claim_signer: Option<ClaimSigner<'_>>,
 ) -> Result<SignedReceiptRequest, AdapterError> {
-    let payload = payload_from_bytes(
+    sign_credited_receipt_request(
+        sign, provider_pub, consumer_pub, model_id, tokens, nonce, ts_unix_ms, canonical_model_id, cumulative_amount,
+        settlement_asset, peg_micros_per_credit, paid, claim_signer, None,
+    )
+}
+
+/// [`sign_receipt_request`], stating the **credited tier** too: the size weight, capped by this
+/// node's trust in the provider, at which this consumer counts the answer
+/// ([`ReceiptPayload::credit_tier`]). The provider books the same credits for it. `None` builds
+/// exactly what [`sign_receipt_request`] does (for a provider that predates the field).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_credited_receipt_request(
+    sign: &dyn Fn(&[u8]) -> Vec<u8>,
+    provider_pub: &[u8],
+    consumer_pub: &[u8],
+    model_id: &str,
+    tokens: u64,
+    nonce: [u8; 16],
+    ts_unix_ms: u64,
+    canonical_model_id: &str,
+    cumulative_amount: Option<u64>,
+    settlement_asset: Option<SettlementAsset>,
+    peg_micros_per_credit: Option<u64>,
+    paid: Option<PaidAnswer>,
+    claim_signer: Option<(u64, &dyn Fn(&openhydra_protocol::settlement::SettlementClaim) -> Vec<u8>)>,
+    credit_tier: Option<CostTier>,
+) -> Result<SignedReceiptRequest, AdapterError> {
+    let mut payload = payload_from_bytes(
         provider_pub,
         consumer_pub,
         model_id,
@@ -467,6 +594,14 @@ pub fn sign_receipt_request(
         peg_micros_per_credit,
     )
     .map_err(AdapterError::Parse)?;
+    // Paid at the seller's price (v6): the price, this answer's charge and the channel. The
+    // completion split it is charged on is part of it. Nothing malformed is signed.
+    if let Some(paid) = paid {
+        payload.priced = Some(paid.priced);
+        payload.completion_tokens = Some(paid.completion_tokens);
+    }
+    payload.credit_tier = credit_tier;
+    payload.check_pricing().map_err(|e| AdapterError::Parse(e.into()))?;
     let consumer_sig = to_sig(&sign(&payload.canonical_bytes()))?;
 
     // On a settlement chain, a paying receipt carries its on-chain claim, signed for that chain.
@@ -491,6 +626,7 @@ pub fn read_receipt_response(request: &SignedReceiptRequest, response: &[u8]) ->
             .into())
         }
         Some(&RESP_BEHIND) => return Err(ReceiptFailure::Behind(Box::new(decode_latest(&response[1..])?))),
+        Some(&RESP_PAID_BEHIND) => return Err(ReceiptFailure::PaidBehind(response[1..].to_vec())),
         _ => return Err(AdapterError::Parse("receipt response malformed".into()).into()),
     };
     let receipt = CoSignedReceipt { payload: request.payload.clone(), consumer_sig: request.consumer_sig, provider_sig };
@@ -518,6 +654,7 @@ pub fn request_receipt(
     cumulative_amount: Option<u64>,
     settlement_asset: Option<SettlementAsset>,
     peg_micros_per_credit: Option<u64>,
+    paid: Option<PaidAnswer>,
     claim_signer: Option<(u64, &dyn Fn(&openhydra_protocol::settlement::SettlementClaim) -> Vec<u8>)>,
 ) -> Result<CoSignedReceipt, ReceiptFailure> {
     let request = sign_receipt_request(
@@ -532,6 +669,7 @@ pub fn request_receipt(
         cumulative_amount,
         settlement_asset,
         peg_micros_per_credit,
+        paid,
         claim_signer,
     )?;
     let response = transport(&request.framed)?;
@@ -653,6 +791,11 @@ pub fn handle_receipt_inbound(
     {
         return (err_response("bad consumer signature"), None);
     }
+    // A priced receipt (v6) that breaks the pricing rules (a charge that doesn't follow from its
+    // price and tokens, say) is never co-signed, whatever the bind check would say.
+    if let Err(e) = payload.check_pricing() {
+        return (err_response(e), None);
+    }
     // B-S1: the receipt must settle against a real serve the provider recorded (right
     // tokens/model, fresh, single-use). Reject before co-signing if the binding fails.
     match bind_check(&payload, claim.as_ref()) {
@@ -661,6 +804,11 @@ pub fn handle_receipt_inbound(
         Err(BindRejection::Behind(latest)) => {
             let mut b = vec![RESP_BEHIND];
             b.extend_from_slice(&encode_latest(&latest));
+            return (b, None);
+        }
+        Err(BindRejection::PaidBehind(corrective)) => {
+            let mut b = vec![RESP_PAID_BEHIND];
+            b.extend_from_slice(&corrective);
             return (b, None);
         }
     }
@@ -673,6 +821,205 @@ pub fn handle_receipt_inbound(
         Ok(()) => (ok_response(&provider_sig), Some(receipt)),
         Err(e) => (err_response(&format!("{:?}", e)), None),
     }
+}
+
+/// **FROZEN COPY of the v0.3.25 receipt-request decoder and inbound handler**, verbatim from
+/// `git show v0.3.25:agent/src/receipt.rs` (`read_flag_u64`, `read_flag_u8`,
+/// `decode_request_with_claim`, `handle_receipt_inbound`), so tests can check what a released
+/// 0.3.25 provider does with requests this build sends. One adaptation, marked in place: a
+/// catch-all arm for a `BindRejection` variant added since. Never edit to match current code.
+#[cfg(test)]
+pub(crate) mod frozen_v0325 {
+    #![allow(dead_code, clippy::all)]
+    use super::*;
+
+fn read_flag_u64(data: &[u8], pos: &mut usize, what: &str) -> Result<Option<u64>, AdapterError> {
+    if data.len() == *pos {
+        return Ok(None);
+    }
+    let flag = data[*pos];
+    *pos += 1;
+    match flag {
+        0 => Ok(None),
+        1 => {
+            if data.len() < *pos + 8 {
+                return Err(AdapterError::Parse(format!("receipt request {what} truncated")));
+            }
+            let mut v = [0u8; 8];
+            v.copy_from_slice(&data[*pos..*pos + 8]);
+            *pos += 8;
+            Ok(Some(u64::from_le_bytes(v)))
+        }
+        other => Err(AdapterError::Parse(format!("bad {what} flag: {other}"))),
+    }
+}
+
+/// Read an optional `has_x:u8 [+ value:u8]` trailer at `*pos`, advancing `*pos`. Same shape as
+/// [`read_flag_u64`] but a single-byte value — used by the v5 settlement-asset trailer.
+fn read_flag_u8(data: &[u8], pos: &mut usize, what: &str) -> Result<Option<u8>, AdapterError> {
+    if data.len() == *pos {
+        return Ok(None);
+    }
+    let flag = data[*pos];
+    *pos += 1;
+    match flag {
+        0 => Ok(None),
+        1 => {
+            if data.len() < *pos + 1 {
+                return Err(AdapterError::Parse(format!("receipt request {what} truncated")));
+            }
+            let v = data[*pos];
+            *pos += 1;
+            Ok(Some(v))
+        }
+        other => Err(AdapterError::Parse(format!("bad {what} flag: {other}"))),
+    }
+}
+
+#[cfg(test)]
+
+fn decode_request_with_claim(data: &[u8]) -> Result<(ReceiptPayload, Signature, Option<ClaimSig>), AdapterError> {
+    if data.len() < REQ_FIXED {
+        return Err(AdapterError::Parse("receipt request truncated".into()));
+    }
+    let mut u8x8 = [0u8; 8];
+    u8x8.copy_from_slice(&data[80..88]);
+    let tokens = u64::from_le_bytes(u8x8);
+    u8x8.copy_from_slice(&data[88..96]);
+    let ts = u64::from_le_bytes(u8x8);
+    let model_len = u16::from_le_bytes([data[160], data[161]]) as usize;
+    let model_end = REQ_FIXED + model_len;
+    if data.len() < model_end {
+        return Err(AdapterError::Parse("receipt request length mismatch".into()));
+    }
+    let model = std::str::from_utf8(&data[162..model_end])
+        .map_err(|e| AdapterError::Parse(format!("receipt model utf8: {e}")))?;
+    // Optional trailers after the model, parsed in order: a length-prefixed canonical id, then the
+    // completion split, then the crypto-rail cumulative voucher amount — each present iff bytes
+    // remain, so every earlier wire shape still decodes (legacy no-trailer → empty/None; canonical-
+    // only; canonical + completion; canonical + completion + cumulative). A trailing-bytes check at
+    // the end keeps the framing strict.
+    let mut pos = model_end;
+    let canonical = if data.len() == pos {
+        ""
+    } else {
+        if data.len() < pos + 2 {
+            return Err(AdapterError::Parse("receipt request canonical length truncated".into()));
+        }
+        let clen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2;
+        let end = pos + clen;
+        if data.len() < end {
+            return Err(AdapterError::Parse("receipt request canonical truncated".into()));
+        }
+        let canonical = std::str::from_utf8(&data[pos..end])
+            .map_err(|e| AdapterError::Parse(format!("receipt canonical utf8: {e}")))?;
+        pos = end;
+        canonical
+    };
+    // Completion trailer (M3): `has_completion:u8 [+ u64]`.
+    let completion = read_flag_u64(data, &mut pos, "completion")?;
+    // Cumulative-voucher trailer (crypto-rail, v4): `has_cumulative:u8 [+ u64]`.
+    let cumulative = read_flag_u64(data, &mut pos, "cumulative")?;
+    // Settlement-asset (v5): `has_asset:u8 [+ discriminant:u8]`.
+    let settlement_asset = match read_flag_u8(data, &mut pos, "settlement asset")? {
+        Some(disc) => Some(
+            SettlementAsset::from_u8(disc)
+                .map_err(|e| AdapterError::Parse(format!("receipt request settlement asset: {e}")))?,
+        ),
+        None => None,
+    };
+    // Reference-price peg (v5): `has_peg:u8 [+ u64]`.
+    let peg = read_flag_u64(data, &mut pos, "peg")?;
+    // sig_alg trailer (F6): a single discriminant byte, present iff bytes remain. Absent ⇒ Ed25519
+    // (the legacy/common path, byte-identical to before). A future non-Ed25519 consumer transmits it
+    // so the provider reconstructs the SAME `canonical_bytes()` preimage the consumer signed; because
+    // sig_alg is bound into that preimage, a tampered discriminant just fails signature verification.
+    let sig_alg = if pos == data.len() {
+        SigAlg::Ed25519
+    } else {
+        let alg = SigAlg::from_u8(data[pos])
+            .map_err(|e| AdapterError::Parse(format!("receipt request sig_alg: {e}")))?;
+        pos += 1;
+        alg
+    };
+    let claim = if pos == data.len() {
+        None
+    } else {
+        if data.len() < pos + 9 {
+            return Err(AdapterError::Parse("receipt request claim truncated".into()));
+        }
+        let expires_at = u64::from_le_bytes(data[pos..pos + 8].try_into().expect("8 bytes"));
+        let len = data[pos + 8] as usize;
+        pos += 9;
+        if len > MAX_CLAIM_SIG || data.len() < pos + len {
+            return Err(AdapterError::Parse("receipt request claim signature truncated".into()));
+        }
+        let sig = data[pos..pos + len].to_vec();
+        pos += len;
+        Some(ClaimSig { expires_at, sig })
+    };
+    if pos != data.len() {
+        return Err(AdapterError::Parse("receipt request has trailing bytes".into()));
+    }
+    let mut payload = payload_from_bytes(
+        &data[0..32], &data[32..64], model, tokens, &data[64..80], ts, completion, canonical,
+        cumulative, settlement_asset, peg,
+    )
+    .map_err(AdapterError::Parse)?;
+    // `payload_from_bytes` is the classical Ed25519 constructor; stamp the wire-declared algorithm so
+    // the co-sign preimage matches the consumer's exactly (the v5 asset/peg are threaded as params).
+    payload.sig_alg = sig_alg;
+    let consumer_sig = to_sig(&data[96..160])?;
+    Ok((payload, consumer_sig, claim))
+}
+
+pub fn handle_receipt_inbound(
+    data: &[u8],
+    sign: &dyn Fn(&[u8]) -> Vec<u8>,
+    this_provider_pub: &[u8],
+    bind_check: &dyn Fn(&ReceiptPayload, Option<&ClaimSig>) -> Result<(), BindRejection>,
+) -> (Vec<u8>, Option<CoSignedReceipt>) {
+    if data.first() != Some(&RECEIPT_REQUEST) {
+        return (err_response("unsupported method"), None);
+    }
+    let (payload, consumer_sig, claim) = match decode_request_with_claim(&data[1..]) {
+        Ok(x) => x,
+        Err(e) => return (err_response(&e.to_string()), None),
+    };
+    if payload.provider.as_bytes() != this_provider_pub {
+        return (err_response("receipt names a different provider"), None);
+    }
+    // The consumer's signature first: nothing below (a single-use serve commitment consumed, a
+    // pair's latest receipt sent back) may happen for a receipt its consumer didn't sign.
+    if !payload.sig_alg.is_implemented()
+        || payload.consumer.verify(&payload.canonical_bytes(), &consumer_sig).is_err()
+    {
+        return (err_response("bad consumer signature"), None);
+    }
+    // B-S1: the receipt must settle against a real serve the provider recorded (right
+    // tokens/model, fresh, single-use). Reject before co-signing if the binding fails.
+    match bind_check(&payload, claim.as_ref()) {
+        Ok(()) => {}
+        Err(BindRejection::Reject(reason)) => return (err_response(&reason), None),
+        Err(BindRejection::Behind(latest)) => {
+            let mut b = vec![RESP_BEHIND];
+            b.extend_from_slice(&encode_latest(&latest));
+            return (b, None);
+        }
+        // FROZEN-COPY ADAPTATION (the only one): today's `BindRejection` has a variant 0.3.25 lacked.
+        Err(_) => return (err_response("frozen copy: a rejection 0.3.25 had no variant for"), None),
+    }
+    let provider_sig = match to_sig(&sign(&cosign_bytes(&payload, &consumer_sig))) {
+        Ok(s) => s,
+        Err(e) => return (err_response(&e.to_string()), None),
+    };
+    let receipt = CoSignedReceipt { payload, consumer_sig, provider_sig };
+    match verify_receipt(&receipt) {
+        Ok(()) => (ok_response(&provider_sig), Some(receipt)),
+        Err(e) => (err_response(&format!("{:?}", e)), None),
+    }
+}
 }
 
 #[cfg(test)]
@@ -752,7 +1099,7 @@ mod tests {
             "qwen2.5/7b/q4_k_m/abcd0123abcd0123",
             Some(9_600),
             Some(SettlementAsset::Usdc),
-            Some(1_200), None)
+            Some(1_200), None, None)
         .unwrap();
         assert_eq!(receipt.payload.tokens, 512);
         assert_eq!(receipt.payload.canonical_model_id, "qwen2.5/7b/q4_k_m/abcd0123abcd0123",
@@ -774,7 +1121,7 @@ mod tests {
             Ok(handle_receipt_inbound(req, &psign, &ppub, &|_: &ReceiptPayload, _: Option<&ClaimSig>| Ok::<(), BindRejection>(())).0)
         };
         request_receipt(&csign, &mut transport, &ppub, &pubkey(consumer), "m", 10, [nonce; 16], 1, "",
-            Some(cumulative), Some(SettlementAsset::Usdc), Some(1), None).unwrap()
+            Some(cumulative), Some(SettlementAsset::Usdc), Some(1), None, None).unwrap()
     }
 
     #[test]
@@ -791,7 +1138,7 @@ mod tests {
             Ok(handle_receipt_inbound(req, &psign, &ppub, &bind).0)
         };
         let err = request_receipt(&csign, &mut transport, &ppub, &pubkey(&consumer), "m", 10, [2u8; 16], 2, "",
-            Some(300), Some(SettlementAsset::Usdc), Some(1), None).unwrap_err();
+            Some(300), Some(SettlementAsset::Usdc), Some(1), None, None).unwrap_err();
         let ReceiptFailure::Behind(back) = err else { panic!("expected the provider's latest receipt") };
         let back = back.receipt;
         assert_eq!(back.payload.cumulative_amount, Some(500));
@@ -824,7 +1171,7 @@ mod tests {
         };
         let sign_claim = |c: &openhydra_protocol::settlement::SettlementClaim| csign(&chain.claim_message(c));
         let receipt = request_receipt(&csign, &mut transport, &ppub, &pubkey(&consumer), "m", 10, [1u8; 16], 1, "",
-            Some(500), Some(SettlementAsset::Usdc), Some(1), Some((now + CLAIM_LIFETIME_SECS, &sign_claim))).unwrap();
+            Some(500), Some(SettlementAsset::Usdc), Some(1), None, Some((now + CLAIM_LIFETIME_SECS, &sign_claim))).unwrap();
         assert_eq!(receipt.payload.cumulative_amount, Some(500));
         assert_eq!(*seen.borrow(), Some(Ok(ClaimSigner::Solana)), "the provider got a claim valid for its deployment");
     }
@@ -890,6 +1237,8 @@ mod tests {
             cumulative_amount: None,
             settlement_asset: None,
             peg_micros_per_credit: None,
+            priced: None,
+            credit_tier: None,
         };
         let sig = consumer.sign(&payload.canonical_bytes());
         let framed = encode_request(&payload, &sig);
@@ -925,6 +1274,8 @@ mod tests {
             cumulative_amount: None,
             settlement_asset: None,
             peg_micros_per_credit: None,
+            priced: None,
+            credit_tier: None,
         };
         let consumer_sig = consumer.sign(&payload.canonical_bytes());
         let framed = encode_request(&payload, &consumer_sig);
@@ -958,6 +1309,8 @@ mod tests {
             cumulative_amount: None,
             settlement_asset: None,
             peg_micros_per_credit: None,
+            priced: None,
+            credit_tier: None,
         };
         let sig = provider.sign(b"placeholder"); // any 64-byte sig; the framing doesn't re-verify it here
 
@@ -1009,6 +1362,8 @@ mod tests {
             cumulative_amount: Some(9_600),
             settlement_asset: Some(SettlementAsset::Usdc),
             peg_micros_per_credit: Some(1_200),
+            priced: None,
+            credit_tier: None,
         };
         let consumer_sig = consumer.sign(&base.canonical_bytes());
         let (decoded, decoded_sig) = decode_request(&encode_request(&base, &consumer_sig)).unwrap();
@@ -1054,7 +1409,7 @@ mod tests {
             "",
             None,
             None,
-            None, None)
+            None, None, None)
         .unwrap_err();
         assert!(matches!(err, ReceiptFailure::Failed(AdapterError::Http(m)) if m.contains("different provider")));
     }
@@ -1083,7 +1438,7 @@ mod tests {
             "",
             None,
             None,
-            None, None)
+            None, None, None)
         .unwrap_err();
         assert!(matches!(err, ReceiptFailure::Failed(AdapterError::Http(m)) if m.contains("provider rejected")));
     }
@@ -1180,5 +1535,200 @@ mod tests {
             framed.extend_from_slice(bytes);
             let _ = handle_receipt_inbound(&framed, &psign, &ppub, &|_: &ReceiptPayload, _: Option<&ClaimSig>| Ok::<(), BindRejection>(()));
         }
+    }
+
+    // ── receipts paid at the seller's price (v6) ──
+
+    fn paid(charge_tokens: (u64, u64)) -> PaidAnswer {
+        let (input, output) = charge_tokens;
+        let charge = openhydra_protocol::receipts::charge_for(100_000, 400_000, input, output).unwrap();
+        PaidAnswer { completion_tokens: output, priced: PricedCharge { in_per_mtok: 100_000, out_per_mtok: 400_000, charge, channel: [5; 32], voucher: [6; 64] } }
+    }
+
+    fn priced_request(consumer: &SigningKey, provider: &SigningKey, answer: PaidAnswer, claim: Option<ClaimSigner<'_>>) -> Result<SignedReceiptRequest, AdapterError> {
+        sign_receipt_request(&sign_with(consumer), &pubkey(provider), &pubkey(consumer), "qwen3:8b", 1_801, [3; 16], 7, "", Some(5_351), None, None, Some(answer), claim)
+    }
+
+    #[test]
+    fn a_priced_receipt_travels_whole_and_is_co_signed() {
+        let (consumer, provider) = (signer(7), signer(9));
+        let psign = sign_with(&provider);
+        let ppub = pubkey(&provider);
+        let seen = std::cell::RefCell::new(None);
+        let mut transport = |req: &[u8]| -> Result<Vec<u8>, AdapterError> {
+            Ok(handle_receipt_inbound(req, &psign, &ppub, &|p: &ReceiptPayload, _: Option<&ClaimSig>| {
+                *seen.borrow_mut() = p.priced;
+                Ok::<(), BindRejection>(())
+            })
+            .0)
+        };
+        let receipt = request_receipt(&sign_with(&consumer), &mut transport, &ppub, &pubkey(&consumer), "qwen3:8b", 1_801, [3; 16], 7, "", Some(5_351), None, None, Some(paid((1_234, 567))), None).unwrap();
+        let block = receipt.payload.priced.unwrap();
+        assert_eq!((block.charge, block.channel, receipt.payload.completion_tokens), (351, [5; 32], Some(567)));
+        assert_eq!(*seen.borrow(), Some(block), "the provider's check saw the same price block the consumer signed");
+        assert_eq!(verify_receipt(&receipt), Ok(()));
+        // Kept and sent back the way a provider keeps its latest receipt: still priced, still valid.
+        let back = decode_cosigned(&encode_cosigned(&receipt)).unwrap();
+        assert_eq!(back.payload.priced, Some(block));
+        assert_eq!(verify_receipt(&back), Ok(()));
+    }
+
+    #[test]
+    fn a_priced_request_frames_its_price_last_with_or_without_a_claim() {
+        let (consumer, provider) = (signer(7), signer(9));
+        let plain = priced_request(&consumer, &provider, paid((1_234, 567)), None).unwrap();
+        let (p, _, claim) = decode_request_with_claim(&plain.framed[1..]).unwrap();
+        assert_eq!((p.priced, claim), (plain.payload.priced, None), "an empty claim reads back as none");
+        assert_eq!(p.canonical_bytes(), plain.payload.canonical_bytes(), "the provider rebuilds exactly what was signed");
+        assert_eq!(plain.framed[plain.framed.len() - 121], PRICED_TRAILER);
+        let sign_claim = |_: &openhydra_protocol::settlement::SettlementClaim| vec![9u8; 64];
+        let with = priced_request(&consumer, &provider, paid((1_234, 567)), Some((99, &sign_claim))).unwrap();
+        let (p, _, claim) = decode_request_with_claim(&with.framed[1..]).unwrap();
+        assert_eq!((p.priced, claim), (with.payload.priced, Some(ClaimSig { expires_at: 99, sig: vec![9; 64] })));
+        // A price block that is cut, too long, or behind another byte: refused.
+        let body = &plain.framed[1..];
+        for bad in [body[..body.len() - 1].to_vec(), [body, &[0]].concat()] {
+            assert!(decode_request_with_claim(&bad).is_err());
+        }
+        let mut other = body.to_vec();
+        let at = other.len() - 121;
+        other[at] = 7;
+        assert!(decode_request_with_claim(&other).is_err());
+        // A request without a price is framed as before: it ends with its last field.
+        let unpriced = sign_receipt_request(&sign_with(&consumer), &pubkey(&provider), &pubkey(&consumer), "m", 10, [3; 16], 7, "", None, None, None, None, None).unwrap();
+        assert_eq!(unpriced.framed.len(), 1 + REQ_FIXED + 1, "header and the one-byte model name, nothing after");
+    }
+
+    #[test]
+    fn a_mispriced_receipt_is_neither_signed_nor_co_signed() {
+        let (consumer, provider) = (signer(7), signer(9));
+        // The consumer's side refuses to sign one whose charge doesn't follow from its price.
+        let mut wrong = paid((1_234, 567));
+        wrong.priced.charge -= 1;
+        assert!(priced_request(&consumer, &provider, wrong, None).is_err());
+        // A consumer that signs one anyway: the provider refuses it before its own check runs.
+        let mut payload = priced_request(&consumer, &provider, paid((1_234, 567)), None).unwrap().payload;
+        payload.priced.as_mut().unwrap().charge = 1;
+        let sig = consumer.sign(&payload.canonical_bytes());
+        let mut framed = vec![RECEIPT_REQUEST];
+        framed.extend_from_slice(&encode_request(&payload, &sig));
+        let never = |_: &ReceiptPayload, _: Option<&ClaimSig>| -> Result<(), BindRejection> { panic!("not reached") };
+        let (reply, accepted) = handle_receipt_inbound(&framed, &sign_with(&provider), &pubkey(&provider), &never);
+        assert!(accepted.is_none());
+        assert_eq!(reply[0], RESP_ERR);
+        assert!(String::from_utf8_lossy(&reply[1..]).contains("charge"));
+    }
+
+    /// What a released v0.3.25 provider ([`super::frozen_v0325`]) does with a request stating a
+    /// credited tier: refuses it as "trailing bytes" from its decoder — before the signature check,
+    /// before its bind check — with the text the consumer's fallback matches; and a request stating
+    /// none it still co-signs.
+    #[test]
+    fn a_v0_3_25_provider_refuses_the_tier_trailer_as_trailing_bytes_before_anything_else() {
+        use openhydra_protocol::weight::CostTier;
+        let (consumer, provider) = (signer(7), signer(9));
+        let reached = std::cell::Cell::new(0);
+        let bind = |_: &ReceiptPayload, _: Option<&ClaimSig>| {
+            reached.set(reached.get() + 1);
+            Ok::<(), BindRejection>(())
+        };
+        for cumulative in [None, Some(5_000)] {
+            let request = sign_credited_receipt_request(
+                &sign_with(&consumer), &pubkey(&provider), &pubkey(&consumer), "qwen3:8b", 100, [3; 16], 7, "qwen3/8b/q4_k_m/abcd0123abcd0123",
+                cumulative, cumulative.map(|_| SettlementAsset::Usdc), cumulative.map(|_| 1_000), None, None, Some(CostTier::Small),
+            )
+            .unwrap();
+            let (reply, accepted) = frozen_v0325::handle_receipt_inbound(&request.framed, &sign_with(&provider), &pubkey(&provider), &bind);
+            assert!(accepted.is_none());
+            assert_eq!(reply[0], RESP_ERR);
+            assert_eq!(String::from_utf8_lossy(&reply[1..]), "engine response parse error: receipt request has trailing bytes");
+            // The consumer reads it as the fallback expects.
+            let e = read_receipt_response(&request, &reply).unwrap_err();
+            let ReceiptFailure::Failed(e) = e else { panic!("a plain refusal") };
+            assert!(e.to_string().contains("provider rejected receipt") && e.to_string().contains("trailing bytes"), "{e}");
+            // Even with a forged consumer signature: refused by the decoder, not the signature check.
+            let mut forged = request.framed.clone();
+            forged[1 + 96] ^= 1;
+            let (reply, _) = frozen_v0325::handle_receipt_inbound(&forged, &sign_with(&provider), &pubkey(&provider), &bind);
+            assert!(String::from_utf8_lossy(&reply[1..]).ends_with("receipt request has trailing bytes"));
+        }
+        assert_eq!(reached.get(), 0, "its bind check (the serve commitment) never ran");
+        // The same receipt stating no tier: the old provider co-signs it.
+        let plain = sign_receipt_request(
+            &sign_with(&consumer), &pubkey(&provider), &pubkey(&consumer), "qwen3:8b", 100, [3; 16], 7, "qwen3/8b/q4_k_m/abcd0123abcd0123",
+            None, None, None, None, None,
+        )
+        .unwrap();
+        let (reply, accepted) = frozen_v0325::handle_receipt_inbound(&plain.framed, &sign_with(&provider), &pubkey(&provider), &bind);
+        assert!(accepted.is_some());
+        assert!(read_receipt_response(&plain, &reply).is_ok());
+    }
+
+    // ── the credited tier (both sides book the same credits) ──
+
+    #[test]
+    fn a_credited_receipt_request_round_trips_its_tier_and_nothing_else_changes() {
+        use openhydra_protocol::weight::CostTier;
+        let (consumer, provider) = (signer(7), signer(9));
+        let build = |tier: Option<CostTier>, cumulative: Option<u64>| {
+            sign_credited_receipt_request(
+                &sign_with(&consumer), &pubkey(&provider), &pubkey(&consumer), "qwen3:8b", 1_000, [3; 16], 7,
+                "qwen3/8b/q4_k_m/abcd0123abcd0123", cumulative, cumulative.map(|_| SettlementAsset::Usdc),
+                cumulative.map(|_| 1_000), None, None, tier,
+            )
+            .unwrap()
+        };
+        // No tier: exactly what `sign_receipt_request` frames.
+        let plain = sign_receipt_request(
+            &sign_with(&consumer), &pubkey(&provider), &pubkey(&consumer), "qwen3:8b", 1_000, [3; 16], 7,
+            "qwen3/8b/q4_k_m/abcd0123abcd0123", None, None, None, None, None,
+        )
+        .unwrap();
+        assert_eq!(build(None, None).framed, plain.framed);
+        for tier in CostTier::ALL {
+            for cumulative in [None, Some(5_000)] {
+                let r = build(Some(tier), cumulative);
+                assert_eq!(&r.framed[r.framed.len() - 2..], &[CREDIT_TIER_TRAILER, tier.index()]);
+                let (payload, sig, claim) = decode_request_with_claim(&r.framed[1..]).unwrap();
+                assert_eq!((payload.credit_tier, payload.cumulative_amount, claim.is_none()), (Some(tier), cumulative, true));
+                assert_eq!(payload.canonical_bytes(), r.payload.canonical_bytes());
+                assert!(r.payload.consumer.verify(&payload.canonical_bytes(), &sig).is_ok());
+                // What a 0.3.25 provider reads: everything up to the claim, as before, then the two
+                // bytes it doesn't know: its "trailing bytes" refusal, before it checks anything.
+                assert!(decode_request_with_claim(&r.framed[1..r.framed.len() - 2]).is_ok());
+            }
+        }
+        // An index no tier has is malformed.
+        let mut bad = build(Some(CostTier::Mega), None).framed;
+        *bad.last_mut().unwrap() = 6;
+        assert!(decode_request_with_claim(&bad[1..]).unwrap_err().to_string().contains("credited tier"));
+        // Bytes after the tier are refused as before.
+        let mut long = build(Some(CostTier::Nano), None).framed;
+        long.push(0);
+        assert!(decode_request_with_claim(&long[1..]).unwrap_err().to_string().contains("trailing bytes"));
+    }
+
+    #[test]
+    fn a_provider_co_signs_the_stated_tier_and_the_buyer_verifies_it() {
+        use openhydra_protocol::weight::CostTier;
+        let (consumer, provider) = (signer(7), signer(9));
+        let request = sign_credited_receipt_request(
+            &sign_with(&consumer), &pubkey(&provider), &pubkey(&consumer), "m:70b", 100, [3; 16], 7, "", None, None, None, None,
+            None, Some(CostTier::Nano),
+        )
+        .unwrap();
+        let bind = |_: &ReceiptPayload, _: Option<&ClaimSig>| Ok::<(), BindRejection>(());
+        let (reply, accepted) = handle_receipt_inbound(&request.framed, &sign_with(&provider), &pubkey(&provider), &bind);
+        let accepted = accepted.expect("co-signed");
+        assert_eq!(accepted.payload.credit_tier, Some(CostTier::Nano));
+        let receipt = read_receipt_response(&request, &reply).unwrap();
+        assert_eq!(verify_receipt(&receipt), Ok(()));
+        // The provider's kept copy round-trips (its latest receipt per pair, a BEHIND reply).
+        let back = decode_cosigned(&encode_cosigned(&accepted)).unwrap();
+        assert_eq!(back.payload.credit_tier, Some(CostTier::Nano));
+        assert_eq!(verify_receipt(&back), Ok(()));
+        // And its stored blob.
+        let blob = openhydra_protocol::receipts::CoSignedReceipt::from_bytes(&accepted.to_bytes()).unwrap();
+        assert_eq!(verify_receipt(&blob), Ok(()));
     }
 }

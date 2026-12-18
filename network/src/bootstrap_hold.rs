@@ -32,6 +32,20 @@
 //!   that closed the connection soon after it came up ([`REFUSED_WITHIN`]) is taken to be full and
 //!   passed over for [`FULL_AVOID`]; one that couldn't be dialled, for [`DIAL_FAIL_AVOID`].
 //!
+//! - **Spreading** (7 Dec 2026): with the signed bootstrap list's regions
+//!   ([`crate::bootstrap_list`]), the race decides the node's region, and within it the node takes
+//!   the bootstrap its own peer id hashes to ([`crate::bootstrap_list::rendezvous_pick`]); whether a
+//!   region-mate is clearly nearer is judged from ping round trips once the first pings are in
+//!   ([`BootstrapHold::remeasured`], read [`REMEASURE_SETTLE`] after the race), as the re-measure
+//!   judges it. Without it a region's users all took whichever of its bootstraps was a few
+//!   milliseconds nearer.
+//! - **Re-measure** (7 Dec 2026): the race used to run only at start-up and on a network change, so
+//!   a node that failed over stayed on the stand-in until its next restart, and one that never moved
+//!   networks never noticed a nearer bootstrap. Now, every [`REMEASURE_EVERY`] or so, it briefly
+//!   dials the others, compares ping round trips ([`BootstrapHold::remeasured`]) and moves only for
+//!   a clear gain, or back to its own pick in the region (so the users of a bootstrap that was down
+//!   return to it): never between two about as near.
+//!
 //! Only with two or more bootstraps: with one there is nothing to choose.
 
 use std::collections::HashMap;
@@ -76,6 +90,15 @@ pub const ALL_AVOIDED_WAIT_MAX: Duration = Duration::from_secs(300);
 /// The file beside the identity the home is remembered in.
 pub const HOME_FILE: &str = "bootstrap_home";
 
+/// The first re-measure comes this long after start-up or a network change (half of it to all of
+/// it), the next ones every [`REMEASURE_EVERY`] (±20%): spread, so nodes started together don't all
+/// dial every bootstrap at once.
+pub const REMEASURE_FIRST: Duration = Duration::from_secs(30 * 60);
+pub const REMEASURE_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// How long after a re-measure's dials the round trips are read: the first ping goes out as a
+/// connection comes up. Shorter than [`EXTRA_HOLD`], so the connections are still open.
+pub const REMEASURE_SETTLE: Duration = Duration::from_secs(12);
+
 /// The node's choice of bootstrap.
 #[derive(Debug, Default)]
 pub struct BootstrapHold {
@@ -104,6 +127,10 @@ pub struct BootstrapHold {
     /// Bootstraps this rule dialled (a move, a sharing node's next relay), until the dial ends: a
     /// failed one is passed over (review 1 Dec: a provider redialled a dead one every 10 s).
     dialing: std::collections::HashSet<PeerId>,
+    /// This node's peer id and each bootstrap's region (the signed list's), for spreading a region's
+    /// nodes over its bootstraps ([`Self::set_spread`]). Empty: no spreading.
+    me: Option<PeerId>,
+    regions: HashMap<PeerId, String>,
 }
 
 /// What losing a bootstrap's last connection meant.
@@ -120,6 +147,32 @@ pub enum Lost {
 impl BootstrapHold {
     pub fn new(enabled: bool, remembered: Option<PeerId>) -> Self {
         Self { enabled, remembered, ..Default::default() }
+    }
+
+    /// Spread a region's nodes over its bootstraps: `me` is this node, `regions` each configured
+    /// bootstrap's region (from the signed list; one missing there belongs to no region).
+    pub fn set_spread(&mut self, me: PeerId, regions: HashMap<PeerId, String>) {
+        self.me = Some(me);
+        self.regions = regions;
+    }
+
+    /// The bootstrap this node takes in `near`'s region: of the region's bootstraps not passed over
+    /// now, the one its peer id hashes to. `None` without spreading, when `near` has no region, or
+    /// when its region has no other bootstrap open (nothing to spread over).
+    pub fn region_pick(&self, near: PeerId, now: Instant) -> Option<PeerId> {
+        let me = self.me?;
+        let region = self.regions.get(&near)?;
+        let mut open: Vec<PeerId> = self.regions.iter().filter(|(b, r)| *r == region && !self.avoided(b, now)).map(|(b, _)| *b).collect();
+        open.sort();
+        if open.len() < 2 {
+            return None;
+        }
+        crate::bootstrap_list::rendezvous_pick(&me, &open)
+    }
+
+    /// Whether `a` and `b` are in the same region.
+    fn same_region(&self, a: PeerId, b: PeerId) -> bool {
+        matches!((self.regions.get(&a), self.regions.get(&b)), (Some(x), Some(y)) if x == y)
     }
 
     /// A new race (start-up, a network change): the ranking is measured again, and the passes for
@@ -200,9 +253,24 @@ impl BootstrapHold {
         let becomes_home = open
             && match self.home {
                 None => true,
+                Some(h) if h == b => false,
+                // Spreading: the home's region has bootstraps to spread over, so the one this node
+                // hashes to takes over. Whether a region-mate is clearly nearer is decided from ping
+                // round trips, as the re-measure decides it: the first read of the pings after the
+                // race (the event loop's, [`REMEASURE_SETTLE`] after it) moves back to one that is
+                // (review 7 Dec: connect times, several round trips each, found a region-mate
+                // "clearly nearer" that the re-measure then left for the pick, a move after every
+                // start, and a region's nearer bootstrap took all its users after a mass restart).
+                // The remembered home has a say only as the race's winner: the home this node held
+                // last run keeps its place against the pick when it connected clearly faster (it
+                // was chosen over the pick by those round trips, or the read will move it). A
+                // remembered home that is the pick takes over like any pick.
+                Some(h) if self.region_pick(h, now).is_some() => {
+                    self.region_pick(h, now) == Some(b) && !(Some(h) == self.remembered && self.clear_gain(h, b))
+                }
                 // The remembered home, connecting after the race's winner, takes over unless the
                 // winner was clearly nearer.
-                Some(h) => Some(b) == self.remembered && h != b && !self.clear_gain(h, b),
+                Some(h) => Some(b) == self.remembered && !self.clear_gain(h, b),
             };
         if becomes_home {
             self.home = Some(b);
@@ -335,6 +403,51 @@ impl BootstrapHold {
         }
     }
 
+    /// A re-measure's result: the ping round trip to each bootstrap connected now (the home among
+    /// them). The ranking becomes their order (those not measured keep their places after them), and
+    /// the bootstrap to move home to, if any, is returned (and made home): the one a race would pick
+    /// now (the nearest, or this node's pick in the nearest one's region unless the nearest is
+    /// clearly nearer), when it is clearly nearer than the home, or when it is this node's pick in the
+    /// home's own region and the home isn't clearly nearer (back from a failover). Never between two
+    /// about as near otherwise, so nodes don't flap.
+    pub fn remeasured(&mut self, rtts: &[(PeerId, Duration)], now: Instant) -> Option<PeerId> {
+        let home = self.home?;
+        if !self.enabled || self.moving_to.is_some() {
+            return None;
+        }
+        let mut measured: Vec<(PeerId, Duration)> = rtts.iter().copied().filter(|(b, _)| *b == home || !self.avoided(b, now)).collect();
+        measured.sort_by_key(|(b, d)| (*d, *b));
+        measured.dedup_by_key(|(b, _)| *b);
+        if !measured.iter().any(|(b, _)| *b == home) {
+            // No round trip to the home: nothing to compare with.
+            return None;
+        }
+        let mut rank = measured.clone();
+        for (b, d) in &self.rank {
+            if !rank.iter().any(|(p, _)| p == b) {
+                rank.push((*b, *d));
+            }
+        }
+        self.rank = rank;
+        let nearest = measured[0].0;
+        let target = match self.region_pick(nearest, now) {
+            Some(p) if measured.iter().any(|(b, _)| *b == p) && !self.clear_gain(nearest, p) => p,
+            _ => nearest,
+        };
+        if target == home {
+            return None;
+        }
+        let back_to_pick = self.same_region(home, target) && self.region_pick(home, now) == Some(target) && !self.clear_gain(home, target);
+        if !(self.clear_gain(target, home) || back_to_pick) {
+            return None;
+        }
+        self.home = Some(target);
+        self.home_since = Some(now);
+        self.remembered = Some(target);
+        self.failover_at = None;
+        Some(target)
+    }
+
     /// The bootstraps a node holds: its home, and for a sharing node the nearest `reserve_on` in
     /// ranking order (its relay reservations), passing over those passed over now (a dead one
     /// mustn't keep its place: the next nearest takes it).
@@ -379,6 +492,16 @@ impl BootstrapHold {
 fn jitter(max: Duration) -> Duration {
     use rand::Rng;
     max.mul_f64(rand::thread_rng().gen::<f64>())
+}
+
+/// How long until the next re-measure: the first (after start-up or a network change) in
+/// [`REMEASURE_FIRST`]/2..[`REMEASURE_FIRST`], the others in 0.8..1.2 × [`REMEASURE_EVERY`].
+pub fn remeasure_delay(first: bool) -> Duration {
+    if first {
+        REMEASURE_FIRST / 2 + jitter(REMEASURE_FIRST / 2)
+    } else {
+        REMEASURE_EVERY.mul_f64(0.8) + jitter(REMEASURE_EVERY.mul_f64(0.4))
+    }
 }
 
 /// The home remembered at `path`, if it is younger than [`REMEMBER_FOR`]: `<peer id> <unix seconds>`.
@@ -731,5 +854,163 @@ mod tests {
         assert_eq!(load_home(&path, 1_000 + REMEMBER_FOR.as_secs()), None);
         std::fs::write(&path, "junk").unwrap();
         assert_eq!(load_home(&path, 1_000), None);
+    }
+
+    /// Two EU bootstraps and a US one, and a node id whose pick in the EU is `eu[1]`.
+    fn spread_setup() -> (Vec<PeerId>, PeerId, PeerId, BootstrapHold) {
+        let eu = ids(2);
+        let us = PeerId::random();
+        let mut sorted = eu.clone();
+        sorted.sort();
+        // A node that hashes to eu[1].
+        let me = std::iter::repeat_with(PeerId::random)
+            .find(|m| crate::bootstrap_list::rendezvous_pick(m, &sorted) == Some(eu[1]))
+            .unwrap();
+        let regions: HashMap<PeerId, String> = [(eu[0], "eu".to_string()), (eu[1], "eu".to_string()), (us, "us".to_string())].into_iter().collect();
+        let mut h = BootstrapHold::new(true, None);
+        h.set_spread(me, regions);
+        (eu, us, me, h)
+    }
+
+    #[test]
+    fn spreading_takes_the_nodes_own_pick_in_the_winners_region_unless_the_winner_was_clearly_nearer() {
+        let (eu, us, _, mut h) = spread_setup();
+        let t0 = Instant::now();
+        h.start_epoch(t0, &[]);
+        assert!(h.connected(eu[0], t0 + Duration::from_millis(20)), "the winner is home first");
+        assert!(!h.connected(us, t0 + Duration::from_millis(30)), "another region's never takes over");
+        assert!(h.connected(eu[1], t0 + Duration::from_millis(32)), "the node's pick, about as near, takes over");
+        assert_eq!(h.home(), Some(eu[1]));
+        assert!(!h.connected(eu[0], t0 + Duration::from_millis(40)), "and keeps it");
+
+        // The pick clearly farther than the winner: the pick takes over at connect (connect times
+        // don't judge a region-mate), and the first read of the pings moves back to the winner.
+        let (eu, us, _, mut h) = spread_setup();
+        h.start_epoch(t0, &[]);
+        h.connected(eu[0], t0 + Duration::from_millis(20));
+        assert!(h.connected(eu[1], t0 + Duration::from_millis(90)));
+        let ms = Duration::from_millis;
+        assert_eq!(h.remeasured(&[(eu[0], ms(7)), (eu[1], ms(30)), (us, ms(120))], t0 + Duration::from_secs(12)), Some(eu[0]));
+        // The winner that was this node's home last run (chosen over the pick then) keeps its place.
+        let (eu, _, me, _) = spread_setup();
+        let regions = [(eu[0], "eu".to_string()), (eu[1], "eu".to_string())].into_iter().collect();
+        let mut h = BootstrapHold::new(true, Some(eu[0]));
+        h.set_spread(me, regions);
+        h.start_epoch(t0, &[]);
+        h.connected(eu[0], t0 + Duration::from_millis(20));
+        assert!(!h.connected(eu[1], t0 + Duration::from_millis(90)));
+        assert_eq!(h.home(), Some(eu[0]));
+
+        // The pick passed over (full): the region's other one is all there is; no spreading.
+        let (eu, _, _, mut h) = spread_setup();
+        h.start_epoch(t0, &[]);
+        h.avoid.insert(eu[1], t0 + FULL_AVOID);
+        h.connected(eu[0], t0 + Duration::from_millis(20));
+        assert!(!h.connected(eu[1], t0 + Duration::from_millis(21)));
+        assert_eq!(h.home(), Some(eu[0]));
+    }
+
+    #[test]
+    fn spreading_overrides_a_remembered_home_from_a_failover() {
+        let (eu, _, me, _) = spread_setup();
+        let regions = [(eu[0], "eu".to_string()), (eu[1], "eu".to_string())].into_iter().collect();
+        let mut h = BootstrapHold::new(true, Some(eu[0]));
+        h.set_spread(me, regions);
+        let t0 = Instant::now();
+        h.start_epoch(t0, &[]);
+        h.connected(eu[1], t0 + Duration::from_millis(20));
+        assert!(!h.connected(eu[0], t0 + Duration::from_millis(22)), "the remembered one doesn't take the pick's place");
+        assert_eq!(h.home(), Some(eu[1]));
+    }
+
+    /// Review 7 Dec (A1): London and DE in one region, this node's pick DE. Connect times 30 / 75 ms
+    /// (several round trips each) made London "clearly nearer" at start, and the re-measure's single
+    /// round trips 10 / 25 ms (a gap under GAIN_MIN) then moved the node to DE: a move after every
+    /// start. Start-up and re-measure now agree: no move, on a first start, a repeat start (DE
+    /// remembered), or one that remembered London from before.
+    #[test]
+    fn start_up_and_remeasure_agree_inside_a_region() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        for remembered in [None, Some(1usize), Some(0usize)] {
+            let (eu, us, me, _) = spread_setup();
+            let (london, de) = (eu[0], eu[1]);
+            let regions = [(london, "eu".to_string()), (de, "eu".to_string()), (us, "us".to_string())].into_iter().collect();
+            let mut h = BootstrapHold::new(true, remembered.map(|i| eu[i]));
+            h.set_spread(me, regions);
+            h.start_epoch(t0, &[]);
+            h.connected(london, t0 + ms(30));
+            h.connected(de, t0 + ms(75));
+            h.connected(us, t0 + ms(200));
+            // The first read of the pings, and the re-measure 15-30 minutes on.
+            let first = h.remeasured(&[(london, ms(10)), (de, ms(25)), (us, ms(120))], t0 + Duration::from_secs(12));
+            let later = h.remeasured(&[(london, ms(10)), (de, ms(25)), (us, ms(120))], t0 + REMEASURE_FIRST);
+            assert_eq!(later, None, "remembered {remembered:?}: the re-measure doesn't move it");
+            assert_eq!(h.home(), Some(de), "remembered {remembered:?}: on its pick");
+            if remembered != Some(0) {
+                assert_eq!(first, None, "remembered {remembered:?}: start-up already chose the pick");
+            }
+        }
+        // A clearly nearer bootstrap in another region still wins the race and keeps it.
+        let (eu, us, _, mut h) = spread_setup();
+        h.start_epoch(t0, &[]);
+        assert!(h.connected(us, t0 + ms(30)));
+        assert!(!h.connected(eu[1], t0 + ms(150)));
+        assert_eq!(h.remeasured(&[(us, ms(10)), (eu[0], ms(48)), (eu[1], ms(50))], t0 + Duration::from_secs(12)), None);
+        assert_eq!(h.home(), Some(us));
+    }
+
+    #[test]
+    fn a_remeasure_moves_only_for_a_clear_gain_without_regions() {
+        let b = ids(3);
+        let t0 = Instant::now();
+        let mut h = BootstrapHold::new(true, None);
+        h.start_epoch(t0, &[]);
+        h.connected(b[2], t0 + Duration::from_millis(50));
+        let ms = Duration::from_millis;
+        assert_eq!(h.remeasured(&[(b[0], ms(90)), (b[1], ms(95)), (b[2], ms(100))], t0), None, "about as near: stays");
+        assert_eq!(h.ranked(), vec![b[0], b[1], b[2]], "the ranking follows the round trips");
+        assert_eq!(h.remeasured(&[(b[0], ms(150)), (b[1], ms(40))], t0), None, "no round trip to the home: nothing to compare");
+        assert_eq!(h.remeasured(&[(b[0], ms(50)), (b[1], ms(95)), (b[2], ms(100))], t0), Some(b[0]), "clearly nearer: moves");
+        assert_eq!(h.home(), Some(b[0]));
+        // A bootstrap passed over isn't moved to, however near.
+        h.avoid.insert(b[1], t0 + FULL_AVOID);
+        assert_eq!(h.remeasured(&[(b[0], ms(50)), (b[1], ms(5))], t0), None);
+    }
+
+    #[test]
+    fn a_remeasure_returns_to_the_nodes_pick_after_a_failover_and_never_flaps_inside_a_region() {
+        let (eu, us, _, mut h) = spread_setup();
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        h.start_epoch(t0, &[]);
+        // Failed over to the region's other bootstrap (the pick was down).
+        h.connected(eu[0], t0 + ms(20));
+        assert_eq!(h.home(), Some(eu[0]));
+        // The pick is back, about as near: home goes back to it.
+        assert_eq!(h.remeasured(&[(eu[0], ms(20)), (eu[1], ms(24)), (us, ms(120))], t0), Some(eu[1]));
+        // On its pick, a slightly nearer region-mate doesn't move it.
+        assert_eq!(h.remeasured(&[(eu[0], ms(18)), (eu[1], ms(24)), (us, ms(120))], t0), None);
+        // Stood in for by the US one (both EU down), the EU pick being back and clearly nearer moves it.
+        let (eu, us, _, mut h) = spread_setup();
+        h.start_epoch(t0, &[]);
+        h.connected(us, t0 + ms(20));
+        assert_eq!(h.remeasured(&[(us, ms(120)), (eu[0], ms(20)), (eu[1], ms(24))], t0), Some(eu[1]));
+        // But not to a far region's pick that isn't clearly nearer.
+        let (eu, us, _, mut h) = spread_setup();
+        h.start_epoch(t0, &[]);
+        h.connected(us, t0 + ms(20));
+        assert_eq!(h.remeasured(&[(us, ms(100)), (eu[0], ms(90)), (eu[1], ms(95))], t0), None);
+    }
+
+    #[test]
+    fn remeasures_are_spread_out() {
+        for _ in 0..200 {
+            let f = remeasure_delay(true);
+            assert!(f >= REMEASURE_FIRST / 2 && f <= REMEASURE_FIRST);
+            let n = remeasure_delay(false);
+            assert!(n >= REMEASURE_EVERY.mul_f64(0.8) && n <= REMEASURE_EVERY.mul_f64(1.2));
+        }
+        assert!(REMEASURE_SETTLE < EXTRA_HOLD, "the connections a re-measure opened are still up when it reads them");
     }
 }

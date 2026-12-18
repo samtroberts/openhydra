@@ -198,6 +198,8 @@ impl MlxSwiftAdapter {
             quant,
             size_bytes,
             weight_digest,
+            tool_calling: crate::adapter::ToolEvidence::NotReported,
+            decision: Default::default(),
         };
         Ok(MlxSwiftAdapter {
             engine,
@@ -240,6 +242,8 @@ impl MlxSwiftAdapter {
             quant,
             size_bytes,
             weight_digest,
+            tool_calling: crate::adapter::ToolEvidence::NotReported,
+            decision: Default::default(),
         })
     }
 

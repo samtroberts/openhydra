@@ -1,0 +1,32 @@
+/* Styles only s-chat.js needs: the text of answers (markdown, code colours, media), the reply
+   being streamed, and the notes around the composer. */
+.m.me>.bub{white-space:pre-wrap;overflow-wrap:anywhere}
+.m.me .mfiles{display:flex;flex-wrap:wrap;gap:4px 12px;margin-bottom:3px}
+.m.me .mfiles span{display:inline-flex;align-items:center;gap:4px}
+.m.ai .md{overflow-wrap:anywhere;min-width:0}
+.m.ai .md h3,.m.ai .md h4,.m.ai .md h5,.m.ai .md h6{margin:12px 0 6px;font-size:14px;font-weight:600}
+.m.ai .md :not(pre)>code{font-family:var(--mono);font-size:12px;background:var(--sunk);border-radius:4px;padding:1px 4px}
+.m.ai .md a{color:var(--brand-text);text-decoration:underline;text-underline-offset:2px}
+.m.ai .md blockquote{margin:0 0 9px;padding:2px 12px;border-left:2px solid var(--line2);color:var(--ink2)}
+.m.ai .md table{border-collapse:collapse;margin:0 0 9px;font-size:12.5px;display:block;max-width:100%;overflow-x:auto}
+.m.ai .md th,.m.ai .md td{border:1px solid var(--line);padding:4px 8px;text-align:left}
+.m.ai .md hr{border:0;border-top:1px solid var(--line);margin:10px 0}
+.m.ai .codew{margin:0 0 9px}
+.m.ai .codew .code{margin:0}
+.tk-com{color:var(--ink3);font-style:italic}
+.tk-str{color:var(--ok)}
+.tk-num{color:var(--warn)}
+.tk-kw{color:var(--brand-text);font-weight:600}
+.tk-fn{color:var(--info)}
+.think summary{cursor:pointer;display:flex;align-items:center;gap:6px}
+.think .tb{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:4px}
+.livetxt{white-space:pre-wrap;overflow-wrap:anywhere}
+.media{margin:0 0 6px;max-width:100%}
+.media img,.media video{max-width:100%;height:auto;border-radius:11px;border:1px solid var(--line);display:block}
+.media audio{width:min(420px,100%);display:block}
+.mediabar{margin-bottom:9px}
+.meta .planned.inl{gap:1px}
+.comp>.note{width:min(720px,100%);margin:0 auto 8px}
+.ask textarea{max-height:220px;overflow-y:auto}
+/* The model picker's line under a name (size, speed, price): one line, cut with "…", never wider than the menu. */
+.pksub{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
