@@ -1,0 +1,93 @@
+name: Bootstrap list
+
+# Publish the signed list of OpenHydra's bootstraps (agent/data/bootstrap-list.json, built with
+# `openhydra-agent registry bootstraps sign`) to the download bucket as bootstraps/index.json, which
+# nodes fetch from https://dl.openhydra.co/bootstraps/index.json (bootstrap scaling plan, Phase 3).
+# Runs when the file changes on main, or by hand (on main only). Nodes check the signature against
+# the key built into them and only move to a higher sequence; the job checks both first
+# (.github/scripts/check-bootstrap-list.sh, against the object in the bucket, read with the R2
+# credentials), so a bad or stale file is never put in place. Same R2 secrets and S3 endpoint as the
+# seed-list workflow.
+
+on:
+  push:
+    branches: [main]
+    paths: [agent/data/bootstrap-list.json]
+  workflow_dispatch:
+    inputs:
+      first_publish:
+        description: "The bucket has no bootstraps/index.json yet and this run may create it (otherwise a missing object stops the run)"
+        type: boolean
+        default: false
+
+# Least privilege: the token only reads the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: bootstrap-list
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish bootstraps/index.json
+    # Only the public repository holds the R2 secrets (the private CI mirror has none), and only
+    # main publishes: a manual run from another branch would otherwise put that branch's list in place.
+    if: github.repository == 'samtroberts/openhydra' && github.ref == 'refs/heads/main'
+    # Pinned: the check needs OpenSSL 3 and the upload the aws CLI, both on this image.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # Straight from the bucket, not through dl.openhydra.co: the CDN keeps a copy up to 5 minutes
+      # (max-age=300), so a revert merged in that window would be checked against an older list and
+      # could publish over a newer one. A missing object is told apart from any other error.
+      - name: Read the list published now from the bucket
+        id: published
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          EP="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          dest="$RUNNER_TEMP/published-bootstrap-list.json"
+          if out="$(aws s3api get-object --bucket "$R2_BUCKET" --key bootstraps/index.json --endpoint-url "$EP" "$dest" 2>&1)"; then
+            echo "path=$dest" >> "$GITHUB_OUTPUT"
+          elif echo "$out" | grep -qE 'NoSuchKey|\(404\)|Not Found'; then
+            echo "path=none" >> "$GITHUB_OUTPUT"
+          else
+            echo "$out" >&2
+            exit 1
+          fi
+      - name: Check the signature, and that the sequence is above the published one
+        id: check
+        env:
+          PUBLISHED: ${{ steps.published.outputs.path }}
+          # A missing object passes only on a manual run that says this is the first publish.
+          FIRST_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.first_publish && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          out=$(.github/scripts/check-bootstrap-list.sh agent/data/bootstrap-list.json network/src/bootstrap_list.rs \
+            agent/src/tokenizer_index.rs "$PUBLISHED")
+          echo "$out"
+          echo "action=$(echo "$out" | tail -1)" >> "$GITHUB_OUTPUT"
+      - name: Upload
+        if: steps.check.outputs.action == 'publish'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          EP="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          # Short cache: nodes revalidate with the ETag (a 304 when unchanged).
+          aws s3 cp agent/data/bootstrap-list.json "s3://${R2_BUCKET}/bootstraps/index.json" \
+            --endpoint-url "$EP" --content-type application/json --cache-control "public, max-age=300"
+          aws s3api head-object --bucket "$R2_BUCKET" --key bootstraps/index.json --endpoint-url "$EP" \
+            --query '{etag: ETag, size: ContentLength}'

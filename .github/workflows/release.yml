@@ -5,7 +5,8 @@
 # Artifacts per platform:
 #   macOS (arm64):          openhydra-agent binary, OpenHydra.app in a .dmg
 #   Linux x86_64:           openhydra-agent binary, .deb + .AppImage
-#   Windows x86_64:         openhydra-agent.exe, .msi + NSIS setup .exe
+#   Windows x86_64:         openhydra-agent.exe, .msi (the only Windows installer since 0.3.26:
+#                           tauri.windows.conf.json builds nothing else)
 #
 # Distribution: artifacts are uploaded to R2 under both an immutable  v<VERSION>/  prefix
 # and a mutable  latest/  prefix (stable filenames), plus a  latest.json  manifest that
@@ -266,6 +267,10 @@ jobs:
           elif [[ "$RUNNER_OS" == "macOS" ]]; then
             echo "::warning::No APPLE_SIGNING_IDENTITY → macOS build is UNSIGNED (Gatekeeper will warn)"
           fi
+          # Package files take their modes from the build's umask: with a group-writable one the
+          # .rpm carried its binaries as 0775 (the .deb had 0755; Linux run, 10 Dec 2026). Fix it
+          # here so the packages don't depend on the runner's default.
+          umask 022
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
             echo "Updater signing key present → building signed updater artifacts"
             npm exec tauri build -- --config '{"bundle":{"createUpdaterArtifacts":true}}'
@@ -306,11 +311,9 @@ jobs:
           find "$B" -name "*.rpm" -exec cp {} dist/ \; 2>/dev/null || true
           find "$B" -name "*.AppImage" -exec cp {} dist/ \; 2>/dev/null || true
           find "$B" -name "*.msi" -exec cp {} dist/ \; 2>/dev/null || true
-          find "$B" -name "*setup*.exe" -exec cp {} dist/ \; 2>/dev/null || true
           # Updater artifacts (createUpdaterArtifacts) + their .sig signatures. Only the app archive:
           # the bundler's other tarballs (the deb's staging) aren't release files.
           find "$B" -name "*.app.tar.gz" -exec cp {} dist/ \; 2>/dev/null || true
-          find "$B" -name "*.nsis.zip" -exec cp {} dist/ \; 2>/dev/null || true
           find "$B" -name "*.msi.zip" -exec cp {} dist/ \; 2>/dev/null || true
           find "$B" -name "*.sig" -exec cp {} dist/ \; 2>/dev/null || true
           ls -la dist/
@@ -544,7 +547,7 @@ jobs:
           OWN = {
             'macos':   lambda n: 'aarch64-apple-darwin' in n or bare(n).endswith(('.dmg', '.app.tar.gz')),
             'linux':   lambda n: 'x86_64-unknown-linux-gnu' in n or bare(n).endswith(('.AppImage', '.AppImage.tar.gz', '.deb', '.rpm')),
-            'windows': lambda n: 'x86_64-pc-windows-msvc' in n or bare(n).endswith(('.exe', '.msi', '.nsis.zip', '.msi.zip')),
+            'windows': lambda n: 'x86_64-pc-windows-msvc' in n or bare(n).endswith(('.msi', '.msi.zip')),
             'linux-arm64': lambda n: 'aarch64-unknown-linux-gnu' in n,
           }
           already = [os_ for os_ in PLATFORMS if complete(os_)]
@@ -592,7 +595,6 @@ jobs:
             (re.compile(r'^THIRD_PARTY_NOTICES-[a-z0-9_-]+\.txt$'),        None),
             (re.compile(r'^SHA256SUMS-[a-z0-9_-]+(\.minisig)?$'),          None),
             (re.compile(r'\.dmg$'),                        'OpenHydra-macos-arm64.dmg'),
-            (re.compile(r'x64-setup\.exe$'),               'OpenHydra-windows-x64-setup.exe'),
             (re.compile(r'\.msi$'),                        'OpenHydra-windows-x64.msi'),
             (re.compile(r'\.AppImage$'),                   'OpenHydra-linux-x64.AppImage'),
             (re.compile(r'\.deb$'),                        'OpenHydra-linux-x64.deb'),
@@ -612,7 +614,7 @@ jobs:
           fresh = {
             'app': {
               'macos':   {'name': f'OpenHydra {version} (Apple Silicon)', 'file': 'OpenHydra-macos-arm64.dmg',       'url': url('OpenHydra-macos-arm64.dmg')},
-              'windows': {'name': f'OpenHydra {version} (Windows)',       'file': 'OpenHydra-windows-x64-setup.exe', 'url': url('OpenHydra-windows-x64-setup.exe')},
+              'windows': {'name': f'OpenHydra {version} (Windows)',       'file': 'OpenHydra-windows-x64.msi',       'url': url('OpenHydra-windows-x64.msi')},
               'linux':   {'name': f'OpenHydra {version} (Linux)',         'file': 'OpenHydra-linux-x64.AppImage',    'url': url('OpenHydra-linux-x64.AppImage')},
             },
             'cli': {os_: url(triple_file('openhydra-agent', os_)) for os_ in PLATFORMS},
@@ -670,12 +672,15 @@ jobs:
 
           # --- Tauri auto-updater manifest (signed artifacts) ---
           # Tauri v2 signs the shippable artifact itself (a sibling .sig): macOS
-          # .app.tar.gz, the NSIS -setup.exe, and the .AppImage.
+          # .app.tar.gz, the Windows .msi, and the .AppImage. One Windows entry, the .msi, under
+          # `windows-x86_64`: tauri-plugin-updater looks for `windows-x86_64-<msi|nsis>` first and
+          # then `windows-x86_64`, so .msi installs and the 0.3.25 setup .exe installs both get it
+          # (the .msi removes a setup .exe install of the person updating; wix/openhydra.wxs).
           from datetime import datetime, timezone
           udir = f'pub/updater/v{version}'; os.makedirs(udir, exist_ok=True)
           UPD = [
             (re.compile(r'\.app\.tar\.gz$'), 'darwin-aarch64'),
-            (re.compile(r'x64-setup\.exe$'), 'windows-x86_64'),
+            (re.compile(r'\.msi$'),          'windows-x86_64'),
             (re.compile(r'\.AppImage$'),     'linux-x86_64'),
           ]
           platforms = {}
@@ -771,6 +776,12 @@ jobs:
           # Mutable "latest" pointers — do not cache (so a new release is instant).
           r2 s3 cp "pub/latest/" "s3://${R2_BUCKET}/latest/" --recursive \
             --endpoint-url "$EP" --cache-control "no-store, max-age=0"
+          # Windows ships the .msi only (since 0.3.26): once a Windows build is published, the old
+          # stable setup .exe goes, so latest/ holds no Windows installer older than the .msi.
+          # (v<version>/ archives keep theirs.)
+          if grep -qw x86_64-pc-windows-msvc built.txt; then
+            r2 s3 rm "s3://${R2_BUCKET}/latest/OpenHydra-windows-x64-setup.exe" --endpoint-url "$EP"
+          fi
           # The Linux .AppImage has no extension→MIME mapping, so the recursive copy above ships
           # it with NO Content-Type — browsers then sniff ~87MB of binary and stall instead of
           # downloading (curl is unaffected). Re-upload the local /latest/ AppImage (the file the

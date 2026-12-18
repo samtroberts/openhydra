@@ -46,6 +46,10 @@ jobs:
       # tests, which cover the patch, don't run above.
       - name: Patched libp2p-mdns tests
         run: cargo test --locked --manifest-path patched-deps/libp2p-mdns/Cargo.toml
+      # The timer the patch changed is behind the `tokio` feature, which the run above leaves off: the
+      # tests of the one-shot timer (the Windows crash, 10 Dec 2026) only run with it.
+      - name: Patched libp2p-mdns tests (tokio timer)
+        run: cargo test --locked --lib --features tokio --manifest-path patched-deps/libp2p-mdns/Cargo.toml
       # Its library tests cover the patch; upstream's integration tests need a dev-dependency
       # (libp2p-swarm-test) that isn't published, so they can't build from the crate.
       # Without its default `openhydra-swarm` feature: built on its own, it gets the published
