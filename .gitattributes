@@ -1,2 +1,7 @@
 # Shell scripts run on the Windows CI leg too (Git Bash), where autocrlf would break them.
 *.sh text eol=lf
+# Rust sources too (22 Dec 2026): several tests read their own source with include_str! and look
+# for "\n#[cfg(test)]"; on the Windows CI leg's CRLF checkout they found nothing and failed.
+*.rs text eol=lf
+# Data files bundled into the app (data/ip-country.bin) are never touched as text.
+*.bin binary

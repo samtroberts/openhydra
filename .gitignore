@@ -27,6 +27,9 @@ htmlcov/
 *.ckpt
 *.safetensors
 *.bin
+# ...except the country table the desktop app embeds (include_bytes! in desktop/src-tauri/src/geo.rs;
+# built by ops/geo/build_ip_country.py from DB-IP's IP to Country Lite, CC BY 4.0, see data/NOTICE.txt).
+!desktop/src-tauri/data/ip-country.bin
 *.gguf
 *.ggml
 *.onnx

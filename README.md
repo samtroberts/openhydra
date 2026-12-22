@@ -145,9 +145,7 @@ picker tools (OpenCode, Pi, Continue) list every one you give; Claude Code and C
 their model, and `launch` without `--model` leaves whatever model they're set to (`--model auto`
 clears it). A model named this way is used as named: if no provider serves it, the request fails
 rather than going to another model. Without one, Claude Code sends its own `claude-*` id, which the
-gateway routes like `openhydra/auto`. On Windows, Connect also wires the tool's installs inside WSL, when WSL uses
-mirrored networking (`networkingMode=mirrored`), which it needs to reach the gateway on
-`127.0.0.1`.
+gateway routes like `openhydra/auto`.
 
 | Tool | Config written | What it points at |
 |---|---|---|
