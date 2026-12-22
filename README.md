@@ -30,6 +30,8 @@ Apple Silicon), `.msi` (Windows x64), `.AppImage` / `.deb` / `.rpm` (Linux x86-6
 curl -fsSL https://openhydra.co/install.sh | sh
 ```
 
+On Windows, download `openhydra-agent-x86_64-pc-windows-msvc.exe` from the latest release instead.
+
 ```bash
 openhydra provide          # share the models your local engine serves
 openhydra serve            # local gateway on http://127.0.0.1:16527
@@ -73,7 +75,7 @@ don't serve, never a refusal). The repo also contains draft settlement contracts
 | `POST /v1/audio/speech` | OpenAI speech: the sound itself, from a model that makes sound |
 | `GET /v1/models` | models found on the network, plus `openhydra/auto` |
 | `GET /health` | liveness, no key needed |
-| `GET /metrics` | Prometheus metrics, no key needed |
+| `GET /metrics` | Prometheus metrics (needs the same key as `/v1/*`) |
 
 `model: "openhydra/auto"` lets the gateway pick a live model. The gateway binds
 `127.0.0.1:16527` by default.
@@ -296,7 +298,8 @@ cargo build --release -p openhydra-agent
 - `engine-mlx/` — the built-in Mac engine (Apple MLX in-process; a build feature, not in the
   release builds yet).
 - `scorer/` — the log-prob scorer builds (patched llama.cpp and mistral.rs).
-- `ops/` — bootstrap deploy scripts. `onchain/` — draft contracts, not used.
+- `ops/` — deploy, monitoring and seed scripts for the public network. `onchain/` — draft
+  contracts, not used.
 - `benchmarks/` — historical numbers from before the bring-your-own-engine design.
 
 ## Say hello
