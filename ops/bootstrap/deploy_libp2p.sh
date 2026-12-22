@@ -30,6 +30,7 @@
 #   SSH_KEY=~/.ssh/other_key ./ops/bootstrap/deploy_libp2p.sh
 #   ALLOW_OLD_UNIT=1 ./ops/bootstrap/deploy_libp2p.sh  # roll the binary out onto a unit without
 #                                                    #  StateDirectory= (refused otherwise)
+#   ONLY=DE-netcup ./ops/bootstrap/deploy_libp2p.sh  # one node only (a canary); any mode
 #
 # Out of scope (one-time provisioning, done by hand for the existing fleet):
 # identity-key generation, firewall (ufw/iptables) setup, swap, disk prep.
@@ -74,6 +75,12 @@ EU_PEER="/ip4/172.105.69.49/tcp/4001/p2p/12D3KooWEzegXr4qcj37EWF2aQo9vp121MGrCaC
 AP_PEER="/ip4/172.104.164.98/tcp/4001/p2p/12D3KooWPgqZBgLZ1f94AQ7sbeyEz5UJ4jiT4d3zuQp2t61VLPZo"
 DE_PEER="/ip4/85.209.48.209/tcp/4001/p2p/12D3KooWHNQ9nMedT3ZaMjj4xX7Mf4dxmTZ3cAX3tnJfyERV9Bua"
 
+# The soft limit on established incoming connections (`--soft-max-incoming`), above which the
+# bootstrap sheds connections that hold no reservation and carry no circuit: 75 % of the 2,048 hard
+# cap, load-tested at 4,500 users on a test bootstrap (capacity option B, 22 Dec 2026). The binary's
+# own default is 70 % (1,433). Written into each node's drop-in below.
+SOFT_MAX_INCOMING="${SOFT_MAX_INCOMING:-1536}"
+
 # The set of `--peer` flags a given node should carry (everyone but itself).
 peers_for() {
     case "$1" in
@@ -110,7 +117,7 @@ build_binary() {
     # review 30 Nov), and the binary is checked for it below. jemalloc's own configure script takes
     # its archiver from AR, and the Mac's `ar` leaves the Linux library empty (the link then fails
     # with undefined `_rjem_*` symbols; tried 30 Nov), so zig's archiver is named here.
-    AR="zig ar" RANLIB="zig ranlib" cargo zigbuild --release --target x86_64-unknown-linux-gnu \
+    AR="zig ar" RANLIB="zig ranlib" cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu \
         -p openhydra-network --bin openhydra-bootstrap --no-default-features --features bootstrap-jemalloc \
         --message-format=json-render-diagnostics > "$report"
     # The `compiler-artifact` message for the openhydra-bootstrap binary: its path, and whether it
@@ -383,6 +390,7 @@ ExecStart=${BIN_REMOTE} \\
     --listen /ip4/0.0.0.0/udp/4001/quic-v1 \\
     --listen /ip6/::/tcp/4001 \\
     --listen /ip6/::/udp/4001/quic-v1 \\
+    --soft-max-incoming ${SOFT_MAX_INCOMING} \\
     ${peers}
 DROPIN
 )"
@@ -436,7 +444,7 @@ apply_unit_node() {
     cur="$(remote "$target" "$use_sudo" "sha256sum ${BIN_REMOTE}" | cut -d' ' -f1)"
     [[ "$cur" =~ ^[0-9a-f]{64}$ ]] || { echo "  ✗ can't read the installed binary; nothing changed. ABORTING." >&2; return 1; }
     peers="$(peers_for "$label")"
-    dropin="$(printf '[Service]\nExecStart=\nExecStart=%s \\\n    --identity /opt/openhydra/.libp2p_identity.key \\\n    --listen /ip4/0.0.0.0/tcp/4001 \\\n    --listen /ip4/0.0.0.0/udp/4001/quic-v1 \\\n    --listen /ip6/::/tcp/4001 \\\n    --listen /ip6/::/udp/4001/quic-v1 \\\n    %s\n' "$BIN_REMOTE" "$peers")"
+    dropin="$(printf '[Service]\nExecStart=\nExecStart=%s \\\n    --identity /opt/openhydra/.libp2p_identity.key \\\n    --listen /ip4/0.0.0.0/tcp/4001 \\\n    --listen /ip4/0.0.0.0/udp/4001/quic-v1 \\\n    --listen /ip6/::/tcp/4001 \\\n    --listen /ip6/::/udp/4001/quic-v1 \\\n    --soft-max-incoming %s \\\n    %s\n' "$BIN_REMOTE" "$SOFT_MAX_INCOMING" "$peers")"
     # Back up the unit, its drop-ins and the set-property ones the unit now replaces.
     remote "$target" "$use_sudo" "sh -c 'mkdir -p /root/oh-unit-${STAMP} && cp -a ${unit} /root/oh-unit-${STAMP}/ && { [ ! -d ${dir} ] || cp -a ${dir} /root/oh-unit-${STAMP}/dropins; } && { [ ! -d ${ctl} ] || cp -a ${ctl} /root/oh-unit-${STAMP}/control; }'" \
         || { echo "  ✗ couldn't back up the unit; nothing changed. ABORTING." >&2; return 1; }
@@ -489,8 +497,16 @@ LOCK="${TMPDIR:-/tmp}/openhydra-bootstrap-deploy.lock"
 mkdir "$LOCK" 2>/dev/null || { echo "ERROR: another rollout holds $LOCK (remove it if none is running)" >&2; exit 1; }
 trap 'rmdir "$LOCK" 2>/dev/null || true; for c in "$CTL_DIR"/*; do [ -S "$c" ] && ssh -o ControlPath="$c" -O exit x 2>/dev/null; done; rm -rf "$CTL_DIR"' EXIT
 trap on_interrupt INT TERM HUP
+# ONLY=<label>: change that one node (a canary), and say so if no node has that label.
+if [[ -n "${ONLY:-}" ]]; then
+    found=false
+    for entry in "${NODES[@]}"; do [[ "${entry%%|*}" == "$ONLY" ]] && found=true; done
+    [[ "$found" == true ]] || { echo "ERROR: ONLY=${ONLY} names no node (labels: DE-netcup, US-linode, EU-linode, AP-linode)" >&2; exit 1; }
+    echo "Only ${ONLY} is changed (ONLY=${ONLY})."
+fi
 for entry in "${NODES[@]}"; do
     IFS='|' read -r label target service use_sudo <<< "$entry"
+    [[ -n "${ONLY:-}" && "$label" != "$ONLY" ]] && continue
     if [[ "$RECONFIGURE_PEERS" == true ]]; then
         if [[ "$APPLY_UNIT" == true ]]; then
             apply_unit_node "$label" "$target" "$service" "$use_sudo" || exit 1
