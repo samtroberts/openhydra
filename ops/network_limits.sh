@@ -173,8 +173,22 @@ net.netfilter.nf_conntrack_max = 262144
 net.netfilter.nf_conntrack_buckets = 65536
 net.netfilter.nf_conntrack_tcp_timeout_established = 7200
 SYSCTL
+# The sizing above applies at boot only if the module is loaded before systemd-sysctl runs: nothing
+# loaded it, so a rebooted box came back with the kernel's default (EU ran on 8,192 entries; M4b,
+# 19 Dec 2026). Load it at boot, with the bucket count as a module option (22 Dec 2026).
+cat > /etc/modules-load.d/openhydra-conntrack.conf <<'MODS'
+# OpenHydra (ops/network_limits.sh): load connection tracking at boot, so the nf_conntrack sysctls in
+# /etc/sysctl.d/61-openhydra-conntrack.conf apply (systemd-sysctl runs after modules-load).
+nf_conntrack
+MODS
+cat > /etc/modprobe.d/openhydra-conntrack.conf <<'MODS'
+# OpenHydra (ops/network_limits.sh): hash buckets for a 262,144-entry table (4 entries a bucket).
+options nf_conntrack hashsize=65536
+MODS
 # The keys exist once the module is loaded (the rules below load it too, but after this).
 modprobe nf_conntrack 2>/dev/null || true
+# A module already loaded keeps its bucket count until changed here (the module option applies at load).
+echo 65536 > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || true
 if sysctl -p "$CONNTRACK_CONF" > /dev/null; then
   info "conntrack sized (max 262144, buckets 65536) and persisted to $CONNTRACK_CONF"
 else
@@ -217,7 +231,9 @@ OH_TCP_CONNLIMIT="${OH_TCP_CONNLIMIT:-600}"  # max concurrent TCP conns / src IP
 OH_UDP_CONNLIMIT="${OH_UDP_CONNLIMIT:-600}"  # max concurrent QUIC flows / src IPv4
 # IPv6: a /64 is one home or host (the bootstrap allows 32 per /64; L2 passed).
 OH_TCP6_CONNLIMIT="${OH_TCP6_CONNLIMIT:-64}" # max concurrent TCP conns / src /64
-OH_UDP6_CONNLIMIT="${OH_UDP6_CONNLIMIT:-64}" # max concurrent QUIC flows / src /64
+OH_UDP6_CONNLIMIT="${OH_UDP6_CONNLIMIT:-256}" # max concurrent QUIC flows / src /64 (22 Dec 2026: was 64;
+#   an answered flow lingers 120 s in conntrack, and an office, campus or shared-hosting /64 with
+#   30-60 devices reached 64; 256 stays above twice the bootstrap's own 32 per /64. M4b §4-5)
 # New connections (TCP) and new flows (QUIC) per source. IPv4: a carrier-NAT address carries many
 # homes, each opening a few connections and redialling after a drop (load test L3, 27 Nov: at 1 a
 # second after 120, 300 users behind one address had 15,650 connection attempts dropped and 9% of
@@ -227,7 +243,10 @@ OH_UDP6_CONNLIMIT="${OH_UDP6_CONNLIMIT:-64}" # max concurrent QUIC flows / src /
 #   agents redial with backoff over minutes anyway). It was 10 a second with a burst of 1,800 and a
 #   5 s table expiry: a source that paused 5 s got its whole burst back, so one address could open
 #   about 360 connections a second in bursts (second adversarial review, 29 Nov).
-#   IPv6: 1 a second, 60 at once, per /64.
+#   IPv6: TCP 1 a second, 60 at once, per /64. QUIC (22 Dec 2026, was the same): 5 a second, 120 at
+#   once: the bootstraps ran 100 a minute (burst 20), and 60 carried only ~15 devices of one /64
+#   dialling at the plan's peak; 300 carries ~75, or a router reboot of 100 devices within a minute
+#   (M4b §5). The /64 stays the key: a /64 is cheaper to get than an IPv4 address.
 OH_NEWCONN_RATE="${OH_NEWCONN_RATE:-900/min}"   # new TCP conns / src IPv4
 OH_NEWCONN_BURST="${OH_NEWCONN_BURST:-600}"
 OH_NEWCONN6_RATE="${OH_NEWCONN6_RATE:-60/min}"  # new TCP conns / src /64
@@ -237,8 +256,8 @@ OH_NEWCONN6_BURST="${OH_NEWCONN6_BURST:-60}"
 # Initials then, which the burst covers. Data on an answered flow is never limited.
 OH_NEWFLOW_RATE="${OH_NEWFLOW_RATE:-900/min}"   # new QUIC flows / src IPv4
 OH_NEWFLOW_BURST="${OH_NEWFLOW_BURST:-600}"
-OH_NEWFLOW6_RATE="${OH_NEWFLOW6_RATE:-60/min}"  # new QUIC flows / src /64
-OH_NEWFLOW6_BURST="${OH_NEWFLOW6_BURST:-60}"
+OH_NEWFLOW6_RATE="${OH_NEWFLOW6_RATE:-300/min}"  # new QUIC flows / src /64
+OH_NEWFLOW6_BURST="${OH_NEWFLOW6_BURST:-120}"
 # The rate tables themselves (one entry per source address, or per /64). Every SYN makes or renews an
 # entry, spoofed ones too, and when the table is full a SYN from a source not in it is dropped: a
 # spoofed SYN flood from random addresses could fill it and lock honest new peers out (adversarial
