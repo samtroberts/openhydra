@@ -22,17 +22,17 @@ await live.refreshState(); await live.refreshEngines(); await live.refreshPolicy
 const LISTED = ["flux-schnell", "llama3.2:1b", "mistral:7b", "qwen2.5-coder:7b", "qwen2.5:0.5b", "qwen2.5:7b"];
 state.setSnap({ ...(state.snap || {}), gateway_models: LISTED });
 const draw = (f, arg) => markupString(html`${f(arg)}`);
-const AUTO_ERR = "gateway 503 no_provider: openhydra/auto found no model it can trust (none from your own machine, an imported card, or a provider you've used or verified before). Choose a model explicitly";
+const AUTO_ERR = "gateway 503 no_provider: openhydra/auto found no model it can trust (none from your own device, an imported card, or a provider you've used or verified before). Choose a model explicitly";
 const key = (k, target = { id: "palq" }) => { for (const f of UI.keys) if (f({ key: k, target, preventDefault() {} })) return true; return false; };
 
 test("A1: Best available with no trusted computer offers the listed models, not just Try again", () => {
   const e = chats.explain(AUTO_ERR, { secs: 1, model: chats.AUTO_MODEL });
   assert.equal(e.pickModel, true);
   assert.doesNotMatch(e.title + e.body, /openhydra\/auto|provider|`/, "plain words, no internal names");
-  assert.match(e.body, /only uses computers it has had a good answer from before/);
+  assert.match(e.body, /only uses peers it has had a good answer from before/);
   assert.equal(e.raw, AUTO_ERR, "the gateway's words stay behind Show details");
   // A chosen model that isn't served is still the old message.
-  assert.match(chats.explain("gateway 503 no_provider: none", { secs: 1, model: "qwen2.5:7b" }).title, /No computer is sharing/);
+  assert.match(chats.explain("gateway 503 no_provider: none", { secs: 1, model: "qwen2.5:7b" }).title, /No peer is sharing/);
 
   const id = chats.newSession("t"); state.setCurChat(id);
   state.sessions[id].m.push(["me", "What is the capital of France?"]);
@@ -186,9 +186,9 @@ test("A12: the offer to share sits once under the chat's first answer", () => {
   chats.chat.offerAt[id] = 1; chats.chat.offerId[id] = "share";   // which suggestion (nudges.js, 18 Dec 2026)
   S.screen = "chat"; S.offer = true; S.tour = 0; S.busy = false;
   const m = draw(UI.screens.chat);
-  const n = m.split("That answer came from someone").length - 1;
+  const n = m.split("That answer came from a peer").length - 1;
   assert.equal(n, 1, "shown once");
-  assert.ok(m.indexOf("That answer came from someone") < m.indexOf(">q2<"), "under the first answer, not the last");
+  assert.ok(m.indexOf("That answer came from a peer") < m.indexOf(">q2<"), "under the first answer, not the last");
   S.offer = false;
   assert.doesNotMatch(draw(UI.screens.chat), /That answer came from someone/, "not after Not now");
   delete chats.chat.offerAt[id]; delete chats.chat.offerId[id];

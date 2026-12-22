@@ -70,7 +70,7 @@ export function rpcHost(rpc) {
 }
 // Owner, 11 Dec 2026: channels are allowed in a private deployment, and said so (contract
 // settings-network, "payment channels in a private deployment").
-const outsideWords = (host) => `While payment channels are on, this computer connects to ${host} to read the Solana network and send channel transactions. That connection goes outside your private deployment.`;
+const outsideWords = (host) => `While payment channels are on, this device connects to ${host} to read the Solana network and send channel transactions. That connection goes outside your private deployment.`;
 /** The sentence added to "Leave OpenHydra's public network?" while channels are on; "" when they're off. */
 export function channelsLeaveWords() {
   const c = channelSettingsNow();
@@ -85,8 +85,8 @@ export function channelsLeaveWords() {
 // with the deposit and the claimed total (svm.rs Channel). A claim carries the channel, an amount and
 // a signature only (program.rs settle); the open's memo is a random nonce (buyer.rs). No model name.
 // Shown only while this computer's channels are on; it blocks nothing.
-export const KEY_PAY_MAKER = "Payment channels are on: if people pay for answers through this card, the payments are recorded on a public blockchain, where anyone can see which computers pay yours, and the running totals. The model's name isn't recorded.";
-export const KEY_PAY_HOLDER = "Payment channels are on: if you pay for answers through this card, the payments are recorded on a public blockchain, where anyone can see that this computer pays the one that made the card, and the running totals. The model's name isn't recorded.";
+export const KEY_PAY_MAKER = "Payment channels are on: if people pay for answers through this card, the payments are recorded on a public blockchain, where anyone can see which peers pay this device, and the running totals. The model's name isn't recorded.";
+export const KEY_PAY_HOLDER = "Payment channels are on: if you pay for answers through this card, the payments are recorded on a public blockchain, where anyone can see that this device pays the peer that made the card, and the running totals. The model's name isn't recorded.";
 /** Are this computer's payment channels on (as last read)? */
 export const channelsOn = () => !!channelSettingsNow()?.enabled;
 /** The warning for a key card, for its maker ("maker") or someone who holds it ("holder"); "" while channels are off. */
@@ -97,7 +97,7 @@ export function keyPayNote(side) {
 function keyCardsLine() {
   const k = UI.keyCards?.() || { made: 0, added: 0 };
   if (!(k.made + k.added)) return "";
-  return note("warn", "key", `You have cards that work as a key (${k.made} made, ${k.added} added). Paying or being paid through them is recorded on a public blockchain like any other channel: anyone can see which computers deal with each other, and the running totals, but not the model's name.`);
+  return note("warn", "key", `You have cards that work as a key (${k.made} made, ${k.added} added). Paying or being paid through them is recorded on a public blockchain like any other channel: anyone can see which peers deal with each other, and the running totals, but not the model's name.`);
 }
 
 /** Refresh when the tab is drawn and what it shows is over 20 seconds old. */
@@ -126,7 +126,7 @@ export function walletChannels() {
   if (!settings) return html`<div class="panel pad">${loadErr ? note("warn", "warn", `Payment channels couldn't be read: ${loadErr}`) : html`<span class="sub">Loading…</span>`}</div>`;
   if (!settings.enabled) return setUp();
   return html`<div class="col wide">${keyCardsLine()}${walletPanel()}${paying()}${beingPaid()}
-  <p class="sm sub">A channel's money stays in the channel's own account on the Solana network until it is paid out; OpenHydra holds no one's funds. Each answer is paid after it is given, for exactly the tokens it took at the provider's price, and both computers sign what was paid.</p></div>`;
+  <p class="sm sub">A channel's money stays in the channel's own account on the Solana network until it is paid out; OpenHydra holds no one's funds. Each answer is paid after it is given, for exactly the tokens it took at the provider's price, and this device and the peer both sign what was paid.</p></div>`;
 }
 
 function setUp() {
@@ -151,7 +151,7 @@ function walletPanel() {
 function paying() {
   const rows = mine || [];
   const offer = offers.length ? html`<button class="btn sm pri" data-act="modal" data-arg="chopen" ${running("gateway") ? "" : html`disabled`}>${ic("plus")}Open a channel</button>` : "";
-  return html`<div class="panel"><div class="phd"><h3>Paying</h3><span class="sm sub">Channels this computer pays from</span><span class="grow"></span>${offer}</div>
+  return html`<div class="panel"><div class="phd"><h3>Paying</h3><span class="sm sub">Channels this device pays from</span><span class="grow"></span>${offer}</div>
     ${rows.length ? html`<div class="tw"><table><thead><tr><th>Provider</th><th class="n">Put in</th><th class="n">Spent</th><th class="n">Left</th><th class="n" title="Signed for, but not yet confirmed by the provider">Not yet confirmed</th><th></th></tr></thead><tbody>${rows.map((c) => html`<tr>
       <td><span class="mono" title="${c.seller}">${peerShort(c.seller)}</span> ${copyIc(c.seller)}</td><td class="n">${usdc(c.deposit)}</td><td class="n">${usdc(c.spent)}</td><td class="n">${usdc(c.remaining)}</td><td class="n">${c.atRisk ? usdc(c.atRisk) : "—"}</td>
       <td class="n"><button class="btn sm out" data-act="modal" data-arg="${"chopen|" + c.seller}">Top up</button> <button class="btn sm gh" data-act="chClose" data-arg="${c.seller}">Close</button></td></tr>`)}</tbody></table></div>`
@@ -159,11 +159,11 @@ function paying() {
 }
 
 function beingPaid() {
-  if (!theirs.length) return settings?.enabled ? html`<div class="panel"><div class="phd"><h3>Being paid</h3></div>${empty("share", "No one pays you through a channel yet", "When you share a model with a price and someone opens a channel with this computer, it shows here. The money is claimed and paid out to you by itself.")}</div>` : "";
+  if (!theirs.length) return settings?.enabled ? html`<div class="panel"><div class="phd"><h3>Being paid</h3></div>${empty("share", "No one pays you through a channel yet", "When you share a model with a price and someone opens a channel with this device, it shows here. The money is claimed and paid out to you by itself.")}</div>` : "";
   const owed = (c) => (c.claimed == null ? null : Math.max(0, c.charged - c.claimed));
   const total = theirs.reduce((n, c) => n + (owed(c) || 0), 0);
   const stat = { open: ["Open", "ok"], closing: ["Closing", "warn"], sealed: ["Closed", ""], distributed: ["Paid out", ""] };
-  return html`<div class="panel"><div class="phd"><h3>Being paid</h3><span class="sm sub">Channels paying this computer's shared models</span><span class="grow"></span>${total ? pill(`${usdc(total)} to claim`, "ok") : ""}</div>
+  return html`<div class="panel"><div class="phd"><h3>Being paid</h3><span class="sm sub">Channels paying this device's shared models</span><span class="grow"></span>${total ? pill(`${usdc(total)} to claim`, "ok") : ""}</div>
     <div class="tw"><table><thead><tr><th>Channel</th><th>Paid by</th><th class="n">Put in</th><th class="n">Earned</th><th class="n">Claimed</th><th>State</th></tr></thead><tbody>${theirs.map((c) => {
       const s = stat[c.status] || [c.status || "Unknown", ""];
       return html`<tr><td><span class="mono" title="${c.channel}">${c.channel.slice(0, 8)}…</span> ${copyIc(c.channel)}</td><td><span class="mono" title="${c.buyer}">${c.buyer.slice(0, 8)}…</span></td><td class="n">${usdc(c.deposit)}</td><td class="n">${usdc(c.charged)}</td><td class="n">${usdc(c.claimed)}</td><td>${pill(s[0], s[1])}</td></tr>`;
@@ -186,7 +186,7 @@ UI.modals.chset = () => {
       ${setrow("Payment channels", "Pay for priced answers, and be paid for yours.", swAct(f.enabled, "chFormToggle", "", "Payment channels"))}
       ${fld("Network", segAct("chnet", f.network, "chFormNet", [["devnet", "Test network"], ["mainnet", "Real money"]]), f.network === "mainnet" ? "Solana mainnet: USDC here is real money." : "Solana devnet: its USDC isn't real money.")}
       ${fld("Solana endpoint", inp("chForm.rpc", "https://api.devnet.solana.com", { filter: true }), "The address of a Solana node the app reads and sends through.")}
-      ${fld("Wallet keypair file", inp("chForm.wallet", "/Users/you/.config/solana/id.json", { filter: true }), html`The file <span class="mono">solana-keygen new</span> writes. It stays on this computer.`)}
+      ${fld("Wallet keypair file", inp("chForm.wallet", "/Users/you/.config/solana/id.json", { filter: true }), html`The file <span class="mono">solana-keygen new</span> writes. It stays on this device.`)}
       <details><summary class="sm">Being paid</summary><div class="col" style="margin-top:8px">
         ${fld("Pay out to", inp("chForm.pay_to", "This wallet", { filter: true }), "Another Solana address of yours, or leave it empty.")}
         <div class="g3">${fld("Smallest deposit (USDC)", inp("chForm.min_deposit", "1.00", { filter: true }), "Each channel holds about 0.0047 SOL of yours until it closes.")}${fld("Claim at (USDC)", inp("chForm.claim_at", "0.10", { filter: true }), "Claims cost network fees.")}${fld("Grace period (hours)", inp("chForm.grace_h", "24", { filter: true }), "Your time to claim when someone leaves without you.")}</div></div></details>

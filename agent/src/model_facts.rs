@@ -138,10 +138,10 @@ pub fn read<H: HttpClient>(http: &H, engine: &str, base_url: &str, model: &str) 
     from_name(&mut facts, model);
     let detail = match state {
         ReadState::Read => None,
-        ReadState::EngineUnreachable => Some(format!("{} didn't answer on this computer, so only what the model's name states is shown.", engine_words(engine))),
+        ReadState::EngineUnreachable => Some(format!("{} didn't answer on this device, so only what the model's name states is shown.", engine_words(engine))),
         ReadState::ModelNotFound => Some(format!("{} doesn't have this model any more.", engine_words(engine))),
         ReadState::NotSupported => Some(format!("{} doesn't report details about its models.", engine_words(engine))),
-        ReadState::NotLocal => Some("Size, context, abilities and licence aren't known for models that only other computers run yet.".into()),
+        ReadState::NotLocal => Some("Size, context, abilities and licence aren't known for models that only other peers run yet.".into()),
     };
     ModelFacts { engine: engine.into(), model: model.into(), state, detail, cached: false, facts }
 }
@@ -644,7 +644,7 @@ mod tests {
         assert!(http.calls.borrow().is_empty(), "nothing is asked of an engine that can't answer");
         let r = read(&http, "", "", "qwen3-8b");
         assert_eq!(r.state, ReadState::NotLocal);
-        assert_eq!(r.detail.as_deref(), Some("Size, context, abilities and licence aren't known for models that only other computers run yet."));
+        assert_eq!(r.detail.as_deref(), Some("Size, context, abilities and licence aren't known for models that only other peers run yet."));
         assert_eq!(r.facts, Facts { parameters: Some(Fact { value: "8B".into(), source: Source::Name }), ..Facts::default() });
         assert!(http.calls.borrow().is_empty());
     }
@@ -654,6 +654,12 @@ mod tests {
     #[test]
     #[ignore]
     fn live_local_ollama() {
+        // Reads the engines on their DEFAULT addresses: run only when asked for in so many words
+        // (21 Dec: on a developer's machine those are their own engines).
+        if std::env::var("OPENHYDRA_LIVE_DEFAULT_ENGINES").as_deref() != Ok("1") {
+            eprintln!("skipped: set OPENHYDRA_LIVE_DEFAULT_ENGINES=1 to read the engines on their default addresses");
+            return;
+        }
         let r = read_local("ollama", "qwen2.5:0.5b");
         println!("{}", serde_json::to_string_pretty(&r).unwrap());
         assert_eq!(r.state, ReadState::Read);

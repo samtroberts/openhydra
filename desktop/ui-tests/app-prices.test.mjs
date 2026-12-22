@@ -1,5 +1,5 @@
 // Prices (x402 quotes; nothing is charged in this version): the price arithmetic the page shares
-// with the agent, the Share screen's price editor and payout address, what the Models page says
+// with the agent, the Share screen's price editor and where it says you are paid, what the Models page says
 // each computer asks (and the price cap), and a price on a card. Against the preview's stand-in
 // backend. Run with `node --test desktop/ui-tests/app-prices.test.mjs`.
 import "./app-dom-stub.mjs";
@@ -50,13 +50,13 @@ const MODEL = "tinyllama:latest";
 test("Share › Models: a model's price is set, shown, and made free again", async () => {
   S.screen = "share"; S.shareTab = "models";
   let page = draw(UI.screens.share);
-  assert.match(page, /<th title="[^"]*Nothing is charged yet[^"]*">Price<\/th>/);
+  assert.match(page, /<th title="[^"]*Nothing is charged unless payment channels are on[^"]*">Price<\/th>/);
   assert.match(page, new RegExp(`data-act="modal" data-arg="price\\|${MODEL}"[^>]*>Free<`), "free until a price is set");
-  assert.match(page, /Nothing is charged yet/);
-  assert.match(page, /Where you would be paid/);
+  assert.match(page, /Charged only with payment channels/);
+  assert.match(page, /How you are paid/);
 
   let dlg = modal("price", MODEL);
-  assert.match(dlg, /Nothing is charged yet/, "the dialog says no money moves");
+  assert.match(dlg, /Charged only with payment channels\./, "the dialog says no money moves");
   assert.doesNotMatch(dlg, /Make it free/, "nothing to clear yet");
   // A slip is refused with a sentence, and nothing is saved.
   S.priceForm.in = "ten"; S.priceForm.out = "0.30";
@@ -80,22 +80,40 @@ test("Share › Models: a model's price is set, shown, and made free again", asy
   assert.equal(P.ownPriceOf(MODEL), null);
 });
 
-test("the payout address is an address on Base, or nothing", async () => {
-  let dlg = modal("payto");
-  assert.match(dlg, /never asks for a key or a recovery phrase/);
-  S.payAddr = "0x1234";
-  await UI.acts.paySave();
-  assert.match(S.payErr, /isn't an address on Base/);
-  assert.equal(mk.prices.pay_to, null);
-  S.payAddr = " 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 ";
-  await UI.acts.paySave();
-  assert.equal(mk.prices.pay_to, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+// Owner, 19 Dec 2026: the Prices address on Base is gone. The panel points to Payment channels, whose
+// "Pay out to" is where priced answers are paid, on Solana.
+test("Prices asks for no address: it points to Wallet › Payment channels, on Solana", async () => {
   S.screen = "share"; S.shareTab = "models";
-  assert.match(draw(UI.screens.share), /0x833589…A02913/);
-  dlg = modal("payto");
-  assert.match(dlg, /data-act="payClear"/);
-  await UI.acts.payClear();
-  assert.equal(mk.prices.pay_to, null);
+  let page = draw(UI.screens.share);
+  assert.doesNotMatch(page, /Where you would be paid|Add an address|data-arg="payto"/);
+  assert.doesNotMatch(page, /\bBase\b/);
+  assert.match(page, /How you are paid/);
+  // One line in view, and the state that must be acted on; the whole sentence behind its More (20 Dec 2026).
+  assert.match(page, /<div class="setline">Paid in USDC on Solana, through payment channels\. <button class="lnk setmore" id="mb-share-prices-paid"[\s\S]*?<\/button><\/div><div>Payment channels are off now\.<\/div><div class="setfull" id="more-share-prices-paid" hidden>Priced answers are paid in USDC on Solana, through payment channels, to the address under Wallet › Payment channels › “Pay out to”\.<\/div>/);
+  assert.match(page, /data-act="go" data-arg="wallet\|walletTab=channels">Open Payment channels</);
+  assert.equal(UI.modals.payto, undefined, "no address dialog");
+  assert.equal(UI.acts.paySave, undefined);
+  assert.equal(UI.acts.payClear, undefined);
+  // The button opens the tab.
+  UI.acts.go("wallet|walletTab=channels");
+  assert.equal(S.screen, "wallet");
+  assert.equal(S.walletTab, "channels");
+  // With channels on, the "off" words go.
+  const ch = await import("../ui/app/s-channels.js");
+  mk.channels = { ...(await call("channel_settings")), enabled: true, wallet: "/k.json" };
+  await ch.load();
+  S.screen = "share"; S.shareTab = "models";
+  page = draw(UI.screens.share);
+  assert.match(page, /Wallet › Payment channels › “Pay out to”\./);
+  assert.doesNotMatch(page, /Payment channels are off now/);
+  mk.channels = { ...mk.channels, enabled: false };
+  await ch.load();
+  // An address a file from an earlier build still holds is never sent back, and the next save drops it.
+  mk.prices = { version: 1, pay_to: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", models: {} };
+  await P.loadOwnPrices();
+  await P.setOwnPrice(MODEL, { in: 100000, out: 300000 });
+  assert.equal("pay_to" in mk.prices, false);
+  await P.setOwnPrice(MODEL, null);
 });
 
 test("Models: each model shows what its computers ask, and the cap marks the dear ones", async () => {
@@ -109,7 +127,7 @@ test("Models: each model shows what its computers ask, and the cap marks the dea
   assert.match(page, /\$0\.15 in · \$0\.60 out/, "spelled out on hover");
   // tinyllama has two computers and one states a price: free, or the price from that one.
   assert.match(page, />Free<\/span><div class="xs dim"[^>]*>or <span[^>]*>\$0\.02 \/ \$0\.04<\/span> from 1 of 2</);
-  assert.match(page, /Nothing is charged yet/);
+  assert.match(page, /Nothing is charged unless payment channels are on/);
   // (9 Dec: the notes under the Models list were removed at the owner's request; app-partly-1-10.test.mjs R5.)
   assert.doesNotMatch(page, /over your cap/);
   // Lowest price first: a model someone shares for nothing sorts before a priced one.
@@ -130,7 +148,7 @@ test("Models: each model shows what its computers ask, and the cap marks the dea
   const d = UI.drawers.model("qwen2.5:7b");
   const details = markupString(html`${d.h}${d.b}`);
   assert.match(details, /<dt>Price<\/dt><dd><span class="num">\$0\.15 in · \$0\.60 out<\/span>/);
-  assert.match(details, /nothing is charged yet/);
+  assert.match(details, /charged only with payment channels on/);
   assert.match(details, /<th class="n" title="[^"]*">Price<\/th>/);
   assert.match(details, /over your cap/);
   // No ceiling again.
@@ -157,7 +175,7 @@ test("a card carries the price typed while making it, and shows a stated price",
   assert.match(dlg, /Price on the card/);
   const planned = dlg.slice(dlg.indexOf('class="planned'));
   assert.ok(dlg.indexOf("Price on the card") < dlg.indexOf('class="planned') || !/Price on the card/.test(planned), "the price isn't in the planned block");
-  assert.match(dlg, /Nothing is charged yet/);
+  assert.match(dlg, /Nothing is charged unless payment channels are on/);
   // A slip is refused before anything is made.
   S.cw.pin = "0.2"; S.cw.pout = "lots";
   await UI.acts.cardCreate();

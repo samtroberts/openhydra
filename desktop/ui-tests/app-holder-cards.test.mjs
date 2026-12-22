@@ -22,7 +22,7 @@ const warn = await import("../ui/app/cardwarn.js");
 const { call } = await import("../ui/bridge.js");
 const mk = globalThis.__ohMock;
 const OWN = "5a1f".repeat(16), NG = "0".repeat(64);
-mk.swarms = [{ swarm_public_key: OWN, fingerprint: "5A1F", label: "Roberts family", role: "owner", created_at: 0, members: [], member_count: 0, pending: [], catalogue: [], catalogue_version: 0, proposed_models: [], advertised: [] }];
+mk.swarms = [{ swarm_public_key: OWN, fingerprint: "5A1F", label: "Family", role: "owner", created_at: 0, members: [], member_count: 0, pending: [], catalogue: [], catalogue_version: 0, proposed_models: [], advertised: [] }];
 // Everything written to the console, to check a key never is.
 const logged = [];
 for (const k of ["log", "info", "warn", "error", "debug"]) { const f = console[k].bind(console); console[k] = (...a) => { logged.push(a.map(String).join(" ")); f(...a); }; }
@@ -143,7 +143,7 @@ test("where it came from: found, a guess to tick, not known with a field to add 
   maker("tinyllama:latest"); await UI.acts.cwNext(); S.cw.consent = true; await UI.acts.cwNext();
   dialog(); await wait(20);
   let d = dialog();
-  assert.match(d, /<h4>Where it came from<\/h4><span class="sm">From tinyllama:latest in the Ollama library\. Found on this computer\.<\/span>/);
+  assert.match(d, /<h4>Where it came from<\/h4><span class="sm">From tinyllama:latest in the Ollama library\. Found on this device\.<\/span>/);
   assert.match(d, /<b>Leave the source off so older apps can open this card<\/b><div>A card that states a source needs a newer app than v0\.3\.25 to open it\.<\/div>/);
   mk.exportArgs = [];
   UI.acts.toggle("cw.noSource");
@@ -167,7 +167,7 @@ test("where it came from: found, a guess to tick, not known with a field to add 
   maker("llama3.2:1b"); await UI.acts.cwNext(); S.cw.consent = true; await UI.acts.cwNext();
   dialog(); await wait(20);
   d = dialog();
-  assert.match(d, /Not known\. Where this file came from isn't recorded on this computer\.[\s\S]*data-act="cwSrcOpen">Add a source…/);
+  assert.match(d, /Not known\. Where this file came from isn't recorded on this device\.[\s\S]*data-act="cwSrcOpen">Add a source…/);
   UI.acts.cwSrcOpen();
   assert.match(dialog(), /Save \(checks huggingface\.co\)/);
   S.cw.srcText = "not a source!"; await UI.acts.cwSrcSave();
@@ -180,7 +180,7 @@ test("where it came from: found, a guess to tick, not known with a field to add 
   assert.match(dialog(), /You added this source; others see it as your statement\./);
   mk.saved = { ...(mk.saved || {}), public_network: false }; await live.refreshState();
   UI.acts.cwSrcOpen(); S.cw.srcText = "unsloth/other-GGUF"; await UI.acts.cwSrcSave();
-  assert.match(dialog(), /Saved\. This computer isn't on the public network, so the source wasn't checked\./);
+  assert.match(dialog(), /Saved\. This device isn't on the public network, so the source wasn't checked\./);
   mk.saved.public_network = true; await live.refreshState(); mk.typedSources = {};
 });
 
@@ -217,7 +217,7 @@ test("sharing a key: X and Reddit ask first; every target gets the message on th
   copied.length = 0; opened.length = 0;
   let asked = await withConfirm(() => UI.acts.cardShareTo("x|tinyllama:latest"), false);
   assert.equal(asked.title, "Post a key publicly?");
-  assert.equal(asked.body, "Everyone who sees the post will be able to use tinyllama:latest on this computer. You can cancel the card later.");
+  assert.equal(asked.body, "Everyone who sees the post will be able to use tinyllama:latest on this device. You can cancel the card later.");
   assert.equal(asked.yes, "Post anyway");
   assert.equal(opened.length, 0); assert.equal(copied.length, 0, "Cancel: nothing copied or opened");
   await withConfirm(() => UI.acts.cardShareTo("reddit|tinyllama:latest"), true);
@@ -301,8 +301,8 @@ test("Add a card: a card that works as a key says so and where its key is kept; 
   S.modal = { name: "cardadd" }; UI.modals.cardadd();
   await UI.acts.cardVerify();
   let o = UI.modals.cardadd(), b = plain(str(o.b));
-  assert.match(b, /A card that works as a key\.<\/b> Anyone who has this link can use granite4\.1:3b on its owner's computer\. The owner can see how often this card is used\./);
-  assert.match(b, /its key is kept on this computer in a file only your account can read\. Removing the card deletes the key\./);
+  assert.match(b, /A card that works as a key\.<\/b> Anyone who has this link can use granite4\.1:3b on the peer that made it\. <button class="lnk setmore" id="mb-cards-add-holder-note"[\s\S]*?<\/button><\/span><div class="setfull" id="more-cards-add-holder-note" hidden>The owner can see how often this card is used\./);
+  assert.match(b, /its key is kept on this device in a file only your account can read\. Removing the card deletes the key\./);
   assert.match(b, /<dt>Source<\/dt><dd>ibm-granite\/granite-4\.1-3b-GGUF on Hugging Face <span class="dim sm"[^>]*>\(stated by the sharer\)<\/span>/);
   S.ca = { src: "paste", text: "openhydra:card:nokey.abc", stage: "", file: "", err: "", more: "", busy: false };
   await UI.acts.cardVerify();
@@ -316,7 +316,7 @@ test("Add a card: a card that works as a key says so and where its key is kept; 
   const c = (await call("list_cards")).find((x) => x.holder_key);
   S.toasts = [];
   await UI.acts.cardRemove(c.libp2p_peer_id + "~" + encodeURIComponent(c.model_id));
-  assert.equal(S.toasts.at(-1).msg, "Removed. The key was deleted from this computer.");
+  assert.equal(S.toasts.at(-1).msg, "Removed. The key was deleted from this device.");
   S.modal = null;
 });
 
@@ -333,10 +333,10 @@ test("a source is the sharer's statement: shown as text, opened only on click, o
   UI.drawers.model("qwen2.5:7b"); await wait(20);
   assert.match(plain(str(UI.drawers.model("qwen2.5:7b").b)), /<dt>Source \(stated by the sharer\)<\/dt><dd>Qwen\/Qwen2\.5-7B-Instruct-GGUF on Hugging Face/);
   UI.drawers.model("llama3:latest"); await wait(20);
-  assert.match(plain(str(UI.drawers.model("llama3:latest").b)), /Computers sharing this model state different sources \(meta-llama\/Meta-Llama-3-8B-Instruct on Hugging Face; someone\/llama3-copy on Hugging Face\)\./);
+  assert.match(plain(str(UI.drawers.model("llama3:latest").b)), /Peers sharing this model state different sources \(meta-llama\/Meta-Llama-3-8B-Instruct on Hugging Face; someone\/llama3-copy on Hugging Face\)\./);
   mk.modelSourceState = undefined;
   UI.drawers.model("tinyllama:latest"); await wait(20);
-  assert.match(plain(str(UI.drawers.model("tinyllama:latest").b)), /<dt>Where it came from<\/dt><dd>From tinyllama:latest in the Ollama library\. Found on this computer\.<\/dd>/);
+  assert.match(plain(str(UI.drawers.model("tinyllama:latest").b)), /<dt>Where it came from<\/dt><dd>From tinyllama:latest in the Ollama library\. Found on this device\.<\/dd>/);
 });
 
 test("Share models: 'Only people who hold a card' is a real choice; with no card yet it says so; the 'no group' binding is never shown", async () => {
@@ -378,7 +378,7 @@ test("the warning: going to card holders stops public cards; leaving card holder
 test("chat: a key card's failure shows the gateway's sentence, and offers nothing but trying again", async () => {
   mk.importedCards = [{ model_id: "granite4.1:3b", holder_key: "ab12".repeat(16), libp2p_peer_id: "12D3KooWMockCardProvider99xyzABCDEF" }];
   for (const f of UI.boot) if (f.name === "readHolderModels") await f();
-  const msg = "granite4.1:3b: the card's computer isn't taking requests with this card (it may have been cancelled, or the model is paused or not shared right now). A card that works as a key is used only with its own computer, so nothing else was tried.";
+  const msg = "granite4.1:3b: the card's peer isn't taking requests with this card (it may have been cancelled, or the model is paused or not shared right now). A card that works as a key is used only with its own peer, so nothing else was tried.";
   const e = chats.explain(Object.assign(new String(msg), { details: { private: true, reason: "closed" } }), { secs: 1, model: "granite4.1:3b" });
   assert.equal(e.title, msg);
   assert.deepEqual(e.acts.map((a) => a[1]), ["retrySame"], "no other computer, no groups");
@@ -387,7 +387,7 @@ test("chat: a key card's failure shows the gateway's sentence, and offers nothin
 
 test("the local API says that its keys also reach key cards held here", () => {
   S.screen = "connect"; S.connectTab = "api";
-  assert.match(plain(str(UI.screens.connect())), /Anyone using this local API with one of its keys can also use the models of cards that work as keys held on this computer\./);
+  assert.match(plain(str(UI.screens.connect())), /Anyone using this local API with one of its keys can also use the models of cards that work as keys held on this device\./);
 });
 
 test("My cards when the list can't be read, or a newer app wrote it: said in place of the list; Start a new list asks first", async () => {
@@ -395,7 +395,7 @@ test("My cards when the list can't be read, or a newer app wrote it: said in pla
   S.screen = "cards"; S.cardTab = "mine";
   mk.madeCardsDamaged = true; await cards.loadMade();
   let out = plain(str(UI.screens.cards()));
-  assert.match(out, /<b>Your list of cards can't be read\.<\/b> Cards that work as a key made on this computer can't be accepted by this computer until it is fixed\. The list was left as it is\./);
+  assert.match(out, /<b>Your list of cards can't be read\.<\/b> Cards that work as a key made on this device can't be accepted by this device until it is fixed\. The list was left as it is\./);
   assert.match(out, /data-act="cardsStartNew">Start a new list…/);
   assert.doesNotMatch(out, /still work/);
   // Refusals say the backend's sentence.
@@ -511,7 +511,7 @@ test("link previews (parked, 11 Dec): each reason for a plain link, the switch o
   await freshKept(); cards.forgetSummaries();
   await setPolicy({ mode: "all", models: [] }, true);
   await call("export_card", { model: "tinyllama:latest" }); await cards.loadMade();
-  for (const [why, words] of [["off", /This version of OpenHydra sends plain links/], ["turned_off", null], ["not_made_here", /wasn't made with this computer's key/], ["cant_make", /can't have its own preview/]]) {
+  for (const [why, words] of [["off", /This version of OpenHydra sends plain links/], ["turned_off", null], ["not_made_here", /wasn't made with this device's key/], ["cant_make", /can't have its own preview/]]) {
     mk.cardSummaryPlain = why; cards.forgetSummaries();
     const d = await sheetFor("tinyllama:latest");
     if (words) assert.match(d, words, why);
@@ -575,7 +575,7 @@ test("the picture: free, members only (no price, no group name), works as a key,
   assert.deepEqual(t({ model_id: "Qwen3-14B", expires_at: JAN8 }, { name: "Qwen3-14B", priceWords: "Free" }).slice(2, 5), ["Public", "Signed card", "Free"]);   // after the mark and the name
   const members = pic(ci.cardFacts({ model_id: "flux.1-schnell", swarm_public_key: "5a1f".repeat(16), expires_at: JAN8 }, { name: "flux.1-schnell", priceWords: "$1.00 in · $2.00 out", signed: true }));
   assert.deepEqual(textsOf(members).slice(2, 4), ["Private: a group", "Signed card"]);
-  assert.ok(!members.includes("$1.00") && !members.includes("5a1f") && !members.includes("Roberts"), "no price, no group key or name");
+  assert.ok(!members.includes("$1.00") && !members.includes("5a1f") && !members.includes("Family"), "no price, no group key or name");
   assert.equal(ci.cardFacts({ model_id: "m", swarm_public_key: "5a1f".repeat(16) }, { priceWords: "$1.00 in · $2.00 out" }).priceWords, null, "a members-only card's facts carry no price");
   const key = pic(ci.cardFacts({ model_id: "qwen2.5-coder:7b", holder_key: "ab12".repeat(16), expires_at: JAN8 }, { name: "qwen2.5-coder:7b", priceWords: "$0.20 in · $0.60 out", signed: true }));
   assert.deepEqual(textsOf(key).slice(2, 5), ["Only with this card", "Signed card", "$0.20 in · $0.60 out"]);
@@ -623,7 +623,7 @@ test("the share sheet draws the picture on this computer (a stubbed canvas), off
   const d = plain(str(UI.modals.cardshare("tinyllama:latest").b));
   assert.match(d, /<img class="cardpic" data-cardpic="tinyllama:latest" alt="The card's picture: tinyllama:latest">/);
   assert.match(d, /data-act="cardPicCopy" data-arg="tinyllama:latest">[\s\S]*Copy image/);
-  assert.match(d, /The picture is made on this computer\. Nothing is sent anywhere\./);
+  assert.match(d, /The picture is made on this device\. Nothing is sent anywhere\./);
   assert.match(d, /This link is a key\./, "the key card's warnings stay");
   const svg = drawn.at(-1);
   assert.match(svg, /Only with this card/);
@@ -637,7 +637,7 @@ test("the share sheet draws the picture on this computer (a stubbed canvas), off
   ci.pngDeps.canvas = () => ({ getContext: () => ({ drawImage() { throw new Error("tainted"); } }), toBlob() {} });
   S.modal = { name: "cardshare", arg: "tinyllama:latest" }; str(UI.modals.cardshare("tinyllama:latest").b); await wait(30);
   const e = plain(str(UI.modals.cardshare("tinyllama:latest").b));
-  assert.match(e, /The picture couldn't be drawn on this computer\./);
+  assert.match(e, /The picture couldn't be drawn on this device\./);
   assert.doesNotMatch(e, /cardPicCopy/);
   S.modal = null; for (const f of UI.after) f(WIN);
   Object.assign(ci.pngDeps, realDeps); delete globalThis.ClipboardItem;
@@ -701,7 +701,7 @@ test("why a picture couldn't be drawn goes to the console with its stage; the pe
   try {
     // The files didn't load, or came in a form this app doesn't take.
     ci.forgetAssets(); ci.pngDeps.assets = async () => { throw new Error("chunk failed"); };
-    await assert.rejects(ci.loadAssets(), (e) => String(e) === "The picture couldn't be drawn on this computer." && e.stage === "assets");
+    await assert.rejects(ci.loadAssets(), (e) => String(e) === "The picture couldn't be drawn on this device." && e.stage === "assets");
     ci.forgetAssets(); ci.pngDeps.assets = async () => ({ sans: "data:application/font-woff2;base64,AAAA", mono: FONTS.mono, watermark: PNG });
     await assert.rejects(ci.loadAssets(), (e) => e.stage === "assets");
     // The picture didn't decode.
@@ -722,7 +722,7 @@ test("why a picture couldn't be drawn goes to the console with its stage; the pe
     await call("export_card", { model: "tinyllama:latest" }); await cards.loadMade();
     S.modal = { name: "cardshare", arg: "tinyllama:latest" }; str(UI.modals.cardshare("tinyllama:latest").b); await wait(30);
     const d = plain(str(UI.modals.cardshare("tinyllama:latest").b));
-    assert.match(d, /The picture couldn't be drawn on this computer\./);
+    assert.match(d, /The picture couldn't be drawn on this device\./);
     assert.doesNotMatch(d, /chunk failed|assets:/);
   } finally { console.warn = realWarn; Object.assign(ci.pngDeps, realDeps); ci.forgetAssets(); S.modal = null; for (const f of UI.after) f(WIN); }
 });

@@ -36,7 +36,7 @@ async function search(q = "qwen2.5") { S.dc.q = q; UI.acts.dcSearch(); await qui
 const sheet = () => { const o = UI.modals[S.modal.name](S.modal.arg); return plain(str(html`${o.t}|${o.b}|${o.f}`)); };
 async function openModel(repo) { UI.acts.dcOpen(repo); await wait(15); return sheet(); }
 const row = (name) => page().split("<tr>").find((r) => r.includes(`<span class="mname">${name}</span>`)) || "";
-const names = () => [...page().matchAll(/<tr><td><span class="mname">([^<]+)<\/span>/g)].map((m) => m[1]);
+const names = () => [...page().matchAll(/<tr><td>(?:(?!<\/td>).)*?<span class="mname">([^<]+)<\/span>/g)].map((m) => m[1]);
 const marks = (html) => [...html.matchAll(/<span class="mlogo (xs|sm)( off)?" data-eng="([^"]+)" title="([^"]+)"/g)].map((m) => ({ id: m[3], off: !!m[2], title: m[4] }));
 
 test("a row names the engines that run it, by format; the ones not on this computer are dimmed", async () => {
@@ -44,9 +44,9 @@ test("a row names the engines that run it, by format; the ones not on this compu
   let r = row("Qwen2.5-1.5B-Instruct-GGUF");
   assert.match(r, /<td>GGUF<span class="dcengs" role="img" aria-label="Runs on Ollama, LM Studio or llama\.cpp">/);
   assert.deepEqual(marks(r), [
-    { id: "ollama", off: false, title: "Ollama: on this computer" },
-    { id: "lm-studio", off: true, title: "LM Studio: not on this computer yet" },
-    { id: "llama.cpp", off: true, title: "llama.cpp: not on this computer yet" }]);
+    { id: "ollama", off: false, title: "Ollama: on this device" },
+    { id: "lm-studio", off: true, title: "LM Studio: not on this device yet" },
+    { id: "llama.cpp", off: true, title: "llama.cpp: not on this device yet" }]);
   // Each mark is hidden from screen readers: the group's one sentence says it.
   assert.equal((r.match(/data-eng="[^"]+" title="[^"]+" aria-hidden="true"/g) || []).length, 3);
   // Safetensors: vLLM and SGLang, which need Linux with an NVIDIA card: dimmed here, and said why.
@@ -55,7 +55,7 @@ test("a row names the engines that run it, by format; the ones not on this compu
   assert.deepEqual(marks(r).map((m) => [m.id, m.off, m.title]), [["vllm", true, "vLLM: needs Linux with an NVIDIA graphics card and Docker"], ["sglang", true, "SGLang: needs Linux with an NVIDIA graphics card and Docker"]]);
   // MLX: LM Studio and Exo, on a Mac with an Apple chip (more in the MLX test below).
   r = row("Qwen2.5-0.5B-Instruct-4bit");
-  assert.deepEqual(marks(r).map((m) => [m.id, m.title]), [["lm-studio", "LM Studio: not on this computer yet; you add MLX models in LM Studio itself"], ["exo", "Exo: not on this computer yet"]]);
+  assert.deepEqual(marks(r).map((m) => [m.id, m.title]), [["lm-studio", "LM Studio: not on this device yet; you add MLX models in LM Studio itself"], ["exo", "Exo: not on this device yet"]]);
   S.os = "win";
   assert.deepEqual(marks(row("Qwen2.5-0.5B-Instruct-4bit")).map((m) => [m.off, m.title]), [[true, "LM Studio: needs a Mac with an Apple chip"], [true, "Exo: needs a Mac with an Apple chip"]]);
   // An engine that answers now counts as here, under either spelling of llama.cpp.
@@ -114,10 +114,10 @@ test("the model's window names the engines in words, and says what the others ne
   let b = await openModel("Qwen/Qwen2.5-1.5B-Instruct-GGUF");
   assert.match(b, /<div class="dcruns"><span class="sm sub">Runs on<\/span>/);
   assert.match(b, /data-eng="ollama"[^>]*>OL<\/span><span>Ollama<\/span>/);
-  assert.match(b, /data-eng="lm-studio"[^>]*>LM<\/span><span>LM Studio <span class="dim">\(not on this computer yet\)<\/span><\/span>/);
+  assert.match(b, /data-eng="lm-studio"[^>]*>LM<\/span><span>LM Studio <span class="dim">\(not on this device yet\)<\/span><\/span>/);
   assert.doesNotMatch(b, /dcneeds/);
   S.modal = null; b = await openModel("Qwen/Qwen2.5-7B-Instruct");
-  assert.match(b, /vLLM and SGLang need Linux with an NVIDIA graphics card and Docker, so no engine OpenHydra works with on this computer runs it\./);
+  assert.match(b, /vLLM and SGLang need Linux with an NVIDIA graphics card and Docker, so no engine OpenHydra works with on this device runs it\./);
   S.os = "linux"; b = sheet();
   assert.match(b, /data-eng="vllm"/); assert.doesNotMatch(b, /dcneeds/);
   S.os = "mac"; S.modal = null;
@@ -158,10 +158,10 @@ test("MLX: LM Studio is listed beside Exo on a Mac with an Apple chip, and dimme
   await reset(); st.setInstalledEngines(["lm-studio"]); st.setEngines([]); await search();
   assert.match(row(MLXN), /aria-label="Runs on LM Studio or Exo"/);
   assert.deepEqual(marks(row(MLXN)), [
-    { id: "lm-studio", off: false, title: "LM Studio: on this computer; you add MLX models in LM Studio itself" },
-    { id: "exo", off: true, title: "Exo: not on this computer yet" }]);
+    { id: "lm-studio", off: false, title: "LM Studio: on this device; you add MLX models in LM Studio itself" },
+    { id: "exo", off: true, title: "Exo: not on this device yet" }]);
   // The same LM Studio, for a GGUF row: the app adds it, so nothing about adding it yourself.
-  assert.deepEqual(marks(row("Qwen2.5-1.5B-Instruct-GGUF")).find((m) => m.id === "lm-studio"), { id: "lm-studio", off: false, title: "LM Studio: on this computer" });
+  assert.deepEqual(marks(row("Qwen2.5-1.5B-Instruct-GGUF")).find((m) => m.id === "lm-studio"), { id: "lm-studio", off: false, title: "LM Studio: on this device" });
   // An Intel Mac, Windows, Linux: dimmed, and why; LM Studio is still lit for GGUF.
   for (const os of ["intel", "win", "linux"]) {
     if (os === "intel") intel(); else { live.boot.system = MAC; S.os = os; }
@@ -182,7 +182,7 @@ test("MLX: the LM Studio chip matches MLX rows only where LM Studio can run them
     if (os === "intel") intel(); else { live.boot.system = MAC; S.os = os; }
     assert.ok(!names().includes(MLXN), os); assert.ok(names().some((n) => /GGUF/.test(n)), os);
     // The chip is offered everywhere (for GGUF), with its plain tooltip.
-    assert.match(page(), /data-act="dcEng" data-arg="lm-studio" title="Show only models LM Studio runs\. LM Studio is not on this computer yet\."/, os);
+    assert.match(page(), /data-act="dcEng" data-arg="lm-studio" title="Show only models LM Studio runs\. LM Studio is not on this device yet\."/, os);
   }
   S.dc.eng = [];
 });
@@ -191,7 +191,7 @@ test("MLX: the window says LM Studio runs it and that the person adds it there; 
   await reset(); st.setInstalledEngines(["lm-studio"]); st.setEngines([]); await search();
   let b = await openModel(MLX);
   assert.match(b, /data-eng="lm-studio"[^>]*>LM<\/span><span>LM Studio<\/span>/);
-  assert.match(b, /data-eng="exo"[^>]*>EX<\/span><span>Exo <span class="dim">\(not on this computer yet\)<\/span>/);
+  assert.match(b, /data-eng="exo"[^>]*>EX<\/span><span>Exo <span class="dim">\(not on this device yet\)<\/span>/);
   assert.match(b, /<span class="sm dim dcneeds">OpenHydra adds only GGUF files to LM Studio: you add this one in LM Studio itself\.<\/span>/);
   // A GGUF model's window: no such sentence.
   S.modal = null; assert.doesNotMatch(await openModel("Qwen/Qwen2.5-1.5B-Instruct-GGUF"), /dcneeds|add this one in LM Studio/);
@@ -199,7 +199,7 @@ test("MLX: the window says LM Studio runs it and that the person adds it there; 
   for (const os of ["intel", "win", "linux"]) {
     if (os === "intel") intel(); else { live.boot.system = MAC; S.os = os; }
     b = sheet();
-    assert.match(b, /<span class="sm dim dcneeds">LM Studio and Exo need a Mac with an Apple chip, so no engine OpenHydra works with on this computer runs it\.<\/span>/, os);
+    assert.match(b, /<span class="sm dim dcneeds">LM Studio and Exo need a Mac with an Apple chip, so no engine OpenHydra works with on this device runs it\.<\/span>/, os);
     assert.doesNotMatch(b, /add this one in LM Studio/, os);
     assert.deepEqual(marks(b).find((m) => m.id === "lm-studio"), { id: "lm-studio", off: true, title: "LM Studio: needs a Mac with an Apple chip" }, os);
   }

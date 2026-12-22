@@ -472,15 +472,15 @@ fn check_words(state: CheckState, repo: Option<&SourceRepo>, files: usize, other
     match state {
         CheckState::NotChecked => (s("Not checked with Pirate Face"), String::new()),
         CheckState::NoSource => (s(not_listed), s("Where this model came from on Hugging Face isn't known, so there is no repository to compare with.")),
-        CheckState::NoFile => (s(not_listed), s("This app can't tell which file on this computer is this model's.")),
-        CheckState::Unreadable => (s(not_listed), s("This computer's copy can't be read by the app, and this check needs the app's own reading of the file.")),
-        CheckState::Hashing => (format!("Checking this computer's copy… {pct}%"), String::new()),
+        CheckState::NoFile => (s(not_listed), s("This app can't tell which file on this device is this model's.")),
+        CheckState::Unreadable => (s(not_listed), s("This device's copy can't be read by the app, and this check needs the app's own reading of the file.")),
+        CheckState::Hashing => (format!("Checking this device's copy… {pct}%"), String::new()),
         CheckState::Asking => (s("Asking Pirate Face…"), String::new()),
         CheckState::PfListed => {
             let first = if files <= 1 {
-                format!("This computer's copy has the same fingerprint as the file Pirate Face lists under {repo_words}, this model's source.")
+                format!("This device's copy has the same fingerprint as the file Pirate Face lists under {repo_words}, this model's source.")
             } else {
-                format!("Every file of this computer's copy has the same fingerprint as a file Pirate Face lists under {repo_words}, this model's source.")
+                format!("Every file of this device's copy has the same fingerprint as a file Pirate Face lists under {repo_words}, this model's source.")
             };
             (
                 s("Published file, by Pirate Face's record"),
@@ -1285,7 +1285,7 @@ mod tests {
         assert_eq!(source, Some(src("bartowski/SmolLM2-135M-Instruct-GGUF")));
         let v = r.pf.check_now("llama.cpp", "m", &loc, source.as_ref(), true);
         assert_eq!(v.state, CheckState::Hashing);
-        assert_eq!(v.label, "Checking this computer's copy… 0%");
+        assert_eq!(v.label, "Checking this device's copy… 0%");
         assert!(r.asked.lock().unwrap().is_empty(), "nothing asked before the read");
         // A second click while it reads starts nothing new.
         assert_eq!(r.pf.check_now("llama.cpp", "m", &loc, source.as_ref(), true).state, CheckState::Hashing);
@@ -1296,7 +1296,7 @@ mod tests {
         let v = r.pf.status("llama.cpp", "m", &loc, source.as_ref(), true).check;
         assert_eq!(v.state, CheckState::PfListed);
         assert_eq!(v.label, "Published file, by Pirate Face's record");
-        assert_eq!(v.line, format!("This computer's copy has the same fingerprint as the file Pirate Face lists under bartowski/SmolLM2-135M-Instruct-GGUF, this model's source. The app read the file itself. Pirate Face keeps its own record of the files published there, so this check works even when the publisher's own page is gone or can't be reached. Checked {}.", day_words(v.checked_at_ms.unwrap(), &utc())));
+        assert_eq!(v.line, format!("This device's copy has the same fingerprint as the file Pirate Face lists under bartowski/SmolLM2-135M-Instruct-GGUF, this model's source. The app read the file itself. Pirate Face keeps its own record of the files published there, so this check works even when the publisher's own page is gone or can't be reached. Checked {}.", day_words(v.checked_at_ms.unwrap(), &utc())));
         assert_eq!(v.others, vec![s("dheerubhadoria/Geog-Q4_K_M")]);
         assert!(r.changes.load(Ordering::SeqCst) >= 2, "the page is told when it asks and when it is done");
         let json = serde_json::to_value(&v).unwrap();
@@ -1368,7 +1368,7 @@ mod tests {
         let v = pf.check_view("e", "m", CheckState::PfElsewhere, Some(&src("org/repo")), 2, Some(&j), None, None, true);
         assert_eq!(v.line, "Pirate Face lists only some of this model's files under org/repo (others under x/y). This doesn't show it is the model org/repo published.");
         let v = pf.check_view("e", "m", CheckState::PfListed, Some(&SourceRepo { repo: s("lmstudio-community/x"), guessed: true }), 2, None, None, None, true);
-        assert!(v.line.starts_with("Every file of this computer's copy has the same fingerprint as a file Pirate Face lists under lmstudio-community/x (guessed from the folder it is in), this model's source."), "{}", v.line);
+        assert!(v.line.starts_with("Every file of this device's copy has the same fingerprint as a file Pirate Face lists under lmstudio-community/x (guessed from the folder it is in), this model's source."), "{}", v.line);
     }
 
     #[test]

@@ -113,6 +113,10 @@ profiling = ["dep:pprof"]
 # The built-in Mac engine (Apple MLX in-process, `--engine-kind mlx-swift`). Apple Silicon only, and
 # needs `engine-mlx/build.sh` first; off by default, so other builds never touch Swift or Metal.
 mlx-swift = ["dep:openhydra-mlx-engine"]
+# Hole-punch plan, work item C: the network crate's test hooks (the dial-fault hook, armed by
+# OPENHYDRA_TEST_PUNCH_DIAL_FAULT) in an agent built for the loopback rig's R-retry scenario only.
+# Never in a release build (release.yml and CI never turn it on).
+test-hooks = ["openhydra-network/test-hooks"]
 otel = [
     "dep:opentelemetry",
     "dep:opentelemetry_sdk",

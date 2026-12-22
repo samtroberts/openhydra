@@ -12,7 +12,7 @@ import { call } from "../bridge.js";
 import { state } from "../state.js";
 import { UI, render } from "./core.js";
 
-export const NOT_CHARGED = "Nothing is charged yet unless payment channels are on (Wallet → Payment channels): then priced answers are paid in USDC after each one. Without them, use counts credits.";
+export const NOT_CHARGED = "Nothing is charged unless payment channels are on (Wallet → Payment channels): then priced answers are paid in USDC after each one. Without them, use counts credits.";
 export const MAX_MICROS = 1000 * 1000000;
 
 /**
@@ -60,12 +60,11 @@ export function ownPriceOf(model) {
   const price = { in: parseUsdc(p.in_per_mtok) || 0, out: parseUsdc(p.out_per_mtok) || 0 };
   return isFree(price) ? null : price;
 }
-export const payTo = () => own?.pay_to || "";
 /** Change the prices file with `edit(file)` and save it. Throws what the backend said when it refuses. */
 export async function saveOwnPrices(edit) {
   if (!own) await loadOwnPrices();
   if (!own) throw new Error(ownError || "The prices couldn't be read.");
-  const next = { version: own.version || 1, pay_to: own.pay_to || null, models: { ...(own.models || {}) } };
+  const next = { version: own.version || 1, models: { ...(own.models || {}) } };
   edit(next);
   own = await call("save_prices", { prices: next });
   return own;
@@ -109,7 +108,7 @@ export const marketFailed = () => failed && !market;
 export function ensureMarket() {
   if (!marketBusy && Date.now() - marketAt > FRESH_MS) { asks = 0; loadMarket(); }
 }
-const offerPrice = (o) => (o ? { in: Number(o.input_micros) || 0, out: Number(o.output_micros) || 0, payTo: o.pay_to || "", provider: o.provider || "" } : null);
+const offerPrice = (o) => (o ? { in: Number(o.input_micros) || 0, out: Number(o.output_micros) || 0, provider: o.provider || "" } : null);
 /**
  * What is asked for `model` on the network: `{ from, offers, priced }`: the cheapest offer, every
  * offer (cheapest first) and how many providers state a price. `null` when none does.

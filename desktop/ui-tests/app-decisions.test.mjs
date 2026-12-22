@@ -66,8 +66,8 @@ test(".env files are never attached to a chat; other files picked with them are"
   assert.ok(!chat.attachments.some((a) => a.text.includes("sk-123") || a.text.includes("PASSWORD")));
   const said = S.toasts.map((t) => t.msg);
   assert.deepEqual(said, [
-    "“.env.local” wasn't attached: files like this usually hold passwords and keys, and an attachment is sent to the computer that answers.",
-    "“prod.env” wasn't attached: files like this usually hold passwords and keys, and an attachment is sent to the computer that answers.",
+    "“.env.local” wasn't attached: files like this usually hold passwords and keys, and an attachment is sent to the peer that answers.",
+    "“prod.env” wasn't attached: files like this usually hold passwords and keys, and an attachment is sent to the peer that answers.",
   ]);
   chat.attachments.length = 0;
   // The picker no longer offers .env files, and goes through the same check.
@@ -85,7 +85,7 @@ test("Settings › Privacy says model logos come from huggingface.co only, and t
   assert.doesNotMatch(row, /github|opencode\.ai|pi\.dev|nousresearch|claude\.ai/i);
   const text = row.replace(/&#39;/g, "'");
   // (9 Dec, third round: logos follow a model's source link, also one stated by other computers.)
-  assert.match(text, /Logos come from Hugging Face: for models on this computer, from the repository they were downloaded from; for models on other computers and on cards, from the source those computers state/);
+  assert.match(text, /Logos come from Hugging Face: for models on this device, from the repository they were downloaded from; for models on other peers and on cards, from the source those peers state/);
   assert.match(text, /never your questions/);
   assert.match(text, /The coding tools' logos come with the app and contact nothing\./);
   S.settingsOpen = false; S.prefTab = "general";
@@ -130,13 +130,13 @@ test("an SVG logo is painted on neither a tool's mark nor a model's; a tool's We
   }
 });
 
-test("Hermes shows its own logo, the Home line about small models is gone, and Send sits at the right", async () => {
+test("Hermes shows its own logo, the Home lines about small models and privacy are gone, and Send sits at the right", async () => {
   const fs = await import("node:fs/promises");
   const got = await call("tool_logos", { kinds: ["hermes"] });
   assert.equal(got.hermes.company, "Hermes", "its own name, not its maker's");
   const home = await fs.readFile(new URL("../ui/app/s-home.js", import.meta.url), "utf8");
   assert.doesNotMatch(home, /small open models/);
-  assert.match(home, /answered by another person’s computer, which can read it\."/);
+  assert.doesNotMatch(home, /which can read it|How this works|class="privacy"/, "the Home privacy line is gone");
   const css = await fs.readFile(new URL("../ui/app/app.css", import.meta.url), "utf8");
   assert.match(css, /\.askrow>\.btn:last-child\{margin-left:auto\}/);
   const { askBox } = await import("../ui/app/s-chat.js");

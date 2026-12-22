@@ -1491,7 +1491,7 @@ fn scope_gate_named(
                 Ok(())
             } else {
                 Err((
-                    format!("model '{model_ref}' is device-only (not shared beyond this machine)"),
+                    format!("model '{model_ref}' is device-only (not shared beyond the device it runs on)"),
                     false,
                 ))
             }
@@ -3457,7 +3457,7 @@ impl<A: EngineAdapter> Provider<A> {
                     let visible = self.model_shared(&engine) && (own || self.policy.announce_globally(&engine));
                     if let (true, Some(price)) = (visible, book.price_of(&engine)) {
                         let name = names.public(&engine).to_string();
-                        let mut quote = crate::prices::payment_required(&me, &name, price, book.pay_to.as_deref(), None);
+                        let mut quote = crate::prices::payment_required(&me, &name, price, None);
                         if let Some(seller) = self.seller() {
                             crate::prices::offer_channels(&mut quote, seller.requirements());
                         }
@@ -9168,7 +9168,8 @@ mod tests {
         assert_eq!(quotes.keys().collect::<Vec<_>>(), vec!["priced"], "only what is shared with everyone and has a price");
         let q = crate::prices::read_quote(&quotes["priced"], "priced").unwrap();
         assert_eq!(q.price, crate::prices::Price { in_micros: 100_000, out_micros: 400_000 });
-        assert_eq!(q.pay_to.as_deref(), Some("0x209693Bc6afc0C5328bA36FaF03C514EF312287C"));
+        assert_eq!(quotes["priced"]["accepts"], serde_json::json!([]), "the file's old address on Base isn't published");
+        assert!(!got.to_string().contains("0x209693Bc6afc0C5328bA36FaF03C514EF312287C"));
         assert!(!q.settlement_live);
         assert!(quotes["priced"]["resource"]["url"].as_str().unwrap().contains(provider.net.libp2p_peer_id()));
         assert!(is_control_message(Some(PRICE_REQUEST)), "answered apart from generations");

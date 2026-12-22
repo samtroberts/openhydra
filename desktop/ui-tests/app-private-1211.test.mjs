@@ -89,13 +89,13 @@ test("4: every place that said a private deployment contacts nothing now names t
   assert.match(privacyRow(p, "Model file check")[2], /^Never in a private deployment\.$/);
   assert.match(privacyRow(p, "Model logos")[2], /Never fetched in a private deployment/);
   assert.match(privacyRow(p, "City-level locations")[2], /Never fetched in a private deployment/);
-  assert.match(privacyRow(p, "Signed lists: OpenHydra's own computers, and model word-lists")[2], /never in a private deployment/);
+  assert.match(privacyRow(p, "Signed lists: OpenHydra's own servers, and model word-lists")[2], /never in a private deployment/);
   // Settings › Network.
   const n = await sheet("network");
   const pubRow = rowOf(n, "Use OpenHydra's public network");
-  assert.match(pubRow, /Off is for a private deployment: only your own bootstrap servers and computers on your local network, no OpenHydra relays, and no downloads from Hugging Face unless you allow them\. Update checks still go to dl\.openhydra\.co unless automatic checks are off\./);
+  assert.match(pubRow, /Off is for a private deployment: only your own bootstrap servers and peers on your local network, no OpenHydra relays, and no downloads from Hugging Face unless you allow them\. Update checks still go to dl\.openhydra\.co unless automatic checks are off\./);
   assert.doesNotMatch(n, /no update checks|update checks or downloads/);
-  assert.match(pubRow, /This computer is off OpenHydra's public network: it reaches only your own bootstrap servers and, if local discovery is on, computers on your local network\. No OpenHydra relays or downloads\. Update checks still go to dl\.openhydra\.co unless you turn off automatic checks \(Settings › General\)\./);
+  assert.match(pubRow, /This device is off OpenHydra's public network: it reaches only your own bootstrap servers and, if local discovery is on, peers on your local network\. No OpenHydra relays or downloads\. Update checks still go to dl\.openhydra\.co unless you turn off automatic checks \(Settings › General\)\./);
   S.adv = true;
   assert.match(rowOf(await sheet("network"), "Network key"), /While a key is used, QUIC and local discovery are off and the network never contacts OpenHydra's servers\. Update checks still go to dl\.openhydra\.co unless automatic checks are off\./);
   S.adv = false;
@@ -136,7 +136,7 @@ test("5: the privacy table lists payment channels: active only when on, with the
     await C.load();
     r = privacyRow(await sheet("privacy"), "Payment channels");
     assert.equal(r[1], "rpc.example.org:8899", "the host the user configured");
-    assert.equal(r[2], "To pay for priced answers and be paid for yours: the app, the local API and sharing read the Solana network and send channel transactions through this address. It learns this computer's wallet address and its channels, never your questions." + (priv ? " This connection goes outside your private deployment." : ""));
+    assert.equal(r[2], "To pay for priced answers and be paid for yours: the app, the local API and sharing read the Solana network and send channel transactions through this address. It learns this device's wallet address and its channels, never your questions." + (priv ? " This connection goes outside your private deployment." : ""));
     assert.match(r[3], /<span class="pill ok">On<\/span>/);
     mk.channels = { ...mk.channels, enabled: false, rpc: "https://api.devnet.solana.com" };
     await C.load();
@@ -152,7 +152,7 @@ test("5: switching channels on in a private deployment warns once, naming the ho
   open();
   let asked = await withConfirm(() => UI.acts.chSave(), false);
   assert.equal(asked.title, "Payment channels connect outside your private deployment");
-  assert.equal(asked.body, "While payment channels are on, this computer connects to api.devnet.solana.com to read the Solana network and send channel transactions. That connection goes outside your private deployment.");
+  assert.equal(asked.body, "While payment channels are on, this device connects to api.devnet.solana.com to read the Solana network and send channel transactions. That connection goes outside your private deployment.");
   assert.equal(asked.yes, "Switch on");
   assert.equal(mk.channels.enabled, false, "No: nothing saved");
   asked = await withConfirm(() => UI.acts.chSave(), true);

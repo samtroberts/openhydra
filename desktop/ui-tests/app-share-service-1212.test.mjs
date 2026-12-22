@@ -29,8 +29,8 @@ await live.refreshState(); await live.refreshEngines(); await live.refreshPolicy
 const str = (m) => markupString(html`${m}`);
 const plain = (s) => s.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
 
-const STOPPED = "Ollama is installed on this computer as a system service, and that service is stopped. OpenHydra doesn't start a second copy of Ollama beside it.";
-const STARTING = "Ollama runs on this computer as a system service, which is starting. It shows as running once it answers.";
+const STOPPED = "Ollama is installed on this device as a system service, and that service is stopped. OpenHydra doesn't start a second copy of Ollama beside it.";
+const STARTING = "Ollama runs on this device as a system service, which is starting. It shows as running once it answers.";
 const CMD = "sudo systemctl start ollama";
 const NO_MODELS = "No local models found — start or install an engine to share";
 const LINUX = { os: "linux", arch: "x86_64", cpu: "AMD EPYC", ram_bytes: 34359738368, gpus: [] };
@@ -112,7 +112,7 @@ test("once the engine answers, an older “service is stopped” reason is no lo
   mk.ollamaService = "active"; await live.refreshEngines();   // the regular read after `systemctl start`
   const page = sharePage();
   assert.ok(!page.includes(STOPPED) && !page.includes("Sharing couldn't start"), page.slice(0, 2000));
-  assert.ok(page.includes("Share this computer"));
+  assert.ok(page.includes("Share this device"));
   mk.engineNotStarted = false;
 });
 

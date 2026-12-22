@@ -1433,6 +1433,12 @@ mod tests {
         assert_eq!(parsed["role"], "provider");
         assert_eq!(parsed["transfers"]["tokens_served"], 7);
         assert!(parsed["network"]["listen_addrs"].as_array().unwrap().len() > 0);
+        // The hole-punch block (work item G, 20 Dec 2026) rides the network snapshot.
+        let punch = &parsed["network"]["punch"];
+        assert_eq!(punch["reasons_version"], 1, "{punch}");
+        assert!(punch["peers"].as_array().is_some() && punch["offers"].as_array().is_some());
+        assert_eq!(punch["switches"]["legacy"], false);
+        assert_eq!(punch["counters"]["failed"], 0);
         // Sub-view: /status/transfers returns just the counters.
         let t = get("/status/transfers", Some("s3cret"));
         let tbody: serde_json::Value =

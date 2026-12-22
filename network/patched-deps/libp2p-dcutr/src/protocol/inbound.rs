@@ -22,14 +22,21 @@ use crate::proto;
 use asynchronous_codec::Framed;
 use futures::prelude::*;
 use libp2p_core::{multiaddr::Protocol, Multiaddr};
+#[allow(unused_imports)] // the doc link
 use libp2p_swarm::Stream;
 use std::io;
 use thiserror::Error;
 
-pub(crate) async fn handshake(
-    stream: Stream,
-    candidates: Vec<Multiaddr>,
-) -> Result<Vec<Multiaddr>, Error> {
+/// OpenHydra patch (20 Dec 2026, work item A): `candidates` is read when our CONNECT is built, after
+/// the peer's arrived (upstream took a list copied when the relayed connection was made). Any stream
+/// (the handler's is a [`Stream`]; the tests use an in-memory one).
+pub(crate) async fn handshake<S>(
+    stream: S,
+    candidates: impl FnOnce() -> Vec<Multiaddr>,
+) -> Result<Vec<Multiaddr>, Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut stream = Framed::new(
         stream,
         quick_protobuf_codec::Codec::new(super::MAX_MESSAGE_SIZE_BYTES),
@@ -70,7 +77,7 @@ pub(crate) async fn handshake(
 
     let msg = proto::HolePunch {
         type_pb: proto::Type::CONNECT,
-        ObsAddrs: candidates.into_iter().map(|a| a.to_vec()).collect(),
+        ObsAddrs: candidates().into_iter().map(|a| a.to_vec()).collect(),
     };
 
     stream.send(msg).await?;

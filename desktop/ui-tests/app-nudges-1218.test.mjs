@@ -33,7 +33,7 @@ test("every message is complete, short, and does something the page can do", () 
   assert.ok(N.NUDGES.length >= 8);
   // The owner's own lines are there, in their words' sense.
   const all = N.NUDGES.map((n) => n.title).join("\n");
-  for (const re of [/Yours can answer too/, /gaming rig\? Share it on a schedule/, /Know someone with a powerful rig\?.*herd/, /tinker with open-weight models\?.*get discovered/]) assert.match(all, re);
+  for (const re of [/Your device can answer too/, /gaming rig\? Share it on a schedule/, /Know someone with a powerful rig\?.*herd/, /tinker with open-weight models\?.*get discovered/]) assert.match(all, re);
   assert.match(N.nudgeById("share").body, /Pause any time\./);
   // The invite's link is the one cards send.
   assert.match(readFileSync(new URL("../ui/app/s-cards.js", import.meta.url), "utf8"), /export const GET_APP = "https:\/\/openhydra\.co\/downloads";/);
@@ -113,7 +113,7 @@ test("in the chat: the message under the first network answer, its two buttons, 
   // A message that stopped fitting isn't shown (sharing started since).
   chats.chat.offerId[id] = "share"; const mk = globalThis.__ohMock; mk.provider = true;
   const live = await import("../ui/app/live.js"); await live.refreshState(); await live.refreshStatus();
-  if (live.sharing().state !== "off") assert.doesNotMatch(page(), /Yours can answer too/);
+  if (live.sharing().state !== "off") assert.doesNotMatch(page(), /Your device can answer too/);
   mk.provider = false; await live.refreshState(); await live.refreshStatus();
   delete sessions[id]; delete chats.chat.offerAt[id]; delete chats.chat.offerId[id]; clear();
 });

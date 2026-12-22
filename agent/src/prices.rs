@@ -22,14 +22,16 @@
 //!
 //! ```json
 //! { "version": 1,
-//!   "pay_to": "0x209693Bc6afc0C5328bA36FaF03C514EF312287C",
 //!   "models": { "qwen2.5:7b": { "in_per_mtok": "0.10", "out_per_mtok": "0.40" } } }
 //! ```
 //!
-//! **Nothing is charged by this module.** A quote states a price and, when the seller gave one, the
-//! address payment would go to. Settling payments (x402's `batch-settlement` scheme on Base) is a
-//! later step; until then a quote's `openhydra-pricing` extension says `"settlement": "not-live"`
-//! and answers are still exchanged for credits.
+//! **Nothing is charged by this module.** A quote states a price. A seller with payment channels on
+//! adds its channel offer (x402 `batch-settlement` on Solana, [`offer_channels`]): that offer names
+//! where it is paid, and its quote says `"settlement": "live"`. Without one a quote says
+//! `"settlement": "not-live"` and answers are still exchanged for credits.
+//!
+//! (Owner, 19 Dec 2026: the file's old `pay_to`, an address on Base published in each quote, is
+//! gone. A file that still has one loads, the address is ignored, and the next save drops it.)
 //!
 //! Money is kept in whole **micro-USDC per million tokens** (USDC has six decimals, so a price of
 //! `0.10` is 100,000). A token then costs a millionth of that, and an amount is `tokens × price /
@@ -46,10 +48,6 @@ use serde_json::{json, Value};
 pub const FILE_VERSION: u32 = 1;
 /// x402's protocol version these quotes follow.
 pub const X402_VERSION: u64 = 2;
-/// Base mainnet, as x402 names networks (CAIP-2).
-pub const NETWORK_BASE: &str = "eip155:8453";
-/// USDC on Base mainnet (Circle's contract; the x402 specification's own examples use it).
-pub const USDC_BASE: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 /// The extension a quote carries its per-token prices in.
 pub const PRICING_EXTENSION: &str = "openhydra-pricing";
 /// The unit [`PRICING_EXTENSION`] and a card's rate use: micro-USDC for a million tokens.
@@ -65,13 +63,18 @@ const MAX_MODELS: usize = 1_000;
 #[serde(deny_unknown_fields)]
 pub struct PriceFile {
     pub version: u32,
-    /// The seller's own address on Base that payment would go to (`0x` and 40 hex digits). Optional:
-    /// without it a quote states the price and lists no way to pay.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pay_to: Option<String>,
+    /// `pay_to` in a file an earlier build wrote (an address on Base it published in each quote):
+    /// read and ignored, whatever it holds, and never written, so the next save drops it.
+    #[serde(rename = "pay_to", default, skip_serializing, deserialize_with = "ignore_old_field")]
+    pub old_pay_to: (),
     /// Engine model name → its price. A model not listed has no price (it is shared for credits).
     #[serde(default)]
     pub models: BTreeMap<String, ModelPrice>,
+}
+
+/// Read a field this build no longer uses, whatever its value, and drop it.
+fn ignore_old_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(d).map(|_| ())
 }
 
 /// One model's price, as the seller typed it: USDC for a million tokens, as decimal text.
@@ -141,15 +144,9 @@ pub fn format_usdc(micros: u64) -> String {
     format!("{whole}.{f}")
 }
 
-/// Whether `addr` is an EVM address as text: `0x` and 40 hex digits (its checksum isn't checked).
-pub fn is_evm_address(addr: &str) -> bool {
-    addr.len() == 42 && addr.starts_with("0x") && addr[2..].chars().all(|c| c.is_ascii_hexdigit())
-}
-
 /// A checked price list.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PriceBook {
-    pub pay_to: Option<String>,
     prices: BTreeMap<String, Price>,
 }
 
@@ -159,11 +156,6 @@ impl PriceBook {
         if file.version != FILE_VERSION {
             return Err(format!("the prices file is version {}; this agent reads version {FILE_VERSION}", file.version));
         }
-        let pay_to = match file.pay_to.as_deref().map(str::trim) {
-            None | Some("") => None,
-            Some(a) if is_evm_address(a) => Some(a.to_string()),
-            Some(a) => return Err(format!("\"pay_to\" must be an address on Base: 0x and 40 hex digits (got '{}')", a.chars().take(50).collect::<String>())),
-        };
         if file.models.len() > MAX_MODELS {
             return Err(format!("the prices file lists {} models; at most {MAX_MODELS}", file.models.len()));
         }
@@ -178,7 +170,7 @@ impl PriceBook {
             };
             prices.insert(model.clone(), price);
         }
-        Ok(PriceBook { pay_to, prices })
+        Ok(PriceBook { prices })
     }
 
     pub fn parse(text: &str) -> Result<PriceBook, String> {
@@ -255,28 +247,14 @@ pub const QUOTE_BASIS_TOKENS: u64 = 1_000_000;
 /// The x402 v2 `PaymentRequired` object for `model` (its name on the network) served by
 /// `provider` (its libp2p id), at `price`.
 ///
-/// `accepts` lists a way to pay only when the seller gave an address: x402's `upto` scheme (the
-/// buyer agrees a ceiling, the seller charges what was used) in USDC on Base, with `amount` the
-/// ceiling for `tokens` (input, output), or for [`QUOTE_BASIS_TOKENS`] each way when none are given.
-/// The per-token prices themselves are in the [`PRICING_EXTENSION`] extension, with
-/// `"settlement": "not-live"`: this build states prices and settles nothing.
-pub fn payment_required(provider: &str, model: &str, price: Price, pay_to: Option<&str>, tokens: Option<(u64, u64)>) -> Value {
+/// `accepts` lists no way to pay: a seller that takes payment adds its channel offer to it
+/// ([`offer_channels`]). (Until 19 Dec 2026 a seller that gave an address on Base had an x402 `upto`
+/// entry on Base here; a buyer now ignores one from an older seller, [`read_quote`].) The per-token
+/// prices are in the [`PRICING_EXTENSION`] extension, with `"settlement": "not-live"`, and
+/// `amountFor` the request size `tokens` (input, output), or [`QUOTE_BASIS_TOKENS`] each way.
+pub fn payment_required(provider: &str, model: &str, price: Price, tokens: Option<(u64, u64)>) -> Value {
     let (input, output) = tokens.unwrap_or((QUOTE_BASIS_TOKENS, QUOTE_BASIS_TOKENS));
-    let accepts: Vec<Value> = pay_to
-        .filter(|a| is_evm_address(a))
-        .map(|a| {
-            json!({
-                "scheme": "upto",
-                "network": NETWORK_BASE,
-                "amount": price.ceiling_micros(input, output).to_string(),
-                "asset": USDC_BASE,
-                "payTo": a,
-                "maxTimeoutSeconds": 3600,
-                "extra": { "name": "USD Coin", "version": "2" },
-            })
-        })
-        .into_iter()
-        .collect();
+    let accepts: Vec<Value> = Vec::new();
     json!({
         "x402Version": X402_VERSION,
         "error": "This model has a price. Payments aren't settled by this version of OpenHydra: the price is what the seller will charge once they are.",
@@ -358,9 +336,6 @@ pub fn check_priced_receipt(ours: Option<Price>, receipt: &openhydra_protocol::r
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Quoted {
     pub price: Price,
-    /// Where payment would go, when the quote lists a way to pay this build understands.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pay_to: Option<String>,
     /// Whether the seller says payments are settled (`"live"`): it takes payment from channels.
     pub settlement_live: bool,
     /// The seller's x402 `batch-settlement` offer on Solana, when it takes payment from channels:
@@ -396,13 +371,7 @@ pub fn read_quote(quote: &Value, model: &str) -> Option<Quoted> {
     if price.is_zero() {
         return None;
     }
-    let pay_to = quote.get("accepts").and_then(Value::as_array).and_then(|a| {
-        a.iter().find_map(|r| {
-            let ok = r.get("network")?.as_str()? == NETWORK_BASE && r.get("asset")?.as_str()?.eq_ignore_ascii_case(USDC_BASE);
-            let to = r.get("payTo")?.as_str()?;
-            (ok && is_evm_address(to)).then(|| to.to_string())
-        })
-    });
+    // Any other entry in `accepts` (an older seller's `upto` on Base, with its address) is ignored.
     let channel_offer = quote.get("accepts").and_then(Value::as_array).and_then(|a| {
         a.iter().find_map(|r| {
             let offer: crate::paychan::wire::Requirements = serde_json::from_value(r.clone()).ok()?;
@@ -410,7 +379,7 @@ pub fn read_quote(quote: &Value, model: &str) -> Option<Quoted> {
             Some(offer)
         })
     });
-    Some(Quoted { price, pay_to, settlement_live: info.get("settlement").and_then(Value::as_str) == Some("live"), channel_offer })
+    Some(Quoted { price, settlement_live: info.get("settlement").and_then(Value::as_str) == Some("live"), channel_offer })
 }
 
 #[cfg(test)]
@@ -438,15 +407,11 @@ mod tests {
         assert_eq!(p.ceiling_micros(1, 0), 1, "a tenth of a micro rounds up to one");
         assert_eq!(p.ceiling_micros(0, 0), 0);
         assert_eq!(Price { in_micros: MAX_PRICE_MICROS, out_micros: MAX_PRICE_MICROS }.ceiling_micros(u64::MAX, u64::MAX), u64::MAX);
-        assert!(is_evm_address("0x209693Bc6afc0C5328bA36FaF03C514EF312287C"));
-        for bad in ["209693Bc6afc0C5328bA36FaF03C514EF312287C00", "0x209693", "0xZZ9693Bc6afc0C5328bA36FaF03C514EF312287C", ""] {
-            assert!(!is_evm_address(bad), "{bad}");
-        }
     }
 
     #[test]
     fn a_prices_file_is_checked_and_says_what_to_fix() {
-        let good = r#"{"version":1,"pay_to":"0x209693Bc6afc0C5328bA36FaF03C514EF312287C","models":{"qwen2.5:7b":{"in_per_mtok":"0.10","out_per_mtok":"0.40"},"free-one":{"in_per_mtok":"0","out_per_mtok":"0"}}}"#;
+        let good = r#"{"version":1,"models":{"qwen2.5:7b":{"in_per_mtok":"0.10","out_per_mtok":"0.40"},"free-one":{"in_per_mtok":"0","out_per_mtok":"0"}}}"#;
         let book = PriceBook::parse(good).unwrap();
         assert_eq!(book.price_of("qwen2.5:7b"), Some(Price { in_micros: 100_000, out_micros: 400_000 }));
         assert_eq!(book.price_of("free-one"), None, "zero both ways is no price");
@@ -458,12 +423,41 @@ mod tests {
         assert!(PriceBook::parse(r#"{"version":1}"#).unwrap().is_empty(), "no models: no prices");
         let with = |from: &str, to: &str| PriceBook::parse(&good.replace(from, to)).unwrap_err();
         assert!(with("\"version\":1", "\"version\":2").contains("version 2"));
-        assert!(with("0x209693Bc6afc0C5328bA36FaF03C514EF312287C", "sam.eth").contains("pay_to"));
         assert!(with("\"0.10\"", "\"ten cents\"").contains("qwen2.5:7b: input price"));
         assert!(with("\"0.40\"", "\"5000\"").contains("output price"));
         assert!(with("\"models\"", "\"modles\"").contains("unknown field"));
         assert!(with("\"in_per_mtok\":\"0.10\"", "\"in_per_mtok\":\"0.10\",\"note\":1").contains("unknown field"));
         assert!(PriceBook::parse("{").unwrap_err().contains("isn't valid"));
+    }
+
+    /// A file an earlier build wrote may still name an address on Base (`pay_to`), well formed or
+    /// not: it loads, at start and when re-read, the address plays no part, and writing the file
+    /// again leaves it out.
+    #[test]
+    fn an_old_prices_file_with_an_address_still_loads_and_the_address_is_dropped() {
+        let models = r#""models":{"m":{"in_per_mtok":"0.10","out_per_mtok":"0.40"}}"#;
+        let price = Price { in_micros: 100_000, out_micros: 400_000 };
+        for old in [r#""0x209693Bc6afc0C5328bA36FaF03C514EF312287C""#, r#""sam.eth""#, r#""0x1234""#, r#""""#, "null", "42", r#"{"chain":"base"}"#] {
+            let text = format!(r#"{{"version":1,"pay_to":{old},{models}}}"#);
+            let book = PriceBook::parse(&text).unwrap_or_else(|e| panic!("pay_to {old}: {e}"));
+            assert_eq!(book.price_of("m"), Some(price), "pay_to {old}");
+            assert_eq!(book, PriceBook::parse(&format!("{{\"version\":1,{models}}}")).unwrap(), "the address plays no part");
+            // The agent starts on it, and takes it up when re-read.
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("prices.json");
+            std::fs::write(&path, &text).unwrap();
+            let p = Prices::start(path.clone()).unwrap_or_else(|e| panic!("pay_to {old}: {e}"));
+            assert_eq!(p.book().price_of("m"), Some(price));
+            // The quote is the one any seller gives: no way to pay listed.
+            assert_eq!(payment_required("p", "m", p.book().price_of("m").unwrap(), None)["accepts"], serde_json::json!([]));
+            // Written again, it is gone.
+            let file: PriceFile = serde_json::from_str(&text).unwrap();
+            let written = serde_json::to_string(&file).unwrap();
+            assert!(!written.contains("pay_to"), "{written}");
+            assert_eq!(serde_json::from_str::<PriceFile>(&written).unwrap(), file);
+        }
+        // Any other unknown field is still refused, as before.
+        assert!(PriceBook::parse(&format!(r#"{{"version":1,"pay_too":"x",{models}}}"#)).unwrap_err().contains("unknown field"));
     }
 
     #[test]
@@ -488,28 +482,29 @@ mod tests {
     #[test]
     fn a_quote_is_an_x402_v2_payment_required_and_reads_back() {
         let price = Price { in_micros: 100_000, out_micros: 400_000 };
-        let to = "0x209693Bc6afc0C5328bA36FaF03C514EF312287C";
-        let q = payment_required("12D3KooWProvider", "qwen2.5:7b", price, Some(to), None);
+        let q = payment_required("12D3KooWProvider", "qwen2.5:7b", price, None);
         // The shape the specification gives (section 5.1): version, resource, accepts, extensions.
         assert_eq!(q["x402Version"], 2);
         assert!(q["resource"]["url"].as_str().unwrap().starts_with("openhydra://12D3KooWProvider/v1/chat/completions?model=qwen2.5%3A7b"));
-        let a = &q["accepts"][0];
-        for field in ["scheme", "network", "amount", "asset", "payTo", "maxTimeoutSeconds"] {
-            assert!(!a[field].is_null(), "accepts[0].{field} is required");
-        }
-        assert_eq!((a["scheme"].as_str(), a["network"].as_str(), a["asset"].as_str(), a["payTo"].as_str()), (Some("upto"), Some("eip155:8453"), Some(USDC_BASE), Some(to)));
-        assert_eq!(a["amount"], "500000", "the ceiling for a million tokens each way, in atomic units, as text");
-        assert!(a["maxTimeoutSeconds"].is_number());
+        // No way to pay is listed: a seller that takes payment adds its channel offer.
+        assert_eq!(q["accepts"], serde_json::json!([]));
         let ext = &q["extensions"][PRICING_EXTENSION];
         assert!(ext["info"].is_object() && ext["schema"].is_object(), "an extension has info and schema");
         assert_eq!(ext["info"]["settlement"], "not-live", "this build settles nothing, and says so");
-        assert_eq!(read_quote(&q, "qwen2.5:7b"), Some(Quoted { price, pay_to: Some(to.into()), settlement_live: false, channel_offer: None }));
-        // For a request of a known size, the amount is that request's ceiling.
-        assert_eq!(payment_required("p", "m", price, Some(to), Some((2_000, 1_000)))["accepts"][0]["amount"], "600");
-        // No address: the price is stated and no way to pay is listed.
-        let q = payment_required("p", "m", price, None, None);
-        assert_eq!(q["accepts"].as_array().unwrap().len(), 0);
-        assert_eq!(read_quote(&q, "m"), Some(Quoted { price, pay_to: None, settlement_live: false, channel_offer: None }));
+        assert_eq!(ext["info"]["amountFor"], serde_json::json!({ "inputTokens": 1_000_000, "outputTokens": 1_000_000 }));
+        assert_eq!(read_quote(&q, "qwen2.5:7b"), Some(Quoted { price, settlement_live: false, channel_offer: None }));
+        assert_eq!(payment_required("p", "m", price, Some((2_000, 1_000)))["extensions"][PRICING_EXTENSION]["info"]["amountFor"]["inputTokens"], 2_000);
+        let q = payment_required("p", "m", price, None);
+        assert_eq!(read_quote(&q, "m"), Some(Quoted { price, settlement_live: false, channel_offer: None }));
+        // An older seller's quote, with an x402 `upto` entry on Base naming its address (as this
+        // module wrote one until 19 Dec 2026), still reads: the price is kept, the entry ignored.
+        let mut older = q.clone();
+        older["accepts"] = serde_json::json!([{ "scheme": "upto", "network": "eip155:8453", "amount": "500000", "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "payTo": "0x209693Bc6afc0C5328bA36FaF03C514EF312287C", "maxTimeoutSeconds": 3600, "extra": { "name": "USD Coin", "version": "2" } }]);
+        assert_eq!(read_quote(&older, "m"), Some(Quoted { price, settlement_live: false, channel_offer: None }));
+        // ... and beside a channel offer, the channel offer is what is kept.
+        let offer = crate::paychan::wire::tests::offer(0);
+        offer_channels(&mut older, &offer);
+        assert_eq!(read_quote(&older, "m"), Some(Quoted { price, settlement_live: true, channel_offer: Some(offer) }));
         // What a buyer refuses to read: another version, another model, a silly price, free.
         let mut bad = q.clone();
         bad["x402Version"] = 1.into();
@@ -521,12 +516,8 @@ mod tests {
         let mut bad = q.clone();
         bad["extensions"][PRICING_EXTENSION]["info"]["input"] = 100000.into();
         assert_eq!(read_quote(&bad, "m"), None, "prices are text, as x402 writes amounts");
-        assert_eq!(read_quote(&payment_required("p", "m", Price::default(), None, None), "m"), None);
+        assert_eq!(read_quote(&payment_required("p", "m", Price::default(), None), "m"), None);
         assert_eq!(read_quote(&serde_json::json!("x"), "m"), None);
-        // A way to pay on another network or in another token isn't taken as an address to pay.
-        let mut other = payment_required("p", "m", price, Some(to), None);
-        other["accepts"][0]["network"] = "eip155:1".into();
-        assert_eq!(read_quote(&other, "m").unwrap().pay_to, None);
     }
 
     fn receipt(model: &str, tokens: u64, completion: u64, price: Option<Price>) -> openhydra_protocol::receipts::ReceiptPayload {
@@ -583,7 +574,7 @@ mod tests {
         use crate::paychan::{svm, wire};
         let price = Price { in_micros: 100_000, out_micros: 400_000 };
         let offer = wire::tests::offer(0);
-        let mut q = payment_required("p", "m", price, None, None);
+        let mut q = payment_required("p", "m", price, None);
         offer_channels(&mut q, &offer);
         let read = read_quote(&q, "m").unwrap();
         assert!(read.settlement_live);
@@ -595,7 +586,7 @@ mod tests {
         let mut other = offer;
         other.scheme = "exact".into();
         for bad in [server, other] {
-            let mut q = payment_required("p", "m", price, None, None);
+            let mut q = payment_required("p", "m", price, None);
             offer_channels(&mut q, &bad);
             assert_eq!(read_quote(&q, "m").unwrap().channel_offer, None);
         }

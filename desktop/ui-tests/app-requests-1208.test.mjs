@@ -359,7 +359,7 @@ test("4: a model this computer runs shows its engine's facts; nothing is an exam
   assert.match(f, /<dt>Can do<\/dt><dd class="row tight"><span>Text only<\/span><\/dd>/);
   assert.match(f, /<dt>Licence<\/dt><dd><span title="As its file states it">Apache License<\/span><\/dd>/);
   assert.match(f, /<dt>Published by<\/dt><dd><span class="dim">Not known<\/span><\/dd>/, "what the engine doesn't say is Not known");
-  assert.match(f, /As Ollama on this computer reports it\./);
+  assert.match(f, /As Ollama on this device reports it\./);
   assert.doesNotMatch(t, /Example values|5\.2 GB|32,000 tokens|class="planned"[^>]*>[\s\S]*Size/, "no example values");
   assert.doesNotMatch(f, /class="planned/, "the facts aren't Planned");
   // (8–9 Dec: region and speed per computer are shown now; other computers' engines are never shown.)
@@ -380,7 +380,7 @@ test("4: a model only other computers run says what isn't known; an engine that 
   const mod = await import("../ui/app/s-models.js"); mod.forgetModelFacts();
   mk.factsDelay = 0;
   const f = factsOf(await drawerAfterRead("qwen2.5:7b"));
-  assert.match(f, /Size, context, abilities and licence aren't known for models that only other computers run yet\./);
+  assert.match(f, /Size, context, abilities and licence aren't known for models that only other peers run yet\./);
   assert.match(f, /<dt>Parameters<\/dt><dd class="num" title="">7B <span class="dim sm">\(stated in its name\)<\/span><\/dd>/);
   assert.doesNotMatch(f, /<dt>Size<\/dt>|<dt>Licence<\/dt>|<dt>Context<\/dt>|Not known/, "nothing is invented for it");
   mk.factsEngine = "unreachable"; mod.forgetModelFacts();
@@ -544,7 +544,7 @@ test("About: the sponsorship sentence names who builds OpenHydra; no 'small team
   const page = await aboutPage();
   // One full-width row: the heart mark, the words, the button, in that order.
   assert.ok(page.includes('<div class="panel pad row wide"><span style="width:38px;height:38px;border-radius:10px;display:flex;align-items:center;justify-content:center;background:var(--brand-soft);color:var(--brand-text)"><svg'), "the row panel starts with the 38 px mark");
-  assert.match(page, /<div class="panel pad row wide"><span style="width:38px[^"]*"><svg[\s\S]*?<\/svg><\/span><div class="grow"><b>Sponsor OpenHydra<\/b><div class="sm sub">OpenHydra is free and open source, built and maintained by Sam Terence Roberts\. Sponsoring on GitHub pays for the servers that introduce computers to each other, and for the work\.<\/div><\/div><button class="btn sm pri" data-act="openLink" data-arg="sponsor"><svg[\s\S]*?<\/svg>Sponsor on GitHub<\/button><\/div>/);
+  assert.match(page, /<div class="panel pad row wide"><span style="width:38px[^"]*"><svg[\s\S]*?<\/svg><\/span><div class="grow"><b>Sponsor OpenHydra<\/b><div class="sm sub"><span class="setline">OpenHydra is free and open source, built and maintained by Sam Terence Roberts\. <button class="lnk setmore" id="mb-prefs-about-sponsor"[\s\S]*?<\/button><\/span><div class="setfull" id="more-prefs-about-sponsor" hidden>Sponsoring on GitHub pays for the servers that introduce peers to each other, and for the work\.<\/div><\/div><\/div><button class="btn sm pri" data-act="openLink" data-arg="sponsor"><svg[\s\S]*?<\/svg>Sponsor on GitHub<\/button><\/div>/);
   // Where it was: after Help and Get in touch, before the command-line tool; Contribute right after it, on its own.
   const sp = page.indexOf("<b>Sponsor OpenHydra</b>");
   assert.ok(page.indexOf("<h3>Get in touch</h3>") < sp && sp < page.indexOf("<b>Command-line tool</b>"));

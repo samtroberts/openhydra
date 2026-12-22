@@ -72,7 +72,7 @@ test("9: share targets open the service's own share page only when clicked, with
   assert.match(mail, /^mailto:\?subject=A%20card%20for%20qwen3%3A8b%20on%20OpenHydra&body=/);
   assert.ok(decodeURIComponent(mail.split("&body=")[1]).endsWith("\r\n\r\n" + link));
   // A private group's card says who it works for.
-  assert.match(cards.shareText("qwen3:8b", "Roberts family"), /It only works for members of the private group “Roberts family”\./);
+  assert.match(cards.shareText("qwen3:8b", "Family"), /It only works for members of the private group “Family”\./);
   assert.doesNotMatch(cards.shareText("qwen3:8b", null), /only works/);
   // Nothing opens until the click; the click opens exactly that address.
   await makeCardFor("tinyllama:latest");
@@ -190,13 +190,13 @@ test("3: About this answer shows this answer's computer, route, region and recei
   const whoPart = d.slice(d.indexOf("<h4>Who could read it</h4>"), d.indexOf("<h4>Is it the model"));
   assert.doesNotMatch(whoPart, /Example shown|class="planned/);
   assert.doesNotMatch(d.slice(d.indexOf("<h4>How it got here</h4>"), d.indexOf("<h4>Numbers</h4>")), /Example shown|class="planned/);
-  assert.match(d, /The computer that answered<\/b> \(<span class="mono" title="12D3KooWM2qsVg5WbR6Asusn2XN7">12D3KooWM2qs…2XN7<\/span>\) could read your question and its reply/);
+  assert.match(d, /The peer that answered<\/b> \(<span class="mono" title="12D3KooWM2qsVg5WbR6Asusn2XN7">12D3KooWM2qs…2XN7<\/span>\) could read your question and its reply/);
   assert.match(d, /Nothing in between\.<\/b> It came over a direct connection, encrypted end to end\./);
-  assert.match(d, /OpenHydra on the computer that answered keeps no chat text on disk, but its engine and its owner could\./);
+  assert.match(d, /OpenHydra on the peer that answered keeps no chat text on disk, but its engine and its owner could\./);
   assert.match(d, /Reading the receipt…/);
   await wait(30);
   d = plain(str(UI.drawers.answer(String(i)).b));
-  assert.match(d, /Both signatures check out: this computer's and the answering computer's\./);
+  assert.match(d, /Both signatures check out: this device's and the answering peer's\./);
   assert.match(d, /<dt>Credits counted<\/dt><dd class="num">105<\/dd>/);
   assert.match(d, /Where it is: Austin, United States\./, "the region from the Network screen's place lookup");
   assert.match(d, /<dt>Received at<\/dt><dd class="num">58\.3 tokens a second<\/dd>/);
@@ -212,7 +212,7 @@ test("3: About this answer shows this answer's computer, route, region and recei
   await chats.doSend("old", false);
   const k = state.sessions[state.curChat].m.length - 1;
   d = plain(str(UI.drawers.answer(String(k)).b));
-  assert.match(d, /This answer doesn't say which computer gave it/);
+  assert.match(d, /This answer doesn't say which peer gave it/);
   assert.match(d, /This answer doesn't carry a receipt number\./);
   mk.noAnswerFacts = false;
 });
@@ -235,16 +235,16 @@ test("4: Try on another computer asks the same model avoiding the one that answe
   const second = state.sessions[state.curChat].m[i][2];
   assert.notEqual(second.provider, first);
   assert.equal(second.avoided, first);
-  assert.match(plain(str(UI.drawers.answer(String(i)).b)), /Asked on a different computer than the answer before/);
+  assert.match(plain(str(UI.drawers.answer(String(i)).b)), /Asked on a different peer than the answer before/);
   // One computer only: off, with the reason.
   UI.acts.newChat(); S.model = "qwen2.5:7b";
   await chats.doSend("one computer", true);
   i = state.sessions[state.curChat].m.length - 1;
   menu = plain(str(UI.pops.retry(String(i))));
-  assert.match(menu, /<button class="mi" disabled title="No other computer shares qwen2\.5:7b right now\.">/);
+  assert.match(menu, /<button class="mi" disabled title="No other peer shares qwen2\.5:7b right now\.">/);
   // The gateway's answer when every computer is avoided reads plainly.
-  const e = chats.explain("gateway 503 no_provider: no provider of 'qwen2.5:7b' other than the computer this request avoids is available right now", { secs: 0, model: "qwen2.5:7b" });
-  assert.equal(e.title, "No other computer is sharing qwen2.5:7b right now.");
+  const e = chats.explain("gateway 503 no_provider: no provider of 'qwen2.5:7b' other than the peer this request avoids is available right now", { secs: 0, model: "qwen2.5:7b" });
+  assert.equal(e.title, "No other peer is sharing qwen2.5:7b right now.");
 });
 
 // ════════════════════════ 6. export a chat ════════════════════════
@@ -282,7 +282,7 @@ test("7: Model details lists each computer's region and the speed this app measu
   const d = plain(str(UI.drawers.model("tinyllama:latest").b));
   const asus = d.slice(d.indexOf('title="12D3KooWM2qsVg5WbR6Asusn2XN7"'), d.indexOf("</tr>", d.indexOf('title="12D3KooWM2qsVg5WbR6Asusn2XN7"')));
   assert.match(asus, /Austin, United States/);
-  assert.match(asus, /<td class="n"><span class="num" title="Measured by this app over 4 answers from this computer, since the app started">66<\/span><\/td>/);
+  assert.match(asus, /<td class="n"><span class="num" title="Measured by this app over 4 answers from this peer, since the app started">66<\/span><\/td>/);
   const other = d.slice(d.indexOf('title="12D3KooWSecondTiny99xyz"'), d.indexOf("</tr>", d.indexOf('title="12D3KooWSecondTiny99xyz"')));
   assert.match(other, /Region not known/);
   assert.match(other, />Not known<\/span><\/td>/);

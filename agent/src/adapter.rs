@@ -115,7 +115,7 @@ impl AdapterError {
 /// What a provider tells whoever asked when the engine that had the model doesn't answer at all
 /// (nothing listens where it was: it was stopped) or the model is gone from what its engines list:
 /// it isn't running there now (18 Dec 2026). An error the engine gave itself keeps its own meaning.
-pub const NOT_RUNNING_THERE: &str = "that computer doesn't have this model running now";
+pub const NOT_RUNNING_THERE: &str = "that peer doesn't have this model running now";
 
 impl AdapterError {
     /// The engine serving the model isn't there any more: nothing answers at its address, or the model
@@ -134,19 +134,19 @@ impl AdapterError {
         if self.engine_gone() {
             NOT_RUNNING_THERE
         } else if has(&["tool choice", "tool_choice", "tool-call-parser"]) {
-            "this computer isn't set up for tool calls: send the request without tools, or choose another model"
+            "that peer isn't set up for tool calls: send the request without tools, or choose another model"
         } else if has(&["support tools", "take tool calls"]) {
             "this model can't take tool calls: choose another for a request with tools"
         } else if has(&["too long", "too many tokens", "longer than"]) || (m.contains("context") && has(&["length", "window", "size", "exceed"])) {
-            "this is longer than the model can take on that computer: shorten it, or start a new chat"
+            "this is longer than the model can take on that peer: shorten it, or start a new chat"
         } else if has(&["out of memory", "insufficient memory", "more system memory", "outofmemory"]) {
-            "that computer doesn't have enough free memory for this model now"
+            "that peer doesn't have enough free memory for this model now"
         } else if has(&["(404", "model not found"]) {
-            "that computer doesn't have this model ready any more"
+            "that peer doesn't have this model ready any more"
         } else if m.contains("client error (4") {
             "the model didn't accept this request"
         } else {
-            "that computer couldn't finish the answer. Try again in a moment"
+            "that peer couldn't finish the answer. Try again in a moment"
         }
     }
 }

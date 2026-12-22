@@ -31,12 +31,13 @@ import { REPO } from "../feedback.js";
 import { SWARM_BINDING_ASKED, modelsToAskAbout, bindingsAfter } from "../swarmbinding.js";
 import { displayModelName } from "../models.js";
 import { S, UI, defaults, render, toast, errorToast, failToast, confirmAsk, isCancelled } from "./core.js";
-import { ic, tech, planned, plannedInline, plannedScreen, plannedTag, pill, mod, swAct, opt, chk, seg, segAct, fld, setrow, moreLine, note, copyBtn, copyIc, plural } from "./kit.js";
+import { ic, tech, planned, plannedInline, plannedScreen, plannedTag, pill, mod, swAct, opt, chk, seg, segAct, fld, setrow, moreLine, moreNote, note, copyBtn, copyIc, plural, hidePlanned } from "./kit.js";
 import { boot, sharing, refreshState, refreshStatus, refreshPolicy, exportLogsFlow, LOGS_HOLD } from "./live.js";
 import { hiddenLogos, ensureHiddenLogos } from "./logos.js";
 import { channelSettingsNow, channelsLeaveWords, rpcHost } from "./s-channels.js";
 import { hydraAvatar, avatarSeed, newAvatarSeed } from "./avatar.js";
 import { keptNow, loadKept } from "./s-create.js";
+import { blockedPeers } from "./s-network.js";
 
 // Each setting shows one short line; its full explanation (the words of before 18 Dec 2026, kept
 // as they were) is behind "More" on the row (kit.js setrow). What warns before a risk that no
@@ -50,7 +51,7 @@ defaults({ settingsOpen: false, prefTab: "general", prefq: "", prefDraft: {}, we
 const pending = {};
 const eff = () => ({ ...(state?.settings || {}), ...pending });
 // When each setting takes effect (the same table the older interface used for its toasts).
-const APPLIES = { gateway_port: "gateway", bootstraps: "both", audit_replay: "gateway", tokenizer_downloads: "gateway", private_tokenizer_downloads: "gateway", public_network: "both", min_authenticity: "gateway", authenticity_checks: "sharing", verbose_logs: "both", peer_relay: "both", engine_kind: "sharing", engine_endpoint: "sharing", engine_autostart: "launch" };
+const APPLIES = { gateway_port: "gateway", bootstraps: "both", audit_replay: "gateway", tokenizer_downloads: "gateway", private_tokenizer_downloads: "gateway", public_network: "both", min_authenticity: "gateway", authenticity_checks: "sharing", verbose_logs: "both", peer_relay: "both", engine_kind: "sharing", engine_endpoint: "sharing", engine_autostart: "start" };
 // A role that was running when a setting it reads only at start was saved: its pid then.
 const stale = { gateway: null, sharing: null };
 const busy = { api: false, share: false, all: false, logs: false };
@@ -70,7 +71,7 @@ async function saveSetting(patch, onFail = null) {
     const parts = [];
     if (when.has("gateway") || when.has("both")) { parts.push("restart the local API"); if (g?.running) stale.gateway = g.pid ?? -1; }
     if ((when.has("sharing") || when.has("both")) && p?.running) { parts.push("restart sharing"); stale.sharing = p.pid ?? -1; }
-    toast(when.has("launch") ? "Saved · applies next launch" : parts.length ? `Saved · ${parts.join(" and ")} to apply` : "Saved");
+    toast(when.has("start") ? "Saved · applies the next time sharing starts" : parts.length ? `Saved · ${parts.join(" and ")} to apply` : "Saved");
   } catch (e) { ok = false; if (onFail && !isCancelled(e)) onFail(e); else failToast("Save failed", e); }
   await refreshState();
   for (const k of Object.keys(patch)) if (pending[k] === patch[k]) delete pending[k];
@@ -96,7 +97,7 @@ function restartNeeds() {
   const generic = gw && pv ? "The local API and sharing are still running with the old settings." : gw ? "The local API is still running with the old settings." : "Sharing is still running with the old settings.";
   const text = net ? (other ? `${net} Other saved settings wait for a restart too.` : net) : generic;
   // A restart of the local API cuts off a chat in progress on this computer.
-  return { gw, pv, net: gwFlags || pvFlags, text: gw ? `${text} Restarting the local API cuts off a chat in progress on this computer.` : text, sig: `${gw}|${pv}|${net}|${gwFlags}|${pvFlags}` };
+  return { gw, pv, net: gwFlags || pvFlags, text: gw ? `${text} Restarting the local API cuts off a chat in progress on this device.` : text, sig: `${gw}|${pv}|${net}|${gwFlags}|${pvFlags}` };
 }
 // The settings file couldn't be read at start (get_state.settings_unreadable, the backend's sentence):
 // the app runs in its most private state and writes nothing by itself until the person saves.
@@ -159,7 +160,7 @@ const ALWAYS = ["/ip4/0.0.0.0/tcp/4111", "/ip4/0.0.0.0/udp/4111/quic-v1"];
 const NET_MSG = {
   network_id: () => "A network name is 1 to 64 letters, digits, dots, underscores or hyphens, and doesn't start with a hyphen. Nothing was saved.",
   listen_many: () => "At most 8 extra addresses can be listed. Nothing was saved.",
-  listen_form: (x) => `“${clip(x)}” isn't an address this computer can listen on. It looks like /ip4/0.0.0.0/tcp/4111 or /ip6/::/udp/4111/quic-v1. Nothing was saved.`,
+  listen_form: (x) => `“${clip(x)}” isn't an address this device can listen on. It looks like /ip4/0.0.0.0/tcp/4111 or /ip6/::/udp/4111/quic-v1. Nothing was saved.`,
   listen_port: (x) => `“${clip(x)}” uses a port the app can't give: choose 1024 to 65535, but not 4112, 9464, 9465 or the local API port (${eff().gateway_port ?? 16527}). Nothing was saved.`,
   listen_twice: (x) => `“${clip(x)}” is listed twice, or is one the app always uses. Nothing was saved.`,
   pcp_gateway: () => "The router's address must be an IP address, like 192.168.1.1 or fe80::1. Nothing was saved.",
@@ -230,7 +231,7 @@ async function fileCmd(which, run, said, clearing = false) {
 /** The computer's own name, used when the device name is left empty. */
 async function defaultDeviceName() {
   try { const h = String((await call("device_hostname")) || "").trim(); if (h) return h; } catch { /* use the generic one */ }
-  return S.os === "mac" ? "This Mac" : "This computer";
+  return "This device";
 }
 let cancelled = null;   // the field whose edit Escape (or Enter, already saved) just ended
 // True while the screen is being repainted. Replacing a field that has the focus makes the webview
@@ -243,8 +244,10 @@ function shown(key, id) {
   // A refused edit stays in its field, under its error, until it is fixed or dropped (Escape).
   return S.prefDraft[key] != null && ((ae && ae.id === id) || fieldErr[key]) ? S.prefDraft[key] : TEXT[key].show(eff());
 }
-function textField(key, id, { ph = "", cls = "", max = 0, numeric = false } = {}) {
-  return html`<input class="inp ${cls}" type="text" id="${id}" data-bind="${"prefDraft." + key}" data-key="${key}" data-pref data-enter="prefText" value="${shown(key, id)}" placeholder="${ph}" aria-label="${ph || key}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" ${max ? html`maxlength="${max}"` : ""} ${numeric ? html`inputmode="numeric"` : ""}>`;
+// `label`: what a screen reader calls the field (else its placeholder; never the setting's own name).
+function textField(key, id, { ph = "", cls = "", max = 0, numeric = false, label = "" } = {}) {
+  const name = label || ph;
+  return html`<input class="inp ${cls}" type="text" id="${id}" data-bind="${"prefDraft." + key}" data-key="${key}" data-pref data-enter="prefText" value="${shown(key, id)}" placeholder="${ph}" ${name ? html`aria-label="${name}"` : ""} autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" ${max ? html`maxlength="${max}"` : ""} ${numeric ? html`inputmode="numeric"` : ""}>`;
 }
 /** Put the setting's own text back in a field (a rejected or dropped edit, or a tidied value). */
 function showIn(el, key) {
@@ -351,7 +354,7 @@ export function updateAsksPermission() { return (boot.system?.os || "").toLowerC
  * 2.14.1, updater.rs `install_inner`) starts msiexec and ends the app at once, before Windows asks
  * for permission; refused, msiexec stops with nothing changed (1625) and the app stays closed. The
  * plugin has no way to wait for the installer or to reopen the app when it fails. */
-export const UPDATE_PERMISSION_WORDS = "Windows then asks for permission to install it, as it installs for everyone on this computer. If permission isn't given, nothing is changed and OpenHydra stays closed: open it again to go on with this version.";
+export const UPDATE_PERMISSION_WORDS = "Windows then asks for permission to install it, as it installs for everyone on this device. If permission isn't given, nothing is changed and OpenHydra stays closed: open it again to go on with this version.";
 /** The update a Windows "Restart now" went for, kept so the next start can tell whether it installed. */
 export const UPDATE_TRIED = "oh_update_tried";
 /** At start: the update a Windows "Restart now" went for didn't install (this is still the version
@@ -517,10 +520,10 @@ function prefGeneral() {
   const keys = [[m + " K", "Search and actions"], [m + " N", "New chat"], [m + " ,", "Settings"], [m + " 1 … 9, 0", "Jump to a section, in the sidebar's order"], ["Enter", "Send"], ["Shift Enter", "New line"], ["Esc", "Close a dialog or menu"], ["↑ ↓", "Move in menus and lists"]];
   const keyRow = (k) => html`<div class="row nw"><span class="kbd">${k[0]}</span><span class="sub">${k[1]}</span></div>`;
   return html`<div class="panel pad">
-    ${setrow("Device name", "Shown in this app and when you join a private group.", textField("device_name", "pf-device", { ph: "This computer", cls: "w-m", max: 64 }), "Shown in this app, and offered as this computer's name when you join a private group.")}
+    ${setrow("Device name", "Shown in this app and when you join a private group.", textField("device_name", "pf-device", { ph: "This device", cls: "w-m", max: 64 }), "Shown in this app, and offered as this device's name when you join a private group.")}
     ${setrow("Theme", "", segAct("theme", S.theme, "setTheme", [["system", "System"], ["light", "Light"], ["dark", "Dark"]]))}
     ${setrow("Show advanced details", "Adds technical detail across the app, such as peer ids and logs.", swAct(S.adv, "toggleAdv", "", "Advanced details"), "Adds technical detail across the app: peer ids, token counts, receipts, per-request controls, and the peers, directory and logs views. Off by default.")}
-    ${setrow("Language", "The app's own text. Models answer in whatever language you write.", plannedInline(exSel(["English", "हिन्दी", "Español", "Deutsch", "日本語"], "English"), "The app is in English only today"))}
+    ${setrow("Language", "The app's own text. Models answer in whatever language you write.", plannedInline(exSel(["English", "हिन्दी", "Español", "Deutsch", "日本語"], "English"), "The app is currently in English only"))}
     ${loginRow()}
     ${setrow("Keep running when I close the window", keep ? "Sharing and your tools keep working after the window closes." : "Closing the window quits OpenHydra and stops sharing.", settingSw("keep_running_on_close", keep, "Keep running when I close the window"), keep ? `Sharing and your tools keep working. Reopen from the ${S.os === "mac" ? "Dock or menu bar" : "tray"}.` : "Closing the window quits OpenHydra. Sharing stops until you open it again.")}
     ${updateRow()}
@@ -532,14 +535,14 @@ function prefGeneral() {
 function prefIdentity() {
   if (!ident && !identBusy && Date.now() - identAt > 5000) loadIdent().then(render);
   const row = (title, desc, v) => html`<div class="setrow"><div class="sl"><b>${title}</b><div>${desc}</div><div class="mono pfid">${v?.peer_id || (ident || !identBusy ? "—" : "Reading…")}</div><div class="xs dim mono">${v?.key_file || ""}</div></div>${v?.peer_id ? copyBtn(v.peer_id) : ""}</div>`;
-  return html`<div class="panel pad col"><p class="sub">${moreLine("Your identity", "Your identity is a pair of keys on this computer. No account.", "Your identity is a pair of keys on this computer: one for sharing your models, one for chatting and joining groups. There is no account and nothing to sign in to.")}</p>
+  return html`<div class="panel pad col"><p class="sub">${moreLine("Your identity", "Your identity is a pair of keys on this device. No account.", "Your identity is a pair of keys on this device: one for sharing your models, one for chatting and joining groups. There is no account and nothing to sign in to.")}</p>
     ${setrow("Avatar", "Drawn from OpenHydra's logo. Only you see it.", html`<span class="row tight nw">${hydraAvatar(avatarSeed(), "lg")}<button class="btn sm out" data-act="avatarShuffle">Another one</button></span>`, "Drawn at random from OpenHydra's logo, for this app's sidebar. Only you see it; it isn't sent anywhere.")}
-    ${row("Sharing identity", "The id other computers see when they use your models.", ident?.sharing)}
+    ${row("Sharing identity", "The id other peers see when they use your models.", ident?.sharing)}
     ${row("Chat identity", "Used when you chat, and for private groups you join.", ident?.chat)}
     <div class="xs dim">${moreLine("Key files", "Two more key files sit beside them.", html`Two more files sit beside them: <span class="mono">gateway.key</span>, the key for the local API, and <span class="mono">desktop-control.key</span>, made the first time this app steers a rig from afar.`)}</div>
-    ${setrow("Back up my identity", "Saves both keys in one file, protected by a passphrase.", plannedInline(html`<button class="btn sm out">Back up…</button><button class="btn sm gh">Restore…</button>`, "Backing up and restoring the keys is planned"), "Saves both keys in one file protected by a passphrase. Without it, a lost computer means a new identity, and your reputation and group ownership start over.")}
-    ${setrow("Hardware key", "A device badge signed by a Mac's secure chip. Command line only today.", plannedInline(pill("Available", "ok"), "The app can't tell yet whether this computer has one"), "On an Apple silicon Mac the secure chip can sign a device badge for this computer. It is a badge of its own, not a trust level, and is switched on from the command line today.")}
-    ${setrow("Start over with a new identity", "You lose your reputation, credits and group ownership.", plannedInline(html`<button class="btn sm gh bad">Reset identity…</button>`, "Resetting the identity from the app is planned"), "You lose your reputation, your credits with each computer, and ownership of your groups.")}</div>`;
+    ${setrow("Back up my identity", "Saves both keys in one file, protected by a passphrase.", plannedInline(html`<button class="btn sm out">Back up…</button><button class="btn sm gh">Restore…</button>`, "Backing up and restoring the keys is planned"), "Saves both keys in one file protected by a passphrase. Without it, a lost device means a new identity, and your reputation and group ownership start over.")}
+    ${setrow("Hardware key", "A device badge signed by a Mac's secure chip. Command line only.", plannedInline(pill("Available", "ok"), "The app can't tell yet whether this device has one"), "On an Apple silicon Mac the secure chip can sign a device badge for this device. It is a badge of its own, not a trust level, and is switched on from the command line.")}
+    ${setrow("Start over with a new identity", "You lose your reputation, credits and group ownership.", plannedInline(html`<button class="btn sm gh bad">Reset identity…</button>`, "Resetting the identity from the app is planned"), "You lose your reputation, your credits with each peer, and ownership of your groups.")}</div>`;
 }
 
 // ── Privacy: logos hidden with "Hide this logo" (as this app recorded them) ──
@@ -551,7 +554,7 @@ function hiddenLogosRow() {
 }
 
 // ── Network: the private deployment and experimental settings ──
-const PUBLIC_OFF_WARNING = "This computer is off OpenHydra's public network: it reaches only your own bootstrap servers and, if local discovery is on, computers on your local network. No OpenHydra relays or downloads. Update checks still go to dl.openhydra.co unless you turn off automatic checks (Settings › General). Public models disappear from this computer's lists.";
+const PUBLIC_OFF_WARNING = "This device is off OpenHydra's public network: it reaches only your own bootstrap servers and, if local discovery is on, peers on your local network. No OpenHydra relays or downloads. Update checks still go to dl.openhydra.co unless you turn off automatic checks (Settings › General). Public models disappear from this device's lists.";
 // The chosen key and allow-list files, as the backend reads them now (network_files): never a path typed here.
 let files = null, filesAt = 0, filesBusy = false, filesErr = "", fileBusy = "";
 function wantFiles(force = false) {
@@ -565,48 +568,48 @@ function keyLine(pub) {
   if (filesErr) return html`<div class="said bad">Couldn't read which files are chosen: ${filesErr}</div>`;
   if (!files) return html`<div class="said">Reading…</div>`;
   const k = files.network_key;
-  if (!k) return html`<div class="said">No key: any computer using your bootstrap servers can connect.</div>`;
+  if (!k) return html`<div class="said">No key: any peer using your bootstrap servers can connect.</div>`;
   if (k.error) return html`<div class="said bad">Can't use <span class="mono pfid">${k.path}</span>: ${k.error}. In a private deployment the local API and sharing won't start until you fix it or stop using it.</div>`;
-  return html`<div class="said">Using <span class="mono pfid">${k.path}</span>${k.fingerprint ? html`, fingerprint <span class="mono">${k.fingerprint}</span>` : ""}. Computers on the same network show the same fingerprint.${usedOnly(pub)}</div>`;
+  return html`<div class="said">Using <span class="mono pfid">${k.path}</span>${k.fingerprint ? html`, fingerprint <span class="mono">${k.fingerprint}</span>` : ""}. Peers on the same network show the same fingerprint.${usedOnly(pub)}</div>`;
 }
 function peersLine(pub) {
   if (filesErr || !files) return "";
   const a = files.allow_peers;
-  if (!a) return html`<div class="said">No list: computers aren't limited this way.</div>`;
+  if (!a) return html`<div class="said">No list: peers aren't limited this way.</div>`;
   if (a.error) return html`<div class="said bad">Can't use <span class="mono pfid">${a.path}</span>: ${a.error}. In a private deployment the local API and sharing won't start until you fix it or stop using it.</div>`;
-  return html`<div class="said">${a.peers == null ? "A list" : plural(a.peers, "computer")} in <span class="mono pfid">${a.path}</span>.${usedOnly(pub)}</div>`;
+  return html`<div class="said">${a.peers == null ? "A list" : plural(a.peers, "peer")} in <span class="mono pfid">${a.path}</span>.${usedOnly(pub)}</div>`;
 }
 function privatePanel(s, pub) {
   const k = files?.network_key, a = files?.allow_peers, fb = (w) => (fileBusy === w ? html`disabled` : "");
   return html`<div class="panel pad col pfprivate"><h3>Private deployment</h3>
-    ${pub ? note("info", "info", html`<b>Applies only when the public network is off.</b> On the public network these are kept but not used.`) : note("warn", "lock", html`<b>In force now:</b> the public network is off.`)}
+    ${pub ? note("info", "info", html`<b>Applies only when the public network is off.</b>`, "", "On the public network these are kept but not used.", "prefs.private.applies-note") : note("warn", "lock", html`<b>In force now:</b> the public network is off.`)}
     <div>
-    ${setrow("Network name", "Only computers with the same name and bootstrap servers count as yours.", html`<div class="col tight">${textField("network_id", "pf-netid", { ph: "for example acme-internal", cls: "w-m mono", max: 64 })}</div>`, "Only computers using the same name and the same bootstrap servers count as your network. Computers on your local network with another name are disconnected. On its own it doesn't take this computer off the public network.", warn("On its own it doesn't take this computer off the public network."))}
+    ${setrow("Network name", "Only peers with the same name and bootstrap servers count as yours.", html`<div class="col tight">${textField("network_id", "pf-netid", { ph: "for example acme-internal", cls: "w-m mono", max: 64 })}</div>`, "Only peers using the same name and the same bootstrap servers count as your network. Peers on your local network with another name are disconnected. On its own it doesn't take this device off the public network.", warn("On its own it doesn't take this device off the public network."))}
     ${fieldNote("network_id")}
-    ${setrow("Network key", "Only computers holding the same key file can connect at all.",
+    ${setrow("Network key", "Only peers holding the same key file can connect at all.",
       html`<span class="row tight nw"><button class="btn sm out" data-act="netKeyMake" ${fb("key")}>Make a key…</button><button class="btn sm gh" data-act="netKeyLoad" ${fb("key")}>Load…</button>${k ? html`<button class="btn sm gh bad" data-act="netFileClear" data-arg="network_key" ${fb("key")}>Stop using it…</button>` : ""}</span>`,
-      "Only computers holding the same key file can connect at all. While a key is used, QUIC and local discovery are off and the network never contacts OpenHydra's servers. Update checks still go to dl.openhydra.co unless automatic checks are off. Every computer of the deployment needs a copy of the same file; anyone who has it can join, and losing it loses access.",
+      "Only peers holding the same key file can connect at all. While a key is used, QUIC and local discovery are off and the network never contacts OpenHydra's servers. Update checks still go to dl.openhydra.co unless automatic checks are off. Every device of the deployment needs a copy of the same file; anyone who has it can join, and losing it loses access.",
       html`${warn("Anyone who has the file can join, and losing it loses access.")}${keyLine(pub)}`)}
-    ${setrow("Only these computers may connect", "Every computer not in the file, except bootstrap servers, is refused.",
+    ${setrow("Only these peers may connect", "Every peer not in the file, except bootstrap servers, is refused.",
       html`<span class="row tight nw"><button class="btn sm out" data-act="netPeersLoad" ${fb("peers")}>Choose file…</button>${a ? html`<button class="btn sm gh bad" data-act="netFileClear" data-arg="allow_peers" ${fb("peers")}>Stop using it…</button>` : ""}</span>`,
-      "A file of peer ids, one per line. Every computer not listed, except your bootstrap servers, is refused, in both directions, for sharing and for chat.", peersLine(pub))}
-    ${setrow("Allow members of my groups automatically", "Only computers in your groups may connect; everyone else is refused.", settingSw("allow_swarm_peers", !!s.allow_swarm_peers, "Allow members of my groups automatically"), "Only computers in your groups may connect: members of groups you own, owners of groups you belong to, providers of cards you added, and your own other helper. Everyone else is refused, for sharing and for chat. On a computer that only belongs to a group, other members can't connect to it: leave this off there.", warn("On a computer that only belongs to a group, other members can't connect to it: leave this off there."))}
+      "A file of peer ids, one per line. Every peer not listed, except your bootstrap servers, is refused, in both directions, for sharing and for chat.", peersLine(pub))}
+    ${setrow("Only peers in my groups may connect", "Only peers in your groups may connect; everyone else is refused.", settingSw("allow_swarm_peers", !!s.allow_swarm_peers, "Only peers in my groups may connect"), "Only peers in your groups may connect: members of groups you own, owners of groups you belong to, providers of cards you added, and this app's own other side (sharing and chat each connect on their own). Everyone else is refused, for sharing and for chat. On a device that only belongs to a group, other members can't connect to it: leave this off there.", warn("On a device that only belongs to a group, other members can't connect to it: leave this off there."))}
     </div></div>`;
 }
 function experimentalPanel(s) {
   return html`<div class="panel pad col"><h3>Experimental</h3>
     <div>
-    ${setrow("Listen on", "Extra addresses for sharing, besides port 4111. One per line.", html`<textarea class="ta mono w-m" id="pf-listen" data-bind="prefDraft.listen_extra" data-key="listen_extra" data-pref rows="2" placeholder="/ip6/::/tcp/4111" aria-label="Listen on" autocapitalize="off" autocorrect="off" spellcheck="false" ${fieldErr.listen_extra ? html`aria-invalid="true"` : ""}>${shown("listen_extra", "pf-listen")}</textarea>`, "For sharing, in addition to port 4111. One address per line. An address on a public interface can be reached from the internet if your router lets it through.", warn("An address on a public interface can be reached from the internet if your router lets it through."))}
+    ${setrow("Listen on", "Extra addresses for sharing, besides port 4111. One per line.", html`<textarea class="ta mono w-m" id="pf-listen" data-bind="prefDraft.listen_extra" data-key="listen_extra" data-pref rows="2" placeholder="/ip4/0.0.0.0/tcp/4200" aria-label="Listen on" autocapitalize="off" autocorrect="off" spellcheck="false" ${fieldErr.listen_extra ? html`aria-invalid="true"` : ""}>${shown("listen_extra", "pf-listen")}</textarea>`, "For sharing, in addition to port 4111. One address per line. An address on a public interface can be reached from the internet if your router lets it through.", warn("An address on a public interface can be reached from the internet if your router lets it through."))}
     ${fieldNote("listen_extra")}
-    ${setrow("Ask the router to allow incoming IPv6", "Asks your router to open sharing ports to IPv6 connections from anyone.", textField("pcp_gateway", "pf-pcp", { ph: "Router address, e.g. 192.168.1.1", cls: "w-m mono", max: 45 }), "Asks your router (PCP) to open the sharing ports to incoming IPv6 connections from anyone. It only helps when sharing also listens on IPv6: add /ip6/::/tcp/4111 under Listen on. Leave it empty to not ask.")}
+    ${setrow("Ask the router to allow incoming IPv6", "Asks your router to open sharing ports to IPv6 connections from anyone.", textField("pcp_gateway", "pf-pcp", { ph: "Router address, e.g. 192.168.1.1", cls: "w-m mono", max: 45 }), "Asks your router (PCP) to open the sharing ports to incoming IPv6 connections from anyone. Leave it empty to not ask.")}
     ${fieldNote("pcp_gateway")}
-    ${setrow("Connection reversal", "Dials a computer's public address directly when only a relay links you.", settingSw("connection_reversal", !!s.connection_reversal, "Connection reversal"), "Experimental. When only a relay links you to a computer that has a public address, dials that address directly.")}
+    ${setrow("Connection reversal", "Dials a peer's public address directly when only a relay links you.", settingSw("connection_reversal", !!s.connection_reversal, "Connection reversal"), "Experimental. When only a relay links you to a peer that has a public address, dials that address directly.")}
     </div></div>`;
 }
 
 // ── Network: OpenHydra's relay servers, and checking the bootstrap servers ──
-const PEER_RELAY_WHY = "Other computers can't find relays run by people yet, so turning this on would use your bandwidth without helping anyone.";
-const RELAYS_OFF_WARNING = "Without OpenHydra's relays, a computer behind a home router can only be reached directly: if your router doesn't open a port for it (UPnP), you have no reachable IPv6 address, or the other computer isn't on your local network, nobody outside can use the models you share, and invites to or renewals of your private groups from outside wait until a direct connection works. Chatting still reaches the network, but only computers that can be dialled directly can answer you (most home computers can't): fewer models, or none, may be available. Your own relay servers, added as bootstrap servers, are still used.";
+const PEER_RELAY_WHY = "Other peers can't find relays run by people yet, so turning this on would use your bandwidth without helping anyone.";
+const RELAYS_OFF_WARNING = "Without OpenHydra's relays, a device behind a home router can only be reached directly: if your router doesn't open a port for it (UPnP), you have no reachable IPv6 address, or the other peer isn't on your local network, nobody outside can use the models you share, and invites to or renewals of your private groups from outside wait until a direct connection works. Chatting still reaches the network, but only peers that can be dialled directly can answer you (most peers at home can't): fewer models, or none, may be available. Your own relay servers, added as bootstrap servers, are still used.";
 function relayRow(s, pub) {
   const on = s.openhydra_relays !== false;
   // Off: what that does now stays in view, shortened; the whole warning (also the confirmation's) is behind More.
@@ -619,7 +622,7 @@ function relayRow(s, pub) {
 const boots = { busy: false, rows: null, error: "" };
 const BOOT_ERRORS = [
   [/took too long/i, "The check took too long and was stopped. Try again in a moment."],
-  [/binary not found/i, "The check couldn't run: OpenHydra's helper program is missing. Reinstalling OpenHydra puts it back."],
+  [/binary not found/i, "The check couldn't run: a program that comes with OpenHydra is missing. Reinstalling OpenHydra puts it back."],
   [/answer couldn't be read/i, "The check ran, but its answer couldn't be read."],
 ];
 const bootsError = (e) => (BOOT_ERRORS.find(([rx]) => rx.test(String(e))) || [0, "The check couldn't run. Try again, or export the logs from Advanced to see why."])[1];
@@ -643,10 +646,10 @@ function bootsResult() {
 // ── Network ──
 /** Which bootstrap servers the app starts its network side with (desktop main.rs: effective_bootstraps, public_relays_arg). */
 function bootstrapWords(pub, builtin, own) {
-  if (!pub) return "This is a private deployment: only the servers listed here are used (never OpenHydra's own), and computers on your local network.";
+  if (!pub) return "This is a private deployment: only the servers listed here are used (never OpenHydra's own), and peers on your local network.";
   if (builtin) return `On the public network these are added to OpenHydra's own (${plural(builtin, "address", "addresses")} built into this version).`;
-  if (own) return "This version has no bootstrap server built in, so only the ones listed here are used, and computers on your local network.";
-  return "This version has no bootstrap server built in and none is listed, so only computers on your local network are found: OpenHydra's public servers and relays aren't used. Add a server here to join a wider network.";
+  if (own) return "This version has no bootstrap server built in, so only the ones listed here are used, and peers on your local network.";
+  return "This version has no bootstrap server built in and none is listed, so only peers on your local network are found: OpenHydra's public servers and relays aren't used. Add a server here to join a wider network.";
 }
 /** When the running network side uses bootstrap servers that the settings say it shouldn't (it started with another setup). */
 function bootstrapsRunning(pub, builtin, own) {
@@ -654,7 +657,7 @@ function bootstrapsRunning(pub, builtin, own) {
   if (!n || !ids.length || (pub ? builtin + own : own)) return "";
   const connected = new Set((n.peers || []).map((p) => p.peer_id)), up = ids.filter((id) => connected.has(id)).length;
   const sharingOn = !!state?.provider?.status?.running;
-  return note("warn", "info", html`<b>Right now this computer still uses ${plural(ids.length, "bootstrap server")}</b> (${up} connected; Network, Health lists them). Its network side was started with an earlier setup and keeps it until it restarts. Restart the local API${sharingOn ? " and sharing" : ""} to apply the list above.`, restartNowBtn());
+  return note("warn", "info", html`<b>Right now this device still uses ${plural(ids.length, "bootstrap server")}</b> (${up} connected; Network, Health lists them). Restart the local API${sharingOn ? " and sharing" : ""} to apply the list above.`, restartNowBtn(), "Its network side was started with an earlier setup and keeps it until it restarts.", "prefs.network.boots-running");
 }
 function prefNetwork() {
   const s = eff(), pub = s.public_network !== false, n = restartNeeds(), lan = s.lan_discovery !== false;
@@ -665,17 +668,17 @@ function prefNetwork() {
   const own = (s.bootstraps || []).filter((b) => String(b).trim()).length;
   return html`${n ? note("warn", "redo", html`<b>Restart needed.</b> ${n.text}${netAsk ? html` <b>${askWords()}</b>` : ""}`, restartNowBtn(n)) : ""}
    <div class="panel pad">
-    ${setrow("Local API port", html`Where your tools reach OpenHydra on this computer${tech(html`: <span class="mono">127.0.0.1:&lt;port&gt;/v1</span>`)}.`, textField("gateway_port", "pf-port", { cls: "w-s mono", max: 5, numeric: true }), html`Where your tools reach OpenHydra on this computer${tech(html`: <span class="mono">127.0.0.1:&lt;port&gt;/v1</span>`)}. Restart the local API (below) to apply a change.`)}
+    ${setrow("Local API port", html`Where your tools reach OpenHydra on this device${tech(html`: <span class="mono">127.0.0.1:&lt;port&gt;/v1</span>`)}.`, textField("gateway_port", "pf-port", { cls: "w-s mono", max: 5, numeric: true, label: "Local API port" }), html`Where your tools reach OpenHydra on this device${tech(html`: <span class="mono">127.0.0.1:&lt;port&gt;/v1</span>`)}. Restart the local API (below) to apply a change.`)}
     ${setrow("Use OpenHydra's public network", "Off is for a private deployment: your own servers and local network only.", settingSw("public_network", pub, "Public network"),
-      html`Off is for a private deployment: only your own bootstrap servers and computers on your local network, no OpenHydra relays, and no downloads from Hugging Face unless you allow them. Update checks still go to dl.openhydra.co unless automatic checks are off. A computer that is on both networks can still tell yours about public ones.${pub ? "" : html`<div class="said bad">${PUBLIC_OFF_WARNING}</div>`}`,
-      html`${warn("A computer that is on both networks can still tell yours about public ones.")}${pub ? "" : said("Off now: only your own bootstrap servers and your local network are used.", true)}`)}
-    ${setrow("Find computers on my local network", lan ? "Finds computers on the same Wi-Fi. They learn its peer id and addresses." : "Off: computers on the same Wi-Fi are found only through bootstrap servers.", settingSw("lan_discovery", lan, "Find computers on my local network"), lan ? "Connects at once to other OpenHydra computers on the same Wi-Fi. They learn this computer's peer id and addresses." : "Off: computers on the same Wi-Fi are found only through the bootstrap servers.", lan ? "" : warn("On, they learn this computer's peer id and addresses."))}
-    ${setrow("Help other computers connect through mine", "Acts as a relay for people behind strict routers.", plannedInline(exSw(!!s.peer_relay, "Relay for others"), PEER_RELAY_WHY), `Acts as a temporary relay for people behind strict routers. Uses some bandwidth, never sees their chats. ${PEER_RELAY_WHY}`)}
+      html`Off is for a private deployment: only your own bootstrap servers and peers on your local network, no OpenHydra relays, and no downloads from Hugging Face unless you allow them. Update checks still go to dl.openhydra.co unless automatic checks are off. A peer that is on both networks can still tell this device about public peers.${pub ? "" : html`<div class="said bad">${PUBLIC_OFF_WARNING}</div>`}`,
+      html`${warn("A peer that is on both networks can still tell this device about public peers.")}${pub ? "" : said("Off now: only your own bootstrap servers and your local network are used.", true)}`)}
+    ${setrow("Find peers on my local network", lan ? "Finds peers on the same Wi-Fi. They learn its peer id and addresses." : "Off: peers on the same Wi-Fi are found only through bootstrap servers.", settingSw("lan_discovery", lan, "Find peers on my local network"), lan ? "Connects at once to other OpenHydra peers on the same Wi-Fi. They learn this device's peer id and addresses." : "Off: peers on the same Wi-Fi are found only through the bootstrap servers.", lan ? "" : warn("On, they learn this device's peer id and addresses."))}
+    ${setrow("Help other peers connect through this device", "Acts as a relay for people behind strict routers.", plannedInline(exSw(!!s.peer_relay, "Relay for others"), PEER_RELAY_WHY), `Acts as a temporary relay for people behind strict routers. Uses some bandwidth, never sees their chats. ${PEER_RELAY_WHY}`)}
     ${relayRow(s, pub)}
    </div>
    <div class="panel pad col"><div class="row"><h3 class="grow">Bootstrap servers</h3><button class="btn sm gh" data-act="checkBoots" title="Checks the saved list" ${boots.busy ? html`disabled` : ""}>${boots.busy ? html`<span class="spin"></span>Checking…` : "Check they answer"}</button></div>
-    <span class="sm sub">${moreLine("Bootstrap servers", "The first computers this one talks to, to find the rest. One per line.", `The first computers this one talks to, to find the rest. One address per line. ${bootstrapWords(pub, builtin, own)}`)}</span>
-    ${pub && !builtin && !own ? html`<span class="xs pfwarn">Only computers on your local network are found: add a server to join a wider network.</span>` : ""}
+    <span class="sm sub">${moreLine("Bootstrap servers", "The first servers this device talks to, to find the rest. One per line.", `The first servers this device talks to, to find the rest. One address per line. ${bootstrapWords(pub, builtin, own)}`)}</span>
+    ${pub && !builtin && !own ? html`<span class="xs pfwarn">Only peers on your local network are found: add a server to join a wider network.</span>` : ""}
     ${bootstrapsRunning(pub, builtin, own)}
     <textarea class="ta mono" id="pf-boots" data-bind="prefDraft.bootstraps" data-key="bootstraps" data-pref rows="3" placeholder="/dns4/bootstrap-us.openhydra.co/tcp/4001/p2p/12D3KooW…" aria-label="Bootstrap servers" autocapitalize="off" autocorrect="off" spellcheck="false" ${fieldErr.bootstraps ? html`aria-invalid="true"` : ""}>${bootsText}</textarea>
     ${fieldNote("bootstraps")}
@@ -692,44 +695,51 @@ function prefSharing() {
   const found = engines.map((e) => `${e.label} ${e.url}`).join(" · ");
   const address = auto
     ? html`<input class="inp w-m mono" id="pf-engaddr" disabled value="${found || "detected automatically"}" aria-label="Engine address">`
-    : textField("engine_endpoint", "pf-engaddr", { cls: "w-m mono", ph: ENGINE_ENDPOINTS[kind] || "http://127.0.0.1:…" });
+    : textField("engine_endpoint", "pf-engaddr", { cls: "w-m mono", ph: ENGINE_ENDPOINTS[kind] || "http://127.0.0.1:…", label: "Engine address" });
   return html`<div class="panel pad">
     ${setrow("Engine", html`Which app OpenHydra shares models from. Set them up under <button class="lnk" data-act="go" data-arg="engines">Engines</button>.`,
       html`<select class="sel auto" id="pf-engine" data-change="prefEngine" aria-label="Engine">${ENGINES.map(([v, l]) => option(v, l, kind))}</select>`,
       html`Which app OpenHydra shares models from. The built-in Mac engine is not offered here yet. Install and start engines under <button class="lnk" data-act="go" data-arg="engines">Engines</button>.`)}
-    ${setrow("Engine address", auto ? (found ? "Found automatically, for every running engine." : "Found automatically. No engine is running now.") : "Change it only if your engine runs on another port or computer.", address,
-      auto ? (found ? "Found automatically; every running engine is shared from its own address." : "") : "Leave it as is unless your engine runs on another port or computer. A new address asks “Change network settings?” first.")}
-    ${setrow("Start the engine if it is not running", "Starts Ollama or LM Studio when OpenHydra opens.", settingSw("engine_autostart", !!s.engine_autostart, "Autostart"), "Ollama and LM Studio can be started for you. Applies the next time OpenHydra opens.")}
+    ${setrow("Engine address", auto ? (found ? "Found automatically, for every running engine." : "Found automatically. No engine is running now.") : "Change it only if your engine runs on another port or device.", address,
+      auto ? (found ? "Found automatically; every running engine is shared from its own address." : "") : "Leave it as is unless your engine runs on another port or device. A new address asks “Change network settings?” first.")}
+    ${setrow("Start the engine if it is not running", "Starts Ollama or LM Studio when sharing starts and no engine is answering.", settingSw("engine_autostart", !!s.engine_autostart, "Autostart"), "Ollama and LM Studio can be started for you. Applies the next time sharing starts.")}
     ${setrow("Resume sharing when OpenHydra opens", "If you were sharing when you last quit, sharing starts again by itself.", settingSw("resume_on_launch", s.resume_on_launch !== false, "Resume"))}
     ${setrow("Allow authenticity checks", "Lets others test that your engine runs the model it claims.", settingSw("authenticity_checks", !!s.authenticity_checks, "Checks"), "Lets other people's apps test that your engine runs the model it claims, by scoring short test texts (at most 2 at once). Passing raises your trust level. Applies the next time you start sharing.")}
-    ${tech(html`${setrow("Tell the network I'm here every", "How often it re-announces what it shares: 30 to 140 seconds.", html`<span class="row tight nw">${textField("reannounce_secs", "pf-reannounce", { cls: "w-s mono", max: 3, numeric: true })}<span class="sm sub">seconds</span></span>`, "How often this computer re-announces what it shares, in seconds: 30 to 140. The usual is 120.")}${fieldNote("reannounce_secs")}`)}
+    ${tech(html`${setrow("Tell the network I'm here every", "How often it re-announces what it shares: 30 to 140 seconds.", html`<span class="row tight nw">${textField("reannounce_secs", "pf-reannounce", { cls: "w-s mono", max: 3, numeric: true, label: "How often to tell the network I'm here, in seconds" })}<span class="sm sub">seconds</span></span>`, "How often this device re-announces what it shares, in seconds: 30 to 140. The usual is 120.")}${fieldNote("reannounce_secs")}`)}
     ${setrow("Restart sharing", "Applies engine changes. Requests in progress are cut off.", html`<button class="btn sm out" data-act="restartSharing" ${busy.share ? html`disabled` : ""}>${busy.share ? "Restarting…" : "Restart"}</button>`, "Applies engine and authenticity-check changes. Requests in progress are cut off.")}
     ${setrow("Reset sharing choices", "Forgets which models you share and with whom.", html`<button class="btn sm gh bad" data-act="resetShare">Reset…</button>`, "Forgets which models you share and with whom. Nothing is deleted from the engine.")}
    </div>${note("", "share", html`Limits, schedule, staying awake and what requests to accept are under <b>Share models</b>.`, html`<button class="btn sm out" data-act="go" data-arg="share|shareTab=limits">Open limits</button>`)}`;
 }
 
 // ── Trust and safety ──
+// The computers blocked here: the same list, and the same Unblock, as Network › Peers.
+const blockShort = (p) => (p && p.length > 14 ? `${p.slice(0, 4)}…${p.slice(-6)}` : p || "—");
+function blockedRow() {
+  const list = blockedPeers();
+  const rows = list.length ? html`<div class="col tight" style="margin-top:6px">${list.map((id) => html`<div class="row nw"><span class="mono grow" title="${id}">${blockShort(id)}</span><button class="btn sm out" data-act="peerUnblock" data-arg="${id}">Unblock</button></div>`)}</div>` : "";
+  return setrow("Blocked peers", "Never used for your questions, and never answered.", list.length ? html`<span class="sm sub">${plural(list.length, "peer")}</span>` : html`<span class="sm sub">None</span>`, "They are never used for your questions and your device won't answer them. Block one from an answer's details in Chat, or from its row on Network › Peers (with advanced details on).", rows);
+}
 function prefTrust() {
   const s = eff(), floor = s.min_authenticity || "off", tok = tokenizerDownloadsOn(s);
   // A saved "A2" (offered by an unreleased build) is used as "Trusted": this app can't run the model checks it needs.
   const cur = floor === "A2" ? "A1" : floor;
   const axes = [["Authenticity", "Is it the model it claims?", ["Their word", "Reputation", "Model checked", "Hardware proof"]], ["Privacy", "Who can read my question?", ["The provider can", "Attested app", "Owner can't read"]], ["Payment", "Is the bill honest?", ["Credits only", "Receipts checked", "Settled on chain"]]];
   return html`<div class="panel pad">
-    ${setrow("Only use trusted computers", "Skips computers with no track record with you. Fewer models at first.",
-      html`<select class="sel auto" id="pf-floor" data-change="prefFloor" aria-label="Only use trusted computers">${option("off", "Off", cur)}${option("A1", "Trusted or better", cur)}<option disabled>Verified model or better (later)</option></select>`,
-      "Skips computers your app has no track record with. Fewer models will be available at first; if no computer qualifies, a request fails and says so. Applies the next time the local API starts.")}
-    ${floor === "A2" ? note("warn", "info", "“Verified model” needs model checks this app can't run for every model yet. Until it can, “Trusted” is used instead.") : ""}
-    ${tech(setrow("When a computer is below that level", "The app always refuses today. “Use it, and tell me” is command-line only.", plannedInline(exSeg(["Refuse", "Use it, and tell me"], 0), "Command-line only today")))}
-    ${setrow("Check providers with my own requests", "Sometimes sends one of your questions to a second computer to compare.", settingSw("audit_replay", !!s.audit_replay, "Check providers with my own requests"), html`Now and then your app sends one of your questions to a second computer and compares the answers. <b>That second computer sees the question too.</b> Off uses made-up test questions instead. Only questions sent with temperature 0 to public models are used, never a private group's. Applies the next time the local API starts.`, warn(html`<b>That second computer sees the question too.</b>`))}
+    ${setrow("Only use trusted peers", "Skips peers with no track record with you. Fewer models at first.",
+      html`<select class="sel auto" id="pf-floor" data-change="prefFloor" aria-label="Only use trusted peers">${option("off", "Off", cur)}${option("A1", "Trusted or better", cur)}${hidePlanned() ? "" : html`<option disabled>Verified model or better (later)</option>`}</select>`,
+      "Skips peers your app has no track record with. Fewer models will be available at first; if no peer qualifies, a request fails and says so. Applies the next time the local API starts.")}
+    ${floor === "A2" ? note("warn", "info", "“Trusted” is used in place of “Verified model” for now.", "", "“Verified model” needs model checks this app can't run for every model yet. Until it can, “Trusted” is used instead.", "prefs.trust.a2-note") : ""}
+    ${tech(setrow("When a peer is below that level", "Currently always refused. “Use it, and tell me” is command-line only.", plannedInline(exSeg(["Refuse", "Use it, and tell me"], 0), "Command-line only")))}
+    ${setrow("Check providers with my own requests", "Sometimes sends one of your questions to a second peer to compare.", settingSw("audit_replay", !!s.audit_replay, "Check providers with my own requests"), html`Now and then your app sends one of your questions to a second peer and compares the answers. <b>That second peer sees the question too.</b> Off uses made-up test questions instead. Only questions sent with temperature 0 to public models are used, never a private group's. Applies the next time the local API starts.`, warn(html`<b>That second peer sees the question too.</b>`))}
     ${setrow("Check billed token counts", "Recounts what a provider charges for, and corrects it.", settingSw("tokdl", tok, "Check billed token counts"), "Recounts what a provider charges for, and corrects it. The switch decides whether a model's word-list may be fetched from Hugging Face the first time, which tells Hugging Face that you use that model; off, only word-lists already here are used. In a private deployment it starts off. Applies the next time the local API starts.", warn("On, a model's word-list may be fetched from Hugging Face, which tells it you use that model."))}
-    ${setrow("Ask computers to prove their hardware", "Shows a device badge beside computers that answer. Command line only.", plannedInline(exSw(false, "Hardware proof"), "Command-line only today"), "Shows a device badge beside computers that answer. It is for your information: it changes neither which computer is chosen nor its trust level. Command-line only today.")}
+    ${setrow("Ask peers to prove their hardware", "Shows a device badge beside peers that answer. Command line only.", plannedInline(exSw(false, "Hardware proof"), "Command-line only"), "Shows a device badge beside peers that answer. It is for your information: it changes neither which peer is chosen nor its trust level. Command-line only.")}
    </div>
    ${planned(html`<div class="panel pad col"><h3>How much is proven about an answer</h3><span class="sm sub">Three separate questions. Set the least you will accept for each; replies show what was reached.</span>
     ${axes.map((r) => html`<div class="setrow"><div class="sl"><b>${r[0]}</b><div>${r[1]}</div></div>${exSeg(r[2], 0)}</div>`)}
-    <span class="xs dim">“Owner can't read” protects against the machine's owner and outsiders, not against a tampered build of the app. There is no hardware proof for image, audio or video models.</span></div>`, "Choosing a level for each isn't built yet")}
+    <span class="xs dim">“Owner can't read” protects against the peer's owner and outsiders, not against a tampered build of the app. There is no hardware proof for image, audio or video models.</span></div>`, "Choosing a level for each isn't built yet")}
    <div class="panel pad">
     ${setrow("Show uncensored models", "They are listed by name and marked.", plannedInline(exSw(false, "Uncensored"), "Hiding and marking uncensored models is planned"))}
-    ${setrow("Computers you blocked", "Never used for your questions, and never answered.", plannedInline(html`<span class="sm sub">None</span>`, "Blocking a computer is planned"), "They are never used for your questions and your computer won't answer them.")}
+    ${blockedRow()}
     ${setrow("Acceptable use policy", "What the network may and may not be used for.", plannedInline(html`<button class="btn sm out">Read it ${ic("ext", "sm")}</button>`, "The policy page isn't published yet"))}</div>`;
 }
 
@@ -741,7 +751,7 @@ function prefTrust() {
 function channelsRow(pub) {
   const c = channelSettingsNow() || {}, on = !!c.enabled;
   const why = on
-    ? "To pay for priced answers and be paid for yours: the app, the local API and sharing read the Solana network and send channel transactions through this address. It learns this computer's wallet address and its channels, never your questions." + (pub ? "" : " This connection goes outside your private deployment.")
+    ? "To pay for priced answers and be paid for yours: the app, the local API and sharing read the Solana network and send channel transactions through this address. It learns this device's wallet address and its channels, never your questions." + (pub ? "" : " This connection goes outside your private deployment.")
     : "Only while payment channels are on (Wallet › Payment channels). Off now: nothing is sent.";
   return ["Payment channels", rpcHost(c.rpc || "https://api.devnet.solana.com"), on ? "It learns your wallet address and channels, never your questions." : "Only while payment channels are on. Off now: nothing is sent.", why, html`<span class="row tight nw">${on ? pill("On", "ok") : pill("Off")}<button class="btn sm gh" data-act="modal" data-arg="chset">Settings</button></span>`, on && !pub ? warn("This connection goes outside your private deployment.") : ""];
 }
@@ -754,49 +764,51 @@ function keptWords() {
   const b = k.bytes, size = b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1e3))} KB`;
   return `${plural(k.n, "result")}, ${size}.`;
 }
-const KEEP_FULL = "Pictures, sound and clips you make in Create are kept in OpenHydra's own folder on this computer, so they are still there after you quit. Nothing is sent anywhere. Off: nothing new is kept, and what is there stays until you delete it, one at a time in Create or all at once here. One result can be up to 48 MiB; all together up to 2 GB and 5,000 results.";
+const KEEP_FULL = "Pictures, sound and clips you make in Create are kept in OpenHydra's own folder on this device, so they are still there after you quit. Nothing is sent anywhere. Off: nothing new is kept, and what is there stays until you delete it, one at a time in Create or all at once here. One result can be up to 48 MiB; all together up to 2 GB and 5,000 results.";
 function prefPrivacy() {
   const s = eff(), pub = s.public_network !== false, tok = tokenizerDownloadsOn(s), keepOn = s.keep_created !== false;
   if (!keptNow().state) loadKept();
   const always = pill("Always");
   const rows = [
-    ["Your questions", "The computer that answers", "So it can answer. It can read them.", "", always],
-    ["Your network address and peer id", "Computers you connect to", "Bootstrap servers, relays and the computers you talk to see them.", "Needed to connect at all: bootstrap servers, relays and the computers you talk to see them.", always],
+    ["Your questions", "The peer that answers", "So it can answer. It can read them.", "", always],
+    ["Your network address and peer id", "Peers you connect to", "Bootstrap servers, relays and the peers you talk to see them.", "Needed to connect at all: bootstrap servers, relays and the peers you talk to see them. Over IPv6 the address can belong to this device alone rather than to your whole household, so the app announces only the temporary IPv6 address your system changes from time to time.", always],
     ["Model word-lists (tokenizers)", "huggingface.co", "To recount bills. It learns which models you use, never your questions.", "To recount what providers bill. It learns which models you use, never your questions.", swAct(tok, "prefToggle", "tokdl", "Model word-lists (tokenizers)")],
-    ["Signed lists: OpenHydra's own computers, and model word-lists", "dl.openhydra.co", "A few times a day, never in a private deployment.", "So a new user has somewhere to start, and bills can be recounted. Fetched a few times a day, never in a private deployment. The switch is new.", plannedInline(exSw(pub, "Signed lists"), "Follows the public network switch today")],
+    ["Signed lists: OpenHydra's own servers, and model word-lists", "dl.openhydra.co", "A few times a day, never in a private deployment.", "So a new user has somewhere to start, and bills can be recounted. Fetched a few times a day, never in a private deployment.", plannedInline(exSw(pub, "Signed lists"), "Currently follows the public network switch")],
     // Owner, 11 Dec 2026: update checks run in a private deployment too, and this row says so (in view).
     ["Update checks", "dl.openhydra.co", "Hourly when automatic checks are on, and when you press Check now.", "To see if a new version exists: hourly when automatic checks are on (Settings › General), and when you press Check now." + (pub ? "" : " In a private deployment too: this is a connection outside it, to dl.openhydra.co. Turn off automatic checks to stop it; Check now then asks only when you press it."), swAct(s.auto_update_check !== false, "prefToggle", "auto_update_check", "Automatic update checks"), pub ? "" : warn("In a private deployment too: a connection outside it.")],
-    ["Model logos", "huggingface.co, cdn-avatars.huggingface.co", pub ? "To show who made a model. Hugging Face learns whose models you see." : "Never fetched in a private deployment.", pub ? "To show who made or packaged a model. Logos come from Hugging Face: for models on this computer, from the repository they were downloaded from; for models on other computers and on cards, from the source those computers state, and only for organisations with at least 1,000 followers (Hugging Face is asked once for that number). huggingface.co learns which organisations' models you see, never your questions or your files. The coding tools' logos come with the app and contact nothing." : "To show which company made a model. Never fetched in a private deployment; logos already on this computer are still shown. The coding tools' logos come with the app and contact nothing.", swAct(s.model_logos !== false, "prefToggle", "model_logos", "Model logos")],
+    ["Model logos", "huggingface.co, cdn-avatars.huggingface.co", pub ? "To show who made a model. Hugging Face learns whose models you see." : "Never fetched in a private deployment.", pub ? "To show who made or packaged a model. Logos come from Hugging Face: for models on this device, from the repository they were downloaded from; for models on other peers and on cards, from the source those peers state; in Models › Discover, from the organisation each listed repository is under. For those two, only organisations with at least 1,000 followers (Hugging Face is asked once for that number). huggingface.co learns which organisations' models you see, never your questions or your files. The coding tools' logos come with the app and contact nothing." : "To show which company made a model. Never fetched in a private deployment; logos already on this device are still shown. The coding tools' logos come with the app and contact nothing.", swAct(s.model_logos !== false, "prefToggle", "model_logos", "Model logos")],
     // "Matches the published file" (contract weights-match 5): on by default; never in a private deployment.
-    ["Model file check", "huggingface.co, registry.ollama.ai", pub ? "Sends a model's public name, which tells them this computer has it." : "Never in a private deployment.", pub ? "To see whether a model's file on this computer is the one its publisher put out. Only the model's public name is sent, for example qwen2.5:0.5b, which tells them this computer has that model. Done by itself for models you share with everyone; for any other model, only when you press Check now. Never your files or your questions." : "", swAct(pub && s.weights_lookup !== false, "prefToggle", "weights_lookup", "Check model files against where they were published", !pub)],
+    ["Model file check", "huggingface.co, registry.ollama.ai", pub ? "Sends a model's public name, which tells them this device has it." : "Never in a private deployment.", pub ? "To see whether a model's file on this device is the one its publisher put out. Only the model's public name is sent, for example qwen2.5:0.5b, which tells them this device has that model. Done by itself for models you share with everyone; for any other model, only when you press Check now. Never your files or your questions." : "", swAct(pub && s.weights_lookup !== false, "prefToggle", "weights_lookup", "Check model files against where they were published", !pub)],
     // Pirate Face (contract pirateface §6): only on a click, never in a private deployment. No switch.
-    ["Pirate Face lookups", "pirateface.co", pub ? "Only on a click. pirateface.co learns this computer has those files." : "Never in a private deployment.", pub ? "Only when you press Look it up on Pirate Face or Check with Pirate Face in a model's details: the SHA-256 fingerprints of that model's files and, for a lookup, the names of the repositories Pirate Face lists them under. pirateface.co learns that this computer has those files. Never your questions, your name or the files themselves. The seed and download commands the app shows contact nothing until you run them yourself." : "", pub ? pill("On a click") : pill("Off")],
+    ["Pirate Face lookups", "pirateface.co", pub ? "Only on a click. pirateface.co learns this device has those files." : "Never in a private deployment.", pub ? "Only when you press Look it up on Pirate Face or Check with Pirate Face in a model's details: the SHA-256 fingerprints of that model's files and, for a lookup, the names of the repositories Pirate Face lists them under. pirateface.co learns that this device has those files. Never your questions, your name or the files themselves. The seed and download commands the app shows contact nothing until you run them yourself." : "", pub ? pill("On a click") : pill("Off")],
     // Models › Discover (contract discover-contract §8; the popular list, 18 Dec 2026): the same switches as on the tab.
     ["Finding models on Hugging Face", "huggingface.co", pub ? "Opening Discover asks for popular models; a search sends your words." : "Never in a private deployment.", pub ? "When you open Models › Discover with nothing typed: a request for Hugging Face's most downloaded models, with no search words, and then the names of those models, to read their sizes; it sees your IP address. When you search there: your search words, and then the names of the models found, to read how large they are. When you choose a file you downloaded there (also with this off): the model's name, to compare the file's fingerprint with the published one. Never the file, your questions or your name." : "", swAct(pub && s.discover_hf !== false, "prefToggle", "discover_hf", "Search Hugging Face in Discover", !pub)],
     ["Finding models on Pirate Face", "pirateface.co", pub ? "Your search words, and a model's name when you check or open it." : "Never in a private deployment.", pub ? "When you search in Models › Discover: your search words. When you press Check, open a model, or open or copy its torrent link there: that model's name. Never your questions or your name. A torrent app you open a model in connects by itself to Pirate Face and to the people sharing the model, who see your IP address." : "", swAct(pub && s.discover_pf !== false, "prefToggle", "discover_pf", "Search Pirate Face in Discover", !pub)],
-    ["Downloading models here", "huggingface.co, pirateface.co, the people sharing the model, BitTorrent's public network (DHT)", pub ? "Only when you press Download. In the swarm, others see your IP address." : "Never in a private deployment.", pub ? "Only when you press Download in Models › Discover: the model's name and the files wanted go to Hugging Face. When the tool takes the version from Pirate Face's swarm (one in several files that Pirate Face has, with “Share pieces while it downloads” on), it also joins BitTorrent's public network (DHT) to find the people sharing it: pirateface.co, those people and computers on the DHT can see your IP address and which model it is, you send pieces, and the tool asks your router to open a port for it (NAT-PMP; it can't be switched off). Otherwise only Hugging Face is asked, and no DHT is used. Your Pirate Face key and Hugging Face account are never used. Setting the tool up, once, fetches it from github.com and release-assets.githubusercontent.com (GitHub's download host), releases.astral.sh, pypi.org and files.pythonhosted.org." : "", pub ? pill("On a click") : pill("Off")],
+    ["Downloading models here", "huggingface.co, pirateface.co, the people sharing the model, BitTorrent's public network (DHT)", pub ? "Only when you press Download. In the swarm, others see your IP address." : "Never in a private deployment.", pub ? "Only when you press Download in Models › Discover: the model's name and the files wanted go to Hugging Face. When the tool takes the version from Pirate Face's swarm (one in several files that Pirate Face has, with “Share pieces while it downloads” on), it also joins BitTorrent's public network (DHT) to find the people sharing it: pirateface.co, those people and peers on the DHT can see your IP address and which model it is, you send pieces, and the tool asks your router to open a port for it (NAT-PMP; it can't be switched off). Otherwise only Hugging Face is asked, and no DHT is used. Your Pirate Face key and Hugging Face account are never used. Setting the tool up, once, fetches it from github.com and release-assets.githubusercontent.com (GitHub's download host), releases.astral.sh, pypi.org and files.pythonhosted.org." : "", pub ? pill("On a click") : pill("Off")],
     channelsRow(pub),
-    ["City-level locations", "download.db-ip.com", pub ? "A 59 MB list of where addresses are, fetched monthly. None is sent." : "Never fetched in a private deployment: countries only.", pub ? "So the Network screen can say which city a connected computer is in. A list of where addresses are (about 59 MB) is fetched after install and once a month, and looked up on this computer: no address is sent. Off: countries only." : "So the Network screen can say which city a connected computer is in. Never fetched in a private deployment: countries only, from a list inside the app.", swAct(s.city_locations !== false, "prefToggle", "city_locations", "City-level locations")],
-    ["My city on the network map", "status.openhydra.co", "City only, never your address or chats. Not sent today.", "", plannedInline(exSw(false, "City on the map"), "The network map is planned")],
-    ["Anonymous usage counts", "OpenHydra", "Off. Kept for later; nothing is collected today.", "", plannedInline(exSw(false, "Usage counts"), "Nothing is collected today")],
+    ["City-level locations", "download.db-ip.com", pub ? "A 59 MB list of where addresses are, fetched monthly. None is sent." : "Never fetched in a private deployment: countries only.", pub ? "So the Network screen can say which city a connected peer is in. A list of where addresses are (about 59 MB) is fetched after install and once a month, and looked up on this device: no address is sent. Off: countries only." : "So the Network screen can say which city a connected peer is in. Never fetched in a private deployment: countries only, from a list inside the app.", swAct(s.city_locations !== false, "prefToggle", "city_locations", "City-level locations")],
+    // Planned as a whole (nothing is sent for them): left out of a build without Planned parts.
+    ...(hidePlanned() ? [] : [
+    ["My city on the network map", "status.openhydra.co", "City only, never your address or chats. Not sent yet.", "", plannedInline(exSw(false, "City on the map"), "The network map is planned")],
+    ["Anonymous usage counts", "OpenHydra", "Off. Nothing is collected.", "", plannedInline(exSw(false, "Usage counts"), "Nothing is collected")]]),
   ];
-  return html`<div class="panel pad col"><h3>What leaves this computer</h3><div class="tw"><table><thead><tr><th>What</th><th>Goes to</th><th>Why</th><th></th></tr></thead><tbody>
+  return html`<div class="panel pad col"><h3>What leaves this device</h3><div class="tw"><table><thead><tr><th>What</th><th>Goes to</th><th>Why</th><th></th></tr></thead><tbody>
     ${rows.map((r) => html`<tr><td><b style="font-weight:500">${r[0]}</b></td><td class="mono sm">${r[1]}</td><td class="sm sub">${r[3] ? moreLine(r[0], r[2], r[3]) : r[2]}${r[5] || ""}</td><td class="act">${r[4]}</td></tr>`)}</tbody></table></div>
     ${hiddenLogosRow()}
-    <span class="sm sub">OpenHydra has no servers that see chats, no account and no advertising. While you share, the answers your computer writes go to the people who asked.</span></div>
-   <div class="panel pad">${setrow("Keep what I make in Create", "Kept only on this computer. Nothing is sent anywhere.", html`<span class="row tight nw"><button class="btn sm gh bad" data-act="createClearAll" ${keptNow().n ? "" : html`disabled`}>Delete all…</button>${settingSw("keep_created", keepOn, "Keep what I make in Create")}</span>`, KEEP_FULL, html`<div class="said" role="status">${keptWords()}</div>`)}
-    ${setrow("Chat history", "Kept only on this computer.", plannedInline(html`<button class="btn sm out">Export all</button><button class="btn sm gh bad">Delete all…</button>`, "Exporting or deleting every chat at once is planned; delete a chat from its menu in the sidebar"))}
+    ${moreNote("prefs.privacy.table-note", "OpenHydra has no servers that see chats, no account and no advertising. While you share, the answers your device writes go to the people who asked.", { name: "what leaves this device" })}</div>
+   <div class="panel pad">${setrow("Keep what I make in Create", "Kept only on this device. Nothing is sent anywhere.", html`<span class="row tight nw"><button class="btn sm gh bad" data-act="createClearAll" ${keptNow().n ? "" : html`disabled`}>Delete all…</button>${settingSw("keep_created", keepOn, "Keep what I make in Create")}</span>`, KEEP_FULL, html`<div class="said" role="status">${keptWords()}</div>`)}
+    ${setrow("Chat history", "Kept only on this device.", plannedInline(html`<button class="btn sm out">Export all</button><button class="btn sm gh bad">Delete all…</button>`, "Exporting or deleting every chat at once is planned; delete a chat from its menu in the sidebar"))}
     ${setrow("Keep chats for", "", plannedInline(exSel(["Until I delete them", "90 days", "30 days"], "Until I delete them"), "Chats are kept until you delete them"))}
-    ${setrow("Remove my data", "Deletes chats, keys, cards, group passes and settings from this computer.", plannedInline(html`<button class="btn sm gh bad">Remove…</button>`, "Removing everything from the app is planned"))}</div>`;
+    ${setrow("Remove my data", "Deletes chats, keys, cards, group passes and settings from this device.", plannedInline(html`<button class="btn sm gh bad">Remove…</button>`, "Removing everything from the app is planned"))}</div>`;
 }
 
 // ── Notifications (not built) ──
 function prefNotify() {
-  const rows = [["A card I made is about to expire", "10 days and 2 days before.", true], ["Someone's place in my group is about to expire", "", true], ["Someone asks to join my group", "", true], ["My computer answers its first question", "", true], ["A weekly note of what my computer shared", "", true], ["My balance is low", "", true], ["An update is ready", "", true], ["My schedule turns sharing on or off", "", false], ["Sharing pauses because memory is nearly full", "", true], ["A model that fits my computer is in demand", "", false]];
+  const rows = [["A card I made is about to expire", "10 days and 2 days before.", true], ["Someone's place in my group is about to expire", "", true], ["Someone asks to join my group", "", true], ["My device answers its first question", "", true], ["A weekly note of what my device shared", "", true], ["My balance is low", "", true], ["An update is ready", "", true], ["My schedule turns sharing on or off", "", false], ["Sharing pauses because memory is nearly full", "", true], ["A model that fits my device is in demand", "", false]];
   return plannedScreen(html`<div class="panel pad"><h3 style="margin-bottom:4px">Tell me when…</h3>
     ${rows.map((r) => setrow(r[0], r[1], exSw(r[2], r[0])))}</div>
    <div class="panel pad">${setrow("Show them as", "", exSeg(["System and in-app", "In-app only", "None"], 0))}${setrow("Quiet hours", "No system notifications between these times.", html`<span class="row tight nw">${exSel(["22:00", "23:00", "00:00"], "22:00")}<span class="sub">to</span>${exSel(["07:00", "08:00", "09:00"], "08:00")}${exSw(false, "Quiet hours")}</span>`)}
-    ${setrow("Try one", "", html`<button class="btn sm out">Show an example</button>`)}</div>`, "OpenHydra doesn't send notifications yet. What you see is the design, with example choices.");
+    ${setrow("Try one", "", html`<button class="btn sm out">Show an example</button>`)}</div>`, "OpenHydra doesn't send notifications yet. The choices shown are examples.");
 }
 
 // ── Advanced ──
@@ -804,11 +816,11 @@ function prefAdvanced() {
   const s = eff();
   return html`<div class="panel pad">
     ${setrow("Detailed logs", "For troubleshooting. Never includes the text of your chats.", settingSw("verbose_logs", !!s.verbose_logs, "Detailed logs"), "For troubleshooting. Never includes the text of your chats. Restart the local API and sharing to apply.")}
-    ${setrow("Send logs to the developers", "Saves recent logs to a file for you to send.", html`<button class="btn sm out" data-act="exportLogs" ${busy.logs ? html`disabled` : ""} title="${LOGS_HOLD}">Export logs</button>`, "Saves recent logs to a file in a place you choose, for you to send. " + LOGS_HOLD, warn("It holds IP addresses and paths with your user name, never keys or chats."))}
-    ${setrow("Model that Best available prefers", "Leave empty to let it choose. Set through an environment variable today.", plannedInline(exInp("for example qwen3:8b", "w-m mono"), "Set with the OPENHYDRA_AUTO_MODEL environment variable today"))}
-    ${setrow("Give up on a provider after", "Each step gets 30 seconds today. Set by an environment variable only.", plannedInline(exSel(["Automatic", "45 seconds", "90 seconds", "3 minutes"], "Automatic"), "An environment variable only today"), "There is no single wait today: each step gets 30 seconds, and a reply that stops arriving for 2 minutes is dropped; then the next computer is tried. A fixed wait is an environment variable only, for replies that are not streamed.")}
-    ${setrow("Answer /model and /models inside connected tools", "Handled on this computer at no cost. Always on today.", plannedInline(exSw(true, "Slash commands"), "Always on today"), "Handled on this computer at no cost, along with /help. Always on today; the switch is new.")}
-    ${tech(html`${setrow("Status API", "Read-only addresses the app polls. Other programs can't read them today.", html`<span class="mono sm">127.0.0.1:9464 · 9465</span> ${copyIc("http://127.0.0.1:9465/status")}`, "Read-only addresses the app itself polls: sharing on 9464, chat on 9465. Each needs a token made fresh at every launch, so other programs can't read them today.")}${setrow("Model-check reference sets", "Used to check that a provider runs the model it claims.", plannedInline(html`<button class="btn sm out">Set up…</button>`, "Command-line only today"), "Files or a registry address used to check that a provider runs the model it claims.")}`)}
+    ${setrow("Send logs to the developers", "Saves recent logs to a file for you to send.", html`<button class="btn sm out" data-act="exportLogs" ${busy.logs ? html`disabled` : ""} title="${LOGS_HOLD}">Export logs</button>`, "Saves recent logs to a file in a place you choose, for you to send.", warn(LOGS_HOLD))}
+    ${setrow("Model that Best available prefers", "Leave empty to let it choose. Set through an environment variable.", plannedInline(exInp("for example qwen3:8b", "w-m mono"), "Set with the OPENHYDRA_AUTO_MODEL environment variable"))}
+    ${setrow("Give up on a provider after", "Each step currently gets 30 seconds. Set by an environment variable only.", plannedInline(exSel(["Automatic", "45 seconds", "90 seconds", "3 minutes"], "Automatic"), "An environment variable only"), "There is currently no single wait: each step gets 30 seconds, and a reply that stops arriving for 2 minutes is dropped; then the next peer is tried. A fixed wait is an environment variable only, for replies that are not streamed.")}
+    ${setrow("Answer /model and /models inside connected tools", "Handled on this device at no cost. Currently always on.", plannedInline(exSw(true, "Slash commands"), "Currently always on"), "Handled on this device at no cost, along with /help. Currently always on.")}
+    ${tech(html`${setrow("Status API", "Read-only addresses the app polls. Other programs can't read them.", html`<span class="mono sm">127.0.0.1:9464 · 9465</span> ${copyIc("http://127.0.0.1:9465/status")}`, "Read-only addresses the app itself polls: sharing on 9464, chat on 9465. Each needs a token made fresh at every launch, so other programs can't read them.")}${setrow("Model-check reference sets", "Used to check that a provider runs the model it claims.", plannedInline(html`<button class="btn sm out">Set up…</button>`, "Command-line only"), "Files or a registry address used to check that a provider runs the model it claims.")}`)}
     ${setrow("Set up again", "Runs the first-time steps: engine, model, tools.", plannedInline(html`<button class="btn sm out">Run setup</button>`, "The first-time setup isn't built yet"))}
    </div>`;
 }
@@ -832,14 +844,17 @@ function prefAbout() {
     <div class="panel pad col"><h3>Get in touch</h3>
      ${plannedInline(html`<button class="mi">${ic("chat")}<b style="font-weight:500">Send feedback…</b></button>`, "An in-app feedback form is planned")}
      ${mi("book", "Known issues", "", "openLink", "known")}${mi("users", "Ask on Discord", "", "openLink", "discord")}</div></div>
-   <div class="panel pad row wide"><span style="width:38px;height:38px;border-radius:10px;display:flex;align-items:center;justify-content:center;background:var(--brand-soft);color:var(--brand-text)">${ic("heart")}</span><div class="grow"><b>Sponsor OpenHydra</b><div class="sm sub">${SPONSOR_WORDS}</div></div><button class="btn sm pri" data-act="openLink" data-arg="sponsor">${ic("heart")}Sponsor on GitHub</button></div>
+   <div class="panel pad row wide"><span style="width:38px;height:38px;border-radius:10px;display:flex;align-items:center;justify-content:center;background:var(--brand-soft);color:var(--brand-text)">${ic("heart")}</span><div class="grow"><b>Sponsor OpenHydra</b><div class="sm sub">${moreLine("prefs.about.sponsor", SPONSOR_LINE, SPONSOR_MORE, "sponsoring OpenHydra")}</div></div><button class="btn sm pri" data-act="openLink" data-arg="sponsor">${ic("heart")}Sponsor on GitHub</button></div>
    <div class="panel pad col pfcontrib"><h3>Contribute to OpenHydra</h3><span class="sm sub">Other ways to help, besides money.</span>
     <div class="pfgrid">${CONTRIBUTE.map(([icon, label, sub, act, arg]) => mi(icon, label, sub, act, arg))}${planned(mi("globe", "Translate the app", "Into your own language.", "noop", ""), "The app's text isn't ready for translators yet.")}</div></div>
    <div class="panel pad">${setrow("Command-line tool", cliLine, html`<button class="btn sm out" data-act="go" data-arg="connect|connectTab=more">Manage</button>`)}${setrow("Open-source licences", "The projects OpenHydra is built on.", plannedInline(html`<button class="btn sm gh">View</button>`, "A list of licences in the app is planned"))}</div>`;
 }
 
 // ── Help and about: sponsoring, and other ways to contribute ──
-export const SPONSOR_WORDS = "OpenHydra is free and open source, built and maintained by Sam Terence Roberts. Sponsoring on GitHub pays for the servers that introduce computers to each other, and for the work.";
+// The panel shows the first sentence; the second is behind More.
+const SPONSOR_LINE = "OpenHydra is free and open source, built and maintained by Sam Terence Roberts.";
+const SPONSOR_MORE = "Sponsoring on GitHub pays for the servers that introduce peers to each other, and for the work.";
+export const SPONSOR_WORDS = `${SPONSOR_LINE} ${SPONSOR_MORE}`;
 // [icon, label, what clicking does, action, argument]: only ways that exist today.
 export const CONTRIBUTE = [
   ["bug", "Report a problem", "Opens a form on GitHub with your version filled in.", "openLink", "report"],
@@ -850,19 +865,26 @@ export const CONTRIBUTE = [
 
 // ── the screen ──
 // [tab, icon, title, what is on it (for the search box); a name ending in * shows only with advanced details]
-const TABS = [
+const TABS_ALL = [
   ["general", "gear", "General", ["Device name", "Theme", "Show advanced details", "Language", "Open OpenHydra when I sign in", "Keep running when I close the window", "Check for updates automatically", "Keyboard shortcuts"]],
   ["identity", "key", "Identity", ["Avatar", "Sharing identity", "Chat identity", "Peer id", "Back up my identity", "Hardware key", "Start over with a new identity"]],
-  ["network", "globe", "Network", ["Local API port", "Use OpenHydra's public network", "Find computers on my local network", "Help other computers connect through mine", "OpenHydra's relay servers", "Bootstrap servers", "Restart the local API", "Private deployment*", "Network name*", "Network key*", "Only these computers may connect*", "Allow members of my groups automatically*", "Experimental*", "Listen on*", "Ask the router to allow incoming IPv6*", "Connection reversal*"]],
+  ["network", "globe", "Network", ["Local API port", "Use OpenHydra's public network", "Find peers on my local network", "Help other peers connect through this device", "OpenHydra's relay servers", "Bootstrap servers", "Restart the local API", "Private deployment*", "Network name*", "Network key*", "Only these peers may connect*", "Only peers in my groups may connect*", "Experimental*", "Listen on*", "Ask the router to allow incoming IPv6*", "Connection reversal*"]],
   ["sharing", "share", "Sharing and engine", ["Engine", "Engine address", "Start the engine if it is not running", "Resume sharing when OpenHydra opens", "Allow authenticity checks", "Tell the network I'm here every*", "Restart sharing", "Reset sharing choices"]],
-  ["trust", "shield", "Trust and safety", ["Only use trusted computers", "Check providers with my own requests", "Check billed token counts", "Ask computers to prove their hardware", "How much is proven about an answer", "Show uncensored models", "Computers you blocked", "Acceptable use policy"]],
-  ["privacy", "lock", "Privacy and data", ["What leaves this computer", "Model word-lists (tokenizers)", "Update checks", "Finding models on Hugging Face", "Keep what I make in Create", "Chat history", "Keep chats for", "Remove my data"]],
+  ["trust", "shield", "Trust and safety", ["Only use trusted peers", "Check providers with my own requests", "Check billed token counts", "Ask peers to prove their hardware", "How much is proven about an answer", "Show uncensored models", "Blocked peers", "Acceptable use policy"]],
+  ["privacy", "lock", "Privacy and data", ["What leaves this device", "Model word-lists (tokenizers)", "Update checks", "Finding models on Hugging Face", "Keep what I make in Create", "Chat history", "Keep chats for", "Remove my data"]],
   ["notify", "bell", "Notifications", ["Tell me when…", "Show them as", "Quiet hours"]],
   ["advanced", "code", "Advanced", ["Detailed logs", "Send logs to the developers", "Export logs", "Model that Best available prefers", "Give up on a provider after", "Answer /model and /models inside connected tools", "Status API*", "Model-check reference sets*", "Set up again"]],
   ["about", "help", "Help and about", ["Version", "What's new", "Check for updates", "Take the tour", "Show suggestions again", "How OpenHydra works", "Words used in this app", "Read the docs", "Known issues", "Ask on Discord", "Sponsor OpenHydra", "Contribute to OpenHydra", "Report a problem", "Suggest an idea or ask a question", "Fix or build something", "Translate the app", "Command-line tool", "Open-source licences"]],
 ];
+// What a build without Planned parts leaves out of the list above: the Notifications section, and the
+// rows that are planned as a whole (their row is left out of the section too).
+const PLANNED_SETTINGS = new Set(["Language", "Back up my identity", "Hardware key", "Start over with a new identity", "Help other peers connect through this device", "Ask peers to prove their hardware", "How much is proven about an answer", "Show uncensored models", "Acceptable use policy", "Chat history", "Keep chats for", "Remove my data", "Model that Best available prefers", "Give up on a provider after", "Answer /model and /models inside connected tools", "Set up again", "Translate the app", "Open-source licences"]);
+const PLANNED_SECTIONS = new Set(["notify"]);
+let tabsLive = null;
+/** The sections, and what each holds for the search box, as this build shows them. */
+const TABS = () => (!hidePlanned() ? TABS_ALL : (tabsLive ||= TABS_ALL.filter((x) => !PLANNED_SECTIONS.has(x[0])).map((x) => [x[0], x[1], x[2], x[3].filter((n) => !PLANNED_SETTINGS.has(n.replace(/\*$/, "")))])));
 const DRAW = { general: prefGeneral, identity: prefIdentity, network: prefNetwork, sharing: prefSharing, trust: prefTrust, privacy: prefPrivacy, notify: prefNotify, advanced: prefAdvanced, about: prefAbout };
-const tabNow = () => (DRAW[S.prefTab] ? S.prefTab : "general");
+const tabNow = () => (DRAW[S.prefTab] && !(hidePlanned() && PLANNED_SECTIONS.has(S.prefTab)) ? S.prefTab : "general");
 
 // Settings opens as a dialog over the screen you are on (go("prefs") opens it; see core.js). It
 // keeps its two columns: the sections on the left, the chosen one on the right.
@@ -873,13 +895,13 @@ UI.settingsSheet = () => {
   for (const k of Object.keys(S.prefDraft)) if (k !== fk && !fieldErr[k]) delete S.prefDraft[k];
   const t = tabNow(), q = (S.prefq || "").trim().toLowerCase();
   const hits = (x) => (q ? x[3].filter((n) => S.adv || !n.endsWith("*")).map((n) => n.replace(/\*$/, "")).filter((n) => n.toLowerCase().includes(q)) : []);
-  const list = TABS.map((x) => [x, hits(x)]).filter(([x, h]) => !q || h.length || x[2].toLowerCase().includes(q));
+  const list = TABS().map((x) => [x, hits(x)]).filter(([x, h]) => !q || h.length || x[2].toLowerCase().includes(q));
   return html`<div class="scrim" data-ek="scrim-settings" data-act="closeSettings"><div class="sheet settings" data-ek="settings" role="dialog" aria-label="Settings">
     <header><h2>Settings</h2><span class="grow"></span><button class="ib" data-act="closeSettings" title="Close">${ic("x")}</button></header>
     <div class="setgrid"><div class="col tight setnav" data-scroll="settings-nav"><div class="srch" style="margin-bottom:8px">${ic("search", "sm")}<input class="inp" id="prefq" data-bind="prefq" data-filter value="${S.prefq || ""}" placeholder="Find a setting" aria-label="Find a setting" autocomplete="off" spellcheck="false"></div>
      ${list.map(([x, h]) => html`<button class="nv" data-act="set" data-arg="${"prefTab=" + x[0]}" ${t === x[0] ? html`aria-current="page"` : ""}>${ic(x[1])}<span class="t">${x[2]}</span></button>${h.slice(0, 5).map((n) => html`<button class="nv prefhit" data-act="set" data-arg="${"prefTab=" + x[0]}" title="${n}"><span class="t">${n}</span></button>`)}`)}
      ${q && !list.length ? html`<div class="dim sm prefnone">No setting matches “${S.prefq}”.</div>` : ""}</div>
-    <div class="pg narrow setbody" data-scroll="${"settings-" + t}"><div class="ph"><div><h2>${TABS.find((x) => x[0] === t)[2]}</h2><p class="sm">Changes save as you make them.</p></div></div>${settingsReady(t) ? html`${unreadableNote()}${DRAW[t]()}` : loadingSettings()}</div></div></div></div>`;
+    <div class="pg narrow setbody" data-scroll="${"settings-" + t}"><div class="ph"><div><h2>${TABS().find((x) => x[0] === t)[2]}</h2><p class="sm">Changes save as you make them.</p></div></div>${settingsReady(t) ? html`${unreadableNote()}${DRAW[t]()}` : loadingSettings()}</div></div></div></div>`;
 };
 
 // Before the first real state arrives the saved settings aren't known: nothing is drawn from defaults
@@ -910,17 +932,18 @@ UI.modals.whatsnew = () => ({ t: "What's new",
     ${planned(html`<div class="tl">${[["0.4.0", "Cards: make, send and add them in the app. Pause and schedule sharing."], ["0.3.25", "Codex and Claude Code connectors hardened. Clearer errors when a provider stops or is busy."], ["0.3.20", "Private groups: membership passes and private-only models."]].map((r) => html`<div class="ti"><span class="td"></span><div><b>${r[0]}</b><div class="sub">${r[1]}</div></div></div>`)}</div>`, "A list of changes inside the app is planned; these lines are examples")}`,
   f: html`<span class="grow"></span><button class="btn sm pri" data-act="close">Close</button>` });
 UI.modals.glossary = () => ({ t: "Words used in this app",
-  b: html`<dl class="kv">${[["Share", "Let other people use a model that runs on this computer."], ["Card", "A signed pointer to one model on one computer: a link or a .openhydra file. It carries no secret."], ["Private group", "People and devices you approved, who can use each other's private models. The command line calls it a swarm."], ["Credits", "A count of give and take, not money: earned when your computer answers, counted when you ask. A token counts 2.5 credits, more for a larger model once your app trusts the computer that answers."], ["Tokens", "Pieces of words. Models read and write in tokens; about four make three words."], ["Local API", "An address on this computer that tools use to reach the network."], ["Provider", "A computer that shares a model."], ["Engine", "The app that actually runs a model, such as Ollama."], ["Trust level", "How far your app has checked a provider: New, Trusted, Verified model, Verified hardware. The app reaches the first two today."]].map((r) => html`<dt><b>${r[0]}</b></dt><dd class="sub">${r[1]}</dd>`)}</dl>`,
+  b: html`<dl class="kv">${[["Peer", "Another computer on the OpenHydra network. Peers ask and answer questions for each other."], ["This device", "The computer this app runs on. “On this device” means here, not on a peer."], ["Share", "Let other people use a model that runs on this device."], ["Card", "A signed pointer to one model on one peer: a link or a .openhydra file. Most cards carry no secret. A card that works as a key is the exception: anyone who has it can use the model, so send it only to people you trust."], ["Private group", "People and devices you approved, who can use each other's private models. The command line calls it a swarm."], ["Credits", "A count of give and take, not money: earned when your device answers, counted when you ask. A token counts 2.5 credits, more for a larger model once your app trusts the peer that answers."], ["Tokens", "Pieces of words. Models read and write in tokens; about four make three words."], ["Local API", "An address on this device that tools use to reach the network."], ["Provider", "A peer that shares a model."], ["Engine", "The app that actually runs a model, such as Ollama."], ["Trust level", "How far your app has checked a provider: New, Trusted, Verified model, Verified hardware. The app currently reaches the first two."]].map((r) => html`<dt><b>${r[0]}</b></dt><dd class="sub">${r[1]}</dd>`)}</dl>`,
   f: html`<span class="grow"></span><button class="btn sm pri" data-act="close">Close</button>` });
+UI.planned.modals.add("welcome").add("feedback").add("removedata");
 UI.modals.welcome = () => ({ t: "Welcome to OpenHydra", tag: plannedTag(),
-  b: planned(html`<p class="sub">A network of people's own computers running AI models for each other. No account. What would you like to do first?</p><div role="radiogroup" class="col">${opt("wel", "use", "Chat with models people share", "Start asking straight away. No account. Free to use.")}${opt("wel", "share", "Share a model from this computer", "In about a minute you'll have a card that lets friends, your team or anyone use it.")}${opt("wel", "tools", "Use it from my coding tools", "Claude Code, Codex and others, through one address on this computer.")}${opt("wel", "both", "A bit of everything", "A short tour, then you choose.")}</div><p class="xs dim">This question is optional. The app also works if you close it and just type a question.</p>`, "The welcome question isn't built yet"),
+  b: planned(html`<p class="sub">A network of people's own devices running AI models for each other. No account. What would you like to do first?</p><div role="radiogroup" class="col">${opt("wel", "use", "Chat with models people share", "Start asking straight away. No account. Free to use.")}${opt("wel", "share", "Share a model from this device", "In about a minute you'll have a card that lets friends, your team or anyone use it.")}${opt("wel", "tools", "Use it from my coding tools", "Claude Code, Codex and others, through one address on this device.")}${opt("wel", "both", "A bit of everything", "A short tour, then you choose.")}</div><p class="xs dim">This question is optional. The app also works if you close it and just type a question.</p>`, "The welcome question isn't built yet"),
   f: html`<button class="btn sm gh" data-act="close">Skip for now</button><span class="grow"></span>${plannedInline(html`<button class="btn sm brand">Continue</button>`, "The welcome question isn't built yet")}` });
 UI.modals.feedback = () => ({ t: "Send feedback", tag: plannedTag(),
   b: html`<div class="row tight"><button class="btn sm out" data-act="openLink" data-arg="report">${ic("bug")}Report a problem on GitHub</button><button class="btn sm gh" data-act="openLink" data-arg="known">${ic("book")}Known issues</button><button class="btn sm gh" data-act="openLink" data-arg="discord">${ic("users")}Ask on Discord</button></div>
-    ${planned(html`<div class="col">${fld("What is it about?", seg("fb.kind", [["bug", "A problem"], ["idea", "An idea"], ["other", "Something else"]]))}${fld("Tell us", html`<textarea class="ta" rows="4" placeholder="What happened, and what did you expect?" aria-label="Tell us"></textarea>`)}${chk("fb.logs", "Attach recent logs (no chat text is in them)")}${chk("fb.sys", "Attach system details: app version, operating system, engine")}<p class="sm sub">Nothing is sent from the app. This opens a GitHub issue or an email, filled in, for you to review and send.</p></div>`, "The form isn't built yet; the three links above work")}`,
+    ${planned(html`<div class="col">${fld("What is it about?", seg("fb.kind", [["bug", "A problem"], ["idea", "An idea"], ["other", "Something else"]]))}${fld("Your message", html`<textarea class="ta" rows="4" placeholder="What happened, and what did you expect?" aria-label="Your message"></textarea>`)}${chk("fb.logs", "Attach recent logs (no chat text is in them)")}${chk("fb.sys", "Attach system details: app version, operating system, engine")}<p class="sm sub">Nothing is sent from the app. This opens a GitHub issue or an email, filled in, for you to review and send.</p></div>`, "The form isn't built yet; the three links above work")}`,
   f: html`<button class="btn sm gh" data-act="close">Cancel</button><span class="grow"></span>${plannedInline(html`<button class="btn sm out">Open as email</button><button class="btn sm pri">Open on GitHub</button>`, "The form isn't built yet")}` });
-UI.modals.removedata = () => ({ t: "Remove my data from this computer", tag: plannedTag(),
-  b: planned(html`<p>This deletes, from this computer only:</p><ul style="margin:0;padding-left:20px" class="sub"><li>All chats and generated media</li><li>Your identity keys, so your reputation and group ownership are lost</li><li>Cards you made and added, and your group passes</li><li>Settings, and the config entries in connected tools (your originals are restored)</li></ul><p class="sm sub">Models stay in your engine. Other people's records of receipts they hold are not affected.</p>${fld("Type REMOVE to confirm", exInp("REMOVE", "w-m mono"))}`, "Removing everything from the app isn't built yet"),
+UI.modals.removedata = () => ({ t: "Remove my data from this device", tag: plannedTag(),
+  b: planned(html`<p>This deletes, from this device only:</p><ul style="margin:0;padding-left:20px" class="sub"><li>All chats and generated media</li><li>Your identity keys, so your reputation and group ownership are lost</li><li>Cards you made and added, and your group passes</li><li>Settings, and the config entries in connected tools (your originals are restored)</li></ul><p class="sm sub">Models stay in your engine. Other people's records of receipts they hold are not affected.</p>${fld("Type REMOVE to confirm", exInp("REMOVE", "w-m mono"))}`, "Removing everything from the app isn't built yet"),
   f: html`<button class="btn sm gh" data-act="close">Cancel</button><span class="grow"></span>${plannedInline(html`<button class="btn sm badf">Remove everything</button>`, "Removing everything from the app isn't built yet")}` });
 UI.modals.upgrade = () => {
   if (!upg && !upgBusy) upgradeCheck().then(render);
@@ -935,16 +958,10 @@ UI.modals.upgrade = () => {
       <div role="radiogroup" class="col">${opt("upg2", "all", "Keep: every group I own")}${opt("upg2", "cur", "Limit to my current groups")}</div>`;
   return { t: "Which groups can use your private models?",
     b: html`${planned(html`<p><b>You now choose which models reach the public network.</b> You're currently sharing these with everyone:</p><div class="row tight">${["qwen3:8b", "gemma3:4b"].map((m) => html`<span class="pill"><span class="mname" style="font-size:11px">${m}</span></span>`)}</div><div role="radiogroup" class="col">${opt("upg", "keep", "Keep sharing them with everyone", "")}${opt("upg", "private", "Switch them to my private groups only", "")}</div>`, "This question isn't asked yet (the model names are examples). Who can use each model is set under Share models.")}
-      <div class="hr"></div><p><b>Which groups can use your private models?</b></p>${second}`,
+      ${hidePlanned() ? "" : html`<div class="hr"></div>`}<p><b>Which groups can use your private models?</b></p>${second}`,
     f: html`<span class="grow"></span>${n ? html`<button class="btn sm pri" data-act="upgradeSave">Save</button>` : html`<button class="btn sm pri" data-act="close">Close</button>`}` };
 };
-// "How OpenHydra works" belongs to the chat screen; this stands in only if it isn't there.
-if (!UI.modals.howitworks) {
-  UI.modals.howitworks = () => ({ t: "How OpenHydra works",
-    b: html`<div class="g3">${[["chat", "You ask", "Your question leaves this computer encrypted."], ["share", "Someone’s computer answers", "A person who shares the model runs it on their own machine. They can read your question."], ["shieldc", "Your app checks", "It compares answers and runs tests, so computers earn trust over time."]].map(([i, a, b]) => html`<div class="panel pad col tight"><span class="ei" style="width:34px;height:34px;border-radius:9px;background:var(--brand-soft);color:var(--brand-text);display:flex;align-items:center;justify-content:center">${ic(i)}</span><b>${a}</b><span class="sm sub">${b}</span></div>`)}</div>
-      <dl class="kv"><dt>Account</dt><dd>None. This computer holds a pair of keys; that is your identity.</dd><dt>Cost</dt><dd>Chats cost no money unless you turn on payment channels in Wallet and use a computer that states a price. Credits keep count of give and take; they are not money. A larger model counts more credits once your app trusts the computer that answers.</dd><dt>At first</dt><dd>With no history yet, Best available starts with computers OpenHydra itself runs, from a signed list.</dd><dt>Privacy</dt><dd>Don't send secrets to the public network. For private things use a model on this computer or a private group.</dd></dl>`,
-    f: html`<button class="btn sm out" data-act="startTour">Take the tour</button><span class="grow"></span><button class="btn sm pri" data-act="close">Got it</button>` });
-}
+// "How OpenHydra works" is defined once, with the chat screen (s-chat.js), and opened from here by name.
 
 // ── actions ──
 const LINKS = { releases: RELEASES_URL, docs: `${REPO}#readme`, discussions: `${REPO}/discussions`, contributing: `${REPO}/blob/main/CONTRIBUTING.md` };
@@ -963,7 +980,7 @@ Object.assign(UI.acts, {
     const on = ON_BY_DEFAULT.includes(key) ? s[key] !== false : !!s[key];
     // Choices that can cut this computer off: asked here first, with what they do.
     if (key === "public_network" && on) return confirmAsk({ title: "Leave OpenHydra's public network?", body: [PUBLIC_OFF_WARNING, channelsLeaveWords()].filter(Boolean).join(" "), yes: "Leave it", danger: true }).then((ok) => (ok ? saveSetting({ public_network: false }) : false));
-    if (key === "allow_swarm_peers" && !on) return confirmAsk({ title: "Only computers in your groups?", body: "Every computer that isn't a member of a group you own, the owner of a group you belong to, a provider of a card you added, or your own other helper is refused, for sharing and for chat. It applies while the public network is off.", yes: "Only my groups", danger: true }).then((ok) => (ok ? saveSetting({ allow_swarm_peers: true }) : false));
+    if (key === "allow_swarm_peers" && !on) return confirmAsk({ title: "Only peers in your groups may connect?", body: "Every peer that isn't a member of a group you own, the owner of a group you belong to, a provider of a card you added, or this app's own other side is refused, for sharing and for chat. It applies while the public network is off.", yes: "Only my groups", danger: true }).then((ok) => (ok ? saveSetting({ allow_swarm_peers: true }) : false));
     if (key === "model_logos") return saveSetting({ [key]: !on }).then(() => emit("logos-changed"));
     return saveSetting({ [key]: !on });
   },
@@ -1022,12 +1039,12 @@ Object.assign(UI.acts, {
   // The network key and the allow-list: picked, made and cleared in native dialogs by the backend.
   netKeyMake: async () => {
     if (fileBusy) return false;
-    if (!(await confirmAsk({ title: "Make a network key?", body: "Only computers holding a copy of the same file can then connect to this one while the public network is off. Every computer of your deployment needs a copy; anyone who has the file can join, and losing it loses access.", yes: "Make a key…" }))) return false;
+    if (!(await confirmAsk({ title: "Make a network key?", body: "Only peers holding a copy of the same file can then connect to this device while the public network is off. Every device of your deployment needs a copy; anyone who has the file can join, and losing it loses access.", yes: "Make a key…" }))) return false;
     return fileCmd("key", () => call("network_key_make"), (r) => `Network key made: ${r.path}`);
   },
   netKeyLoad: () => fileCmd("key", () => call("network_key_load"), (r) => `Using the network key ${r.path}`),
-  netPeersLoad: () => fileCmd("peers", () => call("allow_peers_load"), (r) => `Only ${plural(r.peers, "computer")} in ${r.path} may connect`),
-  netFileClear: (which) => fileCmd(which === "allow_peers" ? "peers" : "key", () => call("network_file_clear", { which: which === "allow_peers" ? "allow_peers" : "network_key" }), () => (which === "allow_peers" ? "Computers aren't limited by a list now" : "The network key isn't used now"), true),
+  netPeersLoad: () => fileCmd("peers", () => call("allow_peers_load"), (r) => `Only ${plural(r.peers, "peer")} in ${r.path} may connect`),
+  netFileClear: (which) => fileCmd(which === "allow_peers" ? "peers" : "key", () => call("network_file_clear", { which: which === "allow_peers" ? "allow_peers" : "network_key" }), () => (which === "allow_peers" ? "Peers aren't limited by a list now" : "The network key isn't used now"), true),
   restartLater: () => { const n = restartNeeds(); bannerHidden = n ? n.sig : ""; },
   restartApi: async () => {
     if (busy.api) return;

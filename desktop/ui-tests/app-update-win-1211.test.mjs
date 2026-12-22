@@ -17,7 +17,7 @@ const { store } = await import("../ui/storage.js");
 const mk = globalThis.window.__ohMock;
 const str = (m) => markupString(html`${m}`);
 const plain = (s) => s.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
-const WORDS = "Windows then asks for permission to install it, as it installs for everyone on this computer. If permission isn't given, nothing is changed and OpenHydra stays closed: open it again to go on with this version.";
+const WORDS = "Windows then asks for permission to install it, as it installs for everyone on this device. If permission isn't given, nothing is changed and OpenHydra stays closed: open it again to go on with this version.";
 const NOT_INSTALLED = "The update to version 0.3.26 didn't install, so nothing was changed. Windows asks for permission to install it; without it, the update stops. It is offered again when OpenHydra next finds it.";
 
 test("Windows: the dialog says the app stays closed if permission isn't given; the next start says the update didn't install", async () => {

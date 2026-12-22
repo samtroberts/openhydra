@@ -42,14 +42,14 @@ test("peers and servers show a region and a round trip; relayed ones say why not
   assert.match(peers, /<th class="n">Round trip<\/th>/);
   assert.match(peers, /38 ms/, "the last ping's round trip");
   assert.match(peers, /title="Reached through the relay 12D3KooWEL, which is about in [^"]+">Through a relay in /, "a relayed one: its relay's region, said as the relay's (18 Dec)");
-  assert.match(peers, /About: [A-Z][A-Za-zã ]+, [A-Z][A-Za-z. ]+, from the city list on this computer/, "the region and continent, on hover");
+  assert.match(peers, /About: [A-Z][A-Za-zã ]+, [A-Z][A-Za-z. ]+, from the city list on this device/, "the region and continent, on hover");
   assert.match(peers, />Austin, United States</, "to the city");
   assert.match(peers, /data-act="netCredit"[^>]*>IP geolocation by DB-IP</, "the list's credit, with its link, where its results show");
   const health = await page("health");
   assert.match(health, /212 ms/, "a server's round trip");
   assert.match(health, /Where the network is/);
-  assert.match(health, /connected computers? placed/);
-  assert.match(health, /<title>[^<]*: \d+ computers?<\/title>/, "a mark where computers are, saying where and how many");
+  assert.match(health, /connected peers? placed/);
+  assert.match(health, /<title>[^<]*: \d+ peers?<\/title>/, "a mark where computers are, saying where and how many");
   assert.match(health, /To the city, from the 2026-12 list\./);
   assert.ok(((health.match(/<path class="nm-land" d="([^"]+)"/) || [])[1] || "").split("M").length > 6000, "the dotted world: one path of small dots (18 Dec 2026)");
   assert.match(health, /IP geolocation by DB-IP/);
@@ -110,10 +110,10 @@ test("a peer's menu: groups in common, use as a bootstrap, disconnect, block", a
   await UI.acts.peerGroups(PEER);
   assert.equal(S.modal?.name, "peergroups");
   const m = UI.modals.peergroups(PEER);
-  assert.match(markupString(html`${m.b}`), /Roberts family/);
+  assert.match(markupString(html`${m.b}`), /Family/);
   assert.match(markupString(html`${m.b}`), /A member of this group, which you own/);
   await UI.acts.peerGroups("12D3KooWEzegXr4qcjEW3WT");
-  assert.match(markupString(html`${UI.modals.peergroups("12D3KooWEzegXr4qcjEW3WT").b}`), /None that this computer's records show/);
+  assert.match(markupString(html`${UI.modals.peergroups("12D3KooWEzegXr4qcjEW3WT").b}`), /None that this device's records show/);
   S.modal = null;
 
   // Use as a bootstrap: asks first, then adds its public address, ending in its id.
@@ -132,13 +132,13 @@ test("a peer's menu: groups in common, use as a bootstrap, disconnect, block", a
   assert.ok(S.toasts.some((t) => /Disconnected\. It may connect again/.test(t.msg)));
   const blocking = UI.acts.peerBlock("12D3KooWPeer04abcd");
   await settle();
-  assert.match(S.confirm.title, /Block this computer\?/);
+  assert.match(S.confirm.title, /Block this peer\?/);
   UI.acts.confirmYes(); await blocking;
   assert.deepEqual(await call("blocked_peers"), ["12D3KooWPeer04abcd"]);
   const peers = await page("peers");
-  assert.match(peers, /Blocked computers/);
+  assert.match(peers, /Blocked peers/);
   assert.match(peers, /data-act="peerUnblock" data-arg="12D3KooWPeer04abcd"/);
   await UI.acts.peerUnblock("12D3KooWPeer04abcd");
   assert.deepEqual(await call("blocked_peers"), []);
-  assert.doesNotMatch(await page("peers"), /Blocked computers/);
+  assert.doesNotMatch(await page("peers"), /Blocked peers/);
 });

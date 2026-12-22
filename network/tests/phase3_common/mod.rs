@@ -107,7 +107,21 @@ pub fn addr(port: u16, id: PeerId) -> String {
     format!("/ip4/127.0.0.1/tcp/{port}/p2p/{id}")
 }
 
+/// A loopback port free now, below every system's range for outgoing connections' ports (Linux
+/// 32768-60999, macOS and Windows 49152-65535), so an outgoing connection of a test running meanwhile
+/// can't take it before the process it is meant for binds it (20 Dec 2026, work item D's builder: a
+/// bootstrap's `--metrics-bind` port taken that way made `phase4_gossip_only` fail once on Linux; plain
+/// dials to peers now leave from new ports, so tests open more of those). Tried at random in
+/// 20000-32000, checked free for TCP and UDP.
 pub fn free_port() -> u16 {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    for _ in 0..1_000 {
+        let port: u16 = rng.gen_range(20_000..32_000);
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 

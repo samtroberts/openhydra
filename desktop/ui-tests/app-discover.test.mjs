@@ -45,7 +45,7 @@ const sheet = () => { const o = UI.modals.discover(S.modal.arg); return plain(st
 async function openModel(repo = REPO) { UI.acts.dcOpen(repo); await wait(15); return sheet(); }
 /** One row of the table, by its repository's name. */
 const row = (name) => page().split("<tr>").find((r) => r.includes(`<span class="mname">${name}</span>`)) || "";
-const names = () => [...page().matchAll(/<tr><td><span class="mname">([^<]*)/g)].map((m) => m[1]);
+const names = () => [...page().matchAll(/<tr><td>(?:(?!<\/td>).)*?<span class="mname">([^<]*)/g)].map((m) => m[1]);
 
 // ── 1. the tab ──
 test("Models has Shared now, then Discover, in the tab row and in the sidebar; nothing is called Explore", async () => {
@@ -73,7 +73,7 @@ test("opening the tab asks Hugging Face once for its popular models; drawing it 
   assert.deepEqual(mk.dcLog[0], ["discover_popular", {}]);
   assert.deepEqual([...new Set(mk.dcLog.map((x) => x[0]))].sort(), ["discover_files", "discover_popular"], "the list, then its models' sizes, to Hugging Face only");
   assert.match(p, /<b>Loading popular models…<\/b>/);
-  assert.match(page(), /<h3>Popular on Hugging Face<\/h3><p class="sm sub">Most downloaded first\. Opening this tab asks huggingface\.co for this list and these models' sizes: it sees your IP address, no search words\.<\/p>/);
+  assert.match(page(), /<h3>Popular on Hugging Face<\/h3><p class="sm sub">Most downloaded first\. Opening this tab asks huggingface\.co for this list, these models' sizes and, with Model logos on, their makers' logos: it sees your IP address, no search words\.<\/p>/);
   assert.match(p, /Your search words go to huggingface\.co and pirateface\.co\./);
 });
 test("a search is one request to each source, after the typing pauses; Enter doesn't send it twice", async () => {
@@ -144,10 +144,10 @@ test("a failed source is named and the other's results still show", async () => 
 test("the columns: fit, format, size of what would be downloaded, downloads, people sharing", async () => {
   await reset(); await search();
   const r = row("Qwen2.5-1.5B-Instruct-GGUF");
-  assert.match(r, /<span class="org">Qwen · Apache 2\.0<\/span><\/td><td><span class="pill ok"[^>]*>Runs well<\/span><\/td><td>GGUF<span class="dcengs" role="img" aria-label="Runs on Ollama, LM Studio or llama\.cpp">.*?<\/span><\/span><\/td><td class="n">1\.1 GB<\/td><td class="n">1\.2M<\/td><td><button class="dcmag" data-act="dcOpen" data-arg="Qwen\/Qwen2\.5-1\.5B-Instruct-GGUF" title="On Pirate Face\. 4 people sharing it\."/);
+  assert.match(r, /<span class="org">Qwen · Apache 2\.0<\/span><\/div><\/div><\/td><td><span class="pill ok"[^>]*>Runs well<\/span><\/td><td>GGUF<span class="dcengs" role="img" aria-label="Runs on Ollama, LM Studio or llama\.cpp">.*?<\/span><\/span><\/td><td class="n">1\.1 GB<\/td><td class="n">1\.2M<\/td><td><button class="dcmag" data-act="dcOpen" data-arg="Qwen\/Qwen2\.5-1\.5B-Instruct-GGUF" title="On Pirate Face\. 4 people sharing it\."/);
   assert.match(row("Qwen2.5-7B-Instruct"), /Too large<\/span><\/td><td>Safetensors<span class="dcengs" role="img" aria-label="Runs on vLLM or SGLang">.*?<\/span><\/span><\/td><td class="n">15\.2 GB/);
   assert.match(row("Qwen2.5-0.5B-Instruct-4bit"), /<td>MLX<span class="dcengs" role="img" aria-label="Runs on LM Studio or Exo">.*?<\/span><\/span><\/td><td class="n">290 MB/);
-  assert.match(row("Qwen2.5-3B-Instruct-GGUF"), /Qwen · its own licence/);
+  assert.match(row("Qwen2.5-3B-Instruct-GGUF"), /Qwen · Custom licence/);
   assert.match(page(), />11 models<\/span>/);
 });
 test("sizes: a few at a time, kept, at most forty a search; unknown is a dash", async () => {
@@ -216,7 +216,7 @@ test("the dialog: versions, facts, notes; no Download button while this version 
   assert.equal(log("discover_model").length, 1);
   assert.match(s, /Download with Pirate Face\|/);
   assert.match(s, /aria-checked="true" data-act="dcVer" data-arg="Q4_K_M"[^>]*><i><\/i><span class="mono">Q4_K_M<\/span><span class="sub">1\.1 GB<\/span><span class="sm sub">Good balance<\/span>/);
-  assert.match(s, /<b>1\.1 GB<\/b><span>to download<\/span><\/div><div><b>4<\/b><span>people sharing it<\/span><\/div><div><b>Runs well<\/b><span>on this computer/);
+  assert.match(s, /<b>1\.1 GB<\/b><span>to download<\/span><\/div><div><b>4<\/b><span>people sharing it<\/span><\/div><div><b>Runs well<\/b><span>on this device/);
   assert.match(s, /If you open it in your torrent app, pirateface\.co and the people sharing or downloading this model can see your IP address\./);
   assert.doesNotMatch(s, /dcDownload|dcShareFlip/, "no button that can't work, nor a switch for it");
   assert.match(s, /<button class="btn brand" data-act="dcTorrent"[^>]*>[\s\S]*Open in your torrent app<\/button><button class="btn gh" data-act="dcMagnet"/);
@@ -228,7 +228,7 @@ test("the dialog: versions, facts, notes; no Download button while this version 
   assert.match(s, /<button class="btn brand" data-act="dcHf" data-arg="Qwen\/Qwen2\.5-1\.5B-Instruct-GGUF"[^>]*>/);
   // Too large for this computer.
   s = await openModel("Qwen/Qwen2.5-7B-Instruct");
-  assert.match(s, /This computer has 8 GB of memory, which isn't enough to run this version\./);
+  assert.match(s, /This device has 8 GB of memory, which isn't enough to run this version\./);
   assert.doesNotMatch(s, /dcvers/, "one version: no list");
 });
 test("the dialog says what it couldn't read, and a licence to accept first", async () => {
@@ -256,7 +256,7 @@ test("no torrent app: said, with Copy; another failure isn't called that", async
   await reset(); await search(); await openModel(); mk.dcMagnet = "no_app";
   await UI.acts.dcTorrent();
   let s = sheet();
-  assert.match(s, /<b>No torrent app<\/b><br>No app on this computer opens torrent links\.[\s\S]*data-act="dcMagnet"[^>]*>Copy magnet link/);
+  assert.match(s, /<b>No torrent app<\/b><br>No app on this device opens torrent links\.[\s\S]*data-act="dcMagnet"[^>]*>Copy magnet link/);
   assert.doesNotMatch(s, /Sent to your torrent app/);
   mk.dcMagnet = "failed"; await UI.acts.dcTorrent(); s = sheet();
   assert.match(s, /Couldn't reach Pirate Face\. Try again later\./); assert.doesNotMatch(s, /No torrent app/);
@@ -314,7 +314,7 @@ test("with Share everything on, the new model stays on this computer and the Sha
   mk.sharingConfirmed = undefined;
 });
 test("why it wasn't added is said, and Add can be pressed again", async () => {
-  for (const [st, rx] of [["name_taken", /Ollama already has a model named hf\.co\/Qwen\/Qwen2\.5-1\.5B-Instruct-GGUF:Q4_K_M with a different file\. Nothing was changed\./], ["no_room", /needs 2\.2 GB free/], ["not_answering", /Ollama isn't answering on this computer[\s\S]*See engines/]]) {
+  for (const [st, rx] of [["name_taken", /Ollama already has a model named hf\.co\/Qwen\/Qwen2\.5-1\.5B-Instruct-GGUF:Q4_K_M with a different file\. Nothing was changed\./], ["no_room", /needs 2\.2 GB free/], ["not_answering", /Ollama isn't answering on this device[\s\S]*See engines/]]) {
     await reset(); await search(); await openModel(); await UI.acts.dcPick(); mk.dcAdd = st; await UI.acts.dcAdd();
     assert.match(sheet(), rx); assert.match(sheet(), /data-act="dcAdd"[^>]*>Add</); assert.match(sheet(), /data-act="dcShare"[^>]* disabled/);
   }
@@ -334,7 +334,7 @@ test("other formats point to the engines", async () => {
 // ── 8. privacy ──
 test("a private deployment: the tab says why, and nothing at all is sent", async () => {
   await reset(); S.dc.q = "qwen2.5"; mk.saved = { public_network: false }; await live.refreshState();
-  assert.match(page(), /<b>Not in a private deployment<\/b><p>Discover searches Hugging Face and Pirate Face\. It is off in a private deployment: nothing is searched, and nothing is sent to either from here\./);
+  assert.match(page(), /<b>Not in a private deployment<\/b><p>Discover searches Hugging Face and Pirate Face\. <button class="lnk setmore" id="mb-discover-private"[\s\S]*?<div class="setfull" id="more-discover-private" hidden>It is off in a private deployment: nothing is searched, and nothing is sent to either from here\./);
   assert.doesNotMatch(page(), /id="dcq"/);
   UI.acts.dcSearch(); UI.acts.dcType("qwen2.5"); await UI.acts.dcCheck(REPO); UI.acts.dcOpen(REPO); await wait(dc.SEARCH_PAUSE + 30);
   assert.deepEqual(mk.dcLog, []); assert.equal(S.modal, null);
@@ -369,7 +369,7 @@ test("with an in-app download: Share pieces starts on and is remembered; setup, 
   assert.match(s, /If you open it in your torrent app, pirateface\.co and the people sharing or downloading this model can see your IP address\./);
   await UI.acts.dcDownload(); s = sheet();
   assert.match(s, /One-time setup\|/);
-  assert.match(s, /It downloads about 50 MB and keeps about 120 MB on this Mac, in OpenHydra's own folder\./);
+  assert.match(s, /It downloads about 50 MB and keeps about 120 MB on this device, in OpenHydra's own folder\./);
   assert.equal(log("discover_setup").length, 0, "nothing is fetched before the click");
   await UI.acts.dcSetup();
   assert.deepEqual(log("discover_download").map((x) => x[1]), [{ repo: MLX, version: "all", share: false }]);
@@ -386,7 +386,7 @@ test("with an in-app download: Share pieces starts on and is remembered; setup, 
   ev({ state: "checking", done: 900 }); assert.match(sheet(), /Checking the file…<\/b>/);
   ev({ state: "done", done: 1000, from_swarm: 9 }); s = sheet();
   assert.match(s, /Ready to use\|/);
-  assert.match(s, /Came through the Pirate Face swarm\. The swarm is people sharing the model, with Hugging Face behind them; the tool doesn't say how much came from each\. They are kept in this computer's Hugging Face cache\./);
+  assert.match(s, /Came through the Pirate Face swarm\. They are kept in this device's Hugging Face cache\. <button class="lnk setmore" id="mb-discover-done-from"[\s\S]*?<div class="setfull" id="more-discover-done-from" hidden>The swarm is people sharing the model, with Hugging Face behind them; the tool doesn't say how much came from each\./);
   S.modal = null; assert.match(row("Qwen2.5-0.5B-Instruct-4bit"), /Downloaded<\/button>/);
 });
 test("a version the tool gets from Hugging Face: said before the download and after it", async () => {
@@ -408,18 +408,18 @@ test("a version the tool gets from Hugging Face: said before the download and af
   S.modal = null; assert.match(row("Qwen2.5-1.5B-Instruct-GGUF"), /Downloading<\/button>/);
   UI.acts.dcOpen(REPO); await wait(10);
   ev({ state: "done", done: 1000, from_hf: 1, hf_why: "not_in_torrent" }); s = sheet();
-  assert.match(s, /Came from Hugging Face, not from the swarm\. It is kept in this computer's Hugging Face cache\./);
+  assert.match(s, /Came from Hugging Face, not from the swarm\. It is kept in this device's Hugging Face cache\./);
   // The same next steps as for a chosen file; nothing is added or shared by itself.
   assert.match(s, /data-act="dcAdd"[^>]*>Add<\/button>/); assert.match(s, /data-act="dcShare"[^>]* disabled/);
   assert.equal(log("discover_add").length, 0);
 });
 test("where it came from: the swarm stopped, some of each, and here already", async () => {
   const f = (o) => dc.cameFrom({ from_swarm: 0, from_hf: 0, had: 0, hf_why: null, ...o });
-  assert.equal(f({ from_hf: 2, hf_why: "stalled" }), "Came from Hugging Face, not from the swarm. The swarm stopped sending. They are kept in this computer's Hugging Face cache.");
+  assert.equal(f({ from_hf: 2, hf_why: "stalled" }), "Came from Hugging Face, not from the swarm. The swarm stopped sending. They are kept in this device's Hugging Face cache.");
   assert.match(f({ from_hf: 1, hf_why: "no_answer" }), /Pirate Face or its swarm didn't answer\./);
   assert.match(f({ from_swarm: 7, from_hf: 2, hf_why: "stalled" }), /^7 files came through the Pirate Face swarm and 2 from Hugging Face\. The swarm stopped sending\. The swarm is people/);
   assert.match(f({ from_swarm: 1, from_hf: 1 }), /^1 file came through/);
-  assert.equal(f({ had: 1 }), "The file was on this computer already, in the Hugging Face cache. Nothing was downloaded.");
+  assert.equal(f({ had: 1 }), "The file was on this device already, in the Hugging Face cache. Nothing was downloaded.");
   for (const o of [{ from_swarm: 3 }, { from_swarm: 1, from_hf: 1 }]) assert.doesNotMatch(f(o), /from people\b/, "never all from people");
 });
 test("a version Pirate Face doesn't have, or that it couldn't be asked about, comes from Hugging Face, and says so", async () => {
@@ -451,7 +451,7 @@ test("cancelling a download; a late event doesn't bring it back; a failure says 
   await reset(); mk.discoverTool = "ready"; mk.dcHold = true; await search(); await openModel();
   await UI.acts.dcDownload();
   const ev = emit(REPO, "Q4_K_M");
-  ev({ state: "failed", why: "This computer's disk is full." }); assert.match(sheet(), /The download didn't finish\.<\/b> This computer's disk is full\.[\s\S]*data-act="dcDownload"[^>]*>Try again/);
+  ev({ state: "failed", why: "This device's disk is full." }); assert.match(sheet(), /The download didn't finish\.<\/b> This device's disk is full\.[\s\S]*data-act="dcDownload"[^>]*>Try again/);
   await UI.acts.dcDownload(); ev({ state: "running", done: 100 });
   await UI.acts.dcCancel(); assert.equal(S.modal, null);
   assert.deepEqual(log("discover_cancel").map((x) => x[1]), [{ repo: REPO, version: "Q4_K_M" }]);

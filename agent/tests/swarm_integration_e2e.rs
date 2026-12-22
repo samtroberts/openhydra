@@ -388,9 +388,14 @@ fn one_device_in_three_processes_joins_once_with_one_leader() {
     let (g_id, p_id) = (Identity::load_or_create(&gkey).unwrap(), Identity::load_or_create(&pkey).unwrap());
     request_join(&m, &invite, &g_id, Some(&p_id), None, "laptop", now_unix_ms()).unwrap();
 
-    // The provider starts first (it leads while no gateway runs), then the gateway.
+    // The provider starts first (it leads while no gateway runs), then the gateway. Its engine is
+    // named, and answers nothing: with no `--engine-kind` the provider scans the standard ports
+    // instead (`--engine` is ignored then), and on a machine with no engine there it exits at once
+    // (20 Dec: this failed on every Linux and Windows run, and passed on a Mac running Ollama).
+    // `llama-cpp`, not `ollama`: a stopped Ollama system service would stop the provider too.
     let mdir = m.to_str().unwrap();
-    let mut provider = Some(start_agent(&pkey, &baddr, &["provide", "--swarms-dir", mdir, "--engine", "http://127.0.0.1:9"], &root.path().join("provider.log")));
+    let provide_args = ["provide", "--swarms-dir", mdir, "--engine-kind", "llama-cpp", "--engine", "http://127.0.0.1:9"];
+    let mut provider = Some(start_agent(&pkey, &baddr, &provide_args, &root.path().join("provider.log")));
     let probe = |dir: &Path| {
         // Whether some process holds the leader lock: a would-be provider can't take it (taken by
         // this probe, it is let go at once).
@@ -414,7 +419,7 @@ fn one_device_in_three_processes_joins_once_with_one_leader() {
     });
     // The provider stops and starts again: the gateway keeps the lead.
     drop(provider.take());
-    provider = Some(start_agent(&pkey, &baddr, &["provide", "--swarms-dir", mdir, "--engine", "http://127.0.0.1:9"], &root.path().join("provider2.log")));
+    provider = Some(start_agent(&pkey, &baddr, &provide_args, &root.path().join("provider2.log")));
     std::thread::sleep(Duration::from_secs(8));
     assert!(probe(&m), "still led");
     assert_eq!(std::fs::read_to_string(m.join(".swarms-leader.want")).unwrap(), "0", "the gateway still leads");

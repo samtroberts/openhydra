@@ -10,10 +10,10 @@ import { ensureMarket, marketOf, marketPending, priceShort, priceWords, NOT_CHAR
 import { renderMarkdownMarkup } from "../markdown.js";
 import { hl, parseFences, mediaKind } from "../text.js";
 import { S, UI, go, render, toast, errorToast } from "./core.js";
-import { mname, ic, tech, planned, plannedInline, pill, sw, chk, seg, segAct, sel, fld, note, empty, code, trust, heads, mlogo, hopDiagram, tierNum, TRUST } from "./kit.js";
-import { sharing, gateway } from "./live.js";
+import { mname, ic, tech, planned, plannedInline, pill, sw, chk, seg, segAct, sel, fld, note, empty, code, trust, heads, mlogo, hopDiagram, tierNum, TRUST, more, moreLine, moreNote } from "./kit.js";
+import { sharing, gateway, ownPeerIds } from "./live.js";
 import { chat, AUTO_MODEL, CARD_REASON, currentModel, kindOf, isMedia, bestOfKind, modelFacts, privateGroupOf, keepChatTemp, retryLast, nudgeOf } from "./chats.js";
-import { peerRegion } from "./s-network.js";
+import { peerRegion, blockedPeers } from "./s-network.js";
 import { peerShort } from "../dom.js";
 
 const KIND = { chat: "Chat", code: "Code", image: "Image", audio: "Audio", video: "Video", embed: "Embeddings" };
@@ -48,7 +48,7 @@ const media = new Map();        // "chat:message:n" -> { src, kind, label } for 
 const openThink = new Set();    // "chat:message" of each "Thinking" the reader has opened
 const bodies = new WeakMap();   // message -> its drawn body (messages never change once written)
 
-const whereText = (w) => (!w ? "" : w === "on your machine" ? "on this computer" : String(w).replace(/^in the private swarm\b/, "in the private group"));
+const whereText = (w) => (!w ? "" : w === "on your machine" ? "on this device" : w === "on the gateway's own machine" ? "on the gateway's own device" : String(w).replace(/^in the private swarm\b/, "in the private group"));
 const isLocal = (m) => m?.where === "on your machine";
 
 function meMarkup(x) {
@@ -119,7 +119,7 @@ function metaRow(x, i, last) {
   return html`<div class="meta">${parts.map((p, k) => (k ? html`·${p}` : p))}
     ${nums ? tech(html`·<span class="num">${nums}</span>`) : ""}
     <span class="acts">${hasText ? html`<button class="ib sm" data-act="copyMsg" data-arg="${i}" title="Copy">${ic("copy", "sm")}</button>` : ""}${last && !S.busy ? html`<button class="ib sm" data-act="pop" data-arg="${"retry|" + i + "|260"}" title="Try again">${ic("redo", "sm")}</button>` : ""}${plannedInline(html`<button class="ib sm" title="Good answer">${ic("thumbu", "sm")}</button><button class="ib sm" title="Bad answer">${ic("thumbd", "sm")}</button>`, "Rating an answer is an idea, not built")}<button class="ib sm" data-act="drawer" data-arg="${"answer|" + i}" title="Who answered, and how">${ic("shield", "sm")}</button></span>
-  </div>${m.avoided ? html`<div class="xs dim" style="margin-top:3px">Asked on a different computer than the answer before.</div>` : ""}${m.claimed != null && known(m.tok) ? html`<div class="xs dim" style="margin-top:3px" title="The provider billed more tokens than its answer holds; your gateway pays only what was delivered">Charged ${m.tok} tokens (provider asked for ${m.claimed}, corrected).</div>` : ""}${m.note ? html`<div class="xs dim" style="margin-top:3px">${m.note}</div>` : ""}`;
+  </div>${m.avoided ? html`<div class="xs dim" style="margin-top:3px">Asked on a different peer than the answer before.</div>` : ""}${m.claimed != null && known(m.tok) ? html`<div class="xs dim" style="margin-top:3px" title="The provider billed more tokens than its answer holds; your gateway pays only what was delivered">Charged ${m.tok} tokens (provider asked for ${m.claimed}, corrected).</div>` : ""}${m.note ? html`<div class="xs dim" style="margin-top:3px">${m.note}</div>` : ""}`;
 }
 function msgMarkup(x, i, id, last) {
   if (!Array.isArray(x)) return "";
@@ -137,7 +137,7 @@ function errMarkup(e) {
   const acts = [...choices.map((m) => [html`Ask ${mname(m)}`, "retryWith", m]), ...e.acts];
   const body = e.pickModel && !choices.length ? "No model is listed right now. Try again in a minute." : e.body;
   return html`<div class="m"><div class="panel pad" style="border-color:var(--line2)"><div class="row nw top">${ic("warn")}<div class="grow"><b>${e.title}</b>${body ? html`<div class="sub">${body}</div>` : ""}
-    <div class="row tight" style="margin-top:9px">${acts.map((b, k) => html`<button class="btn sm ${k ? "out" : "pri"}" data-act="${b[1]}" data-arg="${b[2] || ""}">${b[0]}</button>`)}${e.later ? plannedInline(html`<button class="btn sm out">${e.later}</button>`, "The app can't tell which computer didn't answer in time, so it can't ask a different one yet") : ""}<button class="btn sm gh" data-act="toggle" data-arg="errDet">${S.errDet ? "Hide" : "Show"} details</button></div>
+    <div class="row tight" style="margin-top:9px">${acts.map((b, k) => html`<button class="btn sm ${k ? "out" : "pri"}" data-act="${b[1]}" data-arg="${b[2] || ""}">${b[0]}</button>`)}${e.later ? plannedInline(html`<button class="btn sm out">${e.later}</button>`, "Asking a different peer after a timeout isn't available yet") : ""}<button class="btn sm gh" data-act="toggle" data-arg="errDet">${S.errDet ? "Hide" : "Show"} details</button></div>
     ${S.errDet ? html`<div class="mono sub" style="margin-top:8px;font-size:11.5px">${e.raw} · gateway ${gateway().url.replace(/^https?:\/\//, "")}</div>` : ""}</div></div></div></div>`;
 }
 
@@ -151,6 +151,8 @@ export const STYLES = { precise: 0, balanced: null, creative: 1.2 };
 export const styleOf = (temp) => (temp == null ? "balanced" : +temp === 0 ? "precise" : +temp === 1.2 ? "creative" : "custom");
 const STYLE_HELP = { precise: "The same question gets the same answer. Best for facts and code.", balanced: "A sensible middle. Good for most things.", creative: "More varied wording. Best for ideas and stories." };
 const STYLE_TECH = "Precise asks for temperature 0. Balanced sends no temperature, so the model's own default applies. Creative asks for 1.2. No other sampling value (such as top-p) is sent.";
+/** The advanced Style field's help: one line in view, what each style sends behind More. */
+const styleTechHelp = () => { const m = more("chat.style-tech", "what each style sends", STYLE_TECH); return html`The temperature each style asks for. ${m.btn}${m.body}`; };
 const customHelp = () => `Custom: temperature ${(+S.inf.temp).toFixed(1)}, set under advanced details. Pick a style to go back to one.`;
 const LENGTHS = { short: 512, medium: 2048, long: 4096 };
 const lenOf = (max) => (max <= 512 ? "short" : max <= 2048 ? "medium" : "long");
@@ -162,11 +164,11 @@ function infPane() {
   // The sliders' positions and the numbers beside them are put in after each repaint (syncDom), so
   // dragging one never redraws the pane under the pointer.
   const params = isMedia(kind)
-    ? note("info", "image", `${KIND[kind]} model selected. It is generated with the provider's own settings: size and steps are set by its workflow.`)
+    ? note("info", "image", `${KIND[kind]} model selected.`, "", "It is generated with the provider's own settings: size and steps are set by its workflow.", "chat.media-note")
     : simple
     ? html`${fld("Style", styleSeg(), STYLE_HELP[style] || customHelp())}
       ${fld("Length", segAct("inf.len", lenOf(+S.inf.max || 2048), "infLen", [["short", "Short"], ["medium", "Medium"], ["long", "Long"]]), "How long an answer may run before it is cut off.")}`
-    : html`${fld(html`Style · <span id="inf-style-v"></span>`, styleSeg(), STYLE_TECH)}
+    : html`${fld(html`Style · <span id="inf-style-v"></span>`, styleSeg(), styleTechHelp())}
       ${fld(html`Temperature · <span id="inf-temp-v"></span>`, html`<input type="range" id="inf-temp" min="0" max="2" step="0.1" data-bind="inf.temp" data-input="infRange" aria-label="Temperature">`, "0 gives the same answer every time, and lets your gateway use the request to check providers.")}
       ${fld(html`Max tokens · <span id="inf-max-v"></span>`, html`<input type="range" id="inf-max" min="16" max="4096" step="16" data-bind="inf.max" data-input="infRange" aria-label="Max tokens">`)}
       ${fld("Preset", html`<select class="sel" id="inf-preset" data-change="infPreset" aria-label="Preset"><option value="">Load a preset…</option><option value="concise">Concise · temp 0.3</option><option value="creative">Creative · temp 1.2</option><option value="det">Deterministic · temp 0</option><option value="custom">Custom</option></select>`, "Sets temperature and max tokens.")}`;
@@ -174,10 +176,19 @@ function infPane() {
     <div class="row nw"><h3 class="grow">${simple ? "Answer style" : "Inference"}</h3><span class="pill">${netModels().length} live</span><button class="ib sm" data-act="toggle" data-arg="inf.open" title="Hide">${ic("x", "sm")}</button></div>
     ${params}
     ${planned(fld("Instructions for this chat", html`<textarea class="ta" rows="3" placeholder="For example: answer in British English, and keep it brief." aria-label="Instructions for this chat"></textarea>`, "The model follows these in every reply."), "Instructions for a chat are an idea, not built")}
-    ${planned(html`<div class="setrow" style="padding:6px 0"><div class="sl"><b>Show the model's thinking</b><div>For models that reason before answering. Thinking is shown today; the switch to turn it off is not sent yet.</div></div>${sw("inf.think", "Thinking")}</div>`, "Turning thinking off isn't sent to the model yet")}
-    ${tech(html`${planned(fld("Stricter trust for this chat", sel("inf.floor", [["", "Use my setting"], ["A1", "Trusted or better"], ["A2", "Verified model or better (not reachable yet)"]]), "Sent as x-openhydra-min-authenticity. It can raise your setting for one chat, never lower it. The local API accepts it; the app does not send it yet."), "The app doesn't send a stricter trust level for one chat yet")}
-      ${fld("If a card's computer is offline", sel("inf.fb", [["ask", "Ask me (or the card's saved choice)"], ["same", "Use another of the same version"], ["never", "Never use another"]], { label: "If a card's computer is offline" }), "Sent with each question as its fallback choice.")}`)}
+    ${planned(html`<div class="setrow" style="padding:6px 0"><div class="sl"><b>Show the model's thinking</b><div>For models that reason before answering. Thinking is currently always shown; turning it off isn't available yet.</div></div>${sw("inf.think", "Thinking")}</div>`, "Turning thinking off isn't available yet")}
+    ${tech(html`${planned(fld("Stricter trust for this chat", sel("inf.floor", [["", "Use my setting"], ["A1", "Trusted or better"], ["A2", "Verified model or better (not reachable yet)"]], { label: "Stricter trust for this chat" }), "Sent as x-openhydra-min-authenticity. It can raise your setting for one chat, never lower it."), "A stricter trust level for one chat isn't available yet")}
+      ${fld("If a card's peer is offline", sel("inf.fb", [["ask", "Ask me (or the card's saved choice)"], ["same", "Use another of the same version"], ["never", "Never use another"]], { label: "If a card's peer is offline" }), "Sent with each question as its fallback choice.")}`)}
   </aside>`;
+}
+
+// A suggestion: its title and the body's first sentence in view, the rest of the body behind More
+// (a body marked `whole` in nudges.js stays whole: it says what the button does).
+function offerNote(n) {
+  const btns = html`<button class="btn sm gh" data-act="offerNo">Not now</button><button class="btn sm brand" data-act="offerDo">${n.cta}</button>`;
+  const cut = n.whole ? -1 : n.body.search(/[.?!] (?=[A-Z“])/);
+  if (cut < 0) return note("br", "share", html`<b>${n.title}</b><br>${n.body}`, btns);
+  return note("br", "share", html`<b>${n.title}</b><br>${n.body.slice(0, cut + 1)}`, btns, n.body.slice(cut + 2), "chat.nudge." + n.id);
 }
 
 // ── the screen ──
@@ -194,14 +205,14 @@ UI.screens.chat = () => {
   const at = chat.offerAt[id], offerAt = at == null ? -1 : Math.min(at, th.length - 1);
   const nudge = offerAt >= 0 && !S.busy && !S.tour ? nudgeOf(id) : null;
   const offer = nudge
-    ? html`<div class="m">${note("br", "share", html`<b>${nudge.title}</b><br>${nudge.body}`, html`<button class="btn sm gh" data-act="offerNo">Not now</button><button class="btn sm brand" data-act="offerDo">${nudge.cta}</button>`)}</div>` : "";
+    ? html`<div class="m">${offerNote(nudge)}</div>` : "";
   const kept = S.queued && chat.queuedChat === id && id
-    ? note("warn", "clock", html`<b>Kept. We'll send it the moment a model is reachable.</b><br><i class="sub">${S.queued}</i>`, html`<button class="btn sm gh" data-act="set" data-arg="queued=null">Cancel</button><button class="btn sm out" data-act="netRetry">Retry</button>`) : "";
+    ? note("warn", "clock", html`<b>Kept. It is sent the moment a model is reachable.</b><br><i class="sub">${S.queued}</i>`, html`<button class="btn sm gh" data-act="set" data-arg="queued=null">Cancel</button><button class="btn sm out" data-act="netRetry">Retry</button>`) : "";
   return html`<div style="${S.inf.open ? GRID_TWO : GRID_ONE}"><div class="chat">
     <div class="chead"><h2>${s?.t || "New chat"}</h2>${group ? html`<span class="pill info">${ic("lock", "sm")}Stays in ${group}</span>` : ""}<span class="grow"></span>
       ${s ? html`<button class="ib" data-act="pop" data-arg="${"chatexport|" + id + "|260"}" title="Export this chat">${ic("dl")}</button>` : ""}
       <button class="ib" style="${S.inf.open ? "background:var(--hover)" : ""}" data-act="toggle" data-arg="inf.open" title="Answer style and settings">${ic("filter")}</button></div>
-    <div class="msgs" id="msgs" data-scroll="${"msgs-" + id}" data-bottom="1">${th.length || live || err ? th.map((x, i) => html`${msgMarkup(x, i, id, i === th.length - 1)}${i === offerAt ? offer : ""}`) : empty("chat", "Ask anything", "Your question goes through the network to a computer that shares the model.")}${err ? errMarkup(err) : ""}${live ? html`<div class="m ai" id="live-reply"></div>` : ""}</div>
+    <div class="msgs" id="msgs" data-scroll="${"msgs-" + id}" data-bottom="1">${th.length || live || err ? th.map((x, i) => html`${msgMarkup(x, i, id, i === th.length - 1)}${i === offerAt ? offer : ""}`) : empty("chat", "Ask anything", "Your question goes through the network to a peer that shares the model.")}${err ? errMarkup(err) : ""}${live ? html`<div class="m ai" id="live-reply"></div>` : ""}</div>
     <div class="comp">${kept}${askBox("cp", "Reply…")}</div></div>${S.inf.open ? infPane() : ""}</div>`;
 };
 
@@ -209,8 +220,8 @@ UI.screens.chat = () => {
 /** A model's price in the picker, as the Models list states it: the lowest a computer asks, or Free. */
 export function pickPrice(m) {
   const a = marketOf(m);
-  if (!a) return marketPending() ? html`<span title="Asking the computers that share it what they ask">price…</span>` : html`<span title="No computer sharing it states a price. Use counts credits.">Free</span>`;
-  const tip = `The lowest price a computer sharing it states: ${priceWords(a.from)}, in USDC for a million tokens. ${NOT_CHARGED}`;
+  if (!a) return marketPending() ? html`<span title="Asking the peers that share it what they ask">price…</span>` : html`<span title="No peer sharing it states a price. Use counts credits.">Free</span>`;
+  const tip = `The lowest price a peer sharing it states: ${priceWords(a.from)}, in USDC for a million tokens. ${NOT_CHARGED}`;
   const n = remoteProviders().filter((p) => p.model_id === m).length;
   return html`<span class="num" title="${tip}">${n > a.priced ? "Free or " : ""}${priceShort(a.from)}</span>`;
 }
@@ -231,7 +242,7 @@ UI.pops.picker = () => {
   };
   const grp = (t, list) => (list.length ? html`<div class="gh">${t}</div>${list.map(row)}` : "");
   return html`<div class="srch" style="margin:2px 2px 6px">${ic("search", "sm")}<input class="inp" id="pickq" data-bind="pickq" data-filter data-autofocus value="${S.pickq || ""}" placeholder="Find a model" aria-label="Find a model" autocomplete="off" spellcheck="false"></div>
-    ${!q && all.length ? html`<button class="mi ${cur === AUTO_MODEL ? "sel" : ""}" data-act="pickModel" data-arg="${AUTO_MODEL}">${ic("spark")}<span class="col tight grow" style="gap:0"><b style="font-weight:500">Best available</b><span class="xs dim" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="Your own computer first, then your cards, then computers you have a good record with">Your computer, then your cards, then computers with a good record</span></span></button>
+    ${!q && all.length ? html`<button class="mi ${cur === AUTO_MODEL ? "sel" : ""}" data-act="pickModel" data-arg="${AUTO_MODEL}">${ic("spark")}<span class="col tight grow" style="gap:0"><b style="font-weight:500">Best available</b><span class="xs dim" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="Your own device first, then your cards, then peers you have a good record with">Your device, then your cards, then peers with a good record</span></span></button>
     ${planned(html`<div class="row tight" style="padding:2px 9px 6px 34px">${[["balanced", "Balanced"], ["fast", "Fastest"], ["best", "Strongest"], ["cheap", "Cheapest"]].map(([k, l]) => html`<button class="chip" style="height:23px;padding:0 9px;font-size:11.5px" aria-pressed="${k === "balanced" ? "true" : "false"}">${l}</button>`)}</div>`, "Telling Best available what to favour is planned")}<hr>` : ""}
     ${grp("Pinned", ms.filter((m) => pins.includes(m)))}${grp("From your cards", ms.filter((m) => cards.has(m)))}${grp("Chat", ms.filter((m) => kindOf(m) === "chat"))}${grp("Code", ms.filter((m) => kindOf(m) === "code"))}${grp("Image, audio and video", ms.filter((m) => isMedia(kindOf(m))))}
     ${ms.length ? "" : html`<div class="empty" style="padding:18px">${all.length ? "No model matches." : "No models on the network yet."}</div>`}
@@ -244,20 +255,21 @@ UI.pops.attach = () => html`<button class="mi" data-act="addAtt">${ic("file")}Ad
   ${plannedInline(html`<button class="mi">${ic("image")}Add an image</button>`, "Sending an image with a question is planned")}
   ${plannedInline(html`<button class="mi">${ic("mic")}Dictate</button>`, "Dictation is an idea, not built")}
   <hr><div class="xs dim" style="padding:4px 9px 6px">File contents are sent with your question.</div>`;
-UI.pops.scope = () => planned(html`<div class="gh">Where your question may be sent</div>${[["any", "globe", "Anywhere", "Any computer that shares the model"], ["groups", "lock", "My private groups only", "Never leaves the groups you belong to"], ["local", "home", "This computer only", "Uses a model you run here; nothing is sent"]].map(([k, i, l, d]) => html`<button class="mi ${k === "any" ? "sel" : ""}">${ic(i)}<span class="col tight" style="gap:0"><b style="font-weight:500">${l}</b><span class="xs dim">${d}</span></span></button>`)}`, "Choosing where a question may go is an idea, not built");
+UI.planned.pops.add("scope").add("thumbdown");
+UI.pops.scope = () => planned(html`<div class="gh">Where your question may be sent</div>${[["any", "globe", "Anywhere", "Any peer that shares the model"], ["groups", "lock", "My private groups only", "Never leaves the groups you belong to"], ["local", "home", "This device only", "Uses a model you run here; nothing is sent"]].map(([k, i, l, d]) => html`<button class="mi ${k === "any" ? "sel" : ""}">${ic(i)}<span class="col tight" style="gap:0"><b style="font-weight:500">${l}</b><span class="xs dim">${d}</span></span></button>`)}`, "Choosing where a question may go is an idea, not built");
 /** Whether answer `i` can be asked again on another computer: `{ ok }`, or `{ why }`. */
 export function otherComputer(i) {
   const m = sessions[curChat]?.m?.[+i]?.[2];
-  if (!m || typeof m !== "object" || !m.provider) return { why: "This answer doesn't say which computer gave it." };
+  if (!m || typeof m !== "object" || !m.provider) return { why: "This answer doesn't say which peer gave it." };
   // The computers the page knows for the model: those announcing it, usable cards' and this one's.
-  if (modelFacts()(m.model).provs < 2) return { why: `No other computer shares ${displayModelName(m.model)} right now.` };
+  if (modelFacts()(m.model).provs < 2) return { why: `No other peer shares ${displayModelName(m.model)} right now.` };
   if (!netModels().includes(m.model)) return { why: `${displayModelName(m.model)} isn't reachable right now.` };
   return { ok: true, model: m.model, provider: m.provider };
 }
 UI.pops.retry = (i) => {
   const o = otherComputer(i);
   return html`<button class="mi" data-act="retrySame">${ic("redo")}Try again</button>
-  ${o.ok ? html`<button class="mi" data-act="retryOther" data-arg="${i}">${ic("swap")}Try on another computer</button>` : html`<button class="mi" disabled title="${o.why}">${ic("swap")}<span class="col tight" style="gap:0"><span>Try on another computer</span><span class="xs dim">${o.why}</span></span></button>`}
+  ${o.ok ? html`<button class="mi" data-act="retryOther" data-arg="${i}">${ic("swap")}Try on another peer</button>` : html`<button class="mi" disabled title="${o.why}">${ic("swap")}<span class="col tight" style="gap:0"><span>Try on another peer</span><span class="xs dim">${o.why}</span></span></button>`}
   <button class="mi" data-act="pop" data-arg="picker|retry|470" data-keep>${ic("compass")}Try with a different model…</button>
   ${plannedInline(html`<button class="mi">${ic("layers")}Compare two models</button>`, "Comparing two models side by side is an idea, not built")}`;
 };
@@ -280,15 +292,24 @@ function receiptOf(nonce) {
 /** For tests: forget the receipts read. */
 export function forgetReceipts() { receipts.clear(); }
 function receiptMarkup(m, here) {
-  if (here) return html`<div class="sm sub">None: a model on this computer answered, so there was nothing to sign for.</div>`;
+  if (here) return html`<div class="sm sub">None: a model on this device answered, so there was nothing to sign for.</div>`;
   if (!m.receipt) return html`<div class="sm sub">${m.provider ? "No receipt was asked for this answer." : "This answer doesn't carry a receipt number."}</div>`;
   const r = receiptOf(m.receipt), res = r?.res;
   const nonce = tech(html`<dt>Number</dt><dd class="mono">${m.receipt}</dd>`);
   if (!r || res === undefined) return html`<div class="row tight sm sub"><span class="spin"></span>Reading the receipt…</div>`;
   if (r.err) return html`<div class="sm sub">The receipt couldn't be read: ${r.err}</div>`;
-  if (res === null) return html`<div class="sm sub">The chat helper no longer has this receipt. It keeps the latest 256 answers, and forgets them when it restarts.</div>${S.adv ? html`<dl class="kv">${nonce}</dl>` : ""}`;
-  const state = { pending: "Being settled. Both computers sign it just after the answer.", co_signed: "Both signatures check out: this computer's and the answering computer's.", not_co_signed: `Not co-signed${res.reason ? `: ${res.reason}` : ""}. Nothing was counted for it.`, paid: "Settled through a payment channel at the computer's price." }[res.state] || res.state;
-  return html`<div class="sm">${state}</div><dl class="kv"><dt>Tokens</dt><dd class="num">${res.tokens}</dd>${res.credits != null ? html`<dt>Credits counted</dt><dd class="num">${res.credits.toLocaleString("en-US")}</dd>` : ""}<dt>With</dt><dd class="mono" title="${res.provider}">${peerShort(res.provider)}</dd>${nonce}</dl><div class="xs dim">Both sides sign each receipt. It is what credits and reputation are built from.</div>`;
+  if (res === null) return html`<div class="sm sub">${moreLine("chat.answer.receipt-gone", "The local API no longer has this receipt.", "It keeps the receipts of the latest 256 answers, and forgets them when it restarts.", "receipts the local API keeps")}</div>${S.adv ? html`<dl class="kv">${nonce}</dl>` : ""}`;
+  const state = { pending: "Being settled. This device and the peer that answered both sign it just after the answer.", co_signed: "Both signatures check out: this device's and the answering peer's.", not_co_signed: `Not co-signed${res.reason ? `: ${res.reason}` : ""}. Nothing was counted for it.`, paid: "Settled through a payment channel at the peer's price." }[res.state] || res.state;
+  return html`<div class="sm">${state}</div><dl class="kv"><dt>Tokens</dt><dd class="num">${res.tokens}</dd>${res.credits != null ? html`<dt>Credits counted</dt><dd class="num">${res.credits.toLocaleString("en-US")}</dd>` : ""}<dt>With</dt><dd class="mono" title="${res.provider}">${peerShort(res.provider)}</dd>${nonce}</dl>${moreNote("chat.answer.receipt-note", "Both sides sign each receipt. It is what credits and reputation are built from.", { label: "About receipts", name: "receipts" })}`;
+}
+// "Don't use this computer again": blocks the computer that answered, as Network › Peers does
+// (block_peer, after the same question). Not offered for an answer from this computer or one that
+// doesn't say which computer gave it.
+function blockButton(m, here) {
+  const p = typeof m.provider === "string" ? m.provider : "";
+  if (here || !p || ownPeerIds().has(p)) return "";
+  if (blockedPeers().includes(p)) return html`<button class="btn sm out" disabled title="Unblock it in Settings › Trust and safety">${ic("eyeoff")}Blocked</button>`;
+  return html`<button class="btn sm out" data-act="peerBlock" data-arg="${p}">${ic("eyeoff")}Don't use this peer again</button>`;
 }
 UI.drawers.answer = (i) => {
   if (i == null || i === "") return null;
@@ -296,54 +317,54 @@ UI.drawers.answer = (i) => {
   if (!Array.isArray(x) || x[0] !== "ai") return null;
   const m = x[2] && typeof x[2] === "object" ? x[2] : {};
   const n = m.tier ? tierNum(m.tier) : null, where = whereText(m.where), name = displayModelName(m.model || "");
-  const steps = [["Says it runs " + name, "The provider's own claim."], ["Agrees with other computers", "Your gateway re-asked some questions elsewhere and the answers matched."], ["Passed a model check", "A fingerprint test only this model answers correctly. The app does not run it yet."], ["Hardware attested", "The chip signs a statement of what it ran. Not reachable yet."]];
+  const steps = [["Says it runs " + name, "The provider's own claim."], ["Agrees with other peers", "Your gateway re-asked some questions elsewhere and the answers matched."], ["Passed a model check", "A fingerprint test only this model answers correctly. The app does not run it yet."], ["Hardware attested", "The chip signs a statement of what it ran. Not reachable yet."]];
   const claim = n != null
     ? html`<div class="row">${trust(n)}<span class="sub sm grow">${TRUST[n][1]}</span></div>
       <div class="tl" style="margin-top:6px">${steps.map(([a, b], k) => html`<div class="ti"><span class="td" style="${n >= k ? "background:var(--brand)" : "border-color:var(--line2)"}"></span><div><b style="${n >= k ? "font-weight:500" : "font-weight:500;color:var(--ink3)"}">${a}</b><div class="sm sub">${b}</div></div></div>`)}</div>`
-    : html`<div class="row nw top">${ic(isLocal(m) ? "home" : "info")}<div>${isLocal(m) ? "It was answered by a model on this computer, so there is no other computer to check." : "This reply doesn't say how far the computer that answered has been checked."}</div></div>`;
+    : html`<div class="row nw top">${ic(isLocal(m) ? "home" : "info")}<div>${isLocal(m) ? "It was answered by a model on this device, so there is no peer to check." : "This reply doesn't say how far the peer that answered has been checked."}</div></div>`;
   const here = isLocal(m) || m.route === "this_computer";
   const row = (icon, body) => html`<div class="row nw top">${ic(icon)}<div>${body}</div></div>`;
   const who = m.provider ? html`<span class="mono" title="${m.provider}">${peerShort(m.provider)}</span>` : "";
   // Who could read it: what the code guarantees (contract item 3), for this answer.
   const kept = m.audit === true
-    ? row("eye", html`<b>A copy for checking.</b> This question and the start of the answer are kept in this app's memory for a while, and may be sent again, unchanged, to one to four other computers that share the model, to check this one.`)
+    ? row("eye", html`<b>A copy for checking.</b> This question and the start of the answer are kept in this app's memory for a while, and may be sent again, unchanged, to one to four other peers that share the model, to check this one.`)
     : "";
   const readers = here
-    ? html`<div class="panel pad col">${row("home", "Nobody else. It was answered by a model on this computer, and nothing left it.")}</div>`
+    ? html`<div class="panel pad col">${row("home", "Nobody else. It was answered by a model on this device, and nothing left it.")}</div>`
     : m.provider
-    ? html`<div class="panel pad col">${row("eye", html`<b>The computer that answered</b> (${who}) could read your question and its reply: it runs them through its engine.`)}
-      ${m.route === "relayed" ? row("lock", html`<b>The relay in between</b> could not. The connection is encrypted end to end between the two computers; the relay passed on data it can't read.`) : m.route === "direct" ? row("lock", html`<b>Nothing in between.</b> It came over a direct connection, encrypted end to end.`) : ""}
-      ${row("lock", html`<b>What is kept.</b> This app keeps the chat on this computer. OpenHydra on the computer that answered keeps no chat text on disk, but its engine and its owner could.`)}${kept}</div>`
-    : note("", "info", "This answer doesn't say which computer gave it (it came before the app kept that, or from a hosted service). The computer that answers a question can always read it.");
+    ? html`<div class="panel pad col">${row("eye", html`<b>The peer that answered</b> (${who}) could read your question and its reply: it runs them through its engine.`)}
+      ${m.route === "relayed" ? row("lock", moreLine("chat.answer.relay", html`<b>The relay in between</b> could not.`, "The connection is encrypted end to end between this device and the peer; the relay passed on data it can't read.", "the relay")) : m.route === "direct" ? row("lock", html`<b>Nothing in between.</b> It came over a direct connection, encrypted end to end.`) : ""}
+      ${row("lock", html`<b>What is kept.</b> This app keeps the chat on this device. OpenHydra on the peer that answered keeps no chat text on disk, but its engine and its owner could.`)}${kept}</div>`
+    : note("", "info", "This answer doesn't say which peer gave it.", "", "This answer doesn't say which peer gave it (it came before the app kept that, or from a hosted service). The peer that answers a question can always read it.", "chat.answer.no-provider");
   // How it got here: the route this answer took, and where the computer is when the app knows.
   let route;
-  if (here) route = html`<div class="sm sub">It stayed on this computer.</div>`;
+  if (here) route = html`<div class="sm sub">It stayed on this device.</div>`;
   else if (m.provider && (m.route === "direct" || m.route === "relayed")) {
     const r = peerRegion(m.provider);
     const place = r.words || (r.why === "relay" || m.route === "relayed" ? "region not known (no address is seen through a relay)" : "region not known");
-    route = html`<div class="tw">${hopDiagram(m.route === "relayed" ? [["This computer", "you"], ["Relay", ""], [peerShort(m.provider), r.words || "region not known"]] : [["This computer", "you"], [peerShort(m.provider), r.words || "region not known"]], m.route === "relayed" ? ["encrypted", "relay"] : ["direct"], false)}</div>
-      <div class="sm sub">${m.route === "relayed" ? "A direct connection couldn't be made, so it went through a relay. That is slower but just as private." : "It went straight to the computer that answered."} Where it is: ${place}.</div>`;
+    route = html`<div class="tw">${hopDiagram(m.route === "relayed" ? [["This device", "you"], ["Relay", ""], [peerShort(m.provider), r.words || "region not known"]] : [["This device", "you"], [peerShort(m.provider), r.words || "region not known"]], m.route === "relayed" ? ["encrypted", "relay"] : ["direct"], false)}</div>
+      <div class="sm sub">${m.route === "relayed" ? "A direct connection couldn't be made, so it went through a relay. That is slower but just as private." : "It went straight to the peer that answered."} Where it is: ${place}.</div>`;
   } else route = html`<div class="sm sub">${m.provider ? "The network didn't say which way it went." : "This answer doesn't say which way it went."}</div>`;
   return { t: "About this answer", b: html`
     <div class="col tight"><h4>Who could read it</h4>${readers}</div>
     <div class="col tight"><h4>Is it the model it claims?</h4><div class="panel pad col">${claim}</div></div>
-    <div class="col tight"><h4>How it got here</h4>${route}${m.avoided ? html`<div class="sm sub">Asked on a different computer than the answer before (<span class="mono" title="${m.avoided}">${peerShort(m.avoided)}</span>).</div>` : ""}</div>
-    <div class="col tight"><h4>Numbers</h4><dl class="kv"><dt>Model</dt><dd class="mname">${name}</dd>${where ? html`<dt>Answered</dt><dd>${where}</dd>` : ""}${m.provider ? html`<dt>Computer</dt><dd>${who}</dd>` : ""}${known(m.at) ? html`<dt>Time</dt><dd>${m.at}</dd>` : ""}<dt>Tokens</dt><dd class="num">${known(m.tok) ? m.tok : "—"}${m.claimed != null && known(m.tok) ? ` (provider claimed ${m.claimed})` : ""}</dd><dt>Speed</dt><dd class="num">${known(m.tps) ? `${m.tps} tokens a second` : "—"}</dd>${Number.isFinite(m.mtps) ? html`<dt>Received at</dt><dd class="num">${m.mtps} tokens a second</dd>` : ""}<dt>Network round trip</dt><dd class="num">${known(m.rtt) ? `${m.rtt} ms` : "—"}</dd></dl>
+    <div class="col tight"><h4>How it got here</h4>${route}${m.avoided ? html`<div class="sm sub">Asked on a different peer than the answer before (<span class="mono" title="${m.avoided}">${peerShort(m.avoided)}</span>).</div>` : ""}</div>
+    <div class="col tight"><h4>Numbers</h4><dl class="kv"><dt>Model</dt><dd class="mname">${name}</dd>${where ? html`<dt>Answered</dt><dd>${where}</dd>` : ""}${m.provider ? html`<dt>Peer</dt><dd>${who}</dd>` : ""}${known(m.at) ? html`<dt>Time</dt><dd>${m.at}</dd>` : ""}<dt>Tokens</dt><dd class="num">${known(m.tok) ? m.tok : "—"}${m.claimed != null && known(m.tok) ? ` (provider claimed ${m.claimed})` : ""}</dd><dt>Speed</dt><dd class="num">${known(m.tps) ? `${m.tps} tokens a second` : "—"}</dd>${Number.isFinite(m.mtps) ? html`<dt>Received at</dt><dd class="num">${m.mtps} tokens a second</dd>` : ""}<dt>Network round trip</dt><dd class="num">${known(m.rtt) ? `${m.rtt} ms` : "—"}</dd></dl>
       ${planned(html`<dl class="kv"><dt>First word</dt><dd class="num">0.6 s</dd></dl>`, "How long the first word took isn't kept with an answer yet. Example shown.")}</div>
     <div class="col tight"><h4>Receipt</h4>${receiptMarkup(m, here)}</div>`,
-    f: html`${plannedInline(html`<button class="btn sm out">${ic("eyeoff")}Don't use this computer again</button>`, "Blocking one computer is an idea, not built")}<span class="grow"></span><button class="btn sm gh" data-act="openLink" data-arg="report">Report a problem</button>` };
+    f: html`${blockButton(m, here)}<span class="grow"></span><button class="btn sm gh" data-act="openLink" data-arg="report">Report a problem</button>` };
 };
 
 // ── dialogs ──
-UI.modals.howitworks = () => ({ t: "How OpenHydra works", b: html`<div class="g3">${[["chat", "You ask", "Your question leaves this computer encrypted."], ["share", "Someone’s computer answers", "A person who shares the model runs it on their own machine. They can read your question."], ["shieldc", "Your app checks", "It compares answers and runs tests, so computers earn trust over time."]].map(([i, a, b]) => html`<div class="panel pad col tight"><span class="ei" style="width:34px;height:34px;border-radius:9px;background:var(--brand-soft);color:var(--brand-text);display:flex;align-items:center;justify-content:center">${ic(i)}</span><b>${a}</b><span class="sm sub">${b}</span></div>`)}</div>
-  <dl class="kv"><dt>Account</dt><dd>None. This computer holds a pair of keys; that is your identity.</dd><dt>Cost</dt><dd>Chats cost no money unless you turn on payment channels in Wallet and use a computer that states a price. Credits keep count of give and take; they are not money. A larger model counts more credits once your app trusts the computer that answers.</dd><dt>At first</dt><dd>With no history yet, Best available starts with computers OpenHydra itself runs, from a signed list.</dd><dt>Privacy</dt><dd>Don't send secrets to the public network. For private things use a model on this computer or a private group.</dd></dl>`,
+UI.modals.howitworks = () => ({ t: "How OpenHydra works", b: html`<div class="g3">${[["chat", "You ask", "Your question leaves this device encrypted."], ["share", "A peer answers", "A person who shares the model runs it themselves. They can read your question."], ["shieldc", "Your app checks", "It compares answers and runs tests, so peers earn trust over time."]].map(([i, a, b]) => html`<div class="panel pad col tight"><span class="ei" style="width:34px;height:34px;border-radius:9px;background:var(--brand-soft);color:var(--brand-text);display:flex;align-items:center;justify-content:center">${ic(i)}</span><b>${a}</b><span class="sm sub">${b}</span></div>`)}</div>
+  <dl class="kv"><dt>Account</dt><dd>None. This device holds a pair of keys; that is your identity.</dd><dt>Cost</dt><dd>Chats cost no money unless you turn on payment channels in Wallet and use a peer that states a price. Credits keep count of give and take; they are not money. A larger model counts more credits once your app trusts the peer that answers.</dd><dt>At first</dt><dd>With no history yet, Best available starts with servers OpenHydra itself runs, from a signed list.</dd><dt>Privacy</dt><dd>Don't send secrets to the public network. For private things use a model on this device or a private group.</dd></dl>`,
   f: html`<button class="btn sm out" data-act="startTour">Take the tour</button><span class="grow"></span><button class="btn sm pri" data-act="close">Got it</button>` });
 // Asked by the send pipeline when a public card's computer couldn't answer (chats.js: askFallback).
 UI.modals.cardfallback = () => {
   const a = chat.ask; if (!a) return null;
   const n = Number(a.details?.alternatives) || 0;
-  return { t: "Use another computer?", b: html`<p><b class="mname">${displayModelName(a.model)}</b>: the computer from your card ${CARD_REASON[a.details?.reason] || "couldn't serve it"}.</p><p class="sub">${n === 1 ? "1 other computer announces" : `${n} other computers announce`} the same model and version. That is their own claim. Each is a different machine, which can read your question and the reply.</p>${chk("fbRemember", "Remember my choice for this model")}`,
-    f: html`<button class="btn sm out" data-act="fallbackNo">Don't send</button><span class="grow"></span><button class="btn sm pri" data-act="fallbackYes">Use another computer</button>` };
+  return { t: "Use another peer?", b: html`<p><b class="mname">${displayModelName(a.model)}</b>: the peer from your card ${CARD_REASON[a.details?.reason] || "couldn't serve it"}.</p><p class="sub">${n === 1 ? "1 other peer announces" : `${n} other peers announce`} the same model and version. That is their own claim. Each is a different peer, which can read what you send and the reply.</p>${chk("fbRemember", "Remember my choice for this model")}`,
+    f: html`<button class="btn sm out" data-act="fallbackNo">Don't send</button><span class="grow"></span><button class="btn sm pri" data-act="fallbackYes">Use another peer</button>` };
 };
 
 // ── what is kept in the page, not in the markup ──
@@ -442,7 +463,7 @@ export const secretFileName = (name) => {
   const n = String(name || "").split(/[\\/]/).pop().toLowerCase();
   return n === ".env" || n.startsWith(".env.") || n.endsWith(".env");
 };
-export const secretFileNote = (name) => `“${name}” wasn't attached: files like this usually hold passwords and keys, and an attachment is sent to the computer that answers.`;
+export const secretFileNote = (name) => `“${name}” wasn't attached: files like this usually hold passwords and keys, and an attachment is sent to the peer that answers.`;
 /** Attaches the picked files that can go; says why each one that can't was left out. */
 export async function addFiles(files) {
   for (const f of files || []) {

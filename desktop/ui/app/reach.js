@@ -14,9 +14,9 @@ import { privateDeployment } from "./live.js";
 export function everyoneText() {
   if (privateDeployment()) return {
     label: "Everyone on your private network", short: "Private network", listed: "Listed on your private network only, not on OpenHydra's public network",
-    line: "Listed on your private network only: every computer on it can find and use it, with or without your card. It isn't OpenHydra's public network.",
+    line: "Listed on your private network only: every peer on it can find and use it, with or without your card. It isn't OpenHydra's public network.",
     pill: "Private network", icon: "lock", now: "Shared with everyone on your private network now.", row: "shared with everyone on your private network",
-    note: "You are sharing it with every computer on your private network. It isn't OpenHydra's public network.", worksFor: "Everyone on your private network", whom: "everyone on your private network",
+    note: "You are sharing it with every peer on your private network. It isn't OpenHydra's public network.", worksFor: "Everyone on your private network", whom: "everyone on your private network",
   };
   return {
     label: "Everyone on OpenHydra", short: "Everyone", listed: "Listed on the public network",
@@ -48,7 +48,7 @@ function groupName(pk) {
   }
   return names.byKey[pk] || "";
 }
-/** "your group Roberts family", "your groups Roberts family and Studio", "your private groups". */
+/** "your group Family", "your groups Family and Studio", "your private groups". */
 export function groupWords(keys) {
   const n = keys.map(groupName).filter(Boolean);
   if (!keys.length || n.length !== keys.length) return keys.length === 1 ? "your private group" : "your private groups";
@@ -65,7 +65,7 @@ export function reachText(scope, groups = []) {
     return { pill: ["Card holders only", "br"], now: `Shared with people who hold a card${also} now.`, row: groups.length ? `shared with card holders and ${groupWords(groups)}` : "shared with card holders only",
       note: `You are sharing it with people who hold a card${also}. It isn't listed on the network.` };
   }
-  if (scope === "device") return { pill: ["This computer only", ""], now: "Only this computer uses it now.", row: "this computer only", note: "Only chats on this computer use it." };
+  if (scope === "device") return { pill: ["This device only", ""], now: "Only this device uses it now.", row: "this device only", note: "Only chats on this device use it." };
   if (scope === "global") { const e = everyoneText(); return { pill: [e.pill, ""], now: e.now, row: e.row, note: e.note }; }
   // "private" (and any older word): groups.
   const who = groups.length ? groupWords(groups) : "your private groups";

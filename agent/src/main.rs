@@ -163,6 +163,69 @@ struct NodeArgs {
     #[arg(long = "no-mdns")]
     no_mdns: bool,
 
+    /// Hole punch, one verified address book: offer peers in a hole punch only addresses of this
+    /// device that are known to be live (seen from its listening port, with a connection behind
+    /// them), freshest first. `on` (default) or `off` (the candidate list as in 0.3.25).
+    #[arg(long = "punch-address-book", default_value = "on", value_parser = ["on", "off"])]
+    punch_address_book: String,
+
+    /// Hole punch, a fresh address at the moment of the punch: before an exchange, a short QUIC
+    /// connection to a bootstrap from the listening port, so a live QUIC address is on offer. `on`
+    /// (default) or `off`. Works with the address book only (`--punch-address-book on`).
+    #[arg(long = "punch-fresh-quic", default_value = "on", value_parser = ["on", "off"])]
+    punch_fresh_quic: String,
+
+    /// Hole punch, tried again: a punch that failed is tried again on the same relayed connection,
+    /// with growing waits and caps, instead of staying on the relay. `on` (default) or `off`.
+    /// Works with the address book only (`--punch-address-book on`).
+    #[arg(long = "punch-retry", default_value = "on", value_parser = ["on", "off"])]
+    punch_retry: String,
+
+    /// Hole punch, chat side: hold a dial through a relay up to 300 ms until a fresh QUIC address
+    /// is in, so the first punch can offer it. `off` (default) or `on`. Works with `--punch-retry on`
+    /// and `--punch-fresh-quic on`.
+    #[arg(long = "punch-hold-relay-dial", default_value = "off", value_parser = ["on", "off"])]
+    punch_hold_relay_dial: String,
+
+    /// Hole punch, chat side: after a failed punch, one new circuit through the relay in use, so the
+    /// sharing peer tries again (also a released one). `off` (default) or `on`; at most 3 an hour per
+    /// peer. Works with `--punch-retry on`.
+    #[arg(long = "punch-retry-circuit", default_value = "off", value_parser = ["on", "off"])]
+    punch_retry_circuit: String,
+
+    /// Hole punch, TCP repairs: an earlier dial or a just-closed connection no longer holds the
+    /// address pair a punch needs ("address in use"), and the listening-port connection to the home
+    /// bootstrap is restored when the pair's lock ends. `on` (default) or `off`.
+    #[arg(long = "punch-tcp-repair", default_value = "on", value_parser = ["on", "off"])]
+    punch_tcp_repair: String,
+
+    /// Hole punch, the router's kind: measure from what two bootstraps see whether this device's
+    /// router gives each destination its own port, and act only on a verdict two measurements agree on.
+    /// `on` (default) or `off`. Works with the address book only (`--punch-address-book on`).
+    #[arg(long = "punch-router-probe", default_value = "on", value_parser = ["on", "off"])]
+    punch_router_probe: String,
+
+    /// Hole punch over IPv6: announce only this device's preferred global IPv6 addresses (never
+    /// link-local, loopback, unique-local, Teredo, deprecated or tentative ones; temporary ones only
+    /// with `--ipv6-temporary-only`), keep running over IPv4 when an IPv6 listen fails, and treat a
+    /// rotated temporary address as no network change. `on` (default) or `off` (every IPv6 address
+    /// announced, as before). The desktop app also listens on IPv6 with it on.
+    #[arg(long = "punch-ipv6", default_value = "on", value_parser = ["on", "off"])]
+    punch_ipv6: String,
+
+    /// Announce only this device's temporary (privacy) IPv6 addresses, and no IPv6 address at all
+    /// where the system has temporary addresses turned off: its stable address, which names this
+    /// device across networks, is never sent to peers. For a personal device; the desktop app always
+    /// sets it. Without it a node announces its global IPv6 addresses, stable ones included (what a
+    /// server needs). Part of `--punch-ipv6` (nothing with it off or with `--punch-legacy`).
+    #[arg(long = "ipv6-temporary-only")]
+    ipv6_temporary_only: bool,
+
+    /// The hole punch's kill switch: every `--punch-…` change off at once, so this node punches as
+    /// 0.3.25 did, whatever the other `--punch-…` flags say. Also `OPENHYDRA_PUNCH_LEGACY=1`.
+    #[arg(long = "punch-legacy")]
+    punch_legacy: bool,
+
     /// Name of this private network (letters, digits, `.`, `_`, `-`). By default a private
     /// deployment is told apart by its bootstraps' ids, so nodes given different subsets of them
     /// count as different networks (and don't join up on a LAN); give every node the same name
@@ -371,7 +434,28 @@ impl NodeArgs {
     /// Build a [`NodeConfig`], overriding defaults only where a flag was given. `starts_node`: the
     /// command goes on to start a node; only then is OpenHydra's signed bootstrap list used (and
     /// fetched): a command that starts none makes no network request (live run 10 Dec, defect 4).
+    /// The hole-punch switches the `--punch-…` flags (and `OPENHYDRA_PUNCH_LEGACY`) set.
+    fn punch_config(&self) -> openhydra_network::punch::PunchConfig {
+        let on = |v: &str| v != "off";
+        let env_legacy = std::env::var("OPENHYDRA_PUNCH_LEGACY").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+        openhydra_network::punch::PunchConfig {
+            legacy: self.punch_legacy || env_legacy,
+            address_book: on(&self.punch_address_book),
+            fresh_quic: on(&self.punch_fresh_quic),
+            retry: on(&self.punch_retry),
+            tcp_repair: on(&self.punch_tcp_repair),
+            router_probe: on(&self.punch_router_probe),
+            ipv6: on(&self.punch_ipv6),
+            hold_relay_dial: on(&self.punch_hold_relay_dial),
+            retry_circuit: on(&self.punch_retry_circuit),
+        }
+    }
+
     fn into_config(self, starts_node: bool) -> NodeConfig {
+        // The hole-punch switches: process-wide (see `punch::set_config`), before any node starts.
+        openhydra_network::punch::set_config(self.punch_config());
+        // Work item F's IPv6 rule (decision 12, amended 20 Dec): process-wide too.
+        openhydra_network::ipv6_announce::set_temporary_only(self.ipv6_temporary_only);
         if self.no_mdns {
             // A process-wide setting (see `disable_mdns`), applied before any node starts.
             openhydra_network::node::disable_mdns();
@@ -1588,9 +1672,10 @@ struct ProvideArgs {
     #[arg(long = "schedule-file")]
     schedule_file: Option<std::path::PathBuf>,
     /// What this provider asks for its models: a `prices.json` giving, for each model it prices, USDC
-    /// for a million input and a million output tokens, and optionally the address on Base payment
-    /// would go to. Re-read when it changes. A buyer's node asks for the prices and is answered with
-    /// an x402 version 2 quote for each. Nothing is charged by this option: it states prices.
+    /// for a million input and a million output tokens (an old file's `pay_to` is ignored). Re-read
+    /// when it changes. A buyer's node asks for the prices and is answered with an x402 version 2
+    /// quote for each. Nothing is charged by this option: it states prices (payment is through
+    /// payment channels, `--channel-pay-to`).
     #[arg(long = "prices-file")]
     prices_file: Option<std::path::PathBuf>,
     /// Serve holder cards (cards that work as a key) made on this computer: the list of cards made
@@ -4665,6 +4750,36 @@ mod bootstrap_list_url_tests {
 
     fn url(args: &[&str]) -> Option<String> {
         node(args).bootstrap_list_url(None)
+    }
+
+    /// The hole-punch switches (hole-punch plan, 20 Dec 2026): one flag per work item, on by default,
+    /// and the kill switch; parsed into the network's process-wide setting.
+    #[test]
+    fn punch_switches_are_flags_on_by_default_with_one_kill_switch() {
+        let c = node(&[]).punch_config();
+        assert_eq!(c, openhydra_network::punch::PunchConfig::default());
+        assert!(!c.legacy && c.address_book && c.fresh_quic && c.retry && c.tcp_repair && c.router_probe && c.ipv6);
+        let c = node(&["--punch-retry", "off", "--punch-ipv6", "off"]).punch_config();
+        assert!(!c.retry && !c.ipv6 && c.address_book && c.fresh_quic && c.tcp_repair && c.router_probe);
+        let c = node(&["--punch-address-book", "off", "--punch-fresh-quic", "off", "--punch-tcp-repair", "off", "--punch-router-probe", "off"]).punch_config();
+        assert!(!c.address_book && !c.fresh_quic && !c.tcp_repair && !c.router_probe && c.retry);
+        assert!(node(&["--punch-legacy"]).punch_config().legacy);
+        let s = openhydra_network::punch::PunchSwitches::from_config(&node(&["--punch-legacy"]).punch_config());
+        assert!(s.legacy && !s.address_book && !s.retry, "the kill switch turns every item off");
+        assert!(Cli::try_parse_from(["openhydra-agent", "--punch-retry", "maybe", "peer-id"]).is_err(), "only on or off");
+        // Work item F's rule (decision 12, amended): global by default, temporary only by the flag.
+        assert!(!node(&[]).ipv6_temporary_only);
+        assert!(node(&["--ipv6-temporary-only"]).ipv6_temporary_only);
+        // Work item C's consumer-side extras: off by default (owner's decision 9), each by its flag.
+        assert!(!c_default_extra(&node(&[]).punch_config()));
+        let c = node(&["--punch-hold-relay-dial", "on", "--punch-retry-circuit", "on"]).punch_config();
+        assert!(c.hold_relay_dial && c.retry_circuit);
+        let s = openhydra_network::punch::PunchSwitches::from_config(&node(&["--punch-retry-circuit", "on", "--punch-retry", "off"]).punch_config());
+        assert!(!s.retry_circuit, "part of the retried punch: off with it");
+    }
+
+    fn c_default_extra(c: &openhydra_network::punch::PunchConfig) -> bool {
+        c.hold_relay_dial || c.retry_circuit
     }
 
     /// `--no-openhydra-relays` is its own switch: off by default, and it keeps the node on the public

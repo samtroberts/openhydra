@@ -14,7 +14,7 @@ import { html } from "../html.js";
 import { call, listen } from "../bridge.js";
 import { state } from "../state.js";
 import { render, UI, S, failToast } from "./core.js";
-import { code, ic } from "./kit.js";
+import { code, ic, moreLine } from "./kit.js";
 
 /** Pirate Face's tool, as their instructions run it. */
 export const PF_TOOL = "uvx -p 3.13 --from pirateface@latest pf";
@@ -57,9 +57,9 @@ function statusOf(engine, model) {
 export function forgetPirateFace() { known.clear(); }
 listen("pirateface-changed", (p) => { const e = known.get(key(p?.engine, p?.model)); if (e) e.at = 0; render(); });
 
-const LOOK_TIP = "Sends the SHA-256 fingerprints of this model's files to pirateface.co, which learns that this computer has these files.";
-const CHECK_TIP = "Reads this computer's copy of the file, then sends its fingerprint to pirateface.co, which learns that this computer has this file.";
-const SEED_TIP = "Seeding: computers that have the whole model and send it to others.";
+const LOOK_TIP = "Sends the SHA-256 fingerprints of this model's files to pirateface.co, which learns that this device has these files.";
+const CHECK_TIP = "Reads this device's copy of the file, then sends its fingerprint to pirateface.co, which learns that this device has this file.";
+const SEED_TIP = "Seeding: devices that have the whole model and send it to others.";
 const PRIVATE = "Pirate Face is never contacted in a private deployment.";
 // Seen 11 Dec 2026 on a Mac whose python.org Python 3.13 has no certificate list (its "Install
 // Certificates" step never ran): `uvx -p 3.13` picks that Python, its HTTPS check fails, `pf seed` says
@@ -75,7 +75,7 @@ function repoRow(r) {
   const counts = s != null || l != null ? html`<span title="${SEED_TIP}">${s ?? "?"} seeding</span> · ${l ?? "?"} downloading` : "";
   const notes = r.source && counts ? html`this model's source · ${counts}` : r.source ? "this model's source" : counts;
   const terms = typeof r.terms === "string" && r.terms
-    ? html`<div class="xs pfterms">Its licence, ${r.terms}, must be accepted on Pirate Face before Pirate Face gives out the download. Open its page on Pirate Face to read the terms and accept them there.</div>` : "";
+    ? html`<div class="xs pfterms">${moreLine("pf.terms." + r.repo, `Its licence, ${r.terms}, must be accepted on Pirate Face before Pirate Face gives out the download.`, "Open its page on Pirate Face to read the terms and accept them there.", "accepting its licence")}</div>` : "";
   return html`<li><span class="mono sm">${r.repo}</span>${notes ? html` <span class="xs dim">${notes}</span>` : ""} <button class="lnk sm" data-act="pfOpen" data-arg="${r.repo}" title="${"Opens " + pfPage(r.repo)}">Open on Pirate Face</button>${terms}</li>`;
 }
 
@@ -108,10 +108,10 @@ export function seedSection(link, k = "seed") {
   const h = hfRepoOf(link); if (!h) return "";
   const id = "seed|" + k;
   const body = open(id) ? html`<div class="col tight sm pfbody">
-    <p>Seeding means your computer sends this model's files to other people who download it through Pirate Face, so it stays available even if its publisher takes it down. OpenHydra doesn't seed: Pirate Face's own tool does it when you run this command in a terminal:</p>
+    <p>Seeding means your device sends this model's files to other people who download it through Pirate Face, so it stays available even if its publisher takes it down. OpenHydra doesn't seed: Pirate Face's own tool does it when you run this command in a terminal:</p>
     ${code(pfSeedLine(h.repo), true)}
     <div>It needs:</div><ul class="pflist"><li>uv, which runs Pirate Face's tool (docs.astral.sh/uv)</li><li>A Pirate Face account key: the tool asks for it; OpenHydra never sees it</li><li>Transmission or qBittorrent running, with remote control turned on</li></ul>
-    <div>Know before you start:</div><ul class="pflist"><li>Other people downloading the model see your computer's IP address.</li><li>It uses your upload bandwidth while it seeds.</li></ul>
+    <div>Know before you start:</div><ul class="pflist"><li>Other people downloading the model see your device's IP address.</li><li>It uses your upload bandwidth while it seeds.</li></ul>
     <div class="xs dim">Before it seeds, the tool uses the model's files if they are in the Hugging Face download cache, and otherwise has your torrent program download what is missing, which can be many gigabytes. If Pirate Face doesn't list the model yet, the tool downloads it from Hugging Face and submits it to Pirate Face first.</div>
     ${certLine("the tool says it could not reach pirateface.co")}</div>` : "";
   return html`<div class="pfsec">${toggle(id, "Seed it on Pirate Face")}${body}</div>`;
@@ -123,12 +123,12 @@ export function runSection(link, fp = "", by = "card", k = "") {
   const id = "run|" + (k || link);
   const stated = typeof fp === "string" && /^sha256:[0-9a-f]{64}$/.test(fp);
   const body = open(id) ? html`<div class="col tight sm pfbody">
-    <p>Get the model from the Hugging Face repository ${by === "card" ? "the card states" : "the computers sharing it state"}, with Pirate Face's download tool. That repository is ${by === "card" ? "the card maker's" : "their"} statement: nobody has checked it. Most models need no account; for some, the licence must first be accepted on Pirate Face or Hugging Face.</p>
+    <p>Get the model from the Hugging Face repository ${by === "card" ? "the card states" : "the peers sharing it state"}, with Pirate Face's download tool. That repository is ${by === "card" ? "the card maker's" : "their"} statement: nobody has checked it. Most models need no account; for some, the licence must first be accepted on Pirate Face or Hugging Face.</p>
     ${code(pfDownloadLine(h.repo), true)}
-    <div class="xs dim">It downloads every file in the repository${h.tag ? html`; this model is the ${h.tag} one` : ""}. It tries other people's computers first for the files Pirate Face has (with the tool as it is now, not for a torrent that holds one file), and gets the others, and any file that stops arriving for a minute, from Hugging Face. For one file only, add --file and the file's name.</div>
+    <div class="xs dim">It downloads every file in the repository${h.tag ? html`; this model is the ${h.tag} one` : ""}. It tries other people's devices first for the files Pirate Face has (currently not for a torrent that holds one file), and gets the others, and any file that stops arriving for a minute, from Hugging Face. For one file only, add --file and the file's name.</div>
     <div class="xs dim">While it downloads it also sends pieces to other downloaders, who see your IP address. With --no-upload it sends nothing, but then it can't use the swarm: files wait a minute, then come from Hugging Face. It needs uv (docs.astral.sh/uv).</div>
-    <div class="xs dim">Then load it in an engine on this computer and share it: the app then shows where it came from and can check its file.</div>
-    ${stated ? html`<div class="xs dim">${by === "card" ? "The card states" : "The computers sharing it state"} a weights fingerprint. Once the model is on this computer, Model details shows this computer's own fingerprint (advanced details), so you can compare the two: if they differ, it isn't the same file.</div>` : ""}
+    <div class="xs dim">Then load it in an engine on this device and share it: the app then shows where it came from and can check its file.</div>
+    ${stated ? html`<div class="xs dim">${by === "card" ? "The card states" : "The peers sharing it state"} a weights fingerprint. Once the model is on this device, Model details shows this device's own fingerprint (advanced details), so you can compare the two: if they differ, it isn't the same file.</div>` : ""}
     ${certLine(`every file comes "from Hugging Face (not in the cached index)" or the tool says it could not reach pirateface.co`)}</div>` : "";
   return html`<div class="pfsec">${toggle(id, "Run it yourself")}${body}</div>`;
 }

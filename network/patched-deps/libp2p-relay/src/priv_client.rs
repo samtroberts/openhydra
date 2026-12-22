@@ -113,6 +113,22 @@ pub fn new(local_peer_id: PeerId) -> (Transport, Behaviour) {
 }
 
 impl Behaviour {
+    /// OpenHydra: use the direct connection `connection` to `relay` for what this client sends from
+    /// now on (a reservation asked by a new listener, a circuit), in place of the first one made, while
+    /// it is open. Returns whether it is a direct connection to `relay` this client knows. The
+    /// connections already carrying a reservation or circuits keep them.
+    pub fn prefer_connection(&mut self, relay: &PeerId, connection: ConnectionId) -> bool {
+        let Some(connections) = self.directly_connected_peers.get_mut(relay) else {
+            return false;
+        };
+        let Some(position) = connections.iter().position(|c| *c == connection) else {
+            return false;
+        };
+        let preferred = connections.remove(position);
+        connections.insert(0, preferred);
+        true
+    }
+
     fn on_connection_closed(
         &mut self,
         ConnectionClosed {
@@ -143,8 +159,17 @@ impl Behaviour {
             if let Some((addr, ReservationStatus::Confirmed)) =
                 self.reservation_addresses.remove(&connection_id)
             {
-                self.queued_actions
-                    .push_back(ToSwarm::ExternalAddrExpired(addr));
+                // OpenHydra: not while another connection's confirmed reservation holds the same
+                // address (a reservation moved onto another connection to the relay before this one
+                // closed: it is still reachable there).
+                let still_held = self
+                    .reservation_addresses
+                    .values()
+                    .any(|(a, s)| *a == addr && *s == ReservationStatus::Confirmed);
+                if !still_held {
+                    self.queued_actions
+                        .push_back(ToSwarm::ExternalAddrExpired(addr));
+                }
             }
         }
     }

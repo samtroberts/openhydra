@@ -19,7 +19,7 @@ import { displayModelName } from "../models.js";
 import { relTime, fmtUptime, CREDITS_NOTE, SIZE_TIERS, TRUSTED_CAP, creditRate, creditsFor } from "../format.js";
 import { mean, tpsSamples, rttSamples } from "../telemetry.js";
 import { S, UI, defaults, render, toast, failToast } from "./core.js";
-import { ic, tech, planned, plannedInline, plannedScreen, plannedTag, pill, swAct, optAct, inp, fld, setrow, note, empty, code, copyIc, copyBtn, tabs, segAct, barChart, mlogo, fmtN, plural, tabItems } from "./kit.js";
+import { ic, tech, planned, plannedInline, plannedScreen, plannedTag, pill, swAct, optAct, inp, fld, setrow, note, empty, code, copyIc, copyBtn, tabs, segAct, barChart, mlogo, fmtN, plural, tabItems, moreP, moreNote, hidePlanned } from "./kit.js";
 import { wallet } from "./live.js";
 import { walletChannels } from "./s-channels.js";
 
@@ -66,7 +66,7 @@ function memberNames() {
 /** The other computer of a row: a member's name when known, else its id; always with a copy button. */
 function withCell(id, names) {
   const who = names[id];
-  return html`${who ? html`<span title="${(who.group ? who.group + " · " : "") + id}">${ic("lock", "sm")} ${who.name}</span>` : html`<span class="mono" title="${id + " (the other computer's id)"}">${peerShort(id)}</span>`} ${id ? copyIc(id) : ""}`;
+  return html`${who ? html`<span title="${(who.group ? who.group + " · " : "") + id}">${ic("lock", "sm")} ${who.name}</span>` : html`<span class="mono" title="${id + " (the peer's id)"}">${peerShort(id)}</span>`} ${id ? copyIc(id) : ""}`;
 }
 
 // ── summary ──
@@ -112,14 +112,14 @@ const n1 = (v) => v.toLocaleString("en-US");
 function howCredits() {
   const rows = SIZE_TIERS.map(([gb, , w], i) => [Number.isFinite(gb) ? `Up to ${gb * 2}B` : "Above that", SIZE_EXAMPLES[i], 2.5, 2.5 * Math.min(w, TRUSTED_CAP), 2.5 * w]);
   const ex = "qwen3:8b", r = creditRate(ex, "A1");
-  return html`<div class="panel pad col"><h3>How credits work</h3><span class="sm sub">Credits are a count of give and take, not money, and nothing is bought with them. A chat counts 2.5 credits for each token, question and answer together, times the model's size. How far your app trusts the computer that answers caps the size: a computer new to your app counts as the smallest size, a trusted one at most as a model of up to 36B. A verified model counts its full size.</span>
-   <div class="tw"><table><thead><tr><th title="The number of parameters the model's name states">Size</th><th class="n" title="A computer new to your app">New</th><th class="n" title="A computer your app trusts">Trusted</th><th class="n" title="A computer whose model is verified">Verified</th></tr></thead><tbody>${rows.map((r) => html`<tr><td>${r[0]}<div class="xs dim mname">${r[1]}</div></td><td class="n">${n1(r[2])}</td><td class="n">${n1(r[3])}</td><td class="n">${n1(r[4])}</td></tr>`)}</tbody></table></div><span class="sm sub">Credits a token. For example, a chat of 642 tokens with ${ex} counts ${n1(creditsFor(642, 1))} credits when a computer new to your app answers, and ${n1(creditsFor(642, r.nowW))} when one your app trusts answers. Your app trusts a computer after a few good answers and a spot check against another computer that shares the same model.</span><dl class="kv sm"><dt>A tally</dt><dd>Apart from credits, each computer that answers you keeps its own tally, in tokens, of your give and take with it. It halves about every 30 days.</dd><dt>A start</dt><dd>You can take about 5,000 tokens from a computer before it counts you as a heavy taker.</dd><dt>One source</dt><dd>At most 20,000 tokens you gave a computer count in its tally.</dd><dt>Never blocked</dt><dd>A heavy taker waits a little before each answer, about 2 seconds at most.</dd></dl><span class="xs dim">Size is the number of parameters the model's name states. These are what the app counts today. Paying money for larger models, and whether small ones stay free, is an open decision.</span></div>`;
+  return html`<div class="panel pad col"><h3>How credits work</h3>${moreP("wallet.credits-intro", "Credits are a count of give and take, not money, and nothing is bought with them.", html`A chat counts 2.5 credits for each token, question and answer together, times the model's size. How far your app trusts the peer that answers caps the size: a peer new to your app counts as the smallest size, a trusted one at most as a model of up to 36B. A verified model counts its full size.`, { cls: "sm sub", name: "how credits work" })}
+   <span class="sm sub">Credits a token.</span><div class="tw"><table><thead><tr><th title="The number of parameters the model's name states">Size</th><th class="n" title="A peer new to your app">New</th><th class="n" title="A peer your app trusts">Trusted</th><th class="n" title="A peer whose model is verified">Verified</th></tr></thead><tbody>${rows.map((r) => html`<tr><td>${r[0]}<div class="xs dim mname">${r[1]}</div></td><td class="n">${n1(r[2])}</td><td class="n">${n1(r[3])}</td><td class="n">${n1(r[4])}</td></tr>`)}</tbody></table></div>${moreNote("wallet.credits-note", html`<div class="col tight"><span class="sm sub">For example, a chat of 642 tokens with ${ex} counts ${n1(creditsFor(642, 1))} credits when a peer new to your app answers, and ${n1(creditsFor(642, r.nowW))} when one your app trusts answers. Your app trusts a peer after a few good answers and a spot check against another peer that shares the same model.</span><dl class="kv sm"><dt>A tally</dt><dd>Apart from credits, each peer that answers you keeps its own tally, in tokens, of your give and take with it. It halves about every 30 days.</dd><dt>A start</dt><dd>You can take about 5,000 tokens from a peer before it counts you as a heavy taker.</dd><dt>One source</dt><dd>At most 20,000 tokens you gave a peer count in its tally.</dd><dt>Never blocked</dt><dd>A heavy taker waits a little before each answer, about 2 seconds at most.</dd></dl><span class="xs dim">Size is the number of parameters the model's name states. These are what the app currently counts.</span></div>`, { label: "About this table", name: "the credits table" })}</div>`;
 }
 /** Credit per pair of computers (snap.economy.credit), shown with advanced details. */
 function pairsPanel() {
   const rows = snap?.economy?.credit || [], names = memberNames();
-  return html`<div class="panel pad col"><h3>With each computer</h3><span class="sm sub">Underneath, credit is kept per pair of computers, not as one purse. Heavy takers are slowed, never blocked. Counted in tokens; each pair starts 5,000 up. Each line is that computer's standing with this one.</span>
-   ${rows.length ? html`<div class="tw"><table><tbody>${rows.slice(0, 12).map((c) => html`<tr><td>${withCell(c.libp2p_peer_id, names)}</td><td class="n">${signedFull(c.balance)}</td><td class="sm sub">${c.rate_cap == null ? "" : c.rate_cap >= 1 ? "full speed" : `slowed to ${Math.round(c.rate_cap * 100)}%`}</td></tr>`)}</tbody></table></div>${rows.length > 12 ? html`<span class="xs dim">and ${rows.length - 12} more</span>` : ""}` : html`<span class="sm dim">No computers yet. A line appears once this computer has served one or used one.</span>`}</div>`;
+  return html`<div class="panel pad col"><h3>With each peer</h3>${moreP("wallet.pairs-intro", html`Each line is that peer's standing with this device.`, "Underneath, credit is kept per peer, not as one purse. Heavy takers are slowed, never blocked. Counted in tokens; each peer starts 5,000 up.", { cls: "sm sub", name: "credit with each peer" })}
+   ${rows.length ? html`<div class="tw"><table><tbody>${rows.slice(0, 12).map((c) => html`<tr><td>${withCell(c.libp2p_peer_id, names)}</td><td class="n">${signedFull(c.balance)}</td><td class="sm sub">${c.rate_cap == null ? "" : c.rate_cap >= 1 ? "full speed" : `slowed to ${Math.round(c.rate_cap * 100)}%`}</td></tr>`)}</tbody></table></div>${rows.length > 12 ? html`<span class="xs dim">and ${rows.length - 12} more</span>` : ""}` : html`<span class="sm dim">No peers yet. A line appears once this device has served one or used one.</span>`}</div>`;
 }
 function walletSummary() {
   const w = wallet(), t = snap?.transfers;
@@ -128,15 +128,15 @@ function walletSummary() {
   const figs = [
     [signed(w.credits), "credits, earned minus spent", `${signed(w.net)} tokens, served minus used`, CREDITS_NOTE],
     [fmtN(w.served), "tokens served", plural(t?.receipts_ledgered ?? 0, "co-signed receipt"), ""],
-    [fmtN(w.used), "tokens used", local ? `from the network · ${fmtN(local)} more answered by this computer` : "from the network", ""],
+    [fmtN(w.used), "tokens used", local ? `from the network · ${fmtN(local)} more answered by this device` : "from the network", ""],
     [ratio == null ? "∞" : ratio ? ratio.toFixed(1) + "×" : "—", "give-to-get", "served ÷ used", ""],
   ];
   return html`<div class="figs">${figs.map((f) => html`<div class="panel fig" title="${f[3]}"><div class="v">${f[0]}</div><div class="l">${f[1]}</div><div class="d dim">${f[2]}</div></div>`)}</div>
-  ${!w.everShared ? note("br", "gift", html`<b>Nothing costs money today.</b> Credits keep count of give and take. A computer that takes far more than it gives waits a little before each answer, and is never blocked. Paying for larger models is planned.`, html`<button class="btn sm brand" data-act="shareStart">Earn by sharing</button><button class="btn sm out" data-act="set" data-arg="walletTab=buy">Buy credits${plannedTag()}</button>`) : ""}
+  ${!w.everShared ? note("br", "gift", html`<b>Chats cost no money unless you turn on payment channels in Wallet and use a peer that states a price.</b>`, html`<button class="btn sm brand" data-act="shareStart">Earn by sharing</button>${hidePlanned() ? "" : html`<button class="btn sm out" data-act="set" data-arg="walletTab=buy">Buy credits${plannedTag()}</button>`}`, "Credits keep count of give and take. A peer that takes far more than it gives waits a little before each answer, and is never blocked.", "wallet.summary-note") : ""}
   ${chartPanel(w)}
-  <div class="g2">${howCredits()}
-  <div class="col">${planned(html`<div class="panel pad col"><h3>Spending limit</h3>${setrow("Stop paid models at", "A ceiling on what tools and chats can spend each month.", html`<select class="sel auto" aria-label="Stop paid models at"><option selected>No limit</option><option>2 million credits a month</option><option>10 million credits a month</option></select>`)}${setrow("Warn me when the balance is low", "", swAct(true, "noop", "", "Warn"))}</div>`, "A monthly spending limit and a low-balance warning are planned. Nothing costs money today.")}
-   ${tech(pairsPanel())}</div></div>`;
+  ${hidePlanned() && !S.adv ? howCredits() : html`<div class="g2">${howCredits()}
+  <div class="col">${planned(html`<div class="panel pad col"><h3>Spending limit</h3>${setrow("Stop paid models at", "A ceiling on what tools and chats can spend each month.", html`<select class="sel auto" aria-label="Stop paid models at"><option selected>No limit</option><option>2 million credits a month</option><option>10 million credits a month</option></select>`)}${setrow("Warn me when the balance is low", "", swAct(true, "noop", "", "Warn"))}</div>`, "A monthly spending limit and a low-balance warning are planned. Chats cost no money unless you turn on payment channels in Wallet and use a peer that states a price.")}
+   ${tech(pairsPanel())}</div></div>`}`;
 }
 
 // ── history ──
@@ -181,11 +181,11 @@ function walletHistory() {
     : all.length ? empty("search", "Nothing matches", "No transaction matches the filter or the search.", html`<button class="btn sm out" data-act="set" data-arg="lf=all|lq=">Show everything</button>`)
     : empty("chart", "No transactions yet", "Serve a model or have a chat, and signed receipts appear here.")}</div>
   ${rows.length > shown.length ? html`<div class="row sm sub">Showing ${shown.length} of ${rows.length}. <button class="lnk" data-act="set" data-arg="lmore=true">Show all</button></div>` : ""}
-  <p class="sm sub">Each row is backed by a receipt signed by both computers. “Check” rows are your app re-asking a question elsewhere to test a provider. They are paid for like any request, but are not counted as your own use. The list holds the 250 most recent transactions.</p>`;
+  ${moreNote("wallet.history-note", "Each row is backed by a receipt signed by this device and the peer. “Check” rows are your app re-asking a question elsewhere to test a provider. They are paid for like any request, but are not counted as your own use. The list holds the 250 most recent transactions.", { name: "the history list" })}`;
 }
 
 // ── buy credits, payouts (not built: the design, with example values) ──
-const WHY_BUY = "Buying credits is not available yet. This is what it will look like. Nothing in the app asks for money until payments are live. Card payments have no code yet; paying with USDC exists only as a command-line setting.";
+const WHY_BUY = "Buying credits is not available yet. This is what it will look like. Chats cost no money unless you turn on payment channels in Wallet and use a peer that states a price.";
 const WHY_PAYOUT = "Payouts are not available yet. They follow card payments, and need the company to be set up first.";
 const PACKS = [[5, 5e6, ""], [20, 22e6, "10% more"], [50, 6e7, "20% more"]];   // dollars, credits, bonus
 const EX = { pack: 1, payout: "bank" };   // what the example screens have selected
@@ -194,16 +194,16 @@ function walletBuy() {
   <div class="g3">${PACKS.map(([usd, cr, x], i) => html`<button class="opt" role="radio" aria-checked="${EX.pack === i ? "true" : "false"}" style="flex-direction:column;gap:4px;padding:14px"><span class="row nw" style="width:100%"><span class="rb"></span><b style="font-family:var(--display);font-size:22px">$${usd}</b><span class="grow"></span>${x ? pill(x, "ok") : ""}</span><span class="num">${cr.toLocaleString()} credits</span><small>About ${Math.round(((cr / 300) * 0.75) / 1000)}k words from the largest models</small></button>`)}</div>
   <div class="g2"><div class="panel pad col"><h3>Pay by card</h3><span class="sm sub">A hosted checkout opens in your browser. OpenHydra never sees your card. Taxes are handled by the payment partner.</span><div class="row"><button class="btn brand">Buy ${PACKS[EX.pack][1].toLocaleString()} credits</button></div>
    ${setrow("Top up by itself", "Buy this pack again when the balance falls below 500,000 credits.", swAct(false, "noop", "", "Auto top-up"))}</div>
-  <div class="panel pad col"><h3>Pay with USDC</h3><span class="sm sub">From your own wallet, on Base or Solana. OpenHydra never holds your money: you approve a small ceiling and the app draws on it as you use paid models.</span><span class="xs dim">What exists today: the claim formats for both chains, and a command-line setting that turns paying on and reads a wallet key from a file. The app has no wallet screen yet.</span>
-   <div class="row">${pill(html`${ic("check", "sm")}Wallet connected`, "ok")}<span class="mono sm">0x7c1e…a94b</span><span class="grow"></span><button class="btn sm gh">Disconnect</button></div>${setrow("Session ceiling", "The most the app may draw before asking again.", html`<select class="sel auto" aria-label="Session ceiling"><option>2 USDC</option><option selected>5 USDC</option><option>20 USDC</option></select>`)}
+  <div class="panel pad col"><h3>Pay with USDC</h3><span class="sm sub">From your own wallet, on Solana. OpenHydra never holds your money: you approve a small ceiling and the app draws on it as you use paid models.</span><span class="xs dim">Payment channels on Solana are available in Wallet → Payment channels. They are off unless you turn them on, and start on the test network.</span>
+   <div class="row">${pill(html`${ic("check", "sm")}Wallet connected`, "ok")}<span class="mono sm">Examp1e…7Wq9</span><span class="grow"></span><button class="btn sm gh">Disconnect</button></div>${setrow("Session ceiling", "The most the app may draw before asking again.", html`<select class="sel auto" aria-label="Session ceiling"><option>2 USDC</option><option selected>5 USDC</option><option>20 USDC</option></select>`)}
    <span class="xs dim">Not offered in the EU, some US states and India.</span></div></div>
   <div class="panel pad col"><h3>Good to know</h3><dl class="kv sm"><dt>Refunds</dt><dd>Unused credits bought by card can be refunded within 14 days. A refund or chargeback lowers the balance.</dd><dt>Unpaid use</dt><dd>A provider that charges will refuse a request that can't pay. Three unpaid requests in a day and it stops answering you for a while.</dd><dt>No token</dt><dd>Credits are an accounting unit pegged to the dollar. They are not a coin and can't be traded.</dd></dl></div></div>`, WHY_BUY);
 }
 function walletPayouts() {
   return plannedScreen(html`<div class="col wide">
   <div class="figs">${[["$12.40", "ready to pay out"], ["$3.10", "still clearing", "held until checks on those answers pass"], ["$118.00", "paid out so far"]].map((f) => html`<div class="panel fig"><div class="v">${f[0]}</div><div class="l">${f[1]}</div>${f[2] ? html`<div class="d dim">${f[2]}</div>` : ""}</div>`)}</div>
-  <div class="g2"><div class="panel pad col"><h3>Where to send it</h3><div role="radiogroup" class="col">${optAct(EX.payout === "bank", "noop", "", "Bank or PayPal", "Through a payments partner. An identity check is needed once. Minimum $20.")}${optAct(EX.payout === "usdc", "noop", "", "USDC to my wallet", "Straight to an address you control, on Base or Solana. No minimum beyond the network fee.")}</div>
-   ${EX.payout === "bank" ? html`<div class="row">${pill("Identity check needed", "warn")}<span class="grow"></span><button class="btn sm out">Start the check ${ic("ext", "sm")}</button></div>` : fld("Your wallet address", html`<input class="inp mono" type="text" placeholder="0x…" aria-label="Your wallet address">`)}
+  <div class="g2"><div class="panel pad col"><h3>Where to send it</h3><div role="radiogroup" class="col">${optAct(EX.payout === "bank", "noop", "", "Bank or PayPal", "Through a payments partner. An identity check is needed once. Minimum $20.")}${optAct(EX.payout === "usdc", "noop", "", "USDC to my wallet", "Straight to an address you control, on Solana. No minimum beyond the network fee.")}</div>
+   ${EX.payout === "bank" ? html`<div class="row">${pill("Identity check needed", "warn")}<span class="grow"></span><button class="btn sm out">Start the check ${ic("ext", "sm")}</button></div>` : fld("Your wallet address", html`<input class="inp mono" type="text" placeholder="A Solana address" aria-label="Your wallet address">`)}
    <div class="row"><button class="btn pri sm">Pay out $12.40</button><span class="sm sub">You receive $11.90 after the 4% network fee.</span></div></div>
   <div class="panel"><div class="phd"><h3>Past payouts</h3></div><div class="tw"><table><thead><tr><th>Date</th><th>To</th><th class="n">Amount</th><th>Status</th></tr></thead><tbody>${[["18 Nov", "Bank ••61", "$60.00", "Paid"], ["2 Nov", "Bank ••61", "$58.00", "Paid"]].map((r) => html`<tr><td>${r[0]}</td><td>${r[1]}</td><td class="n">${r[2]}</td><td>${pill(r[3], "ok")}</td></tr>`)}</tbody></table></div></div></div>
   <p class="sm sub">You earn real money only from paid requests. Free requests earn credits you can spend, not cash out.</p></div>`, WHY_PAYOUT);
@@ -211,7 +211,7 @@ function walletPayouts() {
 
 UI.screens.wallet = () => {
   const t = S.walletTab;
-  return html`<div class="pg"><div class="ph"><div><h2>Wallet and usage</h2><p>What you've used, what your computer has given, and your balance.</p></div><span class="grow"></span><button class="btn out sm" data-act="set" data-arg="walletTab=buy">${ic("plus")}Add credits${plannedTag()}</button></div>
+  return html`<div class="pg"><div class="ph"><div><h2>Wallet and usage</h2><p>What you've used, what your device has given, and your balance.</p></div><span class="grow"></span>${hidePlanned() ? "" : html`<button class="btn out sm" data-act="set" data-arg="walletTab=buy">${ic("plus")}Add credits${plannedTag()}</button>`}</div>
  ${tabs("walletTab", tabItems(WALLET_TABS))}${t === "history" ? walletHistory() : t === "channels" ? walletChannels() : t === "buy" ? walletBuy() : t === "payouts" ? walletPayouts() : walletSummary()}</div>`;
 };
 
@@ -230,14 +230,15 @@ UI.drawers.receipt = (key) => {
   return {
     t: "Receipt",
     b: html`<dl class="kv"><dt>When</dt><dd>${whenFull(r.ts)} <span class="dim">· ${relTime(r.ts)}</span></dd><dt>What</dt><dd>${kindPill(r.kind)}</dd><dt>Model</dt><dd class="mname">${displayModelName(r.model)}</dd><dt>${role}</dt><dd>${who ? html`${ic("lock", "sm")} ${who.name}${who.group ? html` <span class="dim">· ${who.group}</span>` : ""}<br>` : ""}<span class="mono">${r.peer || "—"}</span> ${r.peer ? copyIc(r.peer) : ""}</dd><dt>Tokens</dt><dd class="num">${r.tokens.toLocaleString()}</dd><dt>Credits</dt><dd class="num ${c.cls}" title="${CREDITS_NOTE}">${c.text}</dd></dl>
- ${r.kind === "check" ? html`<p class="sm sub">${CHECK_NOTE}. It is paid for like any request, but is not counted as your own use.</p>` : ""}${r.credits == null ? html`<p class="sm sub">This row was recorded by an older version, which didn't keep the credits.</p>` : ""}
- ${planned(html`<div class="col tight"><dl class="kv"><dt>Network</dt><dd>Public network</dd></dl><h4>Signed receipt</h4>${code(EX_RECEIPT)}<span class="xs dim">Example values. The app can't show a row's signed receipt, or which network it went over, yet.</span></div>`, "Showing the signed receipt itself is planned: today the app reads only the history row above")}
- <span class="sm sub">Receipts are kept on this computer. They are not sent anywhere.</span>`,
+ ${r.kind === "check" ? moreP("wallet.receipt-check", `${CHECK_NOTE}.`, "It is paid for like any request, but is not counted as your own use.", { cls: "sm sub", name: "check rows" }) : ""}${r.credits == null ? html`<p class="sm sub">This row was recorded by an older version, which didn't keep the credits.</p>` : ""}
+ ${planned(html`<div class="col tight"><dl class="kv"><dt>Network</dt><dd>Public network</dd></dl><h4>Signed receipt</h4>${code(EX_RECEIPT)}<span class="xs dim">Example values. The app can't show a row's signed receipt, or which network it went over, yet.</span></div>`, "Showing the signed receipt itself is planned. The app currently reads only the history row above.")}
+ <span class="sm sub">Receipts are kept on this device. They are not sent anywhere.</span>`,
     f: html`${copyBtn(text, "Copy")}${plannedInline(html`<button class="btn sm out">${ic("dl")}Save</button>`, "Saving a receipt as a file is planned")}<span class="grow"></span>${plannedInline(html`<button class="btn sm gh">Dispute this</button>`, "Disputing a transaction is an idea, not built")}`,
   };
 };
 
 // ── buying (not built) ──
+UI.planned.modals.add("topup");
 UI.modals.topup = () => ({
   t: "Buy credits",
   b: plannedScreen(html`<div class="col"><div class="panel pad row">${ic("wallet", "lg")}<div class="grow"><b>${PACKS[EX.pack][1].toLocaleString()} credits</b><div class="sm sub">$${PACKS[EX.pack][0]}.00 plus tax where it applies</div></div></div><p class="sub">Your browser opens a secure checkout run by the payment partner. When it finishes, the credits appear here within a minute.</p></div>`, "Buying credits is not available yet. This is what it will look like. Nothing in the app asks for money until payments are live."),

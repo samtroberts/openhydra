@@ -32,5 +32,6 @@ test("the chooser shows a forgotten swarm a model is still bound to, ticked", ()
   const rows = swarmChoices([{ swarm_public_key: "aa", label: "Team" }], ["aa", "deadbeefcafe0011"]);
   assert.deepEqual(rows.map((r) => [r.swarm_public_key, r.checked, r.gone]), [["aa", true, false], ["deadbeefcafe0011", true, true]]);
   assert.equal(rows[1].fingerprint, "…cafe0011");
+  assert.equal(rows[1].label, "Forgotten group", "the app's word, not \"swarm\"");
   assert.deepEqual(swarmChoices([{ swarm_public_key: "aa" }], []).map((r) => r.checked), [false]);
 });

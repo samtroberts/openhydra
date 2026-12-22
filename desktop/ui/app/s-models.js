@@ -23,7 +23,7 @@ import { netModels, displayModelName, remoteProviders, localSharedModels, public
 import { repByPeerModel, trustByPeerModel, repKey, modelReputation, modelAvgTps } from "../econ.js";
 import { modelCat, nameParams, sizeWeight, creditRate, rateRange, rateWhy, rateNow } from "../format.js";
 import { S, UI, defaults, render, toast, failToast } from "./core.js";
-import { mname, ic, pill, seg, sel, inp, fld, tabs, chk, empty, note, code, tech, trust, tierNum, heads, mlogo, famOf, planned, plannedInline, plannedScreen, plannedTag, tabItems } from "./kit.js";
+import { mname, ic, pill, seg, sel, inp, fld, tabs, chk, empty, note, code, tech, trust, tierNum, heads, mlogo, famOf, planned, plannedInline, plannedScreen, plannedTag, tabItems, moreP, moreNote, liveTab, unlessPlanned } from "./kit.js";
 import { hideLogoControl } from "./logos.js";
 import { reachText, scopeIn, groupsIn } from "./reach.js";
 import { net, refreshStatus, refreshState, sharing, boot } from "./live.js";
@@ -70,7 +70,7 @@ function kindOf(id) {
 // ── credits a token ──
 // The rule and its wording live in ../format.js (sizeWeight, creditRate, rateRange, rateWhy, rateNow):
 // the size a model's name states sets its weight; this app's trust in the computer that answers caps it.
-const WEIGHT_TIP = "Credits a token of a chat counts, question and answer together. The lower figure is while your app is still checking the computer that answers, the higher once your app trusts it (a few good answers and a spot check against another computer sharing the same model). A verified model can count more for the largest sizes. It comes from the size the model's name states. Credits are a count, not money.";
+const WEIGHT_TIP = "Credits a token of a chat counts, question and answer together. The lower figure is while your app is still checking the peer that answers, the higher once your app trusts it (a few good answers and a spot check against another peer sharing the same model). A verified model can count more for the largest sizes. It comes from the size the model's name states. Credits are a count, not money.";
 const priceTxt = (m) => rateRange(m.id);
 
 // ── speed ──
@@ -91,7 +91,7 @@ function chatSpeeds() {
 /** { v, src } where src says where the number is from, or null when this computer has none. */
 function speedOf(id, chats) {
   const served = modelAvgTps(id);
-  if (served != null) return { v: served, src: "Measured while this computer served it" };
+  if (served != null) return { v: served, src: "Measured while this device served it" };
   const used = chats.get(id);
   return used != null ? { v: used, src: "Measured in your chats with it" } : null;
 }
@@ -153,8 +153,8 @@ const lowest = (m) => (m.ask && !m.ask.free ? dearest(m.ask.from) : 0);
  * computer: your own chats use your own model first, and it is never priced to you.
  */
 const aboveCap = (m) => !m.here && !!m.ask && !m.ask.free && overCap(m.ask.from);
-const FREE_TIP = "No computer sharing it states a price. Use counts credits.";
-const READING_TIP = "Asking the computers that share it what they ask. It takes a few seconds after the app opens.";
+const FREE_TIP = "No peer sharing it states a price. Use counts credits.";
+const READING_TIP = "Asking the peers that share it what they ask. It takes a few seconds after the app opens.";
 /** Before the first price reading is back, a model with no price yet may only be waiting for its answer. */
 const notYet = () => (marketPending() ? html`<span class="dim" title="${READING_TIP}">Reading…</span>`
   : marketFailed() ? html`<span class="dim" title="Prices couldn't be read just now. The app tries again in a minute.">—</span>` : "");
@@ -162,8 +162,8 @@ const notYet = () => (marketPending() ? html`<span class="dim" title="${READING_
 function askCell(m) {
   const a = m.ask;
   if (!a) return notYet() || html`<span class="dim" title="${FREE_TIP}">Free</span>`;
-  const from = html`<span class="num" style="white-space:nowrap" title="${"The lowest price a computer sharing it states: " + priceWords(a.from) + ", in USDC for a million tokens. " + NOT_CHARGED}">${priceShort(a.from)}</span>`;
-  if (a.free) return html`<span title="${"Some computers sharing it state no price. " + NOT_CHARGED}">Free</span><div class="xs dim">or ${from} from ${a.priced} of ${a.priced + a.free}</div>`;
+  const from = html`<span class="num" style="white-space:nowrap" title="${"The lowest price a peer sharing it states: " + priceWords(a.from) + ", in USDC for a million tokens. " + NOT_CHARGED}">${priceShort(a.from)}</span>`;
+  if (a.free) return html`<span title="${"Some peers sharing it state no price. " + NOT_CHARGED}">Free</span><div class="xs dim">or ${from} from ${a.priced} of ${a.priced + a.free}</div>`;
   return html`${from}${aboveCap(m) ? html`<div>${pill("over your cap", "warn")}</div>` : ""}`;
 }
 const askShort = (m) => (!m.ask ? (marketPending() ? "reading the price…" : marketFailed() ? "price not read" : "free") : m.ask.free ? "free, or " + priceWords(m.ask.from) : priceWords(m.ask.from));
@@ -190,22 +190,22 @@ function provTrust(t, short = false) {
 }
 /** A model's trust: one computer's badge, or how many of several your app trusts. */
 function modelTrust(m) {
-  if (!m.remote.length) return m.here ? html`<span class="sm sub">This computer</span>` : html`<span class="dim">—</span>`;
+  if (!m.remote.length) return m.here ? html`<span class="sm sub">This device</span>` : html`<span class="dim">—</span>`;
   if (m.remote.length === 1) return provTrust(m.remote[0].t);
   return trustedOf(m, "sm");
 }
 /** "1 of 2 others trusted": counts the other computers only (this computer is never rated). */
 function trustedOf(m, cls) {
   const others = m.here || m.cnt > m.remote.length;
-  const tip = "How many of the other computers that share it your app trusts (Trusted or higher)." + (others ? " This computer isn't counted." : "");
+  const tip = "How many of the other peers that share it your app trusts (Trusted or higher)." + (others ? " This device isn't counted." : "");
   return html`<span class="${cls} ${m.trusted ? "" : "dim"}" title="${tip}">${m.trusted} of ${m.remote.length} ${others ? "others " : ""}trusted</span>`;
 }
-const marks = (m) => html`${m.shared ? pill("your computer shares it", "br") : m.here ? pill("on this computer", "br") : ""}${m.viaCard ? pill(html`${ic("ticket", "sm")}via card`, "") : ""}${m.idle ? html`<span class="xs dim" title="Not seen in the last couple of minutes. It stays listed for a while in case it is only a gap in discovery.">idle</span>` : ""}${m.pinned ? html`<span title="Pinned">${ic("pin", "sm")}</span>` : ""}`;
-const computers = (n) => `${n} computer${n === 1 ? "" : "s"}`;
+const marks = (m) => html`${m.shared ? pill("your device shares it", "br") : m.here ? pill("on this device", "br") : ""}${m.viaCard ? pill(html`${ic("ticket", "sm")}via card`, "") : ""}${m.idle ? html`<span class="xs dim" title="Not seen in the last couple of minutes. It stays listed for a while in case it is only a gap in discovery.">idle</span>` : ""}${m.pinned ? html`<span title="Pinned">${ic("pin", "sm")}</span>` : ""}`;
+const computers = (n) => `${n} peer${n === 1 ? "" : "s"}`;
 const speedTxt = (m) => (m.speed ? html`<span title="${m.speed.src}">${m.speed.v} tok/s</span>` : "—");
 
 let refreshing = false;
-const refreshBtn = (cls = "btn out sm") => html`<button class="${cls}" data-act="modelsRefresh" title="Read the network's model list now, instead of at the next update (up to 5 minutes away while your computer is idle)" ${refreshing ? html`disabled` : ""}>${refreshing ? html`<span class="spin"></span>` : ic("redo")}Refresh</button>`;
+const refreshBtn = (cls = "btn out sm") => html`<button class="${cls}" data-act="modelsRefresh" title="Read the network's model list now, instead of at the next update (up to 5 minutes away while your device is idle)" ${refreshing ? html`disabled` : ""}>${refreshing ? html`<span class="spin"></span>` : ic("redo")}Refresh</button>`;
 
 // ── Shared now ──
 function sharedNow(all) {
@@ -231,26 +231,26 @@ function sharedNow(all) {
 
   let body;
   if (!all.length && n.state === "offline") {
-    body = html`<div class="panel">${empty("wifi", "Can't reach the network", "Models you run on this computer still work.", html`<button class="btn sm out" data-act="netRetry">Retry</button>`)}</div>`;
+    body = html`<div class="panel">${empty("wifi", "Can't reach the network", "Models you run on this device still work.", html`<button class="btn sm out" data-act="netRetry">Retry</button>`)}</div>`;
   } else if (!all.length && n.state !== "online") {
-    body = html`<div class="panel"><div class="empty"><span class="spin"></span><b>Searching…</b><p>Finding computers that share models.</p></div></div>`;
+    body = html`<div class="panel"><div class="empty"><span class="spin"></span><b>Searching…</b><p>Finding peers that share models.</p></div></div>`;
   } else if (!all.length) {
-    body = html`<div class="panel">${empty("compass", "No models discovered yet", "They appear as computers announce them.", refreshBtn("btn sm out"))}</div>`;
+    body = html`<div class="panel">${empty("compass", "No models discovered yet", "They appear as peers announce them.", refreshBtn("btn sm out"))}</div>`;
   } else if (!ms.length) {
     const title = q ? "No models match your search" : `No ${f.kind === "all" ? "" : (KIND[f.kind] || f.kind).toLowerCase() + " "}models match these filters`;
     body = html`<div class="panel">${empty("compass", title, "Clear a filter to see more.", html`<button class="btn sm out" data-act="set" data-arg="mf.q=|mf.free=false|mf.trusted=false|mf.cards=false|mf.pinned=false|mf.kind=all">Clear filters</button>`)}</div>`;
   } else if (f.view === "tiles") {
     // A tile opens the model's details (its upper part is the button, for the keyboard; a click on the
     // tile's free space does the same); its foot holds the same "Use ▾" as a list row.
-    body = html`<div class="gauto">${ms.map((m) => html`<div class="panel pad col mtile" data-act="drawer" data-arg="${"model|" + m.id}"><button class="mtileb" data-act="drawer" data-arg="${"model|" + m.id}" title="${"Details of " + m.name}"><div class="row nw" ${dimmed(m)}>${mlogo(m.id)}<span class="col tight grow" style="gap:0">${mname(m.id, { shown: m.name })}<span class="xs dim">${KIND[m.kind]}${m.params ? " · " + m.params : ""} · ${askShort(m)} · ${priceTxt(m)}</span></span>${m.remote.length === 1 ? trust(tierNum(m.remote[0].t.tier), true) : m.remote.length ? trustedOf(m, "xs") : ""}</div><div class="row tight">${m.cnt ? heads(m.cnt) : ""}<span class="xs dim">${m.cnt ? computers(m.cnt) : "No computer listed now"}${m.speed ? " · " + m.speed.v + " tok/s" : ""}</span></div></button><div class="row tight mtft">${marks(m)}<span class="mtuse">${useButton(m.id)}</span></div></div>`)}</div>`;
+    body = html`<div class="gauto">${ms.map((m) => html`<div class="panel pad col mtile" data-act="drawer" data-arg="${"model|" + m.id}"><button class="mtileb" data-act="drawer" data-arg="${"model|" + m.id}" title="${"Details of " + m.name}"><div class="row nw" ${dimmed(m)}>${mlogo(m.id)}<span class="col tight grow" style="gap:0">${mname(m.id, { shown: m.name })}<span class="xs dim">${KIND[m.kind]}${m.params ? " · " + m.params : ""} · ${askShort(m)} · ${priceTxt(m)}</span></span>${m.remote.length === 1 ? trust(tierNum(m.remote[0].t.tier), true) : m.remote.length ? trustedOf(m, "xs") : ""}</div><div class="row tight">${m.cnt ? heads(m.cnt) : ""}<span class="xs dim">${m.cnt ? computers(m.cnt) : "No peer listed now"}${m.speed ? " · " + m.speed.v + " tok/s" : ""}</span></div></button><div class="row tight mtft">${marks(m)}<span class="mtuse">${useButton(m.id)}</span></div></div>`)}</div>`;
   } else {
-    body = html`<div class="panel tw mlist"><table><thead><tr><th>Model</th><th>For</th><th class="n" title="The size the model's name states, in parameters. Download size is planned.">Size</th><th>Computers</th><th class="n" title="Known for models this computer has served or chatted with">Speed</th><th class="n" title="${"What the computers sharing it say they ask, in USDC for a million tokens (question / answer): the lowest. " + NOT_CHARGED}">Price</th>${tech(html`<th class="n" title="${WEIGHT_TIP}">Credits a token</th>`)}<th title="${"How far your app has checked the computers that share it" + (S.adv ? ". Under it, with advanced details: what your app has learned from using them (reputation)." : "")}">Trust</th><th></th></tr></thead><tbody>
-      ${ms.map((m) => html`<tr class="clk" data-act="drawer" data-arg="${"model|" + m.id}" ${dimmed(m)}><td><div class="row tight mrow"><span class="row nw tight">${mlogo(m.id, "sm")}${mname(m.id, { shown: m.name })}</span>${marks(m)}</div></td><td class="sub">${KIND[m.kind]}</td><td class="n">${m.params || "—"}</td><td><span class="row nw tight">${m.cnt ? html`${heads(m.cnt, 5)}<span class="num sm">${m.cnt}</span>` : html`<span class="dim">—</span>`}</span></td><td class="n">${speedTxt(m)}</td><td class="n">${askCell(m)}</td>${tech(html`<td class="n" style="white-space:nowrap" title="${rateWhy(m.id)}">${rateRange(m.id).replace(" credits a token", "")}</td>`)}<td>${modelTrust(m)}${tech(m.rep != null ? html`<div class="xs dim num repl" title="What your app has learned from using the computers that share it">reputation ${m.rep}</div>` : "")}</td><td class="act">${useButton(m.id)}</td></tr>`)}</tbody></table></div>`;
+    body = html`<div class="panel tw mlist"><table><thead><tr><th>Model</th><th>For</th><th class="n" title="The size the model's name states, in parameters.${unlessPlanned(html` Download size is planned.`)}">Size</th><th>Peers</th><th class="n" title="Known for models this device has served or chatted with">Speed</th><th class="n" title="${"What the peers sharing it say they ask, in USDC for a million tokens (question / answer): the lowest. " + NOT_CHARGED}">Price</th>${tech(html`<th class="n" title="${WEIGHT_TIP}">Credits a token</th>`)}<th title="${"How far your app has checked the peers that share it" + (S.adv ? ". Under it, with advanced details: what your app has learned from using them (reputation)." : "")}">Trust</th><th></th></tr></thead><tbody>
+      ${ms.map((m) => html`<tr class="clk" data-act="drawer" data-arg="${"model|" + m.id}" ${dimmed(m)}><td><div class="row tight mrow"><span class="row nw tight">${mlogo(m.id, "sm")}${mname(m.id, { shown: m.name })}</span>${marks(m)}</div></td><td class="sub">${KIND[m.kind]}</td><td class="n">${m.params || "—"}</td><td><span class="row nw tight">${m.cnt ? html`${heads(m.cnt, 5)}<span class="num sm">${m.cnt}</span>` : html`<span class="dim">—</span>`}</span></td><td class="n">${speedTxt(m)}</td><td class="n">${askCell(m)}</td>${tech(html`<td class="n" style="white-space:nowrap" title="${rateWhy(m.id)}">${rateRange(m.id).replace(" credits a token", "")}</td>`)}<td>${modelTrust(m)}${tech(m.rep != null ? html`<div class="xs dim num repl" title="What your app has learned from using the peers that share it">reputation ${m.rep}</div>` : "")}</td><td class="act">${useButton(m.id)}</td></tr>`)}</tbody></table></div>`;
   }
 
   return html`<div class="row"><div class="row tight">${KINDS.map((k) => html`<button class="chip" aria-pressed="${f.kind === k ? "true" : "false"}" data-act="set" data-arg="${"mf.kind=" + k}">${k === "all" ? "All" : KIND[k]}</button>`)}</div><span class="grow"></span>${seg("mf.view", [["table", html`${ic("filter", "sm")}List`], ["tiles", html`${ic("layers", "sm")}Tiles`]])}</div>
-    <div class="row">${tg("free", "Small models only")}${tg("trusted", "Trusted or better")}${tg("cards", "From my cards")}${tg("pinned", "Pinned")}${plannedInline(html`<button class="chip">${ic("eyeoff", "sm")}Show uncensored models</button>`, "Hiding uncensored models until you opt in is planned. Today every announced model is listed.")}<span class="grow"></span><span class="row nw tight sortby"><span class="sm sub">Sort</span>${sel("mf.sort", [["provs", "Most computers"], ["rep", "Reputation"], ["speed", "Fastest"], ["usdc", "Lowest price"], ["price", "Fewest credits"], ["name", "Name"]], { cls: "auto", label: "Sort" })}</span></div>
-    ${all.length && (n.state === "starting" || n.state === "connecting") ? html`<div class="row tight sm sub"><span class="spin"></span>Searching… Finding computers that share models.</div>` : ""}
+    <div class="row">${tg("free", "Small models only")}${tg("trusted", "Trusted or better")}${tg("cards", "From my cards")}${tg("pinned", "Pinned")}${plannedInline(html`<button class="chip">${ic("eyeoff", "sm")}Show uncensored models</button>`, "Hiding uncensored models until you opt in is planned. Currently every announced model is listed.")}<span class="grow"></span><span class="row nw tight sortby"><span class="sm sub">Sort</span>${sel("mf.sort", [["provs", "Most peers"], ["rep", "Reputation"], ["speed", "Fastest"], ["usdc", "Lowest price"], ["price", "Fewest credits"], ["name", "Name"]], { cls: "auto", label: "Sort" })}</span></div>
+    ${all.length && (n.state === "starting" || n.state === "connecting") ? html`<div class="row tight sm sub"><span class="spin"></span>Searching… Finding peers that share models.</div>` : ""}
     ${body}`;
 }
 
@@ -263,10 +263,10 @@ const EX_VALUE = [["qwen3:8b", "chat", 4, 6, 5.2, 41, 58], ["gemma3:4b", "chat",
 const EX_HOST = { "llama3.3:70b": [43, "meta-llama/Llama-3.3-70B-Instruct"], "qwen3-coder:30b": [19, "Qwen/Qwen3-Coder-30B"], "flux.1-schnell": [23, "black-forest-labs/FLUX.1-schnell"], "phi-4:14b": [9.1, "microsoft/phi-4"], "qwen3:8b": [5.2, "Qwen/Qwen3-8B-GGUF"], "gemma3:4b": [3.3, "google/gemma-3-4b-it"] };
 
 function wanted() {
-  return html`<div class="g2"><div class="panel"><div class="phd"><h3 class="grow">Top on the network this week</h3></div><div class="tw"><table><thead><tr><th>Model</th><th class="n">Computers</th><th class="n">Speed</th><th class="n">Tokens, 7 days</th><th></th></tr></thead><tbody>${EX_TOP.map((r) => html`<tr><td class="mname">${r[0]}</td><td class="n">${r[1]}</td><td class="n">${r[2]} tok/s</td><td class="n">${r[3]}</td><td class="act"><button class="btn sm out">Chat now</button></td></tr>`)}</tbody></table></div></div>
-    <div class="panel"><div class="phd"><h3 class="grow">Wanted: asked for, but few computers serve it</h3></div><div class="tw"><table><thead><tr><th>Model</th><th class="n">Votes</th><th class="n">Computers</th><th></th></tr></thead><tbody>${EX_WANTED.map((r) => html`<tr><td><span class="mname">${r[0]}</span>${r[3] ? html` ${pill("needs a large GPU", "")}` : ""}</td><td class="n">${r[1]}</td><td class="n">${r[2]}</td><td class="act"><button class="btn sm out">Vote</button><button class="btn sm out">Host this</button></td></tr>`)}</tbody></table></div>
+  return html`<div class="g2"><div class="panel"><div class="phd"><h3 class="grow">Top on the network this week</h3></div><div class="tw"><table><thead><tr><th>Model</th><th class="n">Peers</th><th class="n">Speed</th><th class="n">Tokens, 7 days</th><th></th></tr></thead><tbody>${EX_TOP.map((r) => html`<tr><td class="mname">${r[0]}</td><td class="n">${r[1]}</td><td class="n">${r[2]} tok/s</td><td class="n">${r[3]}</td><td class="act"><button class="btn sm out">Chat now</button></td></tr>`)}</tbody></table></div></div>
+    <div class="panel"><div class="phd"><h3 class="grow">Wanted: asked for, but few peers serve it</h3></div><div class="tw"><table><thead><tr><th>Model</th><th class="n">Votes</th><th class="n">Peers</th><th></th></tr></thead><tbody>${EX_WANTED.map((r) => html`<tr><td><span class="mname">${r[0]}</span>${r[3] ? html` ${pill("needs a large GPU", "")}` : ""}</td><td class="n">${r[1]}</td><td class="n">${r[2]}</td><td class="act"><button class="btn sm out">Vote</button><button class="btn sm out">Host this</button></td></tr>`)}</tbody></table></div>
     <div class="row" style="padding:10px 14px;border-top:1px solid var(--line)"><input class="inp" type="text" id="i-suggest" placeholder="Suggest a model, for example a Hugging Face name" aria-label="Suggest a model" autocomplete="off" spellcheck="false"><button class="btn sm out">Suggest</button></div></div></div>
-    <p class="sm sub">Votes and hosting pledges are counted by a small public service. If it can't be reached this page says “Board unavailable” and the rest of the app carries on.</p>`;
+`;
 }
 function value() {
   const W = 640, H = 230;
@@ -280,24 +280,24 @@ function value() {
     <div class="tw"><svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Capability against price" style="min-width:520px">${[40, 50, 60, 70, 80, 90].map((c) => html`<line class="gl" x1="50" x2="${W - 20}" y1="${r1(y(c))}" y2="${r1(y(c))}"/><text x="44" y="${r1(y(c) + 3)}" text-anchor="end">${c}</text>`)}${[1, 4, 12, 30, 75, 150].map((p) => html`<text x="${r1(x(p))}" y="${H - 10}" text-anchor="middle">×${p}</text>`)}
       <text x="12" y="16">Capability score</text>
       ${EX_VALUE.map(dot)}</svg></div>
-    <span class="sm sub">Higher is more capable; further left counts fewer credits; a bigger dot has more computers behind it. Scores come from public tests of each model family. A model with no score is marked “unrated”.</span></div>
+</div>
     <div class="panel tw"><table><thead><tr><th>Model</th><th class="n">General</th><th class="n">Coding</th><th class="n">Maths</th><th class="n" title="${WEIGHT_TIP}">Credits a token</th><th class="n">First word</th><th class="n">Speed</th></tr></thead><tbody>${EX_VALUE.map((m) => html`<tr><td class="mname">${m[0]}</td><td class="n">${m[6]}</td><td class="n">${m[6] + (m[1] === "code" ? 9 : -6)}</td><td class="n">${m[6] - 4}</td><td class="n" style="white-space:nowrap">${rateRange(m[0]).replace(" credits a token", "")}</td><td class="n">${(0.3 + m[4] / 30).toFixed(1)} s</td><td class="n">${m[5]} tok/s</td></tr>`)}</tbody></table></div>`;
 }
 
 const tabRow = (n) => tabs("modelTab", tabItems(MODEL_TABS, { explore: html` <span class="pill" style="height:18px">${n}</span>` }));
 UI.screens.models = () => {
   ensureMarket();
-  const f = S.mf, all = catalogue(), tab = S.modelTab;
+  const f = S.mf, all = catalogue(), tab = liveTab(MODEL_TABS, S.modelTab);
   // Discover has its own search and nothing to refresh.
   if (tab === "discover") {
-    return html`<div class="pg"><div class="ph"><div><h2>Models</h2><p>Find a model to download and run on this computer. You can share it afterwards.</p></div></div>
+    return html`<div class="pg"><div class="ph"><div><h2>Models</h2>${moreP("models.discover.intro", "Find a model to download and run.", "You can share it afterwards.", { name: "the Discover tab" })}</div></div>
     ${tabRow(all.length)}
     ${discoverTab()}</div>`;
   }
   return html`<div class="pg"><div class="ph"><div><h2>Models</h2><p>Every model people are sharing right now: how fast it is, what it costs, and how far it has been checked.</p></div><span class="grow"></span>${refreshBtn()}<div class="srch" style="width:240px">${ic("search", "sm")}<input class="inp" id="mq" data-bind="mf.q" data-filter value="${f.q || ""}" placeholder="Search models" aria-label="Search models" autocomplete="off" spellcheck="false"></div></div>
     ${tabRow(all.length)}
-    ${tab === "wanted" ? plannedScreen(wanted(), "The top list and the wanted board need a public service that counts use, votes and hosting pledges. It isn't built yet. What you see is the design, with example values.")
-      : tab === "value" ? plannedScreen(value(), "Capability scores and a price for each model aren't in the app yet. What you see is the design, with example values.")
+    ${tab === "wanted" ? html`${plannedScreen(wanted(), "The top list and the wanted board aren't built yet. The values shown are examples.")}${moreNote("models.wanted.note", "Votes and hosting pledges are counted by a small public service. If it can't be reached this page says “Board unavailable” and the rest of the app carries on.", { label: "About these boards", name: "the top and wanted boards" })}`
+      : tab === "value" ? html`${plannedScreen(value(), "Capability scores and a price for each model aren't in the app yet. The values shown are examples.")}${moreNote("models.value.note", "Higher is more capable; further left counts fewer credits; a bigger dot has more peers behind it. Scores come from public tests of each model family. A model with no score is marked “unrated”.", { label: "About this chart", name: "the value for money chart" })}`
       : sharedNow(all)}</div>`;
 };
 
@@ -308,10 +308,10 @@ UI.modals.pricecap = () => {
   const has = !!capMicros();
   return {
     t: "The most you'd pay", label: "Price cap",
-    b: html`<p class="sub">A ceiling in USDC for a million tokens. It is held against the dearer side of a price (question or answer).</p>
+    b: html`${moreP("models.pricecap.intro", "A ceiling in USDC for a million tokens.", "It is held against the dearer side of a price (question or answer).", { cls: "sub", name: "the price cap" })}
       ${fld("USDC for a million tokens", inp("capText", "2.00", { enter: "capSave", autofocus: true }), "Leave it empty for no ceiling")}
       ${S.capErr ? note("warn", "warn", S.capErr) : ""}
-      ${note("", "info", html`<b>Today it only marks models.</b> A model whose every computer asks more is marked “over your cap” in the list. ${NOT_CHARGED} When paying arrives, a computer that asks more than this will not be used.`)}`,
+      ${note("", "info", html`<b>Currently it only marks models.</b> A model whose every peer asks more is marked “over your cap” in the list. ${NOT_CHARGED} The cap doesn't keep a peer that asks more from being used, with or without payment channels.`)}`,
     f: html`<button class="btn sm gh" data-act="close">Cancel</button>${has ? html`<button class="btn sm out" data-act="capSave" data-arg="clear" ${capBusy ? html`disabled` : ""}>No ceiling</button>` : ""}<span class="grow"></span><button class="btn sm pri" data-act="capSave" ${capBusy ? html`disabled` : ""}>Save</button>`,
   };
 };
@@ -320,7 +320,7 @@ UI.modals.pricecap = () => {
 const PATHS = { direct: "Direct", relay: "Relay", mixed: "Direct and relay" };
 // This app opens a connection to another computer only when it sends it a request, and closes it
 // after a while unused: no open connection is the usual state, not a fault.
-const ON_USE_TIP = "No connection is open to it right now. This app connects to a computer when it sends it a request, and closes the connection after a while unused.";
+const ON_USE_TIP = "No connection is open to it right now. This app connects to a peer when it sends it a request, and closes the connection after a while unused.";
 /** Engine model `m`'s reach by Share models' policy: its scope and the real groups it is limited to. */
 const reachOfOwn = (m) => { const p = boot.policy || {}; return { scope: scopeIn(p, m), groups: groupsIn(p, m) }; };
 /**
@@ -337,15 +337,15 @@ function ownSharing(m) {
   const sh = sharing();
   if (sh.state === "paused" || sh.state === "held" || sh.state === "scheduled_off") return { row: "shared with everyone · paused", note: `You share it with everyone, but sharing is paused now (${sh.label}). It is back on the network when sharing resumes.` };
   if (sh.state === "stopping") return { row: "shared with everyone · stopping", note: "You share it with everyone, but sharing is stopping." };
-  if (snap?.gate?.state === "private_only") return { row: "shared with everyone · groups only now", note: "You share it with everyone, but right now this computer shares with your groups only." };
+  if (snap?.gate?.state === "private_only") return { row: "shared with everyone · groups only now", note: "You share it with everyone, but right now this device shares with your groups only." };
   return { row: "shared with everyone · starting", note: "You share it with everyone. It joins the network in a moment." };
 }
 /** The drawer's Credits fact: the range and its reason, in one sentence. */
 function creditWords(m) {
   const r = creditRate(m.id);
   const why = m.w.stated ? ", by the size its name states." : ": its name states no size, so it counts as the smallest.";
-  if (r.trusted === r.now) return `${r.now} credits a token, whichever computer answers${why}`;
-  return `${r.now} credits a token while your app is still checking the computer that answers, up to ${r.trusted.toLocaleString("en-US")} once your app trusts it${why}`;
+  if (r.trusted === r.now) return `${r.now} credits a token, whichever peer answers${why}`;
+  return `${r.now} credits a token while your app is still checking the peer that answers, up to ${r.trusted.toLocaleString("en-US")} once your app trusts it${why}`;
 }
 // ── what a model's engine on this computer reports about it (model_facts) ──
 // The backend asks the engine at its standard local address, caches the answer and never fails;
@@ -373,7 +373,7 @@ const NOT_KNOWN = html`<span class="dim">Not known</span>`;
 /** The engine's facts about model `id` as rows of the drawer's Facts list (with a line under them). */
 function engineFacts(id, here) {
   // A model shared from this computer whose engine the app can't name: nothing to ask.
-  if (here && !here.engine) return { rows: "", line: "Its engine on this computer couldn't be named, so its size, context and abilities aren't known." };
+  if (here && !here.engine) return { rows: "", line: "Its engine on this device couldn't be named, so its size, context and abilities aren't known." };
   const engine = here ? here.engine : "", model = here ? here.model : id;
   const c = factsFor(engine, model);
   if (c.pending) return { rows: "", line: here ? "Reading what its engine reports…" : "" };
@@ -400,8 +400,8 @@ function engineFacts(id, here) {
     ${val("based_on") ? html`<dt>Based on</dt><dd>${f.based_on.value}${val("based_on_by") ? ` by ${f.based_on_by.value}` : ""}${link("based_on_link")}</dd>` : ""}
     ${tech(html`${val("format") ? html`<dt>File format</dt><dd class="mono">${f.format.value}</dd>` : ""}${val("family") ? html`<dt>Architecture</dt><dd class="mono">${f.family.value}</dd>` : ""}`)}`;
   const line = !local
-    ? "Size, context, abilities and licence aren't known for models that only other computers run yet."
-    : r.state === "read" ? `As ${engineWord(engine)} on this computer reports it.` : r.detail || "Its engine didn't say.";
+    ? "Size, context, abilities and licence aren't known for models that only other peers run yet."
+    : r.state === "read" ? `As ${engineWord(engine)} on this device reports it.` : r.detail || "Its engine didn't say.";
   return { rows, line };
 }
 const ENGINE_WORDS = { ollama: "Ollama", "llama.cpp": "llama.cpp", "lm-studio": "LM Studio", vllm: "vLLM", sglang: "SGLang", moex: "MoE-X", exo: "Exo", comfyui: "ComfyUI" };
@@ -427,7 +427,7 @@ function sourceFacts(id, here) {
   const stated = st && st.disagree ? (Array.isArray(st.stated) ? st.stated.map((l) => sourceWords(l)?.words || l).join("; ") : typeof st.stated === "number" ? `${st.stated} sources` : String(st.stated || "")) : "";
   const rows = html`${own?.text ? html`<dt>Where it came from</dt><dd>${own.text}</dd>` : ""}${st?.link && st.basis !== "own" ? sourceRow(st.link, "Source (stated by the sharer)") : ""}`;
   if (!own?.text && !st) return "";
-  return html`<dl class="kv">${rows}</dl>${st?.disagree ? html`<span class="xs dim">Computers sharing this model state different sources (${stated}).</span>` : ""}`;
+  return html`<dl class="kv">${rows}</dl>${st?.disagree ? html`<span class="xs dim">Peers sharing this model state different sources (${stated}).</span>` : ""}`;
 }
 // ── "Published file": whether this computer's copy is the file its publisher put out ──
 // Information only (contract weights-match): it changes no trust, sorting or routing.
@@ -457,7 +457,7 @@ export function publishedFile(here) {
   const btn = v.can_check_now ? html`<button class="btn sm out" data-act="weightsNow" data-arg="${here.engine + "|" + here.model}" title="${checkNowTip(v)}">Check now</button>` : "";
   // "Not checked": its line is the button's tooltip, not a line of its own.
   const line = v.state === "not_checked" ? "" : v.line;
-  const files = Array.isArray(v.files) && v.files.length ? html`<div class="tw"><table class="wfiles"><thead><tr><th>File</th><th>Part</th><th>${BY_RECORD.has(v.state) ? "Ollama's record" : "This computer"}</th><th>Published</th><th></th></tr></thead><tbody>${v.files.map((f) => html`<tr><td class="mono sm" title="${f.name}">${f.name}</td><td class="sm">${ROLE[f.role] || f.role}</td><td>${fpShort(f.local, f.id_kind)}</td><td>${fpShort(f.published, f.id_kind)}</td><td>${f.same === true ? html`<span title="The same">${ic("check", "sm")}</span>` : f.same === false ? html`<span title="Different">${ic("x", "sm")}</span>` : html`<span class="dim" title="Not compared">—</span>`}</td></tr>`)}</tbody></table></div>` : "";
+  const files = Array.isArray(v.files) && v.files.length ? html`<div class="tw"><table class="wfiles"><thead><tr><th>File</th><th>Part</th><th>${BY_RECORD.has(v.state) ? "Ollama's record" : "This device"}</th><th>Published</th><th></th></tr></thead><tbody>${v.files.map((f) => html`<tr><td class="mono sm" title="${f.name}">${f.name}</td><td class="sm">${ROLE[f.role] || f.role}</td><td>${fpShort(f.local, f.id_kind)}</td><td>${fpShort(f.published, f.id_kind)}</td><td>${f.same === true ? html`<span title="The same">${ic("check", "sm")}</span>` : f.same === false ? html`<span title="Different">${ic("x", "sm")}</span>` : html`<span class="dim" title="Not compared">—</span>`}</td></tr>`)}</tbody></table></div>` : "";
   const adv = tech(html`<dl class="kv"><dt>Fingerprint</dt><dd class="mono wfp">${v.digest || html`<span class="dim">Not known yet</span>`}</dd>${v.source_text ? html`<dt>Published as</dt><dd>${v.source_text}${v.source?.guessed ? html` <span class="dim sm">(guessed from where the file is kept)</span>` : ""}</dd>` : ""}${v.checked_at_ms ? html`<dt>Publisher asked</dt><dd>${dayWords(v.checked_at_ms)}</dd>` : ""}</dl>${files}${v.note ? html`<span class="xs dim">${v.note}</span>` : ""}`);
   return html`<dl class="kv wpub"><dt>Published file</dt><dd><div class="row tight"><span>${v.label}</span>${btn}</div>${pct != null ? html`<div class="wbar" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i style="${"width:" + pct + "%"}"></i></div>` : ""}${line ? html`<div class="xs dim">${lineWords(line)}</div>` : ""}</dd></dl>${adv}`;
 }
@@ -470,11 +470,11 @@ function provSpeed(model, peer) {
 /** A computer's region line: the Network screen's place lookup, for computers connected now only. */
 function provRegion(peer) {
   const r = peerRegion(peer);
-  if (r.words) return html`<div class="xs dim" title="From the place lookup on this computer, by the address it is connected on">${r.words}</div>`;
-  const why = r.why === "relay" ? "Reached through a relay, so no address is seen." : r.why === "gone" ? "Region is known only for computers connected now." : "Its address isn't on the place list.";
+  if (r.words) return html`<div class="xs dim" title="From the place lookup on this device, by the address it is connected on">${r.words}</div>`;
+  const why = r.why === "relay" ? "Reached through a relay, so no address is seen." : r.why === "gone" ? "Region is known only for peers connected now." : "Its address isn't on the place list.";
   return html`<div class="xs dim" title="${why}">Region not known</div>`;
 }
-const provCredits = (id, t) => html`<div class="xs dim" title="${"Credits a token from this computer, from how far your app trusts it for this model. " + rateWhy(id)}">Credits a token: ${rateNow(id, t && t.tier)}</div>`;
+const provCredits = (id, t) => html`<div class="xs dim" title="${"Credits a token from this peer, from how far your app trusts it for this model. " + rateWhy(id)}">Credits a token: ${rateNow(id, t && t.tier)}</div>`;
 UI.drawers.model = (id) => {
   if (!id) return null;
   const all = catalogue();
@@ -488,7 +488,7 @@ UI.drawers.model = (id) => {
   const mine = m.here ? ownSharing(m) : null;
   const ownTps = modelAvgTps(id);
   const myAsk = m.here ? ownPriceOf(m.here.model) : null;
-  const facts = html`<dl class="kv">${fam ? html`<dt>Family</dt><dd>${[fam, m.params].filter(Boolean).join(" · ")}</dd>` : m.params ? html`<dt>Parameters</dt><dd>${m.params} <span class="dim sm">(stated in its name)</span></dd>` : ""}<dt>For</dt><dd>${KIND[m.kind]} <span class="dim sm">(read from its name)</span></dd><dt>Price</dt><dd>${m.ask ? html`<span class="num">${priceWords(m.ask.from)}</span> <span class="dim sm">(USDC for a million tokens; ${m.ask.free ? `stated by ${m.ask.priced} of ${m.ask.priced + m.ask.free} computers, the rest ask nothing` : m.ask.priced > 1 ? "the lowest stated" : "as its computer states"}; nothing is charged yet)</span>${aboveCap(m) ? html` ${pill("over your cap", "warn")}` : ""}` : marketPending() ? html`<span class="dim">Reading what each computer asks…</span>` : marketFailed() ? html`<span class="dim">Couldn't be read just now</span>` : html`Free <span class="dim sm">(no computer sharing it states a price)</span>`}</dd><dt>Credits</dt><dd title="${rateWhy(id)}">${creditWords(m)}</dd>${m.speed ? html`<dt>Speed</dt><dd class="num">${m.speed.v} tok/s <span class="dim sm">(${m.speed.src.toLowerCase()})</span></dd>` : ""}${tech(html`${m.rep != null ? html`<dt>Reputation</dt><dd class="num">${m.rep}</dd>` : ""}<dt>Model id</dt><dd class="mono">${id}</dd>`)}</dl>`;
+  const facts = html`<dl class="kv">${fam ? html`<dt>Family</dt><dd>${[fam, m.params].filter(Boolean).join(" · ")}</dd>` : m.params ? html`<dt>Parameters</dt><dd>${m.params} <span class="dim sm">(stated in its name)</span></dd>` : ""}<dt>For</dt><dd>${KIND[m.kind]} <span class="dim sm">(read from its name)</span></dd><dt>Price</dt><dd>${m.ask ? html`<span class="num">${priceWords(m.ask.from)}</span> <span class="dim sm">(USDC for a million tokens; ${m.ask.free ? `stated by ${m.ask.priced} of ${m.ask.priced + m.ask.free} peers, the rest ask nothing` : m.ask.priced > 1 ? "the lowest stated" : "as its peer states"}; charged only with payment channels on)</span>${aboveCap(m) ? html` ${pill("over your cap", "warn")}` : ""}` : marketPending() ? html`<span class="dim">Reading what each peer asks…</span>` : marketFailed() ? html`<span class="dim">Couldn't be read just now</span>` : html`Free <span class="dim sm">(no peer sharing it states a price)</span>`}</dd><dt>Credits</dt><dd title="${rateWhy(id)}">${creditWords(m)}</dd>${m.speed ? html`<dt>Speed</dt><dd class="num">${m.speed.v} tok/s <span class="dim sm">(${m.speed.src.toLowerCase()})</span></dd>` : ""}${tech(html`${m.rep != null ? html`<dt>Reputation</dt><dd class="num">${m.rep}</dd>` : ""}<dt>Model id</dt><dd class="mono">${id}</dd>`)}</dl>`;
   const ef = engineFacts(id, m.here);
   // Pirate Face (contract pirateface): the lookup and the check for this computer's own copy, and the
   // seed command when its source is a Hugging Face repository. Not for a source the app only guessed
@@ -499,26 +499,26 @@ UI.drawers.model = (id) => {
   const pf = m.here && m.here.engine ? html`${pfRows(m.here, weightsView(m.here.engine, m.here.model))}${seedSection(ownLink, m.here.model)}` : "";
   const more = html`${ef.rows ? html`<dl class="kv">${ef.rows}</dl>` : ""}${ef.line ? html`<span class="xs dim">${ef.line}</span>` : ""}${publishedFile(m.here)}${pf}${sourceFacts(id, m.here)}`;
   // Four columns, so the table fits the drawer: a computer's trust and what a token from it counts sit under its id.
-  const table = rows ? html`<div class="panel tw"><table class="provs"><thead><tr><th>Computer</th><th title="${"How this app reaches it now. " + ON_USE_TIP}">Path</th><th class="n">Speed</th><th class="n" title="${"What it says it asks, in USDC for a million tokens. " + NOT_CHARGED}">Price</th></tr></thead><tbody>
-      ${m.here ? html`<tr><td><b style="font-weight:500">This computer</b><div class="xs dim">${mine.row}${tech(m.here.engine ? " · " + m.here.engine : "")}</div></td><td class="sm">Local</td><td class="n">${ownTps ?? "—"}</td><td class="n">${myAsk ? html`<span class="num" style="white-space:nowrap" title="${"What this computer asks others: " + priceWords(myAsk) + ". Your own chats with it are never priced."}">${priceShort(myAsk)}</span>` : html`<span class="dim">Free</span>`}</td></tr>` : ""}
-      ${m.remote.map((p) => html`<tr><td><span class="mono" title="${p.libp2p_peer_id}">${peerShort(p.libp2p_peer_id)}</span>${p.via_card ? html` ${pill(p.private ? html`${ic("lock", "sm")}your private card` : "your card", p.private ? "info" : "")}` : ""}<div class="row tight">${provTrust(p.t, true)}</div>${provCredits(id, p.t)}${tech(p.rep != null ? html`<div class="xs dim">reputation ${Math.round(p.rep)}</div>` : "")}</td><td class="sm">${own(PATHS, conn.get(p.libp2p_peer_id)) || html`<span class="dim" title="${ON_USE_TIP}">Connects when used</span>`}${provRegion(p.libp2p_peer_id)}</td><td class="n">${(() => { const sp = provSpeed(id, p.libp2p_peer_id); return sp ? html`<span class="num" title="${`Measured by this app over ${sp.answers} answer${sp.answers === 1 ? "" : "s"} from this computer, since the app started`}">${Math.round(sp.tps)}</span>` : html`<span class="dim" title="This app hasn't had an answer from this computer since it started">Not known</span>`; })()}</td><td class="n">${provAsk(id, p.libp2p_peer_id, !!m.here)}</td></tr>`)}</tbody></table></div>`
-    : html`<div class="panel">${empty("compass", "No computer is sharing it right now", listed ? "It is still listed because your local API can serve it, or it was seen a moment ago." : "It may have left the network. Refresh the list to check.")}</div>`;
+  const table = rows ? html`<div class="panel tw"><table class="provs"><thead><tr><th>Peer</th><th title="${"How this app reaches it now. " + ON_USE_TIP}">Path</th><th class="n">Speed</th><th class="n" title="${"What it says it asks, in USDC for a million tokens. " + NOT_CHARGED}">Price</th></tr></thead><tbody>
+      ${m.here ? html`<tr><td><b style="font-weight:500">This device</b><div class="xs dim">${mine.row}${tech(m.here.engine ? " · " + m.here.engine : "")}</div></td><td class="sm">Local</td><td class="n">${ownTps ?? "—"}</td><td class="n">${myAsk ? html`<span class="num" style="white-space:nowrap" title="${"What this device asks others: " + priceWords(myAsk) + ". Your own chats with it are never priced."}">${priceShort(myAsk)}</span>` : html`<span class="dim">Free</span>`}</td></tr>` : ""}
+      ${m.remote.map((p) => html`<tr><td><span class="mono" title="${p.libp2p_peer_id}">${peerShort(p.libp2p_peer_id)}</span>${p.via_card ? html` ${pill(p.private ? html`${ic("lock", "sm")}your private card` : "your card", p.private ? "info" : "")}` : ""}<div class="row tight">${provTrust(p.t, true)}</div>${provCredits(id, p.t)}${tech(p.rep != null ? html`<div class="xs dim">reputation ${Math.round(p.rep)}</div>` : "")}</td><td class="sm">${own(PATHS, conn.get(p.libp2p_peer_id)) || html`<span class="dim" title="${ON_USE_TIP}">Connects when used</span>`}${provRegion(p.libp2p_peer_id)}</td><td class="n">${(() => { const sp = provSpeed(id, p.libp2p_peer_id); return sp ? html`<span class="num" title="${`Measured by this app over ${sp.answers} answer${sp.answers === 1 ? "" : "s"} from this peer, since the app started`}">${Math.round(sp.tps)}</span>` : html`<span class="dim" title="This app hasn't had an answer from this peer since it started">Not known</span>`; })()}</td><td class="n">${provAsk(id, p.libp2p_peer_id, !!m.here)}</td></tr>`)}</tbody></table></div>`
+    : html`<div class="panel">${empty("compass", "No peer is sharing it right now", listed ? "It is still listed because your local API can serve it, or it was seen a moment ago." : "It may have left the network. Refresh the list to check.")}</div>`;
   // The source the computers sharing it state (one they agree on): "Run it yourself" with Pirate Face.
   const stSrc = !m.here && state?.model_sources && Object.prototype.hasOwnProperty.call(state.model_sources, id) ? state.model_sources[id] : null;
   const netSource = stSrc && !stSrc.disagree && typeof stSrc.link === "string" ? stSrc.link : "";
   const yours = m.here
     ? note("br", "share", html`<b>You have this model.</b> ${mine.note || "Share it and earn credits when others use it."}`, m.shared || m.sharedQuietly ? html`<button class="btn sm out" data-act="go" data-arg="share">Manage</button>` : html`<button class="btn sm brand" data-act="shareStart" data-arg="${m.here.model}">Share it</button>`)
     : netSource && hfRepoOf(netSource) ? runSection(netSource, "", "network", id)
-    : planned(note("", "dl", html`<b>Run it yourself.</b> It would run well on this computer.`, html`<button class="btn sm out">Get it</button>`), "Getting a model in one step, with a check that it fits this computer, is planned");
+    : planned(note("", "dl", html`<b>Run it yourself.</b> It would run well on this device.`, html`<button class="btn sm out">Get it</button>`), "Getting a model in one step, with a check that it fits this device, is planned");
   return {
     t: m.name, label: "Model details",
     h: html`${mlogo(id, "lg")}<div class="col tight" style="gap:0"><h2 class="mname" style="font-size:15px" title="${m.name}">${m.name}</h2><span class="sm sub">${KIND[m.kind]} · ${priceTxt(m)}</span></div>`,
     b: html`${hideLogoControl(id)}<div class="row tight"><button class="btn brand sm" data-act="useModel" data-arg="${id}">${ic("chat")}Chat with it</button><button class="btn out sm" data-act="pin" data-arg="${id}">${ic("pin")}${m.pinned ? "Unpin" : "Pin"}</button>${toolUsable(id) ? html`<button class="btn out sm" data-act="pop" data-arg="${"usein|" + id + "|340"}" aria-haspopup="menu">${ic("term")}Use in a tool</button>` : ""}</div>
       <div class="col tight"><h4>Facts</h4>${facts}${more}</div>
       <div class="col tight"><div class="row"><h4 class="grow">${rows === sharers ? `${computers(sharers)} ${sharers === 1 ? "shares" : "share"} it` : `${computers(rows)} ${rows === 1 ? "has" : "have"} it · ${sharers} ${sharers === 1 ? "shares" : "share"} it now`}</h4>${!rows ? "" : m.idle ? html`<span class="pill" title="Not seen in the last couple of minutes">idle</span>` : n.state === "online" || m.here ? pill("live", "ok") : ""}</div>
-        ${table}<span class="xs dim">Speed is tokens a second as this app received answers from that computer since the app started. Region comes from the address a computer is connected on, so it is known only while connected directly. A computer this app hasn't used for a while reads “Connects when used”: there is no connection open to it until a request goes there.</span></div>
+        ${table}${moreNote("models.drawer.peers-note", "Speed is tokens a second as this app received answers from that peer since the app started. Region comes from the address a peer is connected on, so it is known only while connected directly. A peer this app hasn't used for a while reads “Connects when used”: there is no connection open to it until a request goes there.", { name: "the peers that have it" })}</div>
       ${yours}`,
-    f: html`${plannedInline(html`<button class="btn sm gh">${ic("flag")}Ask for more computers</button>`, "Votes for a model are planned")}<span class="grow"></span><button class="btn sm gh" data-act="openLink" data-arg="report" title="Opens a problem report on GitHub">Report this model</button>`,
+    f: html`${plannedInline(html`<button class="btn sm gh">${ic("flag")}Ask for more peers</button>`, "Votes for a model are planned")}<span class="grow"></span><button class="btn sm gh" data-act="openLink" data-arg="report" title="Opens a problem report on GitHub">Report this model</button>`,
   };
 };
 
@@ -572,7 +572,7 @@ function toolUseLine(st, id) {
 UI.pops.usein = (id) => {
   if (!id) return "";
   const name = displayModelName(id);
-  const another = (missing) => html`<button class="mi" data-act="go" data-arg="connect">${ic("plug")}<span class="col tight" style="gap:0"><b style="font-weight:500">Connect another tool…</b>${missing.length ? html`<span class="xs dim">Not found on this computer: ${missing.join(", ")}</span>` : ""}</span></button>`;
+  const another = (missing) => html`<button class="mi" data-act="go" data-arg="connect">${ic("plug")}<span class="col tight" style="gap:0"><b style="font-weight:500">Connect another tool…</b>${missing.length ? html`<span class="xs dim">Not found on this device: ${missing.join(", ")}</span>` : ""}</span></button>`;
   if (refusedName(id)) return html`<div class="xs dim usenote">${REFUSED}</div><hr>${another([])}`;
   const chat = html`<button class="mi" data-act="useModel" data-arg="${id}">${ic("chat")}<span class="col tight" style="gap:0"><b style="font-weight:500">Chat here</b><span class="xs dim">A new chat with ${name}</span></span></button>`;
   if (!toolUsable(id)) return html`${chat}<hr>${another([])}`;
@@ -580,7 +580,7 @@ UI.pops.usein = (id) => {
   const t = toolList(), m = catalogue().find((x) => x.id === id) || build(id, context());
   const missing = [], lines = [];
   for (const st of t.list) { const l = toolUseLine(st, id); if (l) lines.push(l); else missing.push(st.label || st.key); }
-  const tools = !t.ready ? html`<div class="xs dim usenote"><span class="spin"></span> Looking for coding tools on this computer…</div>`
+  const tools = !t.ready ? html`<div class="xs dim usenote"><span class="spin"></span> Looking for coding tools on this device…</div>`
     : !t.list.length ? html`<div class="xs dim usenote">Couldn't look for your coding tools.${t.err ? " " + t.err : ""}</div>`
     : lines;
   // Claude Code and Codex take one model: `launch --model` saves it in their settings, then starts them.
@@ -611,9 +611,10 @@ Object.assign(UI.acts, {
 });
 
 // ── planned dialogs ──
+UI.planned.modals.add("uncgate").add("hostmodel");
 UI.modals.uncgate = () => ({
   t: "Show uncensored models?", tag: plannedTag(),
-  b: planned(html`<div class="col"><p>Some shared models have had their refusals removed. They answer questions other models decline, including on adult or harmful subjects.</p><ul style="margin:0;padding-left:20px" class="sub"><li>They are listed by their real names and marked <b>Uncensored</b>.</li><li>What they write can be wrong, offensive or unsafe to act on.</li><li>The acceptable use policy still applies to what you do with the network.</li></ul>${chk("uncOk", "I understand, and I am an adult")}</div>`, "Hiding uncensored models until you opt in is planned. Today every announced model is listed."),
+  b: planned(html`<div class="col"><p>Some shared models have had their refusals removed. They answer questions other models decline, including on adult or harmful subjects.</p><ul style="margin:0;padding-left:20px" class="sub"><li>They are listed by their real names and marked <b>Uncensored</b>.</li><li>What they write can be wrong, offensive or unsafe to act on.</li><li>The acceptable use policy still applies to what you do with the network.</li></ul>${chk("uncOk", "I understand, and I am an adult")}</div>`, "Hiding uncensored models until you opt in is planned. Currently every announced model is listed."),
   f: html`<button class="btn sm gh" data-act="close">Keep them hidden</button><span class="grow"></span>${plannedInline(html`<button class="btn sm pri" disabled>Show them</button>`, "Planned")}`,
 });
 UI.modals.hostmodel = (id) => {
@@ -621,9 +622,9 @@ UI.modals.hostmodel = (id) => {
   const [size, repo] = own(EX_HOST, id) || [2, "publisher/" + id];
   const big = size > 12;
   return {
-    t: `Host ${id} on this computer`, tag: plannedTag(),
-    b: planned(html`<div class="col">${big ? note("warn", "warn", html`<b>This computer can't run it well.</b> ${id} needs about ${Math.round(size * 1.3)} GB of memory; this computer has 16 GB.`) : note("ok", "check", html`<b>It fits.</b> ${size} GB to download, and it leaves room to keep working.`)}
-      <dl class="kv"><dt>Engine</dt><dd>Ollama (already installed)</dd><dt>Download</dt><dd>${size} GB from the model's publisher, <span class="mono">${repo}</span></dd><dt>Command</dt><dd>${code("ollama pull " + id, true)}</dd><dt>After that</dt><dd>It appears in Share models, switched off until you choose who can use it.</dd></dl></div>`, "Hosting a model in one step, with a check that it fits this computer, is planned. The values are examples."),
+    t: `Host ${id} on this device`, tag: plannedTag(),
+    b: planned(html`<div class="col">${big ? note("warn", "warn", html`<b>This device can't run it well.</b> ${id} needs about ${Math.round(size * 1.3)} GB of memory; this device has 16 GB.`) : note("ok", "check", html`<b>It fits.</b> ${size} GB to download, and it leaves room to keep working.`)}
+      <dl class="kv"><dt>Engine</dt><dd>Ollama (already installed)</dd><dt>Download</dt><dd>${size} GB from the model's publisher, <span class="mono">${repo}</span></dd><dt>Command</dt><dd>${code("ollama pull " + id, true)}</dd><dt>After that</dt><dd>It appears in Share models, switched off until you choose who can use it.</dd></dl></div>`, "Hosting a model in one step, with a check that it fits this device, is planned. The values are examples."),
     f: html`<button class="btn sm gh" data-act="close">Cancel</button><span class="grow"></span>${plannedInline(html`<button class="btn sm pri" disabled>Download and add</button>`, "Planned")}`,
   };
 };

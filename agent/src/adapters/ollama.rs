@@ -1189,9 +1189,15 @@ mod tests {
     /// no engine); run manually with `cargo test -p openhydra-agent -- --ignored` on a
     /// machine with Ollama up and ≥1 model pulled.
     #[test]
-    #[ignore = "requires a live Ollama at 127.0.0.1:11434 with >=1 model"]
+    #[ignore = "requires a live Ollama named by OPENHYDRA_TEST_OLLAMA with >=1 model"]
     fn live_smoke_detect_and_serve() {
-        let agent = crate::live_ollama(DEFAULT_OLLAMA_URL).unwrap();
+        // Only an Ollama named for tests, never whatever answers on 11434 (21 Dec: on a developer's
+        // Mac that is their own, and this test chats with it, loading a model).
+        let Some(url) = std::env::var("OPENHYDRA_TEST_OLLAMA").ok().filter(|u| !u.is_empty()) else {
+            eprintln!("skipped: OPENHYDRA_TEST_OLLAMA is not set");
+            return;
+        };
+        let agent = crate::live_ollama(&url).unwrap();
         let models = agent.detect_models().unwrap();
         assert!(!models.is_empty(), "no Ollama models found");
 

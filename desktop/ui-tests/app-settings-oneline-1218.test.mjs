@@ -55,17 +55,17 @@ test("every setting shows at most one short line (about 70 characters), whatever
 test("“More” opens the whole explanation in place; it is a button with its state said; nothing is saved", async () => {
   await setup({}); S.moreOpen = {};
   let p = await sheet("trust");
-  const row = (pp) => pp.slice(pp.indexOf("<b>Only use trusted computers</b>"), pp.indexOf("</select>", pp.indexOf("<b>Only use trusted computers</b>")));
-  assert.match(row(p), /<div class="setline">Skips computers with no track record with you\. Fewer models at first\. <button class="lnk setmore" id="mb-only-use-trusted-computers" aria-expanded="false" aria-controls="more-only-use-trusted-computers" aria-label="More about Only use trusted computers" data-act="moreToggle" data-arg="Only use trusted computers">More<svg[^>]*>[\s\S]*?<\/svg><\/button><\/div><div class="setfull" id="more-only-use-trusted-computers" hidden>Skips computers your app has no track record with\. Fewer models will be available at first; if no computer qualifies, a request fails and says so\. Applies the next time the local API starts\.<\/div>/);
+  const row = (pp) => pp.slice(pp.indexOf("<b>Only use trusted peers</b>"), pp.indexOf("</select>", pp.indexOf("<b>Only use trusted peers</b>")));
+  assert.match(row(p), /<div class="setline">Skips peers with no track record with you\. Fewer models at first\. <button class="lnk setmore" id="mb-only-use-trusted-peers" aria-expanded="false" aria-controls="more-only-use-trusted-peers" aria-label="More about Only use trusted peers" data-act="moreToggle" data-arg="Only use trusted peers">More<svg[^>]*>[\s\S]*?<\/svg><\/button><\/div><div class="setfull" id="more-only-use-trusted-peers" hidden>Skips peers your app has no track record with\. Fewer models will be available at first; if no peer qualifies, a request fails and says so\. Applies the next time the local API starts\.<\/div>/);
   const stored = JSON.stringify(mk.saved), writes = [], setItem = globalThis.localStorage.setItem;
   globalThis.localStorage.setItem = (k, v) => { writes.push(k); return setItem(k, v); };
-  try { UI.acts.moreToggle("Only use trusted computers"); } finally { globalThis.localStorage.setItem = setItem; }
+  try { UI.acts.moreToggle("Only use trusted peers"); } finally { globalThis.localStorage.setItem = setItem; }
   assert.deepEqual(writes, [], "nothing written to storage");
   p = await sheet("trust");
-  assert.match(row(p), /aria-expanded="true" aria-controls="more-only-use-trusted-computers" aria-label="Less about Only use trusted computers" data-act="moreToggle" data-arg="Only use trusted computers">Less<svg/);
-  assert.match(row(p), /<div class="setfull" id="more-only-use-trusted-computers" >Skips computers your app has no track record with\./, "open: not hidden");
+  assert.match(row(p), /aria-expanded="true" aria-controls="more-only-use-trusted-peers" aria-label="Less about Only use trusted peers" data-act="moreToggle" data-arg="Only use trusted peers">Less<svg/);
+  assert.match(row(p), /<div class="setfull" id="more-only-use-trusted-peers" >Skips peers your app has no track record with\./, "open: not hidden");
   assert.equal(JSON.stringify(mk.saved), stored, "nor in the settings");
-  UI.acts.moreToggle("Only use trusted computers");
+  UI.acts.moreToggle("Only use trusted peers");
   assert.match(row(await sheet("trust")), /aria-expanded="false"[\s\S]*hidden>/);
   // Ids are unique on each tab, so a repaint keeps the focus on the button pressed.
   for (const t of TABS) {
@@ -80,23 +80,24 @@ test("the explanations of before are kept word for word behind “More”", asyn
   let all = ""; for (const t of TABS) all += (await sheet(t)) + "\n";
   const full = [...all.matchAll(/<div class="setfull" id="[^"]+" hidden>([\s\S]*?)<\/div>(?=<\/div>|<\/td>|<\/span>|<div)/g)].map((m) => text(m[1])).join("\n");
   for (const old of [
-    "Shown in this app, and offered as this computer's name when you join a private group.",
+    "Shown in this app, and offered as this device's name when you join a private group.",
     "Adds technical detail across the app: peer ids, token counts, receipts, per-request controls, and the peers, directory and logs views. Off by default.",
     "Drawn at random from OpenHydra's logo, for this app's sidebar. Only you see it; it isn't sent anywhere.",
-    "Your identity is a pair of keys on this computer: one for sharing your models, one for chatting and joining groups. There is no account and nothing to sign in to.",
-    "Saves both keys in one file protected by a passphrase. Without it, a lost computer means a new identity, and your reputation and group ownership start over.",
-    "You lose your reputation, your credits with each computer, and ownership of your groups.",
-    "Off is for a private deployment: only your own bootstrap servers and computers on your local network, no OpenHydra relays, and no downloads from Hugging Face unless you allow them. Update checks still go to dl.openhydra.co unless automatic checks are off. A computer that is on both networks can still tell yours about public ones.",
-    "Connects at once to other OpenHydra computers on the same Wi-Fi. They learn this computer's peer id and addresses.",
+    "Your identity is a pair of keys on this device: one for sharing your models, one for chatting and joining groups. There is no account and nothing to sign in to.",
+    "Saves both keys in one file protected by a passphrase. Without it, a lost device means a new identity, and your reputation and group ownership start over.",
+    "You lose your reputation, your credits with each peer, and ownership of your groups.",
+    "Off is for a private deployment: only your own bootstrap servers and peers on your local network, no OpenHydra relays, and no downloads from Hugging Face unless you allow them. Update checks still go to dl.openhydra.co unless automatic checks are off. A peer that is on both networks can still tell this device about public peers.",
+    "Connects at once to other OpenHydra peers on the same Wi-Fi. They learn this device's peer id and addresses.",
     "Applies the port, the bootstrap servers and the checks under Trust and safety. Chats in progress are cut off.",
     "Adding a server asks “Change network settings?” first, because a wrong list can cut you off or point you at someone else's network. Restart the local API and sharing to apply.",
-    "Only computers using the same name and the same bootstrap servers count as your network. Computers on your local network with another name are disconnected. On its own it doesn't take this computer off the public network.",
-    "Asks your router (PCP) to open the sharing ports to incoming IPv6 connections from anyone. It only helps when sharing also listens on IPv6: add /ip6/::/tcp/4111 under Listen on. Leave it empty to not ask.",
+    "Only peers using the same name and the same bootstrap servers count as your network. Peers on your local network with another name are disconnected. On its own it doesn't take this device off the public network.",
+    // Work item G (owner, 21 Dec 2026): the sentence about adding an IPv6 listen address went, since sharing listens on IPv6 by itself.
+    "Asks your router (PCP) to open the sharing ports to incoming IPv6 connections from anyone. Leave it empty to not ask.",
     "Lets other people's apps test that your engine runs the model it claims, by scoring short test texts (at most 2 at once). Passing raises your trust level. Applies the next time you start sharing.",
-    "Now and then your app sends one of your questions to a second computer and compares the answers. That second computer sees the question too. Off uses made-up test questions instead. Only questions sent with temperature 0 to public models are used, never a private group's. Applies the next time the local API starts.",
+    "Now and then your app sends one of your questions to a second peer and compares the answers. That second peer sees the question too. Off uses made-up test questions instead. Only questions sent with temperature 0 to public models are used, never a private group's. Applies the next time the local API starts.",
     "Recounts what a provider charges for, and corrects it. The switch decides whether a model's word-list may be fetched from Hugging Face the first time, which tells Hugging Face that you use that model; off, only word-lists already here are used. In a private deployment it starts off. Applies the next time the local API starts.",
-    "There is no single wait today: each step gets 30 seconds, and a reply that stops arriving for 2 minutes is dropped; then the next computer is tried. A fixed wait is an environment variable only, for replies that are not streamed.",
-    "Needed to connect at all: bootstrap servers, relays and the computers you talk to see them.",
+    "There is currently no single wait: each step gets 30 seconds, and a reply that stops arriving for 2 minutes is dropped; then the next peer is tried. A fixed wait is an environment variable only, for replies that are not streamed.",
+    "Needed to connect at all: bootstrap servers, relays and the peers you talk to see them.",
   ]) assert.ok(full.includes(old), old);
   S.adv = false;
 });
@@ -106,26 +107,26 @@ test("what warns before a risk stays in view, not behind “More”", async () =
   const seen = (p) => text(visible(p));
   const net = seen(await sheet("network")), trust = seen(await sheet("trust")), adv = seen(await sheet("advanced"));
   for (const w of [
-    "A computer that is on both networks can still tell yours about public ones.",
-    "On its own it doesn't take this computer off the public network.",
+    "A peer that is on both networks can still tell this device about public peers.",
+    "On its own it doesn't take this device off the public network.",
     "Anyone who has the file can join, and losing it loses access.",
-    "Every computer not in the file, except bootstrap servers, is refused.",
-    "On a computer that only belongs to a group, other members can't connect to it: leave this off there.",
+    "Every peer not in the file, except bootstrap servers, is refused.",
+    "On a device that only belongs to a group, other members can't connect to it: leave this off there.",
     "An address on a public interface can be reached from the internet if your router lets it through.",
     "Asks your router to open sharing ports to IPv6 connections from anyone.",
     "A wrong list can cut you off, or point you at someone else's network.",
     "Applies network changes. Chats in progress are cut off.",
   ]) assert.ok(net.includes(w), w);
-  assert.ok(trust.includes("That second computer sees the question too."), "audit");
+  assert.ok(trust.includes("That second peer sees the question too."), "audit");
   assert.ok(trust.includes("On, a model's word-list may be fetched from Hugging Face, which tells it you use that model."), "word-lists");
-  assert.ok(adv.includes("It holds IP addresses and paths with your user name, never keys or chats."), "logs");
+  assert.ok(adv.includes("It never holds keys or the text of your chats."), "logs");
   // In a private deployment: the update check leaves it, said in General and in the privacy table.
   await setup({ public_network: false, openhydra_relays: false, lan_discovery: false });
   assert.ok(seen(await sheet("general")).includes("In a private deployment too: it asks dl.openhydra.co."), "general");
   assert.ok(seen(await sheet("privacy")).includes("In a private deployment too: a connection outside it."), "privacy");
   const off = seen(await sheet("network"));
   assert.ok(off.includes("Off now: only your own bootstrap servers and your local network are used."));
-  assert.ok(off.includes("On, they learn this computer's peer id and addresses."), "local discovery off: what switching it on shows");
+  assert.ok(off.includes("On, they learn this device's peer id and addresses."), "local discovery off: what switching it on shows");
   // Relays off on the public network: what that does now, in view.
   await setup({ openhydra_relays: false });
   assert.ok(seen(await sheet("network")).includes("Off: people outside may not reach your models, and fewer models may answer you."));
@@ -135,7 +136,7 @@ test("what warns before a risk stays in view, not behind “More”", async () =
 test("the confirmations are not shortened", async () => {
   await setup({});
   const p = UI.acts.prefToggle("public_network"); await wait(2);
-  assert.match(S.confirm.body, /^This computer is off OpenHydra's public network: it reaches only your own bootstrap servers and, if local discovery is on, computers on your local network\. No OpenHydra relays or downloads\. Update checks still go to dl\.openhydra\.co unless you turn off automatic checks \(Settings › General\)\. Public models disappear from this computer's lists\./);
+  assert.match(S.confirm.body, /^This device is off OpenHydra's public network: it reaches only your own bootstrap servers and, if local discovery is on, peers on your local network\. No OpenHydra relays or downloads\. Update checks still go to dl\.openhydra\.co unless you turn off automatic checks \(Settings › General\)\. Public models disappear from this device's lists\./);
   UI.acts.confirmNo(); await p;
   mk.saved = undefined; await live.refreshState();
 });

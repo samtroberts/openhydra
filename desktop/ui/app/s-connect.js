@@ -10,11 +10,12 @@ import { liveModels, displayModelName } from "../models.js";
 import { pinRows } from "../pins.js";
 import { S, UI, defaults, render, toast, errorToast, failToast, confirmAsk, openByApp } from "./core.js";
 import { emit } from "../bus.js";
-import { mname, ic, pill, tabs, seg, code, copyBtn, note, tech, fld, inp, setrow, stepper, swAct, mlogo, planned, plannedInline, plannedScreen, tabItems } from "./kit.js";
+import { mname, ic, pill, tabs, seg, code, copyBtn, note, tech, fld, inp, setrow, stepper, swAct, mlogo, planned, plannedInline, plannedScreen, tabItems, moreP, moreNote, hidePlanned, liveTab } from "./kit.js";
 import { gateway, ensureGateway, refreshState } from "./live.js";
 
 // The tabs, [id, label, planned?]: the tab row and the sidebar's sub-items both use this list.
-export const CONNECT_TABS = [["tools", "Tools"], ["api", "Local API"], ["keys", "Your own keys"], ["more", "More ways in"]];
+// "Your own keys" isn't badged, but all of it is planned (the fourth element): a build without Planned parts leaves it out.
+export const CONNECT_TABS = [["tools", "Tools"], ["api", "Local API"], ["keys", "Your own keys", false, true], ["more", "More ways in"]];
 UI.sideTabs.connect = { key: "connectTab", tabs: CONNECT_TABS };
 defaults({
   connectTab: "tools", toolTest: {}, apiLang: "curl", keyShown: false, apiTry: "", toolq: "", otel: "", connHow: false,
@@ -187,7 +188,7 @@ function quickStart() {
     <dt>Address</dt><dd class="row nw tight"><code class="code one grow">${o + "/v1"}</code>${copyBtn(o + "/v1")}${state}${start}</dd>
     <dt>Key</dt><dd class="row nw tight"><code class="code one grow">${kp}</code>${copyBtn(kp, "Copy path")}</dd>
     <dt>Try it</dt><dd>${code(oneCurl(), true)}</dd></dl>
-    <span class="sm sub">The key is kept in that file, readable only by your account. Tools you connect below are given it for you.</span></div>`;
+    ${moreP("connect.key-note", "The key is kept in that file, readable only by your account.", "Tools you connect below are given it for you.", { cls: "sm sub", name: "the key" })}</div>`;
 }
 
 // ── Tools ──
@@ -218,7 +219,7 @@ function toolCard(st) {
   if (st.config_error) {
     // Neither Connect nor Disconnect can work on a config that doesn't parse: say what is wrong and
     // where. They come back by themselves once the file reads.
-    const showFile = plannedInline(html`<button class="btn sm out">${ic("folder")}Show file</button>`, "The app can only show files in its own folder for now");
+    const showFile = plannedInline(html`<button class="btn sm out">${ic("folder")}Show file</button>`, "The app can only show files in its own folder");
     return html`<div class="panel pad col" style="border-color:var(--bad)"><div class="row nw">${toolMark(st)}<b class="grow">${name}</b>${pill("Can't read its config", "bad")}</div>
       <span class="sm sub">Fix <span class="mono">${st.config_path || "the file"}</span>, then Connect and Disconnect come back.</span><code class="code one">${st.config_error}</code>
       ${testLine(k)}<div class="row tight">${showFile}<button class="btn sm gh" data-act="toolFix" data-arg="${k}">Check again</button><span class="grow"></span>${testBtn(k)}</div></div>`;
@@ -226,7 +227,7 @@ function toolCard(st) {
   const dis = busy[k] ? html`disabled` : "";
   const segs = all.map((s) => html`<button aria-selected="${surf === s ? "true" : "false"}" data-act="set" data-arg="${"tools." + k + ".cur=" + s}">${surfLabel(s)}</button>`);
   const head = all.length > 1 ? html`<span class="seg">${segs}</span>` : pill(surfLabel(all[0]), "");
-  const status = st.connected ? html`<b style="font-weight:500">Connected</b><span class="sub">for all projects on this computer</span>` : st.installed ? "Installed, not connected" : "Not found on this computer";
+  const status = st.connected ? html`<b style="font-weight:500">Connected</b><span class="sub">for all projects on this device</span>` : st.installed ? "Installed, not connected" : "Not found on this device";
   const wsl = S.os === "win" && st.connected ? (wslLines[k] || []).map((l) => html`<div class="xs dim">${ic("info", "sm")} WSL: ${l}</div>`) : "";
   const short = st.label || name;
   // A tool the app didn't find can still be connected (it may be installed where the app didn't look).
@@ -240,7 +241,7 @@ function toolCard(st) {
     ${code(snippet(st, surf))}${modelRow(st)}${missing}${wsl}${testLine(k)}
     <div class="row tight" style="margin-top:auto">${testBtn(k)}${acts}</div></div>`;
 }
-const HOW = [["1", "Connect", "Adds an OpenHydra entry to the tool's config file. Your original is backed up."], ["2", "Use the tool as usual", "It talks to the local API on this computer, which finds a model on the network."], ["3", "Disconnect any time", "Removes only our entry. Edits you made since are kept."]];
+const HOW = [["1", "Connect", "Adds an OpenHydra entry to the tool's config file. Your original is backed up."], ["2", "Use the tool as usual", "It talks to the local API on this device, which finds a model on the network."], ["3", "Disconnect any time", "Removes only the OpenHydra entry. Edits you made since are kept."]];
 const SNIPS = [
   ["NV", "Neovim · codecompanion", "Editor", (o) => 'adapter = "openai_compatible"\nurl = "' + o + '/v1"\nmodel = "openhydra/auto"'],
   ["EM", "Emacs · gptel", "Editor", (o, hp) => '(gptel-make-openai "OpenHydra"\n  :host "' + hp + '" :protocol "http"\n  :models \'("openhydra/auto"))'],
@@ -258,12 +259,12 @@ function cliBanner() {
 function pinPanel() {
   if (!pins.length) return "";
   const rows = pins.map((r) => html`<div class="row" style="padding:9px 16px;border-bottom:1px solid var(--line)"><span class="grow"><b style="font-weight:500">${r.tool}</b> uses ${mname(r.model)} instead of choosing automatically <span class="dim sm">· ${r.lapse}</span></span><button class="btn sm out" data-act="pinClear" data-arg="${r.client}" ${pinBusy[r.client] ? html`disabled` : ""}>Back to automatic</button></div>`);
-  return html`<div class="panel"><div class="phd"><h3 class="grow">Models chosen inside a tool with <span class="mono">/model</span></h3></div>${rows}<div class="sm sub" style="padding:8px 16px">In the tool itself, <span class="mono">/model auto</span> does the same. <span class="mono">/models</span> lists what's available, and <span class="mono">/help</span> lists the commands.</div></div>`;
+  return html`<div class="panel"><div class="phd"><h3 class="grow">Models chosen inside a tool with <span class="mono">/model</span></h3></div>${rows}<div class="listnote">${moreNote("connect.pins-note", html`In the tool itself, <span class="mono">/model auto</span> does the same. <span class="mono">/models</span> lists what's available, and <span class="mono">/help</span> lists the commands.`, { name: "models chosen inside a tool" })}</div></div>`;
 }
 function connectTools() {
   const steps = HOW.map((r) => html`<div class="col tight"><span class="pill br" style="width:fit-content">${r[0]}</span><b>${r[1]}</b><span class="sm sub">${r[2]}</span></div>`);
   const list = toolList().list;
-  const cards = !tools ? html`<div class="row tight sm sub"><span class="spin"></span> Looking for coding tools on this computer…</div>`
+  const cards = !tools ? html`<div class="row tight sm sub"><span class="spin"></span> Looking for coding tools on this device…</div>`
     : list.length ? html`<div class="gauto" style="grid-template-columns:repeat(auto-fill,minmax(300px,1fr))">${list.map(toolCard)}</div>`
     : note("bad", "warn", html`<b>Couldn't look for your tools.</b> <span class="mono xs">${toolsErr || "No tools were reported."}</span>`, html`<button class="btn sm out" data-act="toolsReload">Try again</button>`);
   const o = origin(), hp = hostPort();
@@ -274,15 +275,15 @@ function connectTools() {
     ${pinPanel()}
     <div class="row"><h3 class="grow">One click</h3><span class="sm sub">Connect writes the config for you</span></div>
     ${cards}
-    <div class="row"><h3 class="grow">Copy a snippet</h3><span class="sm sub">For tools we don't write config for. Give each the key in <span class="mono">${keyPath()}</span> as its API key.</span></div>
+    <div class="row"><h3 class="grow">Copy a snippet</h3><span class="sm sub">For tools OpenHydra doesn't write config for. Give each the key in <span class="mono">${keyPath()}</span> as its API key.</span></div>
     <div class="gauto" style="grid-template-columns:repeat(auto-fill,minmax(300px,1fr))">${snips}</div>`;
 }
 
 // ── Local API ──
 // Example rows for the parts that aren't built (shown only inside planned()).
 const EX_RECENT = [["21:25:02", "Claude Code", "claude-sonnet-4 → auto", "qwen3-coder:30b", 1840, "24.2 s", "200"], ["21:24:11", "curl", "openhydra/auto", "qwen3:8b", 212, "5.1 s", "200"], ["21:20:47", "Codex", "openhydra/auto", "—", 0, "60.0 s", "503 upstream_overloaded"], ["21:18:30", "OpenCode", "qwen3:8b", "qwen3:8b", 96, "2.3 s", "200"]];
-const EX_ENDPOINTS = [["POST", "/v1/chat/completions", "OpenAI chat, streaming, tools"], ["POST", "/v1/messages", "Anthropic messages, streaming, tool use"], ["POST", "/v1/responses", "OpenAI Responses, for Codex"], ["GET", "/v1/models", "Ids today; context, speed, price and trust planned"], ["POST", "/v1/embeddings", "With your own key only"], ["GET", "/health · /metrics", "Liveness; Prometheus numbers (metrics need the key)"], ["GET", "/v1/openhydra/pins", "Models chosen with /model, and when each choice ends"], ["POST", "/v1/openhydra/pins/clear", "Back to automatic for one tool"], ["POST", "/v1/images · /v1/audio", "Media comes back through chat today"]];
-const EX_ERRORS = [["400", "invalid_request_error · bad request, or larger than 2 MB"], ["401", "invalid_request_error · missing or invalid key"], ["403", "forbidden · sent by a web page, or not addressed to this computer"], ["429", "rate_limit_exceeded · wait 1 s"], ["502", "upstream_error · the engine or the connection failed; also a conversation too long for the model"], ["503", "no_provider · nobody serves that model"], ["503", "upstream_overloaded · computers busy, safe to retry"], ["503", "server_overloaded · this computer is at its own limit"], ["503", "card_provider_unavailable · your card's computer is offline, busy or refused"], ["504", "upstream_timeout · no answer in time"]];
+const EX_ENDPOINTS = [["POST", "/v1/chat/completions", "OpenAI chat, streaming, tools"], ["POST", "/v1/messages", "Anthropic messages, streaming, tool use"], ["POST", "/v1/responses", "OpenAI Responses, for Codex"], ["GET", "/v1/models", "Ids; context, speed, price and trust planned"], ["POST", "/v1/embeddings", "With your own key only"], ["GET", "/health · /metrics", "Liveness; Prometheus numbers (metrics need the key)"], ["GET", "/v1/openhydra/pins", "Models chosen with /model, and when each choice ends"], ["POST", "/v1/openhydra/pins/clear", "Back to automatic for one tool"], ["POST", "/v1/images · /v1/audio", "Media currently comes back through chat"]];
+const EX_ERRORS = [["400", "invalid_request_error · bad request, or larger than 2 MB"], ["401", "invalid_request_error · missing or invalid key"], ["403", "forbidden · sent by a web page, or not addressed to this device"], ["429", "rate_limit_exceeded · wait 1 s"], ["502", "upstream_error · the engine or the connection failed; also a conversation too long for the model"], ["503", "no_provider · nobody serves that model"], ["503", "upstream_overloaded · peers busy, safe to retry"], ["503", "server_overloaded · this device is at its own limit"], ["503", "card_provider_unavailable · your card's peer is offline, busy or refused"], ["504", "upstream_timeout · no answer in time"]];
 const REF_WHY = "A reference the app can vouch for is planned";
 
 function apiPanel() {
@@ -296,32 +297,34 @@ function apiPanel() {
   const keyNew = html`<button class="btn sm gh" data-act="keyNew" title="The current key stops working. Tools you connected here are updated." ${kdis}>${keyBusy === "new" ? "Making…" : "New key"}</button>`;
   return html`<div class="panel pad col"><div class="row"><h3 class="grow">Your local API</h3>${g.on ? pill("Running", "ok") : pill("Stopped", "bad")}<button class="btn sm out" data-act="gwToggle" ${dis}>${toggleLabel}</button><button class="btn sm gh" data-act="restartGateway" title="Applies a changed port. Chats in progress are cut off." ${dis}>${gwBusy === "restart" ? "Restarting…" : "Restart"}</button></div>
     <dl class="kv" style="align-items:center"><dt>OpenAI-style address</dt><dd class="row nw tight"><code class="code one grow">${o + "/v1"}</code>${copyBtn(o + "/v1")}</dd><dt>Anthropic-style address</dt><dd class="row nw tight"><code class="code one grow">${o}</code>${copyBtn(o)}</dd><dt>Key</dt><dd class="col tight"><code class="code keybox" style="white-space:pre-wrap;overflow-wrap:anywhere" title="${shownKey ? "The key itself: anything that has it can use the local API" : "The file the key is kept in"}">${shownKey || kp}</code><div class="row tight">${keyCtl}${keyNew}</div></dd></dl>
-    <span class="sm sub">Only programs on this computer can reach it. Web pages are refused. The key is kept in <span class="mono">${kp}</span>, readable only by your account. Showing it or making a new one asks you first.</span>
-    <span class="sm sub">Anyone using this local API with one of its keys can also use the models of cards that work as keys held on this computer.</span></div>`;
+    ${moreP("connect.api-note", "Only programs on this device can reach it.", html`Web pages are refused. The key is kept in <span class="mono">${kp}</span>, readable only by your account. Showing it or making a new one asks you first.`, { cls: "sm sub", name: "who can reach the local API" })}
+    <span class="sm sub">Anyone using this local API with one of its keys can also use the models of cards that work as keys held on this device.</span></div>`;
 }
 function connectApi() {
   const lang = ["curl", "python", "js", "anthropic"].includes(S.apiLang) ? S.apiLang : "curl";
   const first = html`<div class="panel pad col"><div class="row"><h3 class="grow">First call</h3>${seg("apiLang", [["curl", S.os === "win" ? "PowerShell" : "curl"], ["python", "Python"], ["js", "JavaScript"], ["anthropic", "Anthropic SDK"]])}</div>${code(firstCall(lang))}
     <div class="row tight">${plannedInline(html`<button class="btn sm pri">${ic("play")}Run it here</button>`, "Running a test call in the app is planned")}<span class="sm sub">It reads the key from the file, so the key isn't pasted into your script.</span></div></div>`;
   const recentRows = EX_RECENT.map((r) => html`<tr><td class="mono sm">${r[0]}</td><td>${r[1]}</td><td class="mono sm">${r[2]}</td><td class="mname">${r[3]}</td><td class="n">${r[4] || "—"}</td><td class="n">${r[5]}</td><td>${r[6] === "200" ? pill("200", "ok") : pill(r[6], "bad")}</td></tr>`);
-  const recent = planned(html`<div class="panel"><div class="phd"><h3 class="grow">Recent requests</h3><span class="sm sub">from tools and scripts on this computer</span></div><div class="tw"><table><thead><tr><th>When</th><th>From</th><th>Asked for</th><th>Answered by</th><th class="n">Tokens</th><th class="n">Time</th><th>Result</th></tr></thead><tbody>${recentRows}</tbody></table></div></div>`, "A list of recent requests is planned");
+  const recent = planned(html`<div class="panel"><div class="phd"><h3 class="grow">Recent requests</h3><span class="sm sub">from tools and scripts on this device</span></div><div class="tw"><table><thead><tr><th>When</th><th>From</th><th>Asked for</th><th>Answered by</th><th class="n">Tokens</th><th class="n">Time</th><th>Result</th></tr></thead><tbody>${recentRows}</tbody></table></div></div>`, "A list of recent requests is planned");
   const names = planned(html`<div class="panel pad col"><h3>Model names to send</h3><dl class="kv sm"><dt class="mono">openhydra/auto</dt><dd>Picks a trusted model for each request. Skips very small models when the request has tools.</dd><dt class="mono">auto:fast · :best · :cheap</dt><dd>State what you want it to favour.</dd><dt class="mono">qwen3:8b</dt><dd>Any id from <span class="mono">GET /v1/models</span>. If nobody serves it you get <span class="mono">no_provider</span>, not a different model.</dd><dt class="mono">claude-*</dt><dd>Treated as auto on the Anthropic address, so Claude Code works unchanged.</dd></dl></div>`, REF_WHY);
   const epRows = EX_ENDPOINTS.map((r) => html`<div class="row nw tight top"><span class="pill ${r[0] === "GET" ? "info" : "br"}" style="min-width:42px;justify-content:center">${r[0]}</span><span class="grow"><span class="mono">${r[1]}</span><div class="dim">${r[2]}</div></span></div>`);
   const endpoints = planned(html`<div class="panel pad col"><h3>Endpoints</h3><div class="col tight sm">${epRows}</div></div>`, REF_WHY);
   const errRows = EX_ERRORS.map((r) => html`<div class="row nw tight"><span class="mono" style="min-width:30px">${r[0]}</span><span class="mono dim">${r[1]}</span></div>`);
   const errors = planned(html`<div class="panel pad col"><h3>Errors you can rely on</h3><div class="col tight sm">${errRows}</div><span class="sm sub">Replies also carry <span class="mono">x-openhydra-model</span> and <span class="mono">x-openhydra-route</span>, so a script can see what answered and why. On the Anthropic address the same failures use Anthropic's names, such as <span class="mono">529 overloaded_error</span> and <span class="mono">api_error</span>. On <span class="mono">/v1/responses</span> a failed reply carries a code Codex acts on, such as <span class="mono">context_length_exceeded</span>.</span></div>`, "A table of error codes you can rely on is planned");
-  const controls = planned(html`<div class="panel pad col"><h3>Per-request controls</h3><dl class="kv sm"><dt class="mono">x-openhydra-min-authenticity</dt><dd>A0, A1 or A2: the lowest trust level to accept. It can raise your setting, never lower it.</dd><dt class="mono">x-openhydra-fallback</dt><dd>ask, same-version or never: what to do when a card's computer is offline.</dd><dt class="mono">x-provider-api-key</dt><dd>Your own hosted-API key for one request.</dd><dt class="mono">think</dt><dd>true or false: reasoning on or off.</dd></dl></div>`, REF_WHY);
-  const limits = planned(html`<div class="panel pad col"><h3>Limits on the local API</h3><span class="sm sub">0 means no limit, which is how the app runs today. The agent has both limits on the command line; the app does not pass them yet.</span>${setrow("Requests at once", "", stepper("rl.inflight", 0, 512, 8))}${setrow("Requests a second", "", stepper("rl.rps", 0, 100, 1))}</div>`, "The app doesn't pass these limits to the local API yet");
+  const controls = planned(html`<div class="panel pad col"><h3>Per-request controls</h3><dl class="kv sm"><dt class="mono">x-openhydra-min-authenticity</dt><dd>A0, A1 or A2: the lowest trust level to accept. It can raise your setting, never lower it.</dd><dt class="mono">x-openhydra-fallback</dt><dd>ask, same-version or never: what to do when a card's peer is offline.</dd><dt class="mono">x-provider-api-key</dt><dd>Your own hosted-API key for one request.</dd><dt class="mono">think</dt><dd>true or false: reasoning on or off.</dd></dl></div>`, REF_WHY);
+  const limits = planned(html`<div class="panel pad col"><h3>Limits on the local API</h3><span class="sm sub">0 means no limit, which is how the app currently runs.</span>${setrow("Requests at once", "", stepper("rl.inflight", 0, 512, 8))}${setrow("Requests a second", "", stepper("rl.rps", 0, 100, 1))}</div>`, "Setting these limits in the app isn't available yet");
+  // Without the Planned reference panels the right-hand column would be empty: one column instead.
+  if (hidePlanned()) return html`<div class="col wide">${apiPanel()}${first}</div>`;
   return html`<div class="split aside-col"><div class="col wide">${apiPanel()}${first}${recent}</div><div class="col wide">${names}${endpoints}${errors}${tech(html`${controls}${limits}`)}</div></div>`;
 }
 
 // ── Your own keys (the app has no setting for them yet) ──
 function connectKeys() {
-  const open = html`<div class="g2">${fld("Key", inp("byok.anthropic.key", "sk-ant-…", { cls: "mono", type: "password" }), "Never sent to the network. Today the agent reads it from a start-up setting or an environment variable; keeping it in the keychain is planned.")}${fld("Model names to send there", inp("byok.anthropic.models", "for example claude-opus-4", { cls: "mono" }), "Requests for these names skip the network.")}</div><div class="row tight"><button class="btn sm out">Test key</button><span class="sm sub">Replies are labelled “hosted API (your own key)”.</span></div>`;
+  const open = html`<div class="g2">${fld("Key", inp("byok.anthropic.key", "sk-ant-…", { cls: "mono", type: "password" }), "Never sent to the network. Currently it is read from a start-up setting or an environment variable; keeping it in the keychain is planned.")}${fld("Model names to send there", inp("byok.anthropic.models", "for example claude-opus-4", { cls: "mono" }), "Requests for these names skip the network.")}</div><div class="row tight"><button class="btn sm out">Test key</button><span class="sm sub">Replies are labelled “hosted API (your own key)”.</span></div>`;
   const row = (n, d, body) => html`<div class="panel pad col"><div class="row nw"><span class="mlogo">${n.slice(0, 2)}</span><div class="grow"><b>${n}</b><div class="sm sub">${d}</div></div>${swAct(!!body, "noop", "", n)}</div>${body}</div>`;
   return plannedScreen(html`<div class="col">${note("info", "key", html`<b>Bring your own keys.</b> Send some model names to a hosted service with your own account, through the same local address. The network is not involved and no credits are used.`)}
-    ${row("Anthropic", "Claude models through your Anthropic account.", open)}${row("Google Gemini", "Gemini models through your Google account.", "")}${row("Embeddings", "Any OpenAI-compatible embeddings service. The network has no embeddings path yet.", "")}</div>`,
-  "The agent can already send chosen model names to a hosted service with your own key, set when it starts. The app has no setting for that yet: this is the design, with example values.");
+    ${row("Anthropic", "Claude models through your Anthropic account.", open)}${row("Google Gemini", "Gemini models through your Google account.", "")}${row("Embeddings", "Any OpenAI-compatible embeddings service. Embeddings aren't available on the network yet.", "")}</div>`,
+  "Sending chosen model names to a hosted service with your own key can currently be set only when OpenHydra starts. The app has no setting for it yet; the values shown are examples.");
 }
 
 // ── More ways in ──
@@ -340,15 +343,17 @@ function connectMore() {
   const comfy = planned(html`<div class="panel pad col"><div class="row nw">${ic("image", "lg")}<div class="grow"><b>ComfyUI node pack</b><div class="sm sub">Use models from the network inside your ComfyUI workflows.</div></div></div><span class="sm sub">This is the other direction from sharing ComfyUI's models, which is on the Engines screen.</span><button class="btn sm out" style="align-self:flex-start">Install the nodes</button></div>`, "A ComfyUI node pack is planned");
   const agents = planned(html`<div class="panel pad col"><div class="row nw">${ic("bolt", "lg")}<div class="grow"><b>Agents that speak ACP or MCP</b><div class="sm sub">Zed, Goose and others can use the network as a model provider or as a tool.</div></div></div>${code("openhydra mcp   # exposes: ask, list_models, make_image", true)}</div>`, "ACP and MCP support is planned");
   const build = planned(html`<div class="panel pad col"><div class="row nw">${ic("book", "lg")}<div class="grow"><b>For people building on OpenHydra</b><div class="sm sub">A client library, and a setup guide written for coding agents to read.</div></div></div><div class="row tight"><button class="btn sm out">Read the docs ${ic("ext", "sm")}</button><button class="btn sm gh">Copy the agent guide link</button></div></div>`, "A client library and an agent guide are planned");
-  const otel = planned(html`<div class="panel pad col"><div class="row nw">${ic("pulse", "lg")}<div class="grow"><b>Send traces to your own tools</b><div class="sm sub">OpenTelemetry export of request timings, for your own dashboards.</div></div></div>${fld("Collector address", inp("otel", "http://127.0.0.1:4318", { cls: "mono" }), "OTLP over HTTP. Only in builds made with trace export, and set through OTEL_EXPORTER_OTLP_ENDPOINT today.")}</div>`, "The app has no setting for trace export yet");
+  const otel = planned(html`<div class="panel pad col"><div class="row nw">${ic("pulse", "lg")}<div class="grow"><b>Send traces to your own tools</b><div class="sm sub">OpenTelemetry export of request timings, for your own dashboards.</div></div></div>${fld("Collector address", inp("otel", "http://127.0.0.1:4318", { cls: "mono" }), "OTLP over HTTP. Only in builds made with trace export, and currently set through OTEL_EXPORTER_OTLP_ENDPOINT.")}</div>`, "The app has no setting for trace export yet");
+  // Only the command-line tool is live: on its own, it takes the whole width.
+  if (hidePlanned()) return cliCard();
   return html`<div class="g2 connmore">${cliCard()}${comfy}${agents}${build}${tech(otel)}</div>`;
 }
 
 UI.screens.connect = () => {
   freshen();
-  const t = S.connectTab, n = UI.badges.connect();
+  const t = liveTab(CONNECT_TABS, S.connectTab), n = UI.badges.connect();
   const count = html` <span class="pill" style="height:18px">${n} connected</span>`;
-  return html`<div class="pg"><div class="ph"><div><h2>Connect tools</h2><p>Use the network from coding tools and scripts. Anything that speaks the OpenAI or Anthropic API works, through one address on this computer.</p></div><span class="grow"></span><button class="btn out sm" data-act="copyEndpoint">${ic("copy")}Copy API address</button></div>
+  return html`<div class="pg"><div class="ph"><div><h2>Connect tools</h2>${moreP("connect.intro", "Use the network from coding tools and scripts.", "Anything that speaks the OpenAI or Anthropic API works, through one address on this device.", { name: "Connect tools" })}</div><span class="grow"></span><button class="btn out sm" data-act="copyEndpoint">${ic("copy")}Copy API address</button></div>
     ${quickStart()}
     ${tabs("connectTab", tabItems(CONNECT_TABS, { tools: count }))}
     ${t === "api" ? connectApi() : t === "keys" ? connectKeys() : t === "more" ? connectMore() : connectTools()}</div>`;
@@ -474,7 +479,7 @@ export function connectToolWith(k, id) {
   return UI.acts.toolPlan(k + ":use");
 }
 
-const DISCONNECTED = { restored: "Disconnected. Your original config is back.", stripped: "Disconnected. Removed our entry, kept your config.", removed: "Disconnected. Removed the config we created.", "not-connected": "It wasn't connected: nothing to undo." };
+const DISCONNECTED = { restored: "Disconnected. Your original config is back.", stripped: "Disconnected. Removed the OpenHydra entry, kept your config.", removed: "Disconnected. Removed the config OpenHydra created.", "not-connected": "It wasn't connected: nothing to undo." };
 
 Object.assign(UI.acts, {
   // Connect writes the tool's config (the system asks first, naming the file: the one confirmation),
@@ -552,7 +557,7 @@ Object.assign(UI.acts, {
   toolModelTyped: (v) => { const k = S.pop?.arg; if (!k) return false; pickModel(k, v); if (byKey(k)?.single_model) S.pop = null; },
   toolRmModel: (a) => { const i = String(a).indexOf(":"), st = byKey(a.slice(0, i)); if (st) ui(st.key).models = chosen(st).filter((m) => m !== a.slice(i + 1)); },
   toolFix: async (k) => { await loadTools(); const st = byKey(k); if (st) toast(st.config_error ? "Its config still can't be read." : "The config reads fine now."); },
-  toolFound: async (k) => { await loadTools(); const st = byKey(k); if (st) toast(st.installed ? (st.label || k) + " found." : (st.label || k) + " still isn't found on this computer."); },
+  toolFound: async (k) => { await loadTools(); const st = byKey(k); if (st) toast(st.installed ? (st.label || k) + " found." : (st.label || k) + " still isn't found on this device."); },
   toolsReload: () => loadTools(),
   pinClear: async (client) => {
     client = client || "";

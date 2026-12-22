@@ -455,7 +455,8 @@ where
         self.executor.spawn(
             task::new_for_pending_outgoing_connection(
                 connection_id,
-                ConcurrentDial::new(dials, concurrency_factor),
+                // OpenHydra patch (20 Dec 2026): a wrong peer at one address doesn't end the dial.
+                ConcurrentDial::new(dials, concurrency_factor).rejecting(peer, self.local_id),
                 abort_receiver,
                 self.pending_connection_events_tx.clone(),
             )

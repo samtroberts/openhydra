@@ -26,7 +26,7 @@ const { call } = await import("../ui/bridge.js");
 const mk = globalThis.__ohMock;
 cards.arrivalTiming.armMs = 0;
 const OWN = "5a1f".repeat(16);
-mk.swarms = [{ swarm_public_key: OWN, fingerprint: "5A1F", label: "Roberts family", role: "owner", created_at: 0, members: [], member_count: 0, pending: [], catalogue: [], catalogue_version: 0, proposed_models: [], advertised: [] }];
+mk.swarms = [{ swarm_public_key: OWN, fingerprint: "5A1F", label: "Family", role: "owner", created_at: 0, members: [], member_count: 0, pending: [], catalogue: [], catalogue_version: 0, proposed_models: [], advertised: [] }];
 mk.extraOllama = ["phi3:mini"];
 for (const f of UI.boot || []) await f();
 await call("start_gateway");
@@ -38,9 +38,9 @@ const WIN = { querySelectorAll: () => [], querySelector: () => null, contains: (
 const after = () => { for (const f of UI.after) try { f(WIN); } catch { /* none */ } };
 
 // The two sentences, as the page must say them (each claim checked against agent/src/paychan/).
-const MAKER = "Payment channels are on: if people pay for answers through this card, the payments are recorded on a public blockchain, where anyone can see which computers pay yours, and the running totals. The model's name isn't recorded.";
-const HOLDER = "Payment channels are on: if you pay for answers through this card, the payments are recorded on a public blockchain, where anyone can see that this computer pays the one that made the card, and the running totals. The model's name isn't recorded.";
-const LINE = /You have cards that work as a key \((\d+) made, (\d+) added\)\. Paying or being paid through them is recorded on a public blockchain like any other channel: anyone can see which computers deal with each other, and the running totals, but not the model's name\./;
+const MAKER = "Payment channels are on: if people pay for answers through this card, the payments are recorded on a public blockchain, where anyone can see which peers pay this device, and the running totals. The model's name isn't recorded.";
+const HOLDER = "Payment channels are on: if you pay for answers through this card, the payments are recorded on a public blockchain, where anyone can see that this device pays the peer that made the card, and the running totals. The model's name isn't recorded.";
+const LINE = /You have cards that work as a key \((\d+) made, (\d+) added\)\. Paying or being paid through them is recorded on a public blockchain like any other channel: anyone can see which peers deal with each other, and the running totals, but not the model's name\./;
 const ANY = /recorded on a public blockchain/;
 const count = (s, needle) => s.split(needle).length - 1;
 
@@ -231,6 +231,6 @@ test("the wording: who pays whom is said the right way round, and the model's na
     assert.match(s, /The model's name isn't recorded\.$/);
     assert.doesNotMatch(s, /holder scope|voucher|ledger|on-chain|x402|Solana/i, "no jargon");
   }
-  assert.match(HOLDER, /this computer pays the one that made the card/, "the holder pays the maker");
-  assert.match(MAKER, /which computers pay yours/, "the maker is paid");
+  assert.match(HOLDER, /this device pays the peer that made the card/, "the holder pays the maker");
+  assert.match(MAKER, /which peers pay this device/, "the maker is paid");
 });

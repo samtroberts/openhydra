@@ -71,6 +71,13 @@
 .dct .org{display:block;color:var(--ink3);font-size:12px}
 .dct .mname{overflow-wrap:anywhere}
 .tw.dclist{container-type:inline-size}
+/* The author's mark beside the name and its line, as Shared now has one. */
+.dcm{display:flex;align-items:center;gap:8px;min-width:0}
+.dcmt{min-width:0}
+/* The last cell's controls on one line, centred on each other: as plain inline boxes they sat on a
+   shared baseline, and the icon button (no text: its baseline is its icon's bottom edge) pulled the
+   text button below it. */
+.dcacts{display:flex;align-items:center;justify-content:flex-end;gap:4px}
 .dct td:nth-child(3),.dct .org{white-space:nowrap}
 /* The default window's panel and narrower: cells closer, long headers on two lines, so the row fits
    without sideways scrolling; the name wraps. */

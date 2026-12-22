@@ -8,8 +8,8 @@ import { store } from "../storage.js";
 import { reportUrl, KNOWN_ISSUES_URL, DISCORD_URL, SPONSOR_URL, REPO } from "../feedback.js";
 import { hydraAvatar, avatarSeed } from "./avatar.js";
 import { netModels, displayModelName } from "../models.js";
-import { S, UI, defaults, go, run, runAndRender, render, toast, errorToast, canBack, canForward } from "./core.js";
-import { mname, ic, ava, kbd, mod, fmtN, tech, mlogo, plannedTag, plannedInline } from "./kit.js";
+import { S, UI, defaults, go, run, runAndRender, render, toast, errorToast, canBack, canForward, plannedOut } from "./core.js";
+import { mname, ic, ava, kbd, mod, fmtN, tech, mlogo, plannedTag, plannedInline, hidePlanned, isHidden, liveTabs, liveTab } from "./kit.js";
 import { net, sharing, gateway, device, wallet, privateDeployment, retryNetwork, ensureGateway, boot, cantReachWords } from "./live.js";
 
 defaults({ sideOpen: {}, chatq: "", chatSearch: false, renaming: null, palq: "", palSel: 0, resume: undefined, appimageDismissed: store.get("oh_appimage_dismissed", false), update: null });
@@ -26,7 +26,7 @@ function titlebar() {
     ? html`<button class="btn out sm" data-act="go" data-arg="share" title="${sh.why.text}"><span class="dot warn"></span>${sh.label}</button>`
     : sh.state === "off"
     // Disabled while a press is deciding (it reads the engines first): a second press starts nothing more.
-    ? html`<button class="btn brand sm" data-act="shareStart" title="Let other people use models on this computer" ${S.shareBusy ? html`disabled` : ""}>${ic("share")}Share this computer</button>`
+    ? html`<button class="btn brand sm" data-act="shareStart" title="Let other people use models on this device" ${S.shareBusy ? html`disabled` : ""}>${ic("share")}Share this device</button>`
     : html`<button class="btn out sm" data-act="pop" data-arg="sharemenu||260"><span class="dot ${sh.state === "on" ? (sh.count ? "live" : "") : sh.state === "warming" ? "info" : "warn"}"></span>${sh.label}${ic("chev", "sm")}</button>`;
   // The bar is the window's drag handle, and a double-click on it maximises and restores the window
   // (zooms on macOS): Tauri's own script does both for a press on any part of it ("deep") that isn't
@@ -39,8 +39,14 @@ function titlebar() {
     <button class="brandm" data-act="go" data-arg="home" title="Home"><img src="/logo-mark.png" alt="">OpenHydra</button>
     <button class="omni" data-act="palette">${ic("search")}<span class="grow">Search chats, models and actions</span>${kbd(mod() + " K")}</button>
     ${shareBtn}
-    <span data-tauri-drag-region="false">${plannedInline(html`<button class="ib" title="Notifications">${ic("bell")}</button>`, "A notification centre is planned")}</span>
+    ${bell()}
   </div>`;
+}
+
+// The notification centre (Planned): its bell, in a wrapper that keeps it out of the drag handle.
+function bell() {
+  const b = plannedInline(html`<button class="ib" title="Notifications">${ic("bell")}</button>`, "A notification centre is planned");
+  return isHidden(b) ? "" : html`<span data-tauri-drag-region="false">${b}</span>`;
 }
 
 // ── the title bar on Linux ──
@@ -101,8 +107,8 @@ export function sideItems(id) {
     return l.length ? l.map(([arg, label]) => ({ act: t.act, arg, label, planned: false, cur: t.cur(arg) })) : null;
   }
   if (t.when && !t.when()) return null;
-  const on = S.screen === id ? S[t.key] ?? t.tabs[0][0] : null;
-  return t.tabs.map(([v, label, planned]) => ({ act: "go", arg: `${id}|${t.key}=${v}`, label, planned: !!planned, cur: on === v }));
+  const on = S.screen === id ? liveTab(t.tabs, S[t.key] ?? t.tabs[0][0]) : null;
+  return liveTabs(t.tabs).map(([v, label, planned]) => ({ act: "go", arg: `${id}|${t.key}=${v}`, label, planned: !!planned, cur: on === v }));
 }
 function nv(id, icon, label, right = "") {
   const cur = S.screen === id || (id === "home" && S.screen === "chat");
@@ -133,7 +139,7 @@ function sidebar() {
     ${nv("home", "chat", "Chat")}${nv("create", "image", "Create")}${nv("models", "compass", "Models", models ? html`<span class="num">${models}</span>` : "")}${nv("cards", "ticket", "Cards", badge("cards"))}${nv("connect", "plug", "Connect tools", badge("connect"))}
     <div class="sgrp">Sharing <span class="cnt ${sh.state === "on" ? "on" : ""}">${SIDE_WORD[sh.state] || sh.count + " live"}</span></div>
     ${nv("share", "share", "Share models")}${nv("groups", "users", "Private groups", badge("groups"))}${nv("engines", "cpu", "Engines")}
-    <div class="sgrp">Account</div>
+    <div class="sgrp">Network &amp; Usage</div>
     ${nv("wallet", "wallet", "Wallet and usage", w.everShared || w.used ? html`<span class="num">${(w.net >= 0 ? "+" : "−") + fmtN(Math.abs(w.net))}</span>` : "")}${nv("network", "pulse", "Network")}
     <div class="sgrp">Chats <button class="ib sm push" data-act="chatSearch" title="${S.chatSearch ? "Close the search" : "Search chats"}">${ic("search", "sm")}</button></div>
     <div class="chatlist col tight">
@@ -158,9 +164,9 @@ function statusbar() {
     : n.state === "idle" ? html`<span class="dot"></span>Idle · reconnects on your next question`
     : html`<span class="dot bad"></span>Can't reach the network`;
   return html`<div class="sbar"><button data-act="go" data-arg="network" title="Network health">${conn}</button>
-    ${n.state === "online" ? html`<span class="sep"></span><span>${n.peers} computer${n.peers === 1 ? "" : "s"}</span><span class="sep"></span><span>${n.models} model${n.models === 1 ? "" : "s"}</span>` : n.state === "offline" ? html`<button class="ul" data-act="netRetry">Retry</button>` : ""}
+    ${n.state === "online" ? html`<span class="sep"></span><span>${n.peers} peer${n.peers === 1 ? "" : "s"}</span><span class="sep"></span><button data-act="go" data-arg="models|modelTab=explore" title="Open Models › Shared now">${n.models} model${n.models === 1 ? "" : "s"}</button>` : n.state === "offline" ? html`<button class="ul" data-act="netRetry">Retry</button>` : ""}
     ${tech(html`<span class="sep"></span><span title="Tokens served / tokens used">▲ ${fmtN(w.served)}  ▼ ${fmtN(w.used)}</span>`)}
-    <span class="sep"></span><button data-act="go" data-arg="wallet" title="${w.everShared ? "Tokens this computer served minus tokens it used. Credits, shown in Wallet, are a count, not money." : "No account to make. Chats cost no money unless you turn on payment channels in Wallet and use a computer that states a price. Chats count credits, which are a count, not money."}">${w.everShared ? `${(w.net >= 0 ? "+" : "−") + fmtN(Math.abs(w.net))} tokens net` : "No account. Free to use."}</button>
+    <span class="sep"></span><button data-act="go" data-arg="wallet" title="${w.everShared ? "Tokens this device served minus tokens it used. Credits, shown in Wallet, are a count, not money." : "No account to make. Chats cost no money unless you turn on payment channels in Wallet and use a peer that states a price. Chats count credits, which are a count, not money."}">${w.everShared ? `${(w.net >= 0 ? "+" : "−") + fmtN(Math.abs(w.net))} tokens net` : "No account. Free to use."}</button>
     ${privateDeployment() ? html`<span class="sep"></span><span class="pill info sbpill">${ic("lock", "sm")}Private deployment</span>` : ""}
     <span class="grow"></span>
     <button data-act="pop" data-arg="feedback||230">Feedback</button><span class="sep"></span>
@@ -171,14 +177,14 @@ function statusbar() {
 function banners() {
   const out = [];
   if (S.resume) out.push(html`<div class="banner br"><span class="spin"></span><span class="grow">Resuming your shared models…</span><button class="btn sm gh" data-act="dontResume">Don't resume</button><button class="ib sm" data-act="set" data-arg="resume=false" title="Dismiss">${ic("x", "sm")}</button></div>`);
-  if (net().state === "offline" && S.screen !== "home") out.push(html`<div class="banner bad">${ic("warn")}<span class="grow"><b>Can't reach the network.</b> ${cantReachWords()} Chats with models on this computer still work.</span>${privateDeployment() ? html`<button class="btn sm out" data-act="go" data-arg="prefs|prefTab=network">Open settings</button>` : ""}<button class="btn sm out" data-act="netRetry">Retry</button></div>`);
+  if (net().state === "offline" && S.screen !== "home") out.push(html`<div class="banner bad">${ic("warn")}<span class="grow"><b>Can't reach the network.</b> ${cantReachWords()} Chats with models on this device still work.</span>${privateDeployment() ? html`<button class="btn sm out" data-act="go" data-arg="prefs|prefTab=network">Open settings</button>` : ""}<button class="btn sm out" data-act="netRetry">Retry</button></div>`);
   for (const f of UI.banners) { const m = f(); if (m) out.push(m); }
   return out;
 }
 
 // ── overlays ──
 function sheetOf(m) {
-  const f = UI.modals[m.name]; if (!f) return "";
+  const f = UI.modals[m.name]; if (!f || plannedOut("modals", m.name)) return "";
   const o = f(m.arg); if (!o) return "";
   if (!("t" in o)) return o;   // a dialog that draws its own frame (the palette)
   return html`<div class="scrim" data-ek="scrim" data-act="close"><div class="sheet ${o.w || ""}" data-ek="${"modal-" + m.name}" role="dialog" aria-modal="true" aria-label="${o.label || (typeof o.t === "string" ? o.t : "Dialog")}" data-scroll="${"modal-" + m.name + (o.steps ? "-" + o.steps[0] : "")}">
@@ -201,7 +207,7 @@ function overlays() {
     const c = S.confirm;
     out.push(html`<div class="scrim cscrim" data-ek="cscrim"><div class="sheet csheet" data-ek="confirm" role="alertdialog" aria-label="${c.title}"><header><h2>${c.title}</h2></header><div class="sb">${typeof c.body === "string" ? html`<p>${c.body}</p>` : c.body}</div><footer><span class="grow"></span><button class="btn out sm" data-act="confirmNo">${c.no}</button><button class="btn sm ${c.danger ? "badf" : "pri"}" data-act="confirmYes" data-autofocus>${c.yes}</button></footer></div></div>`);
   }
-  if (S.pop && UI.pops[S.pop.name]) {
+  if (S.pop && UI.pops[S.pop.name] && !plannedOut("pops", S.pop.name)) {
     const p = S.pop;
     // Position is numeric (measured in openPop): the only inline style values here are numbers.
     const pos = `left:${+p.l}px;${p.up ? "bottom:" + +p.b : "top:" + +p.t}px;width:${+p.w}px`;
@@ -231,11 +237,17 @@ UI.keys.push((e) => {
 
 UI.parts.tbar = titlebar;
 UI.parts.side = sidebar;
-UI.parts.main = () => html`<main class="main" id="main" data-scroll="${"main-" + S.screen + "-" + (S.screen === "chat" ? curChat || "" : "")}" ${S.screen === "chat" ? html`data-bottom` : ""}>${banners()}${(UI.screens[S.screen] || UI.screens.home || missing)()}</main>`;
+UI.parts.main = () => { if (hidePlanned()) liveTabState(); return mainPart(); };
+const mainPart = () => html`<main class="main" id="main" data-scroll="${"main-" + S.screen + "-" + (S.screen === "chat" ? curChat || "" : "")}" ${S.screen === "chat" ? html`data-bottom` : ""}>${banners()}${(UI.screens[S.screen] || UI.screens.home || missing)()}</main>`;
 UI.parts.drawer = drawer;
 UI.parts.sbar = statusbar;
 UI.parts.over = overlays;
-const missing = () => html`<div class="ph"><h2>Not here yet</h2><p class="sub">This screen is still being moved to the new design.</p></div>`;
+/** In a build without Planned parts: a screen's tab that points at a planned tab falls back to its first live one. */
+function liveTabState() {
+  for (const t of Object.values(UI.sideTabs)) if (t && t.key && Array.isArray(t.tabs) && S[t.key] != null) S[t.key] = liveTab(t.tabs, S[t.key]);
+  if (plannedOut("screens", S.screen)) S.screen = "home";
+}
+const missing = () => html`<div class="ph"><h2>Not here yet</h2><p class="sub">This screen isn't available yet.</p></div>`;
 
 // ── popovers that belong to the shell ──
 UI.pops.sharemenu = () => {
@@ -291,7 +303,7 @@ function paletteItems() {
   // [icon, label, action, argument, shortcut, more words it is found by]
   const navs = [["chat", "New chat", "newChat", "", m + " N"], ["compass", "Go to Models", "go", "models"], ["image", "Go to Create", "go", "create"], ["ticket", "Go to Cards", "go", "cards"], ["plug", "Go to Connect tools", "go", "connect"], ["share", "Go to Share models", "go", "share"], ["users", "Go to Private groups", "go", "groups"], ["cpu", "Go to Engines", "go", "engines"], ["wallet", "Go to Wallet and usage", "go", "wallet"], ["pulse", "Go to Network", "go", "network"], ["gear", "Go to Settings", "go", "prefs", m + " ,"]];
   const acts = [["copy", "Copy the API address", "copyEndpoint", ""], ["upl", "Add a card someone sent you…", "modal", "cardadd"], ["ticket", "Make a card to send…", "modal", "cardnew"],
-    ...(sh.state === "off" ? [["share", "Share this computer…", "shareStart", ""]]
+    ...(sh.state === "off" ? [["share", "Share this device…", "shareStart", ""]]
       : sh.state === "stopping" ? [["stop", "Stop sharing now", "stopShareNow", ""]]
       : [sh.state === "paused" ? ["share", "Resume sharing", "shareResume", ""] : ["pause", "Pause sharing for 1 hour", "sharePause", "1 h"], ["stop", "Stop sharing", "stopShare", ""]]),
     ...(q ? THEMES : []), ["sun", "Switch theme", "theme", "", "", "dark light system mode appearance"], ["book", "Take the tour", "startTour", ""], ["layers", (S.adv ? "Hide" : "Show") + " advanced details", "toggleAdv", ""], ...UI.cmd];
@@ -340,10 +352,10 @@ UI.after.push((win) => {
 
 // ── the tour (shown after the first answer, never over the first question) ──
 UI.tourSteps = [
-  ["Ask anything", "Your question goes to a model on a computer you have reason to trust: your own first, then cards you added, then computers with a good record. The line under each answer says which model answered and where.", "t1"],
+  ["Ask anything", "Your question goes to a model on a device you have reason to trust: your own first, then cards you added, then peers with a good record. The line under each answer says which model answered and where.", "t1"],
   ["Choose a model yourself", "Open the model menu to pick one. Each row shows its size, speed and how far it has been checked.", "t2"],
   ["Cards bring models to you", "Someone can send you a card for their model: a link or a file. Add it and it shows up in your model list.", "t3"],
-  ["Share when you like", "Your computer can answer for others too. You choose the model and who can use it.", "t4"],
+  ["Share when you like", "Your device can answer for others too. You choose the model and who can use it.", "t4"],
   ["Use it from your tools", "Claude Code, Codex and others can use the network through the local API. One click connects them.", "t5"],
 ];
 /** A coach card: its title and one sentence, "n of total", and its buttons. The tour's and a guide's. */

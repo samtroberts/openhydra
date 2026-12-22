@@ -138,7 +138,7 @@ test("J3: the owner's page shows use by class of member, in advanced details, wi
   await call("start_provider"); await live.refreshState(); await live.refreshStatus();
   S.adv = true;
   const page = await groupPage(OWN);
-  assert.match(page, /Use of this computer's models/);
+  assert.match(page, /Use of this device's models/);
   assert.match(page, /18 requests · 7,082 tokens/, "the group's total");
   assert.match(page, /<td>No class set<\/td><td class="n">14<\/td><td class="n">5,230<\/td>/);
   assert.match(page, /<td><span class="mono">research<\/span><\/td><td class="n">3<\/td><td class="n">1,840<\/td>/);
@@ -146,10 +146,10 @@ test("J3: the owner's page shows use by class of member, in advanced details, wi
   assert.doesNotMatch(page, /gold|99,999/, "another group's use isn't shown");
   // Advanced details only.
   S.adv = false;
-  assert.doesNotMatch(await groupPage(OWN), /Use of this computer's models/);
+  assert.doesNotMatch(await groupPage(OWN), /Use of this device's models/);
   // A member's page doesn't show it.
   S.adv = true;
-  assert.doesNotMatch(await groupPage(JOINED), /Use of this computer's models/);
+  assert.doesNotMatch(await groupPage(JOINED), /Use of this device's models/);
 });
 
 test("J3: the use panel says plainly when there is nothing to show", async () => {
@@ -279,10 +279,10 @@ test("H8/H6: the join dialog tells the truth about the invite and shows this dev
 const STATES = [
   [{ stranded: true }, /Cut off for too long/, false],
   [{ joined_after_backup: true, renew_declined: "not approved" }, /This group was restored from a backup made before this device joined\. Ask the owner for a new invite\./, false],
-  [{ credential_expires_at: Date.now() - 2 * day, owner_unreachable_since: Date.now() - 3 * day }, /Your pass expired on .*The owner's computer has been offline for 3 days\. It renews when the owner's computer answers, until/, true],
+  [{ credential_expires_at: Date.now() - 2 * day, owner_unreachable_since: Date.now() - 3 * day }, /Your pass expired on .*The owner's device has been offline for 3 days\. It renews when the owner's device answers, until/, true],
   [{ credential_expires_at: Date.now() - 12 * day }, /too long ago to renew\. Ask the owner for a new invite\./, false],
   [{ renew_declined: "automatic renewal is off", renew_failing_since: Date.now() - 3600000 }, /The owner didn't renew this device: automatic renewal is off\. Your pass still works until .* It asks again every hour\./, true],
-  [{ owner_unreachable_since: Date.now() - 2 * 3600000 }, /The owner's computer has been offline for 2 h\. Your pass still works until .* and renews once the owner's computer is back\./, true],
+  [{ owner_unreachable_since: Date.now() - 2 * 3600000 }, /The owner's device has been offline for 2 h\. Your pass still works until .* and renews once the owner's device is back\./, true],
   [{ secret_behind: 3 }, /This device is 3 steps behind the group's secret/, true],
   [{ lookup_failing_since: Date.now() - 40 * 60000 }, /For 40 min, this device hasn't found a list of the group's models it can read\. It looks again about every minute\./, false],
 ];
@@ -301,7 +301,7 @@ test("H10/H14/I5: the member's status line names the most serious state, with Tr
   assert.match(page, /Cut off for too long/); assert.doesNotMatch(page, /has been offline/);
   // Owner offline is a quiet grey dot, not a warning.
   mk.swarms = [memberGroup({ owner_unreachable_since: Date.now() - 3600000 })];
-  assert.match(await groupPage(MEMBER), /<span class="dot off"><\/span><span class="grow">The owner's computer has been offline/);
+  assert.match(await groupPage(MEMBER), /<span class="dot off"><\/span><span class="grow">The owner's device has been offline/);
 });
 
 test("H2: Devices says “Sharing now” only when something is announced to the group, and otherwise why not", async () => {
@@ -322,7 +322,7 @@ test("H2: Devices says “Sharing now” only when something is announced to the
     assert.match(page, /Not sharing: nothing is shared with this group/);
     await call("stop_provider_now"); await live.refreshState(); await live.refreshStatus();
     page = await groupPage(OWNED, "rigs");
-    assert.match(page, /Not sharing: sharing is off on this computer/);
+    assert.match(page, /Not sharing: sharing is off on this device/);
   } finally { mk.sharePolicy = keepPolicy; mk.advertised = undefined; await live.refreshPolicy(); }
 });
 
@@ -408,7 +408,7 @@ test("H3: a new join dialog asks to use and serve, offers all five choices, and 
   assert.equal(S.gj.grant, "member");
   const dlg = modal("groupjoin");
   for (const [v, l] of [["member", "Use and serve"], ["consume", "Use only"], ["control", "Control rig"], ["both", "Use and control"], ["all", "Use, serve and control"]]) assert.match(dlg, new RegExp(`aria-selected="${v === "member" ? "true" : "false"}" data-act="set" data-arg="gj\\.grant=${v}">${l}<`));
-  assert.match(dlg, /There is a code to read out to the owner either way\. With the group's key, the owner sees this computer as one device; without it, one line for each key it uses\./);
+  assert.match(dlg, /There is a code to read out to the owner either way\. <button class="lnk setmore" id="mb-groups-join-key-help"[\s\S]*?<div class="setfull" id="more-groups-join-key-help" hidden>With the group's key, the owner sees this device as one device; without it, one line for each key it uses\.<\/div>/);
 });
 
 test("H3: the joiner gets ONE code to send, with the device code when the group's key is given", async () => {
@@ -687,8 +687,8 @@ test("removing a one-key row says only that row goes, and names the computer's o
   mk.swarms = [g]; await groupPage(OWNED);
   const ask = async (key) => { const p = UI.acts.groupRevoke(OWNED + ":" + key); await sleep(0); const body = plain(str(S.confirm.body)); UI.acts.confirmNo(); await p; return body; };
   const one = await ask(k("1a01"));
-  assert.match(one, /Only this row is removed: it is a single key\. Another row is also named “Studio tablet”: if it is the same computer's other key, remove that one too\./);
-  assert.doesNotMatch(one, /is the same computer's other key:/, "a name proves nothing: no claim that it is");
+  assert.match(one, /Only this row is removed: it is a single key\. Another row is also named “Studio tablet”: if it is the same device's other key, remove that one too\./);
+  assert.doesNotMatch(one, /is the same device's other key:/, "a name proves nothing: no claim that it is");
   assert.doesNotMatch(one, /All of the device's keys/);
   assert.match(await ask(k("dd01")), /All of the device's keys are removed together\./, "a device row (its code isn't its key's)");
   assert.match(await ask(k("2c01")), /All of the device's keys are removed together\./, "a device with one key is still a device");
@@ -906,7 +906,7 @@ test("review3 2: `existing` is shown on pending rows, the approve sheet and the 
 
 test("review3 3: a clock or busy-owner refusal is still a join, with what to do and Try now", async () => {
   for (const [msg, text, card] of [
-    ["this computer's clock is more than 5 minutes off the owner's; check this computer's clock", /This computer's clock is more than 5 minutes off the owner's\. Set the clock, then try again\./, /Joining: set this computer's clock/],
+    ["this device's clock is more than 5 minutes off the owner's; check this device's clock", /This device's clock is more than 5 minutes off the owner's\. Set the clock, then try again\./, /Joining: set this device's clock/],
     ["the owner has too many requests waiting; asking again later", /The owner has many requests waiting\. This app keeps asking\./, /Joining: the owner has many requests waiting/],
   ]) {
     mk.swarms = [memberGroup({ credential_expires_at: null, joining: msg, join_ended: false })];
@@ -917,7 +917,7 @@ test("review3 3: a clock or busy-owner refusal is still a join, with what to do 
     assert.match(plain(str(UI.screens.groups())), card);
   }
   // Only join_ended true ends a join.
-  mk.swarms = [memberGroup({ credential_expires_at: null, joining: "this computer's clock is more than 5 minutes off the owner's; check this computer's clock", join_ended: true })];
+  mk.swarms = [memberGroup({ credential_expires_at: null, joining: "this device's clock is more than 5 minutes off the owner's; check this device's clock", join_ended: true })];
   assert.match(statusOf(await groupPage(MEMBER)), /Join with a new invite/);
 });
 

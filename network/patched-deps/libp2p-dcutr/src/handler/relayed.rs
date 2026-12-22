@@ -20,6 +20,7 @@
 
 //! [`ConnectionHandler`] handling relayed connection potentially upgraded to a direct connection.
 
+use crate::behaviour::{CandidateSource, Role};
 use crate::{protocol, PROTOCOL_NAME};
 use either::Either;
 use futures::future;
@@ -35,8 +36,10 @@ use libp2p_swarm::{
     SubstreamProtocol,
 };
 use protocol::{inbound, outbound};
+use libp2p_identity::PeerId;
 use std::collections::VecDeque;
 use std::io;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -52,7 +55,21 @@ pub enum Event {
     OutboundConnectNegotiated { remote_addrs: Vec<Multiaddr>, rtt: std::time::Duration },
     InboundConnectFailed { error: inbound::Error },
     OutboundConnectFailed { error: outbound::Error },
+    /// OpenHydra patch (20 Dec 2026, work item A): the addresses the message just built from the
+    /// candidate source carried; sent right before the exchange's result.
+    OhOffered { addrs: Vec<Multiaddr> },
 }
+
+/// OpenHydra patch (20 Dec 2026, work item A): where a message's addresses come from.
+enum Candidates {
+    /// Upstream: the behaviour's list, copied when the relayed connection was made.
+    Fixed(Vec<Multiaddr>),
+    /// Read from the source when each message is built.
+    Source { source: Arc<dyn CandidateSource>, remote: PeerId, role: Role },
+}
+
+/// What reads a message's addresses when it is built.
+type CandidateReader = Box<dyn FnOnce() -> Vec<Multiaddr> + Send>;
 
 pub struct Handler {
     endpoint: ConnectedPoint,
@@ -72,18 +89,58 @@ pub struct Handler {
     outbound_stream: futures_bounded::FuturesSet<Result<(Vec<Multiaddr>, Duration), outbound::Error>>,
 
     /// The addresses we will send to the other party for hole-punching attempts.
-    holepunch_candidates: Vec<Multiaddr>,
+    holepunch_candidates: Candidates,
 
+    /// OpenHydra patch (20 Dec 2026, work item A): the addresses the last message built from the
+    /// source carried, until reported to the behaviour.
+    oh_built: Arc<Mutex<Option<Vec<Multiaddr>>>>,
 }
 
 impl Handler {
     pub fn new(endpoint: ConnectedPoint, holepunch_candidates: Vec<Multiaddr>) -> Self {
+        Self::with(endpoint, Candidates::Fixed(holepunch_candidates))
+    }
+
+    /// OpenHydra patch (20 Dec 2026, work item A): a handler that reads `source` for each message it
+    /// builds, for the peer `remote` (the relayed connection's listening side starts exchanges).
+    pub fn with_source(endpoint: ConnectedPoint, source: Arc<dyn CandidateSource>, remote: PeerId) -> Self {
+        let role = if endpoint.is_listener() { Role::Initiator } else { Role::Answerer };
+        Self::with(endpoint, Candidates::Source { source, remote, role })
+    }
+
+    fn with(endpoint: ConnectedPoint, holepunch_candidates: Candidates) -> Self {
         Self {
             endpoint,
             queued_events: Default::default(),
             inbound_stream: futures_bounded::FuturesSet::new(Duration::from_secs(10), 1),
             outbound_stream: futures_bounded::FuturesSet::new(Duration::from_secs(10), 1),
             holepunch_candidates,
+            oh_built: Default::default(),
+        }
+    }
+
+    /// Tests: what a message built now would carry (read as a message is built).
+    #[cfg(test)]
+    pub(crate) fn read_candidates_for_tests(&self) -> Vec<Multiaddr> {
+        (self.candidates_reader())()
+    }
+
+    /// OpenHydra patch (20 Dec 2026, work item A): what reads a message's addresses at the moment it is
+    /// called (the source's answer then, kept to be reported), or upstream's fixed list.
+    fn candidates_reader(&self) -> CandidateReader {
+        match &self.holepunch_candidates {
+            Candidates::Fixed(list) => {
+                let list = list.clone();
+                Box::new(move || list)
+            }
+            Candidates::Source { source, remote, role } => {
+                let (source, remote, role, built) = (source.clone(), *remote, *role, self.oh_built.clone());
+                Box::new(move || {
+                    let list = source.candidates(&remote, role);
+                    *built.lock().unwrap_or_else(|e| e.into_inner()) = Some(list.clone());
+                    list
+                })
+            }
         }
     }
 
@@ -98,11 +155,13 @@ impl Handler {
     ) {
         match output {
             future::Either::Left(stream) => {
+                // OpenHydra patch (20 Dec 2026, work item A): read after the peer's CONNECT arrives.
+                let candidates = self.candidates_reader();
                 if self
                     .inbound_stream
                     .try_push(inbound::handshake(
                         stream,
-                        self.holepunch_candidates.clone(),
+                        candidates,
                     ))
                     .is_err()
                 {
@@ -129,11 +188,13 @@ impl Handler {
             self.endpoint.is_listener(),
             "A connection dialer never initiates a connection upgrade."
         );
+        // OpenHydra patch (20 Dec 2026, work item A): read now, as the first message is built.
+        let candidates = (self.candidates_reader())();
         if self
             .outbound_stream
             .try_push(outbound::handshake(
                 stream,
-                self.holepunch_candidates.clone(),
+                candidates,
             ))
             .is_err()
         {
@@ -232,51 +293,36 @@ impl ConnectionHandler for Handler {
             return Poll::Ready(event);
         }
 
-        match self.inbound_stream.poll_unpin(cx) {
-            Poll::Ready(Ok(Ok(addresses))) => {
-                return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(
-                    Event::InboundConnectNegotiated {
-                        remote_addrs: addresses,
-                    },
-                ))
+        let inbound = match self.inbound_stream.poll_unpin(cx) {
+            Poll::Ready(Ok(Ok(addresses))) => Some(Event::InboundConnectNegotiated {
+                remote_addrs: addresses,
+            }),
+            Poll::Ready(Ok(Err(error))) => Some(Event::InboundConnectFailed { error }),
+            Poll::Ready(Err(futures_bounded::Timeout { .. })) => Some(Event::InboundConnectFailed {
+                error: inbound::Error::Io(io::ErrorKind::TimedOut.into()),
+            }),
+            Poll::Pending => None,
+        };
+        let event = inbound.or_else(|| match self.outbound_stream.poll_unpin(cx) {
+            Poll::Ready(Ok(Ok((addresses, rtt)))) => Some(Event::OutboundConnectNegotiated {
+                remote_addrs: addresses,
+                rtt,
+            }),
+            Poll::Ready(Ok(Err(error))) => Some(Event::OutboundConnectFailed { error }),
+            Poll::Ready(Err(futures_bounded::Timeout { .. })) => Some(Event::OutboundConnectFailed {
+                error: outbound::Error::Io(io::ErrorKind::TimedOut.into()),
+            }),
+            Poll::Pending => None,
+        });
+        if let Some(event) = event {
+            // OpenHydra patch (20 Dec 2026, work item A): first what the message built from the
+            // source carried, then the exchange's result.
+            let built = self.oh_built.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(addrs) = built {
+                self.queued_events.push_front(ConnectionHandlerEvent::NotifyBehaviour(event));
+                return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Event::OhOffered { addrs }));
             }
-            Poll::Ready(Ok(Err(error))) => {
-                return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(
-                    Event::InboundConnectFailed { error },
-                ))
-            }
-            Poll::Ready(Err(futures_bounded::Timeout { .. })) => {
-                return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(
-                    Event::InboundConnectFailed {
-                        error: inbound::Error::Io(io::ErrorKind::TimedOut.into()),
-                    },
-                ))
-            }
-            Poll::Pending => {}
-        }
-
-        match self.outbound_stream.poll_unpin(cx) {
-            Poll::Ready(Ok(Ok((addresses, rtt)))) => {
-                return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(
-                    Event::OutboundConnectNegotiated {
-                        remote_addrs: addresses,
-                        rtt,
-                    },
-                ))
-            }
-            Poll::Ready(Ok(Err(error))) => {
-                return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(
-                    Event::OutboundConnectFailed { error },
-                ))
-            }
-            Poll::Ready(Err(futures_bounded::Timeout { .. })) => {
-                return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(
-                    Event::OutboundConnectFailed {
-                        error: outbound::Error::Io(io::ErrorKind::TimedOut.into()),
-                    },
-                ))
-            }
-            Poll::Pending => {}
+            return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(event));
         }
 
         Poll::Pending
@@ -356,5 +402,122 @@ mod openhydra_keep_alive_tests {
         };
         let h = Handler::new(dialer, Vec::new());
         assert!(!h.connection_keep_alive());
+    }
+}
+
+/// OpenHydra patch (20 Dec 2026, work item A): a handler with a candidate source reads it when each
+/// message is built, not when the relayed connection is made.
+#[cfg(test)]
+mod openhydra_candidate_source_tests {
+    use super::*;
+    use crate::proto;
+    use crate::protocol::test_pipe;
+    use futures::prelude::*;
+    use libp2p_core::transport::PortUse;
+    use libp2p_core::Endpoint;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct TestSource {
+        list: std::sync::Mutex<Vec<Multiaddr>>,
+        calls: AtomicUsize,
+    }
+
+    impl CandidateSource for TestSource {
+        fn candidates(&self, _: &PeerId, _: Role) -> Vec<Multiaddr> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.list.lock().unwrap().clone()
+        }
+    }
+
+    fn ma(s: &str) -> Multiaddr {
+        s.parse().unwrap()
+    }
+
+    fn peer() -> PeerId {
+        "12D3KooWAbLYyX4tHc1TZSBj5hT8nXMYZ1oZMJ5htJGkfBqn2mmr".parse().unwrap()
+    }
+
+    fn codec() -> quick_protobuf_codec::Codec<proto::HolePunch> {
+        quick_protobuf_codec::Codec::new(4096)
+    }
+
+    fn dialer() -> ConnectedPoint {
+        ConnectedPoint::Dialer { address: ma("/ip4/127.0.0.1/tcp/1/p2p-circuit"), role_override: Endpoint::Dialer, port_use: PortUse::Reuse }
+    }
+
+    fn listener() -> ConnectedPoint {
+        ConnectedPoint::Listener { local_addr: ma("/ip4/127.0.0.1/tcp/1/p2p-circuit"), send_back_addr: ma("/ip4/127.0.0.1/tcp/2") }
+    }
+
+    #[test]
+    fn the_answering_side_sends_an_address_learned_after_the_relayed_connection_and_its_stream_exist() {
+        let source = Arc::new(TestSource::default());
+        *source.list.lock().unwrap() = vec![ma("/ip4/49.36.1.2/tcp/4112")];
+        let mut h = Handler::with_source(dialer(), source.clone(), peer());
+        // The peer's stream arrives (the handshake starts and waits for its CONNECT).
+        let (ours, theirs) = test_pipe::pair();
+        let reader = h.candidates_reader();
+        assert!(h.inbound_stream.try_push(inbound::handshake(ours, reader)).is_ok());
+        let fresh = ma("/ip4/49.36.1.2/udp/38438/quic-v1");
+        let src = source.clone();
+        let peer = async move {
+            let mut f = asynchronous_codec::Framed::new(theirs, codec());
+            assert_eq!(src.calls.load(Ordering::SeqCst), 0, "nothing read before the peer's CONNECT");
+            // Learned now: after the relayed connection, its handler and the stream were made.
+            *src.list.lock().unwrap() = vec![fresh.clone()];
+            f.send(proto::HolePunch { type_pb: proto::Type::CONNECT, ObsAddrs: vec![ma("/ip4/1.2.3.4/tcp/4111").to_vec()] }).await.unwrap();
+            let reply = f.next().await.unwrap().unwrap();
+            f.send(proto::HolePunch { type_pb: proto::Type::SYNC, ObsAddrs: vec![] }).await.unwrap();
+            reply.ObsAddrs
+        };
+        let mut events = Vec::new();
+        let ours = future::poll_fn(|cx| {
+            while let Poll::Ready(e) = h.poll(cx) {
+                if let ConnectionHandlerEvent::NotifyBehaviour(e) = e {
+                    events.push(e);
+                }
+                if events.len() == 2 {
+                    return Poll::Ready(());
+                }
+            }
+            Poll::Pending
+        });
+        let ((), sent) = futures::executor::block_on(future::join(ours, peer));
+        assert_eq!(sent, vec![ma("/ip4/49.36.1.2/udp/38438/quic-v1").to_vec()], "the fresh address went out, the old one did not");
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1, "read once, when the answer was built");
+        // The behaviour hears what was sent first, then the exchange's result.
+        assert!(matches!(&events[0], Event::OhOffered { addrs } if *addrs == vec![ma("/ip4/49.36.1.2/udp/38438/quic-v1")]), "{:?}", events[0]);
+        assert!(matches!(&events[1], Event::InboundConnectNegotiated { remote_addrs } if *remote_addrs == vec![ma("/ip4/1.2.3.4/tcp/4111")]), "{:?}", events[1]);
+    }
+
+    #[test]
+    fn the_starting_side_reads_the_source_when_it_builds_its_first_message() {
+        let source = Arc::new(TestSource::default());
+        *source.list.lock().unwrap() = vec![ma("/ip4/49.36.1.2/tcp/4112")];
+        let h = Handler::with_source(listener(), source.clone(), peer());
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0, "nothing read when the relayed connection is made");
+        *source.list.lock().unwrap() = vec![ma("/ip4/49.36.1.2/udp/38438/quic-v1")];
+        // What `on_fully_negotiated_outbound` does when the stream is up: read, then the handshake.
+        let (ours, theirs) = test_pipe::pair();
+        let handshake = outbound::handshake(ours, (h.candidates_reader())());
+        let peer = async move {
+            let mut f = asynchronous_codec::Framed::new(theirs, codec());
+            let connect = f.next().await.unwrap().unwrap();
+            f.send(proto::HolePunch { type_pb: proto::Type::CONNECT, ObsAddrs: vec![ma("/ip4/1.2.3.4/tcp/4111").to_vec()] }).await.unwrap();
+            let _sync = f.next().await.unwrap().unwrap();
+            connect.ObsAddrs
+        };
+        let (ours, sent) = futures::executor::block_on(future::join(handshake, peer));
+        assert_eq!(ours.unwrap().0, vec![ma("/ip4/1.2.3.4/tcp/4111")]);
+        assert_eq!(sent, vec![ma("/ip4/49.36.1.2/udp/38438/quic-v1").to_vec()]);
+        assert_eq!(*h.oh_built.lock().unwrap(), Some(vec![ma("/ip4/49.36.1.2/udp/38438/quic-v1")]), "kept for the behaviour");
+    }
+
+    #[test]
+    fn without_a_source_the_handler_sends_the_list_it_was_made_with() {
+        let h = Handler::new(dialer(), vec![ma("/ip4/49.36.1.2/tcp/4112")]);
+        assert_eq!((h.candidates_reader())(), vec![ma("/ip4/49.36.1.2/tcp/4112")]);
+        assert!(h.oh_built.lock().unwrap().is_none(), "nothing to report: the behaviour knew the list already");
     }
 }

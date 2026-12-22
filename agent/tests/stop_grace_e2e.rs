@@ -111,6 +111,15 @@ fn alive(pid: i32) -> bool {
             .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim_start().starts_with('Z'))
 }
 
+
+/// A time before anything these tests log, for "said at any time". Windows counts `Instant` from
+/// start-up and panics on a time before that, so "an hour ago" fails on a machine started under an
+/// hour ago: step back as far as this machine's clock allows.
+fn any_time() -> Instant {
+    let now = Instant::now();
+    [3600u64, 600, 60, 10, 1].iter().find_map(|s| now.checked_sub(Duration::from_secs(*s))).unwrap_or(now)
+}
+
 impl Helper {
     fn start_as(home: &std::path::Path, args: &[String], launch: Launch) -> Helper {
         // `STOP_GRACE_AGENT`: measure another build (the measurement only).
@@ -210,7 +219,7 @@ impl Helper {
         self.lines.lock().unwrap().iter().map(|(_, l)| l.as_str()).collect()
     }
     fn peer_id(&self) -> String {
-        self.wait_said(&["libp2p="], Instant::now() - Duration::from_secs(3600), Duration::from_secs(60)).expect("node up");
+        self.wait_said(&["libp2p="], any_time(), Duration::from_secs(60)).expect("node up");
         let all = self.all();
         all.split("libp2p=").nth(1).and_then(|r| r.split_whitespace().next()).expect("node-up line").to_string()
     }
@@ -567,7 +576,7 @@ fn run(who: Who, ask: Ask, kill_at: Option<Duration>, answer_secs: u64) -> Resul
     let (prov_launch, prov_key) = if gw_case || !ask.sweep() { (Launch::Direct, "provider.key") } else { (ask.launch(), "desktop-provider.key") };
     let prov_launch = if gw_case { prov_launch } else { ask.launch() };
     let (mut prov, status, prov_p2p) = provider(&pdir, prov_key, &boot, engine, if gw_case { 3 } else { 60 }, prov_launch);
-    if prov.wait_said(&["announced 1 model(s)"], Instant::now() - Duration::from_secs(3600), Duration::from_secs(60)).is_none() {
+    if prov.wait_said(&["announced 1 model(s)"], any_time(), Duration::from_secs(60)).is_none() {
         return Err(format!("provider didn't announce:\n{}", prov.all()));
     }
     let prov_id = prov.peer_id();

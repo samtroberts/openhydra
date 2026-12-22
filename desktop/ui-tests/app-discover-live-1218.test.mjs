@@ -48,7 +48,7 @@ test("a model only Pirate Face found: no fit, not for Ollama, not under the filt
   assert.match(r, /Not known yet/);
   assert.doesNotMatch(r, /Runs well|Tight fit|Runs on |Image model/);
   S.dc.eng = ["ollama"]; assert.equal(row(PF_ONLY), "", "not under Works with Ollama");
-  S.dc.eng = []; S.dc.fits = true; assert.equal(row(PF_ONLY), "", "not under Fits this computer");
+  S.dc.eng = []; S.dc.fits = true; assert.equal(row(PF_ONLY), "", "not under Fits this device");
   S.dc.fits = false;
   // Opening it asks Hugging Face, which says it is an image model: the pill and dialog as for any other.
   const s = await openModel(PF_ONLY);
@@ -80,7 +80,7 @@ test("Pirate Face switched off: a model Hugging Face lists opens and downloads, 
   await reset(); mk.discoverTool = "ready"; mk.saved = { discover_pf: false }; await live.refreshState();
   await search("qwen2.5");
   const r = row(GGUF);
-  assert.match(r, /<button class="btn sm out" data-act="dcOpen" data-arg="Qwen\/Qwen2\.5-1\.5B-Instruct-GGUF"[^>]*>Open<\/button>/);
+  assert.match(r, /<button class="btn sm out" data-act="dcOpen" data-arg="Qwen\/Qwen2\.5-1\.5B-Instruct-GGUF"[^>]*>Details<\/button>/);
   const s = await openModel(GGUF);
   assert.match(s, /^<span class="dcmag0">[\s\S]*?<\/span>Download\|/);
   assert.match(s, /data-act="dcDownload"/);
@@ -97,9 +97,9 @@ test("Pirate Face on, the model not on it: it opens from the list, and the versi
   const R3 = "Qwen/Qwen2.5-3B-Instruct-GGUF";
   await UI.acts.dcCheck(R3);
   assert.match(row(R3), /Not on Pirate Face/);
-  assert.match(row(R3), /data-act="dcOpen" data-arg="Qwen\/Qwen2\.5-3B-Instruct-GGUF"[^>]*>Open</);
-  // A model Pirate Face lists opens from its column, as before: no second button.
-  assert.doesNotMatch(row(GGUF), />Open<\/button>/);
+  assert.match(row(R3), /data-act="dcOpen" data-arg="Qwen\/Qwen2\.5-3B-Instruct-GGUF"[^>]*>Details</);
+  // A model Pirate Face lists opens from its column too, and keeps its Details button (owner, 20 Dec 2026).
+  assert.match(row(GGUF), /<button class="btn sm out" data-act="dcOpen" data-arg="Qwen\/Qwen2\.5-1\.5B-Instruct-GGUF"[^>]*>Details<\/button>/);
   const s = await openModel(R3);
   assert.match(s, /data-act="dcDownload"/);
   assert.doesNotMatch(s, /data-act="dcTorrent"|data-act="dcMagnet"|<b>None<\/b>|sharing this version/);

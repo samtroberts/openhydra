@@ -1,4 +1,75 @@
-## OpenHydra patch (2026-11-30)
+## OpenHydra patch (2026-12-21, TCP punch order)
+
+- `Behaviour::oh_set_answer_dial_hook` (none by default): a hook called with the peer and the addresses
+  of each punch dial of the side that ANSWERED an exchange (the "as dialer" arm), just before the dial
+  is handed to the swarm. The node's TCP layer uses it to know which of its ordinary dials are punch
+  dials (it decides there whether the TCP dial goes at once or after a short wait). Nothing dialled or
+  sent changes in this crate. Test in `openhydra_patch_tests`.
+
+## OpenHydra patch (2026-12-20, the router test's finding)
+
+- A punch dial that ended with `DialError::WrongPeerId` or `LocalPeerId` (the address answered as
+  another peer, or reached this node itself) now lists that address among the failed attempts
+  ("Unexpected peer ID …"), so the outcome no longer says nothing was tried. Nothing dialled or sent
+  changed. Test in `openhydra_patch_tests`.
+
+## OpenHydra patch (2026-12-20, hole-punch plan work item C)
+
+- External start (`Behaviour::oh_set_external_start`, off by default): an inbound relayed connection's
+  handler is no longer told to start an exchange when the connection comes; the node starts each one
+  with `Behaviour::start_exchange(peer, relayed)`, so it can wait for a fresh address first and try
+  again later on the same relayed connection. Off, the crate starts one at once as upstream does.
+- `start_exchange` refuses while an exchange with that peer runs (one at a time per peer, whichever of
+  its relayed connections), for a connection that is not an open inbound relayed connection of that
+  peer, and when a direct connection newer than the relayed one is up. Each exchange gets the full 3
+  attempts: upstream counted them per relayed connection and never reset the count, so a later
+  exchange on the same connection would have stopped after one dial.
+- The exchange under way is forgotten at the punch's outcome and at the relayed connection's close
+  (an exchange whose stream never opened reports nothing). `poll` keeps the waker, so a start made
+  outside a poll is picked up.
+- Nothing on the wire changed; the answering side is untouched. Tests in `openhydra_patch_tests`,
+  feature-independent.
+
+## OpenHydra patch (2026-12-20, hole-punch plan work item A)
+
+- A candidate source (`CandidateSource`, `Behaviour::with_candidate_source`): the addresses of each
+  hole-punch message are read from it when the message is built, on both sides: the side that starts
+  the exchange when it builds its first CONNECT (the stream is up), the answering side after the other
+  side's CONNECT arrived. Upstream copied its list into each relayed connection's handler when the
+  connection was made, so an address learned later (a fresh observation, a new mapping) was never sent
+  on that connection, and one that had gone stale meanwhile still was.
+- With a source set the crate's own list is not fed (`FromSwarm::NewExternalAddrCandidate` is ignored
+  here; the swarm still gives it to every other behaviour). Without one the crate behaves as before.
+- The handler tells the behaviour what each message built from the source carried (`OhOffered`,
+  before the exchange's result), so the outcome's `Detail::offered` is what was sent; an exchange that
+  failed before anything was built reports what the source gives then.
+- The answering side's `inbound::handshake` takes a closure read where upstream built its message, and
+  both handshakes take any stream (the tests drive them over an in-memory pipe).
+- Nothing on the wire changed: the same CONNECT/SYNC messages with `ObsAddrs`, the same timings, dials,
+  retries and timeouts. The answer a source gives is its business (OpenHydra's never sends an empty
+  list, which fails a released peer's handshake). Tests: `openhydra_patch_tests` (behaviour) and
+  `openhydra_candidate_source_tests` (handler), feature-independent.
+
+## OpenHydra patch (2026-12-20)
+
+- The side that answered a hole-punch exchange (the dialling side of the relayed connection, usually
+  the consumer) now reports the punch's outcome too. Upstream counted attempts only on the side that
+  started the exchange, and `on_dial_failure` returned at once when the failed dial was not in that
+  count, so a punch that failed on the answering side was never reported. Now each side follows the
+  punch on each relayed connection and reports it once: a direct connection newer than the relayed one
+  (its own dial's or the peer's) is the success; the failure is reported once as many of its dials
+  have failed as the other side makes attempts (3), or when the relayed connection closes with the
+  punch unfinished ("relay closed" while a dial was under way). A punch reports one outcome, however
+  many of its dials connect.
+- Every `Event` carries a `Detail` (read-only facts for logs and status): which side this node was
+  (`Role`), how it ended (`Ended`), the rounds, how long it took, the addresses this node sent and the
+  peer's last ones, each failed address with the I/O error kinds and text along its error chain (at
+  most 16), and the direct connection's address. `Behaviour::oh_candidates()` gives the address
+  candidates a punch would offer now.
+- Nothing about what is sent or dialled changed: the same CONNECT/SYNC messages, addresses, dials,
+  retries and timeouts. Covered by the library tests in `behaviour.rs` (`openhydra_patch_tests`),
+  which build without the `openhydra-swarm` feature.
+
 
 - A relayed connection is kept alive for hole punching only while a handshake is queued or under
   way. Upstream held it until 3 attempts were made, but only a failed direct dial starts another, so

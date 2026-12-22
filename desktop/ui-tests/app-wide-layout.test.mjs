@@ -155,7 +155,7 @@ test("Use ▾ menu: one honest line per tool, by what connector_status says", as
   assert.match(m, /data-act="connectInTool" data-arg="pi\|llama3:latest">.*?Connect Pi with this model…/);
   assert.match(m, /<button class="mi useoff" disabled[^>]*>.*?Hermes always uses Best available/, "Hermes: shown, greyed, inert");
   assert.doesNotMatch(m, /data-arg="(continue|hermes)\|/, "no action for a tool that isn't here or can't take a model");
-  assert.match(m, /Connect another tool…<\/b><span class="xs dim">Not found on this computer: Continue<\/span>/);
+  assert.match(m, /Connect another tool…<\/b><span class="xs dim">Not found on this device: Continue<\/span>/);
   assert.match(m, /Copy a command that starts Claude Code with it<\/b><span class="xs dim">It also saves it as Claude Code's model\.<\/span><span class="mono xs dim">openhydra launch claude --model 'llama3:latest'/);
   // Already done: said, not offered again.
   await tools({ claude: true, opencode: true }, {}, { claude: [ID], opencode: ["qwen2.5:7b", ID] });
@@ -167,7 +167,7 @@ test("Use ▾ menu: one honest line per tool, by what connector_status says", as
   const m3 = menu(ID);
   assert.doesNotMatch(m3, /data-arg="(claude|codex)\|/);
   assert.doesNotMatch(m3, /Copy a command that starts (Claude Code|Codex)/, "no start command for a tool that isn't installed");
-  assert.match(m3, /Not found on this computer: Claude Code, Codex, Continue, Hermes/);
+  assert.match(m3, /Not found on this device: Claude Code, Codex, Continue, Hermes/);
   await tools({});
 });
 

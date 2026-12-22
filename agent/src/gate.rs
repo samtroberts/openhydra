@@ -81,8 +81,8 @@ impl Why {
         match self {
             Why::Stopping => "stopping",
             Why::Rule(Hold::Battery) => "paused on battery",
-            Why::Rule(Hold::InUse) => "paused while its computer is in use",
-            Why::Rule(Hold::Hot) => "paused while its computer runs hot",
+            Why::Rule(Hold::InUse) => "paused while the peer is in use",
+            Why::Rule(Hold::Hot) => "paused while the peer runs hot",
             Why::Rule(Hold::InCall) => "paused during a call",
             Why::Paused => "paused",
             Why::Schedule => "off by schedule",

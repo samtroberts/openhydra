@@ -22,7 +22,7 @@ import { html } from "../html.js";
 import { call, listen } from "../bridge.js";
 import { state, snap, engines, installedEngines, deviceName } from "../state.js";
 import { S, UI, defaults, render, run, toast, failToast } from "./core.js";
-import { ic, pill, sel, empty, note, fmtN, swAct, code } from "./kit.js";
+import { ic, pill, sel, empty, note, fmtN, swAct, code, more, moreP, mlogo, famOf } from "./kit.js";
 import { boot, sharing, refreshState, refreshEngines, refreshPolicy, policyKnows } from "./live.js";
 import { fitHere, fitPill } from "./fit.js";
 import { pfRepoOk } from "./pirateface.js";
@@ -236,7 +236,7 @@ export function enginesOf(r) {
   if (r.known === false || kindOf(r.pipe, r.decision)) return [];
   return ENG_OF[r.fmt] || [];
 }
-const engState = (id, fmt) => (engNeeds(id, fmt) ? `needs ${engNeeds(id, fmt)}` : `${engHere(id) ? "on this computer" : "not on this computer yet"}${lmByHand(id, fmt) ? "; you add MLX models in LM Studio itself" : ""}`);
+const engState = (id, fmt) => (engNeeds(id, fmt) ? `needs ${engNeeds(id, fmt)}` : `${engHere(id) ? "on this device" : "not on this device yet"}${lmByHand(id, fmt) ? "; you add MLX models in LM Studio itself" : ""}`);
 /** One engine's mark (for a model of format `fmt`): its logo over its two letters, dimmed when the engine isn't on this computer or can't run the model here. */
 const engMark = (id, cls = "xs", fmt) => html`<span class="mlogo ${cls}${engHere(id) && !engNeeds(id, fmt) ? "" : " off"}" data-eng="${id}" title="${ENG[id][1]}: ${engState(id, fmt)}" aria-hidden="true">${ENG[id][0]}</span>`;
 const listWords = (a, last = "or") => (a.length < 2 ? a.join("") : `${a.slice(0, -1).join(", ")} ${last} ${a[a.length - 1]}`);
@@ -253,8 +253,8 @@ function engLine(r) {
   const ids = enginesOf(r);
   if (!ids.length) return "";
   const f = r.fmt, can = ids.filter((id) => !engNeeds(id, f)), cant = ids.filter((id) => engNeeds(id, f));
-  const one = (id) => html`<span class="dcengw">${engMark(id, "sm", f)}<span>${ENG[id][1]}${engNeeds(id, f) ? "" : engHere(id) ? "" : html` <span class="dim">(not on this computer yet)</span>`}</span></span>`;
-  const needs = [cant.length ? `${listWords(cant.map((id) => ENG[id][1]), "and")} ${cant.length > 1 ? "need" : "needs"} ${engNeeds(cant[0], f)}${can.length ? "." : ", so no engine OpenHydra works with on this computer runs it."}` : "",
+  const one = (id) => html`<span class="dcengw">${engMark(id, "sm", f)}<span>${ENG[id][1]}${engNeeds(id, f) ? "" : engHere(id) ? "" : html` <span class="dim">(not on this device yet)</span>`}</span></span>`;
+  const needs = [cant.length ? `${listWords(cant.map((id) => ENG[id][1]), "and")} ${cant.length > 1 ? "need" : "needs"} ${engNeeds(cant[0], f)}${can.length ? "." : ", so no engine OpenHydra works with on this device runs it."}` : "",
     can.some((id) => lmByHand(id, f)) ? "OpenHydra adds only GGUF files to LM Studio: you add this one in LM Studio itself." : ""].filter(Boolean).join(" ");
   return html`<div class="dcruns"><span class="sm sub">Runs on</span>${ids.map(one)}${needs ? html`<span class="sm dim dcneeds">${needs}</span>` : ""}</div>`;
 }
@@ -285,7 +285,7 @@ function rowsNow() {
   return { rows: out, all: all.length };
 }
 
-const LIC = { "apache-2.0": "Apache 2.0", mit: "MIT", gemma: "Gemma", "cc-by-4.0": "CC BY 4.0", "cc-by-nc-4.0": "CC BY-NC 4.0", "cc-by-sa-4.0": "CC BY-SA 4.0", "bsd-3-clause": "BSD 3-Clause", other: "its own licence" };
+const LIC = { "apache-2.0": "Apache 2.0", mit: "MIT", gemma: "Gemma", "cc-by-4.0": "CC BY 4.0", "cc-by-nc-4.0": "CC BY-NC 4.0", "cc-by-sa-4.0": "CC BY-SA 4.0", "bsd-3-clause": "BSD 3-Clause", other: "Custom licence" };
 const licWords = (l) => (typeof l !== "string" || !l ? "" : Object.prototype.hasOwnProperty.call(LIC, l) ? LIC[l] : /^llama[\d.]*$/.test(l) ? "Llama " + l.slice(5) : l);
 const FORMAT = { gguf: "GGUF", mlx: "MLX", safetensors: "Safetensors" };
 export const sizeWords = (b) => (!(b > 0) ? "—" : b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${Math.round(b / 1e6)} MB` : `${Math.max(1, Math.round(b / 1e3))} KB`);
@@ -341,7 +341,7 @@ function pfCell(r) {
 
 // ── the tab ──
 const srcSwitch = (src, extra = "") => html`<button class="chip dcsrc" role="switch" id="${"dc-" + src}" aria-checked="${on(src) ? "true" : "false"}" data-act="dcSource" data-arg="${src}"><span>${SRC[src][0]}</span>${extra}<span class="sw" aria-hidden="true" aria-checked="${on(src) ? "true" : "false"}"></span></button>`;
-const P2P = html`<span class="dcp2p" title="Peer to peer: pieces come from other people's computers, and from Hugging Face.">P2P</span>`;
+const P2P = html`<span class="dcp2p" title="Peer to peer: pieces come from other people's devices, and from Hugging Face.">P2P</span>`;
 const FAILED = { unreachable: (n) => `Couldn't reach ${n}.`, busy: (n) => `${n} asked this app to slow down. Try again in a few minutes.`, bad_answer: (n) => `${n} sent an answer this app couldn't read.`, not_listed: (n) => `${n} didn't answer the search.` };
 /** A source that failed, said plainly; the other's results still show. */
 function failures() {
@@ -365,27 +365,40 @@ function results() {
     if (busy) return html`<div class="empty"><span class="spin"></span><b>Searching…</b><p>Looking for “${found.hf.busy ? found.hf.q : found.pf.q}”.</p></div>`;
     const asked = ["hf", "pf"].some((s) => on(s) && found[s].state);
     // Hugging Face off: nothing is asked until a search, and the popular list isn't shown.
-    if (!enough(q) || !asked) return empty("search", "Search for a model", on("hf") ? "Try a name such as llama, gemma or qwen." : "Try a name such as llama, gemma or qwen. Nothing is sent until you type. Popular models show here when Hugging Face is on.");
+    if (!enough(q) || !asked) return empty("search", "Search for a model", on("hf") ? "Try a name such as llama, gemma or qwen." : "Try a name such as llama, gemma or qwen.", "", on("hf") ? "" : "Nothing is sent until you type. Popular models show here when Hugging Face is on.", "discover.search-empty");
     if (!["hf", "pf"].some((s) => on(s) && found[s].state === "ok")) return empty("wifi", "The search didn't work", "Try again in a moment.");
     return empty("search", "No models match", "Try fewer or other words.");
   }
   if (!rows.length) return empty("search", "No models match these filters", "Clear a filter to see more.", html`<button class="btn sm out" data-act="dcClear">Clear filters</button>`);
   const loading = (r) => files.get(low(r.repo))?.busy || queue.some((x) => low(x) === low(r.repo));
   const pf = on("pf"), popular = showingPopular();
-  return html`<table class="dct"><thead><tr><th>Model</th><th>On this computer</th><th>Format</th><th class="n" title="The one file, or the set of files, that would be downloaded">Download size</th><th class="n" title="From Hugging Face">Downloads in 30 days</th>${pf ? html`<th title="The number is how many people are sharing it there">Pirate Face</th>` : ""}<th></th></tr></thead><tbody>${rows.map((r) => html`<tr><td><span class="mname">${nameOf(r.repo)}</span><span class="org">${[orgOf(r.repo), licWords(r.lic)].filter(Boolean).join(" · ")}</span></td><td>${dcPill(r.fit, r.pipe, r.decision) || html`<span class="dim">—</span>`}</td><td>${FORMAT[r.fmt] || html`<span class="dim">—</span>`}${engMarks(r)}</td><td class="n">${loading(r) ? html`<span class="dim" title="Reading its file list">…</span>` : sizeWords(r.size)}</td><td class="n">${r.dl == null ? "—" : fmtN(r.dl)}</td>${pf ? html`<td>${pfCell(r)}</td>` : ""}<td class="act">${!pf || !pfOpens(r) ? openHere(r) : ""}<button class="ib" data-act="dcHf" data-arg="${r.repo}" title="Open on Hugging Face" aria-label="${"Open " + nameOf(r.repo) + " on Hugging Face"}">${ic("ext")}</button></td></tr>`)}</tbody></table>`;
+  return html`<table class="dct"><thead><tr><th>Model</th><th>On this device</th><th>Format</th><th class="n" title="The one file, or the set of files, that would be downloaded">Download size</th><th class="n" title="From Hugging Face">Downloads in 30 days</th>${pf ? html`<th title="The number is how many people are sharing it there">Pirate Face</th>` : ""}<th></th></tr></thead><tbody>${rows.map((r) => html`<tr><td><div class="dcm">${authorMark(r.repo)}<div class="dcmt"><span class="mname">${nameOf(r.repo)}</span><span class="org">${[orgOf(r.repo), licWords(r.lic)].filter(Boolean).join(" · ")}</span></div></div></td><td>${dcPill(r.fit, r.pipe, r.decision) || html`<span class="dim">—</span>`}</td><td>${FORMAT[r.fmt] || html`<span class="dim">—</span>`}${engMarks(r)}</td><td class="n">${loading(r) ? html`<span class="dim" title="Reading its file list">…</span>` : sizeWords(r.size)}</td><td class="n">${r.dl == null ? "—" : fmtN(r.dl)}</td>${pf ? html`<td>${pfCell(r)}</td>` : ""}<td class="act"><div class="dcacts">${pf ? "" : dlWord(r)}${detailsBtn(r)}<button class="ib" data-act="dcHf" data-arg="${r.repo}" title="Open on Hugging Face" aria-label="${"Open " + nameOf(r.repo) + " on Hugging Face"}">${ic("ext")}</button></div></td></tr>`)}</tbody></table>`;
 }
-/** Does the Pirate Face column open this model (it is listed there, or downloaded here)? */
-const pfOpens = (r) => !!(dlOf(r.repo) || hereOf(r.repo) || r.listed || checks.get(low(r.repo))?.state === "ok");
-/** A model Hugging Face lists opens in the app without Pirate Face too: switched off, or not having it (owner, 18 Dec 2026). */
-function openHere(r) {
-  if (!r.hf) return "";
+/**
+ * Every row's "Details" button, in every state (owner, 20 Dec 2026: it used to give way to the
+ * Pirate Face column's button once a Check found the model there, or a download started). It opens
+ * the model's download dialog, as that column's button does.
+ */
+const detailsBtn = (r) => html`<button class="btn sm out" data-act="dcOpen" data-arg="${r.repo}" aria-label="${"Details of " + nameOf(r.repo)}">Details</button>`;
+/** With Pirate Face's column off, the row's download, said in a word (that column says it when it is on). */
+function dlWord(r) {
   const d = dlOf(r.repo), had = d?.dl.state === "done" || hereOf(r.repo);
-  return html`<button class="btn sm out" data-act="dcOpen" data-arg="${r.repo}" aria-label="${"Open " + nameOf(r.repo)}">${had ? "Downloaded" : d ? "Downloading" : "Open"}</button>`;
+  return had ? html`<span class="sm sub">Downloaded</span>` : d ? html`<span class="sm sub">Downloading</span>` : "";
+}
+/**
+ * The author's mark beside a row's name, as Shared now has one beside each model: the logo of the
+ * organisation the repository is under, through logos.js and the backend's model_logos (its cache,
+ * the "Model logos" setting, the 1,000-follower rule and its budgets), asked with the repository as
+ * the model's Hugging Face link. Until an answer comes, or with none, the family's two letters.
+ */
+function authorMark(repo) {
+  if (!pfRepoOk(repo)) return mlogo(famOf(repo) || "", "sm");
+  return mlogo(repo, "sm", { src: `hf:${repo}@main`, origin: "discover" });
 }
 /** The Discover tab (under the Models screen's tab row). */
 export function discoverTab() {
   if (!pub()) {
-    return html`<div class="panel">${empty("lock", "Not in a private deployment", "Discover searches Hugging Face and Pirate Face. It is off in a private deployment: nothing is searched, and nothing is sent to either from here.", html`<button class="btn sm out" data-act="go" data-arg="prefs|prefTab=network">Open settings</button>`)}</div>`;
+    return html`<div class="panel">${empty("lock", "Not in a private deployment", "Discover searches Hugging Face and Pirate Face.", html`<button class="btn sm out" data-act="go" data-arg="prefs|prefTab=network">Open settings</button>`, "It is off in a private deployment: nothing is searched, and nothing is sent to either from here.", "discover.private")}</div>`;
   }
   // Opening the tab with nothing typed: Hugging Face's popular list, asked for here only.
   wantPopular();
@@ -394,10 +407,10 @@ export function discoverTab() {
   const busy = any && !popular && ((on("hf") && found.hf.busy) || (on("pf") && found.pf.busy));
   const n = any ? rowsNow().rows.length : 0;
   return html`<div class="dcfind"><div class="srch">${ic("search", "sm")}<input class="inp" id="dcq" type="search" data-bind="dc.q" data-filter data-input="dcType" data-enter="dcSearch" value="${d.q || ""}" placeholder="Search for a model to download" aria-label="Search for a model to download" autocomplete="off" spellcheck="false" maxlength="100"></div>${srcSwitch("hf")}${srcSwitch("pf", P2P)}</div>
-    <div class="row">${chip("fits", "Fits this computer")}<span class="dcengf" role="group" aria-label="Runs on"><span class="sm sub">Runs on</span>${engChoices().map((id) => html`<button class="chip eng" aria-pressed="${d.eng?.includes(id) ? "true" : "false"}" data-act="dcEng" data-arg="${id}" title="${`Show only models ${ENG[id][1]} runs. ${ENG[id][1]} is ${engState(id)}.`}">${engMark(id)}${ENG[id][1]}</button>`)}</span></div>
-    <div class="row dccount"><span class="sm sub" aria-live="polite">${busy ? "Searching…" : any ? `${n} model${n === 1 ? "" : "s"}` : ""}</span><span class="grow"></span><span class="row nw tight"><span class="sm sub">Sort</span>${sel("dc.sort", [["best", "Best for this computer"], ["downloads", "Most downloaded"], ["seeders", "Most people sharing"], ["size", "Smallest"]], { cls: "auto", label: "Sort" })}</span></div>
+    <div class="row">${chip("fits", "Fits this device")}<span class="dcengf" role="group" aria-label="Runs on"><span class="sm sub">Runs on</span>${engChoices().map((id) => html`<button class="chip eng" aria-pressed="${d.eng?.includes(id) ? "true" : "false"}" data-act="dcEng" data-arg="${id}" title="${`Show only models ${ENG[id][1]} runs. ${ENG[id][1]} is ${engState(id)}.`}">${engMark(id)}${ENG[id][1]}</button>`)}</span></div>
+    <div class="row dccount"><span class="sm sub" aria-live="polite">${busy ? "Searching…" : any ? `${n} model${n === 1 ? "" : "s"}` : ""}</span><span class="grow"></span><span class="row nw tight"><span class="sm sub">Sort</span>${sel("dc.sort", [["best", "Best for this device"], ["downloads", "Most downloaded"], ["seeders", "Most people sharing"], ["size", "Smallest"]], { cls: "auto", label: "Sort" })}</span></div>
     ${popular ? "" : failures()}
-    ${popular ? html`<div class="dcpop"><h3>Popular on Hugging Face</h3><p class="sm sub">Most downloaded first. Opening this tab asks huggingface.co for this list and these models' sizes: it sees your IP address, no search words.</p></div>` : ""}
+    ${popular ? html`<div class="dcpop"><h3>Popular on Hugging Face</h3><p class="sm sub">Most downloaded first. Opening this tab asks huggingface.co for this list, these models' sizes and, with Model logos on, their makers' logos: it sees your IP address, no search words.</p></div>` : ""}
     <div class="panel tw dclist">${results()}</div>
     <p class="xs dim">${hosts.length ? `Your search words go to ${hosts.join(" and ")}.` : "Both sources are off, so nothing is searched."}</p>`;
 }
@@ -461,7 +474,7 @@ const ramWords = () => { const b = +boot.system?.ram_bytes || 0; return b ? `${M
 /** Does the in-app download of `v` go through Pirate Face's swarm (it then joins, and others see this computer)? */
 const viaSwarm = (v) => v?.swarm === true && settingOn("discover_share") && on("pf");
 /** Windows asks about "Python" when the tool first joins a swarm: said before it does. */
-const pythonLine = (v) => (asksPython && viaSwarm(v) ? note("info", "info", "Windows may ask whether Python can use your network. That is Pirate Face's download tool. The download works whichever you choose.") : "");
+const pythonLine = (v) => (asksPython && viaSwarm(v) ? note("info", "info", "Windows may ask whether Python can use your network.", "", "That is Pirate Face's download tool. The download works whichever you choose.", "discover.python-note") : "");
 const fmtWin = (f) => S.os === "win" && f === "safetensors";
 /** Can `v` be downloaded in the app: the tool is here or can be set up, and Hugging Face's own list gives a fingerprint for every file (only then can what arrives be checked). */
 const inApp = (v) => canDownload() && v?.checkable === true;
@@ -493,18 +506,18 @@ function askStep(d, m, v) {
   // Who sees this computer: Pirate Face's tracker and the swarm, for the app's own download only through the swarm.
   const swarmHere = dl && viaSwarm(v) && !v.here;
   const eye = !onPf ? "" : swarmHere
-    ? "While it downloads, pirateface.co, the people sharing or downloading this model, and computers on BitTorrent's public network (DHT), which help find them, can see your IP address. The tool asks your router to open a port for it."
+    ? "While it downloads, pirateface.co, the people sharing or downloading this model, and devices on BitTorrent's public network (DHT), which help find them, can see your IP address. The tool asks your router to open a port for it."
     : `If you open it in your torrent app, pirateface.co and the people sharing or downloading this model can see your IP address.${dl ? "" : " Your torrent app may send pieces to others while it downloads: its own settings decide that."}`;
   const b = html`${many ? radios : ""}
-    <div class="dcfacts"><div><b>${sizeWords(v?.size)}</b><span>to download</span></div>${share ? html`<div><b>${share[0]}</b><span>${share[1]}</span></div>` : ""}<div><b>${FITW[fit] || "—"}</b><span>${fit === "kind" ? "as Hugging Face lists it" : fit === "unknown" ? "until Hugging Face says what it is" : "on this computer"}</span></div></div>
+    <div class="dcfacts"><div><b>${sizeWords(v?.size)}</b><span>to download</span></div>${share ? html`<div><b>${share[0]}</b><span>${share[1]}</span></div>` : ""}<div><b>${FITW[fit] || "—"}</b><span>${fit === "kind" ? "as Hugging Face lists it" : fit === "unknown" ? "until Hugging Face says what it is" : "on this device"}</span></div></div>
     ${engLine({ ...rr, fmt: m.format })}
     ${m.hf !== "ok" && m.hf !== "off" && m.hf !== "not_listed" ? note("warn", "warn", "Hugging Face's list of this model's files couldn't be read, so sizes aren't known.") : ""}
     ${m.pf !== "ok" && m.pf !== "off" && m.pf !== "not_listed" ? note("warn", "warn", (FAILED[m.pf] || FAILED.unreachable)("Pirate Face")) : ""}
-    ${fit === "kind" ? note("info", "info", kindWords(kindOf(pipe, dec), m.format)) : mac ? note("warn", "warn", "This is an MLX model. It needs an Apple silicon Mac, so it won't run on this computer.") : fmtWin(m.format) ? note("info", "info", "The engines OpenHydra works with on Windows don't run Safetensors files. A GGUF version of this model would work.") : big ? note("warn", "warn", `This computer has ${ramWords()} of memory, which isn't enough to run this version.`) : ""}
+    ${fit === "kind" ? note("info", "info", kindWords(kindOf(pipe, dec), m.format)) : mac ? note("warn", "warn", "This is an MLX model. It needs an Apple silicon Mac, so it won't run on this device.") : fmtWin(m.format) ? note("info", "info", "The engines OpenHydra works with on Windows don't run Safetensors files. A GGUF version of this model would work.") : big ? note("warn", "warn", `This device has ${ramWords()} of memory, which isn't enough to run this version.`) : ""}
     ${m.vision && m.format === "gguf" ? note("info", "info", "This model also reads images, with a separate part (an mmproj file) that isn't downloaded here. This copy works with text only.") : ""}
     ${jobOf(m.repo, v?.id).dl?.state === "unchecked" ? keptNote(jobOf(m.repo, v.id).dl) : where}
     ${dl && !v?.here ? pythonLine(v) : ""}
-    ${v?.here ? note("ok", "check", html`<b>This version is on this computer already</b><br>Its files were checked: they are the ones Hugging Face publishes.`) : ""}
+    ${v?.here ? note("ok", "check", html`<b>This version is on this device already</b><br>Its files were checked: they are the ones Hugging Face publishes.`) : ""}
     ${d.note ? d.note() : ""}
     ${dl && v?.swarm === true && onPf && !v.here ? html`<div class="dcline"><div><b>Share pieces while it downloads</b><small>${settingOn("discover_share") ? "Helps others get the model. Uses your upload." : "Off: it would come from Hugging Face. Pirate Face's tool can't use the swarm without sending."}</small></div>${swAct(settingOn("discover_share"), "dcShareFlip", "", "Share pieces while it downloads")}</div>` : ""}
     ${eye ? html`<p class="sm sub dceye">${ic("eye", "sm")}<span>${eye}</span></p>` : ""}
@@ -523,7 +536,7 @@ function setupStep(v, m) {
   const at = setup ? setup.step : -1;
   const li = (i, t, s) => html`<li class="${at > i ? "ok" : ""}"><span class="n">${at > i ? ic("check", "sm") : i + 1}</span><div><b>${t}</b><small>${s}</small></div></li>`;
   return {
-    b: html`<p>Downloads use Pirate Face's own tool. It isn't on this computer yet.</p><ul class="dcsteps">${li(0, "uv", "Runs Python tools without changing your own Python. By Astral.")}${li(1, "pf", "Pirate Face's download tool, from the Python package index.")}</ul>${setup?.why ? note("bad", "warn", setup.why) : ""}<p class="sm sub">You only do this once. It downloads about ${get} MB and keeps about ${keep} MB on this ${S.os === "mac" ? "Mac" : "computer"}, in OpenHydra's own folder. No account and no separate torrent app are needed.</p>${pythonLine(v)}`,
+    b: html`<p>Downloads use Pirate Face's own tool. It isn't on this device yet.</p><ul class="dcsteps">${li(0, "uv", "Runs Python tools without changing your own Python. By Astral.")}${li(1, "pf", "Pirate Face's download tool, from the Python package index.")}</ul>${setup?.why ? note("bad", "warn", setup.why) : ""}${moreP("discover.setup.note", `You only do this once. It downloads about ${get} MB and keeps about ${keep} MB on this device, in OpenHydra's own folder.`, "No account and no separate torrent app are needed.", { cls: "sm sub", name: "the one-time setup" })}${pythonLine(v)}`,
     f: setup && !setup.why ? html`<span class="spin"></span><span class="sm sub">Setting up…</span><span class="grow"></span><button class="btn gh" data-act="dcSetupCancel" id="dc-setup-cancel" data-autofocus>Cancel</button>` : html`<button class="btn brand" data-act="dcSetup" id="dc-setup" data-autofocus>Set it up</button>${v?.on_pf === true && !m?.terms ? html`<button class="btn out" data-act="dcTorrent" id="dc-torrent">Use my torrent app instead</button>` : ""}`,
   };
 }
@@ -546,22 +559,29 @@ function runStep(j) {
     : !known ? "How much has arrived isn't known until it finishes."
     : dl.speed > 0 ? `${(dl.speed / 1e6).toFixed(1)} MB/s${dl.eta > 0 ? ", " + minutes(dl.eta) : ""}` : "Starting…";
   const head = checking ? "Checking the file…" : waiting ? "Waiting its turn" : known ? `${sizeWords(dl.done) === "—" ? "0 MB" : sizeWords(dl.done)} of ${sizeWords(dl.total)}` : "Downloading…";
-  const from = waiting || checking ? "" : dl.via === "swarm" ? "Coming through the Pirate Face swarm: from people sharing it, and from Hugging Face behind it. If the swarm stops, the file comes from Hugging Face." : dl.via === "hf" ? "Coming from Hugging Face." : "";
+  const from = waiting || checking ? "" : dl.via === "swarm" ? moreP("discover.run.from", "Coming through the Pirate Face swarm: from people sharing it, and from Hugging Face behind it.", "If the swarm stops, the file comes from Hugging Face.", { cls: "sm sub", name: "where the download comes from" }) : dl.via === "hf" ? html`<p class="sm sub">Coming from Hugging Face.</p>` : "";
   return {
-    b: html`<div class="dcline">${known || waiting ? "" : html`<span class="spin"></span>`}<div><b>${head}</b><small>${line}</small></div>${known ? html`<b class="num dcpct">${p}%</b>` : ""}</div>${known ? html`<div class="dcbar" role="progressbar" aria-label="${checking ? "Checking" : "Downloaded"}" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><i style="${"width:" + p + "%"}"></i></div>` : ""}${from ? html`<p class="sm sub">${from}</p>` : ""}`,
+    b: html`<div class="dcline">${known || waiting ? "" : html`<span class="spin"></span>`}<div><b>${head}</b><small>${line}</small></div>${known ? html`<b class="num dcpct">${p}%</b>` : ""}</div>${known ? html`<div class="dcbar" role="progressbar" aria-label="${checking ? "Checking" : "Downloaded"}" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><i style="${"width:" + p + "%"}"></i></div>` : ""}${from}`,
     f: html`<button class="btn out" data-act="close" id="dc-hide" data-autofocus>Hide</button><span class="grow"></span><button class="btn gh bad" data-act="dcCancel" id="dc-cancel">Cancel download</button>`,
   };
+}
+const SWARM_BEHIND = "The swarm is people sharing the model, with Hugging Face behind them; the tool doesn't say how much came from each.";
+/** `cameFrom` for the dialog: the line in view, the swarm's explanation behind More. */
+function cameFromP(dl) {
+  const t = cameFrom(dl);
+  if (!t.includes(" " + SWARM_BEHIND)) return html`<p class="sm sub">${t}</p>`;
+  return moreP("discover.done.from", t.replace(" " + SWARM_BEHIND, ""), SWARM_BEHIND, { cls: "sm sub", name: "where the files came from" });
 }
 /** Where a finished download came from, from the tool's own result lines. */
 export function cameFrom(dl) {
   const sw = +dl?.from_swarm || 0, hf = +dl?.from_hf || 0, n = sw + hf, files = (k) => `${k} file${k === 1 ? "" : "s"}`;
-  if (!n) return `${+dl?.had > 1 ? "The files were" : "The file was"} on this computer already, in the Hugging Face cache. Nothing was downloaded.`;
+  if (!n) return `${+dl?.had > 1 ? "The files were" : "The file was"} on this device already, in the Hugging Face cache. Nothing was downloaded.`;
   const why = { stalled: "The swarm stopped sending.", no_answer: "Pirate Face or its swarm didn't answer." }[dl.hf_why] || "";
-  const behind = "The swarm is people sharing the model, with Hugging Face behind them; the tool doesn't say how much came from each.";
+  const behind = SWARM_BEHIND;
   const where = !sw ? `Came from Hugging Face, not from the swarm.${why ? " " + why : ""}`
     : !hf ? `Came through the Pirate Face swarm. ${behind}`
     : `${files(sw)} came through the Pirate Face swarm and ${hf} from Hugging Face.${why ? " " + why : ""} ${behind}`;
-  return `${where} ${n > 1 ? "They are" : "It is"} kept in this computer's Hugging Face cache.`;
+  return `${where} ${n > 1 ? "They are" : "It is"} kept in this device's Hugging Face cache.`;
 }
 /** The file being read, or why it was refused; nothing otherwise. */
 function fileLine(j) {
@@ -573,9 +593,10 @@ function fileLine(j) {
 }
 function sentStep(v, j, m) {
   const several = v?.parts > 1, cant = uncheckable(m);
+  const wait = more("discover.sent.wait", "waiting for your torrent app", "You can close this and open the model here again later. If it stays at 0%, your torrent app may be too old for this kind of torrent. Update it, or use a current version of qBittorrent or Transmission.");
   const show = cant ? html`<li><span class="n">2</span><div><b>OpenHydra can't check it</b><small>${cant}</small></div></li>` : html`<li><span class="n">2</span><div><b>Show OpenHydra the ${several ? "files" : "file"}</b><small>It checks the ${several ? "files" : "file"}, then you can add ${several ? "them" : "it"} to your engine.</small></div><button class="btn sm out" data-act="dcPick" id="dc-pick" ${busyFile(j) ? html`disabled` : ""}>Choose ${several ? "files" : "file"}…</button></li>`;
   return {
-    b: html`${note("ok", "check", html`<b>Sent to your torrent app</b><br>It may ask where to save the file. OpenHydra can't see its progress.`)}<ul class="dcsteps"><li><span class="n">1</span><div><b>Wait for it to finish</b><small>Leave your torrent app open. You can close this and open the model here again later. If it stays at 0%, your torrent app may be too old for this kind of torrent. Update it, or use a current version of qBittorrent or Transmission.</small></div></li>${show}</ul>${fileLine(j)}<p class="sm sub">Nothing opened? ${inApp(v) ? html`You may not have a torrent app. <button class="lnk" data-act="dcBack" id="dc-back">Download it here instead</button>` : html`Copy the magnet link and add it in your torrent app yourself.`}</p>`,
+    b: html`${note("ok", "check", html`<b>Sent to your torrent app</b><br>It may ask where to save the file. OpenHydra can't see its progress.`)}<ul class="dcsteps"><li><span class="n">1</span><div><b>Wait for it to finish</b><small>Leave your torrent app open. ${wait.btn}</small>${wait.body}</div></li>${show}</ul>${fileLine(j)}<p class="sm sub">Nothing opened? ${inApp(v) ? html`You may not have a torrent app. <button class="lnk" data-act="dcBack" id="dc-back">Download it here instead</button>` : html`Copy the magnet link and add it in your torrent app yourself.`}</p>`,
     f: html`<button class="btn pri" data-act="close" id="dc-done" data-autofocus>Done</button><button class="btn gh" data-act="dcMagnet" id="dc-magnet">Copy magnet link</button>`,
   };
 }
@@ -613,7 +634,7 @@ const readyModel = (d, j) => { const r = readyIn(d, j); return (r.find(([e]) => 
  */
 function chatPart(engine, j) {
   const sh = sharing(), busy = j.chat?.engine === engine && j.chat.busy;
-  if (!sh.running) return { s: "To chat with it here, start sharing. It stays on this computer unless you choose to share it.", b: html`<button class="btn sm out" data-act="go" data-arg="share">Open sharing</button>` };
+  if (!sh.running) return { s: "To chat with it here, start sharing. It stays on this device unless you choose to share it.", b: html`<button class="btn sm out" data-act="go" data-arg="share">Open sharing</button>` };
   const again = j.chat?.engine === engine && j.chat.state === "waiting";
   const s = again ? (["paused", "held", "scheduled_off"].includes(sh.state) ? "Sharing is paused. You can chat with it once sharing goes on." : "OpenHydra doesn't see it yet. Try again in a moment.") : "Ready to chat with.";
   return { s, b: html`<button class="btn sm out" data-act="dcChat" data-arg="${engine}" ${busy ? html`disabled` : ""}>${busy ? html`<span class="spin"></span>` : ""}Chat</button>` };
@@ -655,11 +676,11 @@ function llamaRow(d, v, j, cls) {
   if (run.busy) return { t, s: own.state === "finishing" ? `First, ${own.model} stops. ${giving}` : own.state === "stopping" ? `Stopping ${own.model} first…` : "One moment.", b: html`${spin}${own.state === "finishing" ? stop("Stop now", "now") : ""}`, why: "" };
   if (run.ask) return { t, s: `llama.cpp runs one model at a time, and it is running ${run.ask.model}, which you started here. Stop that one?${run.ask.shared ? " It is shared now: that ends first." : ""}`, b: html`<button class="btn sm ${cls}" data-act="dcRun" data-arg="replace">Stop it and run this</button><button class="btn sm gh" data-act="dcRunKeep">Keep it</button>`, why: "" };
   const why = run.why || (mine && ["failed", "ended"].includes(own.state) ? own.why : "");
-  return { t, s: big ? `This computer has ${ramWords()} of memory, which isn't enough to run this version.` : `${fit === "tight" ? "A tight fit: close other apps first. " : ""}No copy is made. It runs until you stop it or quit OpenHydra.`,
+  return { t, s: big ? `This device has ${ramWords()} of memory, which isn't enough to run this version.` : `${fit === "tight" ? "A tight fit: close other apps first. " : ""}No copy is made. It runs until you stop it or quit OpenHydra.`,
     b: html`<button class="btn sm ${big ? "out" : cls}" data-act="dcRun">${big ? "Run anyway" : why ? "Try again" : "Run"}</button>`, why: why ? note("bad", "warn", why) : "" };
 }
 const COMMANDS = {
-  vllm: ["Run it in vLLM", "Copy this into a terminal. Docker fetches vLLM first if it isn't here, which is large. The model appears in OpenHydra once vLLM answers, after a minute or two."],
+  vllm: ["Run it in vLLM", "Copy this into a terminal.", "Docker fetches vLLM first if it isn't here, which is large. The model appears in OpenHydra once vLLM answers, after a minute or two."],
   sglang: ["Or in SGLang", "Copy this into a terminal, instead of vLLM's: each takes the whole graphics card."],
   exo: ["Run it in Exo", "Quit Exo if it is open, copy this into a terminal, then choose the model in Exo."],
 };
@@ -680,11 +701,11 @@ function engineStep(d, v, fmt, j) {
     const cls = shown.length ? "out" : "brand";
     if (r.id === "lm-studio") shown.push(lmRow(r, v, j, cls));
     else if (r.id === "llama.cpp") shown.push(llamaRow(d, v, j, cls));
-    else if (r.command && Object.prototype.hasOwnProperty.call(COMMANDS, r.id)) shown.push({ t: COMMANDS[r.id][0], s: COMMANDS[r.id][1], cmd: r.command });
+    else if (r.command && Object.prototype.hasOwnProperty.call(COMMANDS, r.id)) shown.push({ t: COMMANDS[r.id][0], s: COMMANDS[r.id][1], full: COMMANDS[r.id][2] || "", key: "discover.engine." + r.id, cmd: r.command });
   }
-  if (!shown.length && fitHere(fmt, v?.size) === "mac") return html`<li><span class="n">1</span><div><b>Use it on a Mac</b><small>This is an MLX model. It needs an Apple silicon Mac, so no engine on this computer runs it.</small></div></li>`;
+  if (!shown.length && fitHere(fmt, v?.size) === "mac") return html`<li><span class="n">1</span><div><b>Use it on a Mac</b><small>This is an MLX model. It needs an Apple silicon Mac, so no engine on this device runs it.</small></div></li>`;
   if (!shown.length) return html`<li><span class="n">1</span><div><b>Load it in an engine</b><small>${fmt === "gguf" ? `This version is split into ${v?.parts || "several"} files, and OpenHydra adds only one-file versions to Ollama.` : `${ollamaRuns() ? "Ollama is running, but this is" : "This is"} ${fmt === "mlx" ? "an MLX model" : "a Safetensors model"}. See which engines run it.`}</small></div><button class="btn sm out" data-act="go" data-arg="engines">See engines</button></li>`;
-  return html`<li class="dceng">${shown.map((x, i) => html`<div class="${x.ok ? "dcrow ok" : "dcrow"}"><span class="${x.ok || !i ? "n" : "n0"}">${x.ok ? ic("check", "sm") : i ? "" : 1}</span><div><b>${x.t}</b>${x.s ? html`<small>${x.s}</small>` : ""}${x.cmd ? code(x.cmd, true) : ""}</div>${x.b || ""}</div>${x.why || ""}`)}<button class="lnk sm dcmore" data-act="go" data-arg="engines">More engines</button></li>`;
+  return html`<li class="dceng">${shown.map((x, i) => html`<div class="${x.ok ? "dcrow ok" : "dcrow"}"><span class="${x.ok || !i ? "n" : "n0"}">${x.ok ? ic("check", "sm") : i ? "" : 1}</span><div><b>${x.t}</b>${x.s && x.full ? (() => { const mm = more(x.key, x.t, x.full); return html`<small>${x.s} ${mm.btn}</small>${mm.body}`; })() : x.s ? html`<small>${x.s}</small>` : ""}${x.cmd ? code(x.cmd, true) : ""}</div>${x.b || ""}</div>${x.why || ""}`)}<button class="lnk sm dcmore" data-act="go" data-arg="engines">More engines</button></li>`;
 }
 function doneStep(d, v, fmt, j, several) {
   const ready = readyModel(d, j), one = fmt === "gguf" && (v?.parts === 1 || j.rows?.length > 0), first = ready ? "" : one ? (j.rows?.length ? "Add it to an engine first" : "Add it to Ollama first") : "Load it in an engine first";
@@ -694,7 +715,7 @@ function doneStep(d, v, fmt, j, several) {
   const what = chosen ? (v?.parts > 1 ? "The files you chose match the fingerprints" : "The file you chose matches the fingerprint") : plural ? "Its files match the fingerprints" : "The file matches the fingerprint";
   const shared = ready && offeredNow(ready) ? " It is shared now: Share models says with whom." : " It isn't shared until you choose to.";
   return {
-    b: html`${note("ok", "check", html`<b>${chosen ? "Checked" : "Downloaded and checked"}</b><br>${what} Hugging Face publishes.`)}${j.dl?.state === "done" ? html`<p class="sm sub">${cameFrom(j.dl)}</p>` : ""}<ul class="dcsteps">${engineStep(d, v, fmt, j)}${rowOf(d.repo).known === false || kindOf(rowOf(d.repo).pipe, rowOf(d.repo).decision) ? "" : html`<li><span class="n">2</span><div><b>Share it with others</b><small>Let people who can't run it use it from your computer.${shared}${first ? ` ${first}${one ? "." : "; then it is in Share models."}` : where}</small></div><button class="btn sm out" data-act="dcShare" id="dc-share" ${first ? html`disabled title="${first}"` : ""}>Share…</button></li>`}</ul>`,
+    b: html`${note("ok", "check", html`<b>${chosen ? "Checked" : "Downloaded and checked"}</b><br>${what} Hugging Face publishes.`)}${j.dl?.state === "done" ? cameFromP(j.dl) : ""}<ul class="dcsteps">${engineStep(d, v, fmt, j)}${rowOf(d.repo).known === false || kindOf(rowOf(d.repo).pipe, rowOf(d.repo).decision) ? "" : html`<li><span class="n">2</span><div><b>Share it with others</b><small>Let people who can't run it use it from your device.${shared}${first ? ` ${first}${one ? "." : "; then it is in Share models."}` : where}</small></div><button class="btn sm out" data-act="dcShare" id="dc-share" ${first ? html`disabled title="${first}"` : ""}>Share…</button></li>`}</ul>`,
     f: html`<button class="btn pri" data-act="close" id="dc-done" data-autofocus>Done</button>${several ? html`<button class="btn gh" data-act="dcBack" id="dc-other">Other versions</button>` : ""}`,
   };
 }
@@ -822,7 +843,7 @@ Object.assign(UI.acts, {
     if (r.state === "opened") { d.step = "sent"; return; }
     d.step = "ask";
     d.note = r.state === "no_app"
-      ? () => note("warn", "warn", html`<b>No torrent app</b><br>No app on this computer opens torrent links. Install one, such as Transmission or qBittorrent, then try again. Or copy the link and use it on another computer.`, html`<button class="btn sm out" data-act="dcMagnet">Copy magnet link</button>`)
+      ? () => note("warn", "warn", html`<b>No torrent app</b><br>No app on this device opens torrent links. Install one, such as Transmission or qBittorrent, then try again. Or copy the link and use it on another device.`, html`<button class="btn sm out" data-act="dcMagnet">Copy magnet link</button>`)
       : badNote(r);
   },
   dcMagnet: () => { const d = open(); return d && !d.busy ? copyMagnet(d) : false; },
@@ -873,7 +894,7 @@ Object.assign(UI.acts, {
     setJob(repo, ver, "run", { busy: true }); render();
     let r;
     try { r = await call("discover_run", { repo, version: ver, replace: replace === "replace" }); } catch (e) { r = { state: "failed", why: String(e) }; }
-    const why = r?.state === "foreign" ? `A llama.cpp that OpenHydra didn't start is running ${r.model || "a model"} on this computer. Stop it where you started it, then try again.` : r?.state === "failed" || r?.state === "port_taken" ? String(r.why || "It couldn't be started.") : "";
+    const why = r?.state === "foreign" ? `A llama.cpp that OpenHydra didn't start is running ${r.model || "a model"} on this device. Stop it where you started it, then try again.` : r?.state === "failed" || r?.state === "port_taken" ? String(r.why || "It couldn't be started.") : "";
     if (r?.state === "running") { setJob(repo, ver, "last", "llama.cpp"); await refreshEngines(); await refreshPolicy(); }
     setJob(repo, ver, "run", r?.state === "other" ? { ask: { model: String(r.model || "another model"), shared: r.shared === true } } : why ? { why } : null);
     await readOwn();

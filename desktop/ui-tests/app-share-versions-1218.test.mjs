@@ -34,7 +34,7 @@ test("under Share everything, a version LM Studio renamed says whose reach it ke
   await fresh({ version: 3, mode: "all", models: [], default_scope: "global", versions: { [V4]: K, [V8]: K } });
   share(); await wait(30);
   const p = share();
-  assert.match(p, new RegExp(`A version of ${K.replace(/\./g, "\\.")}, which LM Studio renamed\\. It reaches no more people than ${K.replace(/\./g, "\\.")} did until you choose\\.`));
+  assert.match(p, new RegExp(`A version of ${K.replace(/\./g, "\\.")}, which LM Studio renamed\\. <button class="lnk setmore"[\\s\\S]*?<\\/button><\\/span><div class="setfull" id="more-share-models-version-[^"]*" hidden>It reaches no more people than ${K.replace(/\./g, "\\.")} did until you choose\\.<\\/div>`));
 });
 test("in a list, a model LM Studio no longer calls by its name: not shared any more, cards stop, choose", async () => {
   await fresh({ version: 3, mode: "list", models: [K], default_scope: "global", versions: { [V4]: K, [V8]: K } });

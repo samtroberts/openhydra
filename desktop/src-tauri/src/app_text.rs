@@ -21,14 +21,14 @@ pub const MAPPED: &[(&str, &str)] = &[
         "rig control is granted with `swarm approve --grant control`",
         "rig control is granted from a request code, not to an online request",
     ),
-    ("no member credential stored for swarm", "this computer holds no pass for this group yet"),
+    ("no member credential stored for swarm", "this device holds no pass for this group yet"),
     (
         "no control credential stored for swarm",
-        "this computer holds no rig-control pass for this group: ask the owner to approve this device for rig control",
+        "this device holds no rig-control pass for this group: ask the owner to approve this device for rig control",
     ),
     (
         "no local identity matches the control credential for swarm",
-        "this computer's rig-control key isn't the one its pass is for: ask the owner to approve this device for rig control again",
+        "this device's rig-control key isn't the one its pass is for: ask the owner to approve this device for rig control again",
     ),
     ("--grant both is two approvals", "use and control are two approvals: one for each key"),
 ];
@@ -56,7 +56,7 @@ pub fn for_app(text: &str) -> String {
 fn no_swarm_key(text: &str) -> String {
     match text.strip_prefix("no swarm ").and_then(|r| r.split_once(' ')) {
         Some((key, rest)) if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) && rest == "on this node" => {
-            "this group isn't on this computer".to_string()
+            "this group isn't on this device".to_string()
         }
         _ => text.to_string(),
     }
@@ -320,7 +320,7 @@ mod tests {
         }
         // The CLI-hint messages read as app instructions.
         assert_eq!(for_app(&messages[23]), "rig control is granted from a request code, not to an online request");
-        assert_eq!(for_app(&format!("no swarm {KEY} on this node")), "this group isn't on this computer");
+        assert_eq!(for_app(&format!("no swarm {KEY} on this node")), "this group isn't on this device");
         assert_eq!(for_app("this can be changed later; run `swarm rename --label x` to rename the swarm"), "this can be changed later");
         // Grammar and case.
         assert_eq!(for_app("only the swarm owner backs a swarm up"), "only the group owner backs a group up");
@@ -341,7 +341,7 @@ mod tests {
         // The owner's words: the swap and hint dropping only, none of our own rewrites.
         let key = "ab".repeat(32);
         assert_eq!(for_app_remote(&format!("no swarm {key} on this node")), format!("no group {key} on this node"));
-        assert_eq!(for_app(&format!("no swarm {key} on this node")), "this group isn't on this computer");
+        assert_eq!(for_app(&format!("no swarm {key} on this node")), "this group isn't on this device");
         // An older owner's hint: dropped (the whole sentence carries it), never reworded.
         assert_eq!(for_app_remote("rig control is granted with `swarm approve --grant control`, not to an online request"), "this can't be done from the app");
         assert_eq!(swap_words("read /home/a/.openhydra/swarms/x.json"), "read /home/a/.openhydra/swarms/x.json");

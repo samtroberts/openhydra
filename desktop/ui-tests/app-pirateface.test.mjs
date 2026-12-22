@@ -43,8 +43,8 @@ test("Model details: the two Pirate Face rows with their buttons; opening asks n
   reset();
   const d = await details("tinyllama:latest");
   const s = section(d);
-  assert.match(s, /<dt>Pirate Face<\/dt><dd><div class="row tight"><span>Not looked up<\/span><button class="btn sm out" data-act="pfLookup" data-arg="ollama\|tinyllama:latest" title="Sends the SHA-256 fingerprints of this model's files to pirateface\.co, which learns that this computer has these files\.\s*" ?>Look it up on Pirate Face<\/button>/);
-  assert.match(s, /<dt>By Pirate Face's record<\/dt><dd><div class="row tight"><span>Not checked with Pirate Face<\/span><button class="btn sm out" data-act="pfCheck" data-arg="ollama\|tinyllama:latest" title="Reads this computer's copy of the file, then sends its fingerprint to pirateface\.co, which learns that this computer has this file\.\s*" ?>Check with Pirate Face<\/button>/);
+  assert.match(s, /<dt>Pirate Face<\/dt><dd><div class="row tight"><span>Not looked up<\/span><button class="btn sm out" data-act="pfLookup" data-arg="ollama\|tinyllama:latest" title="Sends the SHA-256 fingerprints of this model's files to pirateface\.co, which learns that this device has these files\.\s*" ?>Look it up on Pirate Face<\/button>/);
+  assert.match(s, /<dt>By Pirate Face's record<\/dt><dd><div class="row tight"><span>Not checked with Pirate Face<\/span><button class="btn sm out" data-act="pfCheck" data-arg="ollama\|tinyllama:latest" title="Reads this device's copy of the file, then sends its fingerprint to pirateface\.co, which learns that this device has this file\.\s*" ?>Check with Pirate Face<\/button>/);
   assert.ok(mk.pfLog.length && mk.pfLog.every((c) => c === "pirateface_status"), "only the status, which asks nobody: " + mk.pfLog.join(","));
   // A model only other computers run: no rows.
   assert.equal(section(await details("qwen2.5:7b")), "");
@@ -58,7 +58,7 @@ test("Look it up: the repositories, this model's source, seeders and downloaders
   const s = section(await details("tinyllama:latest"));
   assert.match(s, /<span>Listed on Pirate Face<\/span>/);
   assert.match(s, /<div class="xs dim">Pirate Face lists this model's file under 3 repositories\. Looked up 11 Dec 2026\.<\/div>/);
-  assert.match(s, /<li><span class="mono sm">Qwen\/Qwen2\.5-0\.5B-Instruct-GGUF<\/span> <span class="xs dim">this model's source · <span title="Seeding: computers that have the whole model and send it to others\.">2 seeding<\/span> · 0 downloading<\/span> <button class="lnk sm" data-act="pfOpen" data-arg="Qwen\/Qwen2\.5-0\.5B-Instruct-GGUF" title="Opens https:\/\/pirateface\.co\/Qwen\/Qwen2\.5-0\.5B-Instruct-GGUF">Open on Pirate Face<\/button><\/li>/);
+  assert.match(s, /<li><span class="mono sm">Qwen\/Qwen2\.5-0\.5B-Instruct-GGUF<\/span> <span class="xs dim">this model's source · <span title="Seeding: devices that have the whole model and send it to others\.">2 seeding<\/span> · 0 downloading<\/span> <button class="lnk sm" data-act="pfOpen" data-arg="Qwen\/Qwen2\.5-0\.5B-Instruct-GGUF" title="Opens https:\/\/pirateface\.co\/Qwen\/Qwen2\.5-0\.5B-Instruct-GGUF">Open on Pirate Face<\/button><\/li>/);
   assert.match(s, /<li><span class="mono sm">myxcoder\/xcoder<\/span> <button class="lnk sm" data-act="pfOpen"/, "counts not known: none shown");
   assert.match(s, /and 12 more repositories/);
   assert.doesNotMatch(s, /ic-check|data-act="pfCheck"[^>]*>[^<]*<svg/, "no tick");
@@ -82,7 +82,7 @@ test("a licence Pirate Face makes you accept first: said, with a link there, nev
   await details("tinyllama:latest");
   await UI.acts.pfLookup("ollama|tinyllama:latest");
   const s = section(await details("tinyllama:latest"));
-  assert.match(s, /<div class="xs pfterms">Its licence, Gemma Terms of Use, must be accepted on Pirate Face before Pirate Face gives out the download\. Open its page on Pirate Face to read the terms and accept them there\.<\/div>/);
+  assert.match(s, /<div class="xs pfterms"><span class="setline">Its licence, Gemma Terms of Use, must be accepted on Pirate Face before Pirate Face gives out the download\. <button class="lnk setmore" id="mb-pf-terms-[^"]*"[\s\S]*?<div class="setfull" id="more-pf-terms-[^"]*" hidden>Open its page on Pirate Face to read the terms and accept them there\.<\/div><\/div>/);
   assert.doesNotMatch(s, /accept_terms/, "nothing accepts the terms");
 });
 
@@ -102,7 +102,7 @@ test("Check with Pirate Face: reads first, then its own label; never a tick or '
   await details("tinyllama:latest");
   await UI.acts.pfCheck("ollama|tinyllama:latest");
   let s = section(plain(str(UI.drawers.model("tinyllama:latest").b)));
-  assert.match(s, /<span>Checking this computer's copy… 39%<\/span><button class="btn sm out" data-act="pfCheck"[^>]* disabled>/);
+  assert.match(s, /<span>Checking this device's copy… 39%<\/span><button class="btn sm out" data-act="pfCheck"[^>]* disabled>/);
   assert.match(s, /<div class="wbar" role="progressbar" aria-valuenow="39"/);
   for (let i = 0; i < 60 && !/Published file, by Pirate Face's record/.test(s); i++) { await wait(20); s = section(await details("tinyllama:latest")); }
   assert.match(s, /<span>Published file, by Pirate Face's record<\/span>/);
@@ -152,10 +152,10 @@ test("Seed it on Pirate Face: the exact command, what it needs, what to know; no
   assert.doesNotMatch(d, / pf seed /, "closed until opened");
   UI.acts.pfToggle("seed|llama3.2:1b");
   d = plain(str(UI.drawers.model("llama3.2:1b").b));
-  assert.match(d, /Seeding means your computer sends this model's files to other people who download it through Pirate Face, so it stays available even if its publisher takes it down\. OpenHydra doesn't seed: Pirate Face's own tool/);
+  assert.match(d, /Seeding means your device sends this model's files to other people who download it through Pirate Face, so it stays available even if its publisher takes it down\. OpenHydra doesn't seed: Pirate Face's own tool/);
   assert.match(d, new RegExp(`<code class="code one">${TOOL} seed bartowski/SmolLM2-135M-Instruct-GGUF</code><button class="ib sm" data-act="copy" data-arg="${TOOL} seed bartowski/SmolLM2-135M-Instruct-GGUF"`));
   assert.match(d, /<li>uv, which runs Pirate Face's tool \(docs\.astral\.sh\/uv\)<\/li><li>A Pirate Face account key: the tool asks for it; OpenHydra never sees it<\/li><li>Transmission or qBittorrent running, with remote control turned on<\/li>/);
-  assert.match(d, /<li>Other people downloading the model see your computer's IP address\.<\/li><li>It uses your upload bandwidth while it seeds\.<\/li>/);
+  assert.match(d, /<li>Other people downloading the model see your device's IP address\.<\/li><li>It uses your upload bandwidth while it seeds\.<\/li>/);
   assert.doesNotMatch(d, /Run it for me/, "no button that runs it");
   // Review 11 Dec, finding 7: what their tool does before it seeds (pirateface.co/skill.md).
   assert.match(d, /Before it seeds, the tool uses the model's files if they are in the Hugging Face download cache, and otherwise has your torrent program download what is missing, which can be many gigabytes\. If Pirate Face doesn't list the model yet, the tool downloads it from Hugging Face and submits it to Pirate Face first\./);
@@ -183,13 +183,13 @@ test("Run it yourself: a network model's stated Hugging Face source, and a card'
   d = await details("qwen2.5:7b");
   assert.match(d, new RegExp(`<code class="code one">${TOOL} download Qwen/Qwen2\\.5-7B-Instruct-GGUF</code>`));
   // Review 11 Dec, finding 6: not "this exact model"; the repository is the sharers' unchecked statement.
-  assert.match(d, /<p>Get the model from the Hugging Face repository the computers sharing it state, with Pirate Face's download tool\. That repository is their statement: nobody has checked it\. Most models need no account; for some, the licence must first be accepted on Pirate Face or Hugging Face\.<\/p>/);
+  assert.match(d, /<p>Get the model from the Hugging Face repository the peers sharing it state, with Pirate Face's download tool\. That repository is their statement: nobody has checked it\. Most models need no account; for some, the licence must first be accepted on Pirate Face or Hugging Face\.<\/p>/);
   assert.doesNotMatch(d, /exact model|No account is needed/);
   // 11 Dec re-test of pf 0.2.45 with working certificates: every file of the repository, the torrent's tried on the swarm first.
-  assert.match(d, /<div class="xs dim">It downloads every file in the repository\. It tries other people's computers first for the files Pirate Face has \(with the tool as it is now, not for a torrent that holds one file\), and gets the others, and any file that stops arriving for a minute, from Hugging Face\. For one file only, add --file and the file's name\.<\/div>/);
+  assert.match(d, /<div class="xs dim">It downloads every file in the repository\. It tries other people's devices first for the files Pirate Face has \(currently not for a torrent that holds one file\), and gets the others, and any file that stops arriving for a minute, from Hugging Face\. For one file only, add --file and the file's name\.<\/div>/);
   assert.doesNotMatch(d, /The tool downloads from other people's computers and from Hugging Face\./);
   assert.match(d, /While it downloads it also sends pieces to other downloaders, who see your IP address\. With --no-upload it sends nothing, but then it can't use the swarm: files wait a minute, then come from Hugging Face\./);
-  assert.match(d, /Then load it in an engine on this computer and share it: the app then shows where it came from and can check its file\./);
+  assert.match(d, /Then load it in an engine on this device and share it: the app then shows where it came from and can check its file\./);
   // Sources the sharers disagree on, or none: the planned note as before.
   assert.match(await details("llama3:latest"), /Getting a model in one step/);
   // A card: its source and its stated fingerprint.
@@ -202,9 +202,9 @@ test("Run it yourself: a network model's stated Hugging Face source, and a card'
   UI.acts.pfToggle(keyArg);
   const c = plain(str(UI.drawers.cardin(card.model_id).b));
   assert.match(c, new RegExp(`<code class="code one">${TOOL} download unsloth/gemma-3-4b-it-GGUF</code>`));
-  assert.match(c, /It downloads every file in the repository; this model is the Q4_K_M one\. It tries other people's computers first for the files Pirate Face has \(with the tool as it is now, not for a torrent that holds one file\), and gets the others, and any file that stops arriving for a minute, from Hugging Face\. For one file only, add --file and the file's name\./);
+  assert.match(c, /It downloads every file in the repository; this model is the Q4_K_M one\. It tries other people's devices first for the files Pirate Face has \(currently not for a torrent that holds one file\), and gets the others, and any file that stops arriving for a minute, from Hugging Face\. For one file only, add --file and the file's name\./);
   assert.match(c, /<p>Get the model from the Hugging Face repository the card states, with Pirate Face's download tool\. That repository is the card maker's statement: nobody has checked it\./);
-  assert.match(c, /The card states a weights fingerprint\. Once the model is on this computer, Model details shows this computer's own fingerprint \(advanced details\), so you can compare the two: if they differ, it isn't the same file\./);
+  assert.match(c, /The card states a weights fingerprint\. Once the model is on this device, Model details shows this device's own fingerprint \(advanced details\), so you can compare the two: if they differ, it isn't the same file\./);
   // An Ollama library source: no Pirate Face command.
   card.source = "ollama:library/qwen2.5@0.5b"; mk.importedCards = [card];
   await UI.boot.find((f) => f.name === "loadCards")();
@@ -223,7 +223,7 @@ test("hfRepoOf reads only Hugging Face links with valid names", () => {
 test("Settings › Privacy: the Pirate Face row, only on a click, never in a private deployment", async () => {
   S.settingsOpen = true; S.prefTab = "privacy";
   let p = plain(str(UI.settingsSheet()));
-  assert.match(p, /<b style="font-weight:500">Pirate Face lookups<\/b><\/td><td class="mono sm">pirateface\.co<\/td><td class="sm sub"><span class="setline">Only on a click\. pirateface\.co learns this computer has those files\. <button class="lnk setmore"[^>]*>More[\s\S]*?<\/button><\/span><div class="setfull" id="[^"]+" hidden>Only when you press Look it up on Pirate Face or Check with Pirate Face in a model's details: the SHA-256 fingerprints of that model's files and, for a lookup, the names of the repositories Pirate Face lists them under\. pirateface\.co learns that this computer has those files\. Never your questions, your name or the files themselves\. The seed and download commands the app shows contact nothing until you run them yourself\.<\/div><\/td><td class="act"><span class="pill ">On a click<\/span>/);
+  assert.match(p, /<b style="font-weight:500">Pirate Face lookups<\/b><\/td><td class="mono sm">pirateface\.co<\/td><td class="sm sub"><span class="setline">Only on a click\. pirateface\.co learns this device has those files\. <button class="lnk setmore"[^>]*>More[\s\S]*?<\/button><\/span><div class="setfull" id="[^"]+" hidden>Only when you press Look it up on Pirate Face or Check with Pirate Face in a model's details: the SHA-256 fingerprints of that model's files and, for a lookup, the names of the repositories Pirate Face lists them under\. pirateface\.co learns that this device has those files\. Never your questions, your name or the files themselves\. The seed and download commands the app shows contact nothing until you run them yourself\.<\/div><\/td><td class="act"><span class="pill ">On a click<\/span>/);
   mk.saved = { ...mk.saved, public_network: false }; await live.refreshState();
   p = plain(str(UI.settingsSheet()));
   assert.match(p, /Pirate Face lookups<\/b><\/td><td class="mono sm">pirateface\.co<\/td><td class="sm sub">Never in a private deployment\.<\/td><td class="act"><span class="pill ">Off<\/span>/);

@@ -49,7 +49,7 @@ test("the words: a range that is always true, and per computer what it costs now
   assert.equal(F.rateNow("qwen2.5:7b", null), "2.5 now, 10 once trusted");
   assert.equal(F.rateNow("qwen2.5:7b", "A1-reputation-redundant"), "10");
   assert.equal(F.rateNow("tinyllama:latest", null), "2.5");
-  assert.match(F.rateWhy("qwen2.5:7b"), /2\.5 credits while your app is still checking the computer that answers, and 10 once your app trusts it/);
+  assert.match(F.rateWhy("qwen2.5:7b"), /2\.5 credits while your app is still checking the peer that answers, and 10 once your app trusts it/);
   assert.match(F.rateWhy("llama3.3:70b"), /verified[^.]*up to 75/);
   assert.match(F.CREDITS_NOTE, /not money/);
   assert.doesNotMatch(F.CREDITS_NOTE, /4× a prompt|×4 on top/);
@@ -77,7 +77,7 @@ test("Models: the list and tiles show the range, under a column named for it", (
   assert.match(page, />Credits a token<\/th>/);
   assert.doesNotMatch(page, /Credit weight|credits ×/);
   assert.match(page, />2\.5 to 10<\/td>/, "qwen2.5:7b is ×4: 2.5 to 10");
-  assert.match(page, /<th class="n" title="[^"]*still checking the computer that answers[^"]*once your app trusts it[^"]*">Credits a token/);
+  assert.match(page, /<th class="n" title="[^"]*still checking the peer that answers[^"]*once your app trusts it[^"]*">Credits a token/);
   assert.match(page, />Fewest credits</);
   S.mf.view = "tiles";
   page = draw(UI.screens.models);
@@ -93,7 +93,7 @@ test("Model details: the range in Facts, and what each computer costs now from t
   // qwen2.5:7b: one computer, new to this app (A0).
   let d = drawer("model", "qwen2.5:7b");
   assert.doesNotMatch(d, /×4 on top|Credit weight/);
-  assert.match(d, /<dt>Credits<\/dt><dd[^>]*>2\.5 credits a token while your app is still checking the computer that answers, up to 10 once your app trusts it, by the size its name states\.<\/dd>/);
+  assert.match(d, /<dt>Credits<\/dt><dd[^>]*>2\.5 credits a token while your app is still checking the peer that answers, up to 10 once your app trusts it, by the size its name states\.<\/dd>/);
   assert.match(d, />Credits a token: 2\.5 now, 10 once trusted</);
   // The same computer once trusted: 10.
   const rep = ST.snap.economy.reputation.find((r) => r.openhydra_peer_id === "oh_gpu3");
@@ -110,8 +110,8 @@ test("Model details: the range in Facts, and what each computer costs now from t
   try { assert.match(drawer("model", "qwen2.5:7b"), /2\.5 now, 10 once trusted/); } finally { ST.snap.economy.reputation = rows; }
   // Still four columns.
   assert.equal((d.match(/<th[ >]/g) || []).length, 4);
-  // A ×1 model: 2.5 whichever computer answers.
-  assert.match(drawer("model", "tinyllama:latest"), /2\.5 credits a token, whichever computer answers/);
+  // A ×1 model: 2.5 whichever peer answers.
+  assert.match(drawer("model", "tinyllama:latest"), /2\.5 credits a token, whichever peer answers/);
 });
 
 test("Wallet › How credits work: a true table and both worked examples", () => {
@@ -119,8 +119,8 @@ test("Wallet › How credits work: a true table and both worked examples", () =>
   const page = draw(UI.screens.wallet);
   assert.doesNotMatch(page, /16,000 credits|four times as much/);
   assert.match(page, /not money, and nothing is bought with them/);
-  assert.match(page, /642 tokens with qwen3:8b counts 1,605 credits when a computer new to your app answers, and 6,420 when one your app trusts answers/);
-  assert.match(page, /<th class="n" title="A computer new to your app">New<\/th><th class="n" title="A computer your app trusts">Trusted<\/th>/);
+  assert.match(page, /642 tokens with qwen3:8b counts 1,605 credits when a peer new to your app answers, and 6,420 when one your app trusts answers/);
+  assert.match(page, /<th class="n" title="A peer new to your app">New<\/th><th class="n" title="A peer your app trusts">Trusted<\/th>/);
   assert.match(page, />Up to 12B<div class="xs dim mname">qwen3:8b<\/div><\/td><td class="n">2\.5<\/td><td class="n">10<\/td><td class="n">10<\/td>/);
   assert.match(page, />Up to 90B<div class="xs dim mname">llama3\.3:70b<\/div><\/td><td class="n">2\.5<\/td><td class="n">30<\/td><td class="n">75<\/td>/);
 });
@@ -129,10 +129,10 @@ test("Status bar, Share and help say only what is true", () => {
   S.screen = "home";
   const bar = draw(UI.parts.sbar);
   // The mock has shared before: the net figure, with a true tooltip.
-  assert.match(bar, /title="Tokens this computer served minus tokens it used\. Credits, shown in Wallet, are a count, not money\.">\+[\d,.k]+ tokens net<\/button>/);
+  assert.match(bar, /title="Tokens this device served minus tokens it used\. Credits, shown in Wallet, are a count, not money\.">\+[\d,.k]+ tokens net<\/button>/);
   // Before sharing, the item reads "No account. Free to use." with a tooltip that says when money moves.
   const shell = readFileSync(new URL("../ui/app/shell.js", import.meta.url), "utf8");
-  assert.match(shell, /"No account to make\. Chats cost no money unless you turn on payment channels in Wallet and use a computer that states a price\. [^"]*"\}">\$\{w\.everShared \? [^}]*\} tokens net` : "No account\. Free to use\."\}/);
+  assert.match(shell, /"No account to make\. Chats cost no money unless you turn on payment channels in Wallet and use a peer that states a price\. [^"]*"\}">\$\{w\.everShared \? [^}]*\} tokens net` : "No account\. Free to use\."\}/);
   assert.doesNotMatch(bar, /Free for small models|weigh them by model size/);
   const share = readFileSync(new URL("../ui/app/s-share.js", import.meta.url), "utf8");
   assert.doesNotMatch(share, /which pay for larger models/);

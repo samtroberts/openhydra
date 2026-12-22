@@ -206,8 +206,18 @@ pub fn build_swarm(
     // (a later change would apply to some of this swarm's parts and not others).
     crate::transport::freeze_network_settings();
 
+    // Hole-punch plan work item A: this node's own addresses, verified (unless switched off, when
+    // DCUtR keeps its own list as before). Its TCP transport notes each dial's real local socket in it.
+    let own_addrs = crate::punch::PunchSwitches::from_config(&crate::punch::config())
+        .address_book
+        .then(|| crate::own_addrs::register(peer_id));
+
+    // Hole-punch plan work item D: the TCP guard under libp2p-tcp (unless switched off, when the TCP
+    // transport is as before). The event loop finds it again by this node's id.
+    let tcp_guard = crate::tcp_guard::enabled(&crate::punch::config()).then(|| crate::tcp_guard::register(peer_id, crate::punch_retry::Os::this()));
+
     // Transport: TCP + Noise + Yamux
-    let tcp_transport = crate::transport::build_tcp_transport(&keypair)?;
+    let tcp_transport = crate::transport::build_tcp_transport_noting(&keypair, own_addrs.clone(), tcp_guard.clone())?;
 
     // Transport: QUIC (built-in TLS 1.3 + multiplexing, UDP-based)
     let quic_transport = crate::transport::build_quic_transport(&keypair, Some(opts.quic_close.clone()))?;
@@ -339,8 +349,21 @@ pub fn build_swarm(
     // *data* over the relay even while we remain a DHT client).
     kademlia.set_mode(Some(kad::Mode::Client));
 
-    // DCUtR (hole punching).
-    let dcutr = dcutr::Behaviour::new(peer_id);
+    // DCUtR (hole punching). With the address book, each hole-punch message's addresses are read from
+    // it when the message is built.
+    let mut dcutr = match &own_addrs {
+        Some(book) => dcutr::Behaviour::with_candidate_source(peer_id, book.clone() as Arc<dyn dcutr::CandidateSource>),
+        None => dcutr::Behaviour::new(peer_id),
+    };
+    // Work item C: with the retried procedure on, the node starts each exchange
+    // (`crate::punch_retry`); off, DCUtR starts one at once on each inbound relayed connection.
+    dcutr.oh_set_external_start(crate::punch_retry::enabled(&crate::punch::config()));
+    // TCP punch order (owner, 21 Dec 2026): the answering side's punch dials are named to the TCP guard,
+    // which decides there whether their TCP dial goes at once or after a short wait (`crate::tcp_guard`).
+    if let Some(g) = &tcp_guard {
+        let g = g.clone();
+        dcutr.oh_set_answer_dial_hook(Some(Arc::new(move |_peer, addrs: &[libp2p::Multiaddr]| g.with(|l, now| l.punch_targets(addrs, now)))));
+    }
 
     // AutoNAT (NAT type detection).
     //
@@ -510,10 +533,13 @@ pub fn build_swarm(
         kademlia,
         relay_client,
         relay_server,
-        dcutr,
+        dcutr: crate::ipv6_announce::V6Announce::new(dcutr),
         autonat_v2_client,
-        identify,
-        mdns,
+        // Work item F: of this device's IPv6 addresses, identify, mDNS and DCUtR's own list learn only
+        // those that may be announced (preferred global ones; temporary ones only with
+        // `--ipv6-temporary-only`; all with `--punch-ipv6 off`).
+        identify: crate::ipv6_announce::V6Announce::new(identify),
+        mdns: crate::ipv6_announce::V6Announce::new(mdns),
         grpc_proxy,
         registry_query,
         swarm_req,
@@ -542,6 +568,9 @@ pub fn build_swarm(
     } else {
         combined_transport
     };
+    // Work item C's tests only (feature `test-hooks`, never in a release build): the dial-fault hook.
+    #[cfg(feature = "test-hooks")]
+    let combined_transport = crate::punch_fault::FaultTransport::new(combined_transport, crate::punch_fault::register(peer_id)).boxed();
     let combined_transport = crate::transport::with_setup_timeouts(
         combined_transport,
         crate::transport::OUTBOUND_SETUP_TIMEOUT,
@@ -555,8 +584,11 @@ pub fn build_swarm(
     // remote peers to waste dial timeouts on our unreachable v6. "Don't
     // advertise what you can't serve" — mirrors the F-9 dial-side gating.
     let ipv6_capable = crate::event_loop::probe_ipv6_capable();
+    let ipv6_on = crate::ipv6_announce::switched_on();
     for addr in &opts.listen_addrs {
-        if !ipv6_capable && crate::event_loop::is_ipv6_multiaddr(addr) {
+        // Work item F: an IPv6 loopback listen address is never announced to anyone, so the gate
+        // does not need to hold it back (and a test on `::1` runs on a host without IPv6 routes).
+        if !ipv6_capable && crate::event_loop::is_ipv6_multiaddr(addr) && !(ipv6_on && is_v6_loopback(addr)) {
             tracing::info!(%addr, "F-9: skipping IPv6 listen addr (no working outbound IPv6)");
             continue;
         }
@@ -564,15 +596,96 @@ pub fn build_swarm(
             tracing::info!(%addr, "private network: not listening on QUIC (it can't carry the network key; see --private-network-quic)");
             continue;
         }
-        swarm.listen_on(addr.clone()).inspect_err(|e| crate::transport::note_taken(&addr, e))?;
+        if let Err(e) = swarm.listen_on(addr.clone()) {
+            // Work item F (P2 F.2.1): an IPv6 listen that fails while the same port is listened on
+            // over IPv4 (another program on `[::]:<port>`, IPv6 turned off by policy, a kernel
+            // without it) does not stop the node: IPv4 is the floor.
+            if ipv6_on && v4_twin_listened(addr, &opts.listen_addrs) {
+                let port = listen_port_of(addr).unwrap_or(0);
+                tracing::warn!(%addr, error = %e, "IPv6 listen on :{port} failed: {e}; this device is reachable over IPv4 only");
+                continue;
+            }
+            crate::transport::note_taken(addr, &e);
+            return Err(e.into());
+        }
     }
 
     Ok((swarm, peer_relay_leech))
 }
 
+/// Whether `addr` is an IPv6 loopback address (`/ip6/::1/…`).
+fn is_v6_loopback(addr: &Multiaddr) -> bool {
+    matches!(addr.iter().next(), Some(libp2p::multiaddr::Protocol::Ip6(ip)) if ip.is_loopback())
+}
+
+/// The port of a TCP or QUIC listen address.
+fn listen_port_of(addr: &Multiaddr) -> Option<u16> {
+    addr.iter().find_map(|p| match p {
+        libp2p::multiaddr::Protocol::Tcp(p) | libp2p::multiaddr::Protocol::Udp(p) => Some(p),
+        _ => None,
+    })
+}
+
+/// Whether `addr` is an IPv6 listen address and `all` holds an IPv4 one of the same transport and
+/// port (work item F: then a failure to listen on IPv6 is not fatal).
+fn v4_twin_listened(addr: &Multiaddr, all: &[Multiaddr]) -> bool {
+    use libp2p::multiaddr::Protocol;
+    let kind = |a: &Multiaddr| a.iter().skip(1).map(|p| match p {
+        Protocol::Tcp(p) => format!("tcp/{p}"),
+        Protocol::Udp(p) => format!("udp/{p}"),
+        Protocol::QuicV1 => "quic-v1".into(),
+        Protocol::Quic => "quic".into(),
+        other => other.tag().to_string(),
+    }).collect::<Vec<_>>();
+    matches!(addr.iter().next(), Some(Protocol::Ip6(_)))
+        && all.iter().any(|a| matches!(a.iter().next(), Some(Protocol::Ip4(_))) && kind(a) == kind(addr))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ipv6_listen_failure_is_not_fatal_beside_the_same_ipv4_port() {
+        let all: Vec<Multiaddr> = ["/ip4/0.0.0.0/tcp/4111", "/ip4/0.0.0.0/udp/4111/quic-v1", "/ip6/::/tcp/4111", "/ip6/::/udp/4111/quic-v1", "/ip6/::/tcp/4200"]
+            .iter()
+            .map(|a| a.parse().unwrap())
+            .collect();
+        assert!(v4_twin_listened(&all[2], &all));
+        assert!(v4_twin_listened(&all[3], &all));
+        assert!(!v4_twin_listened(&all[4], &all), "no IPv4 listen on 4200: fatal as before");
+        assert!(!v4_twin_listened(&all[0], &all), "an IPv4 failure stays fatal");
+        assert!(!v4_twin_listened(&"/ip6/::/udp/4111/quic-v1".parse().unwrap(), &all[..1]), "TCP only on IPv4: QUIC v6 is fatal as before");
+        assert_eq!(listen_port_of(&all[3]), Some(4111));
+        assert!(is_v6_loopback(&"/ip6/::1/tcp/1".parse().unwrap()) && !is_v6_loopback(&all[2]));
+    }
+
+    /// Work item F (P2 F.2.1): a node whose IPv6 port is taken by another program keeps running over
+    /// IPv4, and says so; its IPv4 port taken is still fatal.
+    #[tokio::test]
+    async fn a_taken_ipv6_port_leaves_the_node_up_on_ipv4() {
+        let Ok(holder) = std::net::TcpListener::bind("[::1]:0") else {
+            eprintln!("no IPv6 loopback on this host: skipped");
+            return;
+        };
+        let port = holder.local_addr().unwrap().port();
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+            eprintln!("port {port} is taken on IPv4 too: skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let id = crate::identity::Identity::load_or_create(&dir.path().join("k")).unwrap();
+        let opts = SwarmOptions {
+            listen_addrs: vec![format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap(), format!("/ip6/::1/tcp/{port}").parse().unwrap()],
+            enable_mdns: false,
+            ..Default::default()
+        };
+        let r = build_swarm(&id, opts);
+        if crate::ipv6_announce::switched_on() {
+            assert!(r.is_ok(), "{:?}", r.err().map(|e| e.to_string()));
+        }
+        drop(holder);
+    }
 
     #[test]
     fn only_our_gossip_topic_can_be_subscribed_to() {

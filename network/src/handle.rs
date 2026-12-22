@@ -537,6 +537,79 @@ impl NetworkHandle {
         self.cmd_tx.try_send(SwarmCommand::DialForTests { peer, addr }).map_err(|e| e.to_string())
     }
 
+    /// Hole-punch test hook (feature `test-hooks`: this crate's own tests only, never a release
+    /// build): offer `addr` in hole punches from now on, as if a peer had reported seeing this node
+    /// there: into DCUtR's own candidate list (used with the address book off) and into the address
+    /// book as a bootstrap's report from the listening socket, on a test connection that stays open.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn inject_punch_candidate_for_tests(&self, addr: &str) -> Result<(), String> {
+        let addr = addr.parse().map_err(|e| format!("{e}"))?;
+        self.cmd_tx.try_send(SwarmCommand::PunchTestHook(crate::punch::TestHook::Candidate(addr))).map_err(|e| e.to_string())
+    }
+
+    /// Hole-punch test hook (feature `test-hooks`): `addr` reported to the verified address book (work
+    /// item A) by an observer of `kind` from `socket`, on a test connection of its own that stays open
+    /// until [`NetworkHandle::close_punch_candidate_for_tests`]. (`inject_punch_candidate_for_tests`
+    /// is this with a bootstrap's report from the listening socket on `addr`'s port.)
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn inject_punch_candidate_from_for_tests(&self, addr: &str, kind: crate::own_addrs::ObserverKind, socket: crate::own_addrs::Socket) -> Result<(), String> {
+        let addr = addr.parse().map_err(|e| format!("{e}"))?;
+        self.cmd_tx.try_send(SwarmCommand::PunchTestHook(crate::punch::TestHook::CandidateFrom { addr, kind, socket })).map_err(|e| e.to_string())
+    }
+
+    /// Hole-punch test hook (feature `test-hooks`): close the test connections that reported `addr`
+    /// (its lifetime in the address book runs from now).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn close_punch_candidate_for_tests(&self, addr: &str) -> Result<(), String> {
+        let addr = addr.parse().map_err(|e| format!("{e}"))?;
+        self.cmd_tx.try_send(SwarmCommand::PunchTestHook(crate::punch::TestHook::CloseCandidate(addr))).map_err(|e| e.to_string())
+    }
+
+    /// Hole-punch test hook (feature `test-hooks`): ask for a fresh QUIC address now (work item B's
+    /// observation dial, under its rules and limits), as work item C's procedure does before a round.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn want_fresh_quic_for_tests(&self) -> Result<(), String> {
+        self.cmd_tx.try_send(SwarmCommand::PunchTestHook(crate::punch::TestHook::FreshQuic)).map_err(|e| e.to_string())
+    }
+
+    /// Hole-punch test hook (feature `test-hooks`): close this node's direct QUIC v4 connections other
+    /// than observation dials (work item B's tests: another open one can hold a confirmed address).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn close_quic_v4_connections_for_tests(&self) -> Result<(), String> {
+        self.cmd_tx.try_send(SwarmCommand::PunchTestHook(crate::punch::TestHook::CloseQuicV4)).map_err(|e| e.to_string())
+    }
+
+    /// Hole-punch test hook (feature `test-hooks`, work item E's tests): from now on, `bootstrap`'s
+    /// identify reports of this node's address carry `port` instead, before the address book and the
+    /// router kind see them (a router that gives that destination its own outside port, on loopback).
+    #[cfg(feature = "test-hooks")]
+    pub fn rewrite_bootstrap_observation_for_tests(&self, bootstrap: libp2p::PeerId, port: u16) -> Result<(), String> {
+        self.cmd_tx.try_send(SwarmCommand::PunchTestHook(crate::punch::TestHook::RouterRewrite { bootstrap, port })).map_err(|e| e.to_string())
+    }
+
+    /// Hole-punch test hook (feature `test-hooks`, work item C's tests; P3's dial-fault hook): every
+    /// direct dial to `peer` (with `None`: to every peer a relayed connection comes with from now on)
+    /// fails at once with `kind`, until `punches` punch outcomes with it were recorded.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fail_punch_dials_for_tests(&self, peer: Option<libp2p::PeerId>, punches: u32, kind: crate::punch_fault::FaultKind) -> Result<(), String> {
+        self.cmd_tx.try_send(SwarmCommand::PunchTestHook(crate::punch::TestHook::DialFault { peer, punches, kind })).map_err(|e| e.to_string())
+    }
+
+    /// Hole-punch test hook (feature `test-hooks`): the clock the punch records are stamped with, and
+    /// (work item A) the clock that drives the address book's ages and lifetimes (and work items B and
+    /// C: the observation dials' close and limits, the retried punch's waits).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_punch_clock_for_tests(&self, clock: std::sync::Arc<dyn crate::punch::Clock>) -> Result<(), String> {
+        self.cmd_tx.try_send(SwarmCommand::PunchTestHook(crate::punch::TestHook::Clock(clock))).map_err(|e| e.to_string())
+    }
+
     /// The distinct model ids this node currently knows about (PEX-learned / discovered
     /// providers). Empty until gossip/discovery has populated the cache. Powers the
     /// gateway's `GET /v1/models`.

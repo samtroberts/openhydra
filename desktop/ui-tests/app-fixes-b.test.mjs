@@ -66,7 +66,7 @@ test("B2: a share held by “not while I'm using this computer” says so, and c
   assert.ok(t && t.act === "shareInUseToo", JSON.stringify(S.toasts));
   S.modal = null;
   const page = share();
-  assert.match(page, /Sharing is paused while you use this computer/, "the Overview names the rule");
+  assert.match(page, /Sharing is paused while you use this device/, "the Overview names the rule");
   assert.doesNotMatch(page, /paused by a rule/);
   assert.match(page, /data-act="shareInUseToo"/);
   await UI.acts.shareInUseToo();
@@ -81,14 +81,15 @@ test("B3: a pause made while a rule holds is shown, with Resume, here and in the
   let sh = live.sharing();
   assert.equal(sh.state, "paused");
   assert.equal(sh.hold, "in_use");
-  assert.match(sh.long, /^Paused until \d\d:\d\d · also paused while you use this computer/);
+  // A one-hour pause made after 23:00 ends tomorrow, and says so (20 Dec: this failed only late in the evening).
+  assert.match(sh.long, /^Paused until (tomorrow at )?\d\d:\d\d · also paused while you use this device/);
   let page = share();
-  assert.match(page, /Sharing is paused until \d\d:\d\d/);
-  assert.match(page, /also paused while you use this computer/);
+  assert.match(page, /Sharing is paused until (tomorrow at )?\d\d:\d\d/);
+  assert.match(page, /also paused while you use this device/);
   assert.match(page, /data-act="shareResume"/);
   const menu = draw(UI.pops.sharemenu);
   assert.match(menu, /Resume sharing/);
-  assert.match(menu, /also paused while you use this computer/);
+  assert.match(menu, /also paused while you use this device/);
   // Until resumed: the gate doesn't say, the app's record does.
   S.pauseSel = "manual"; await UI.acts.sharePause("sel"); await reread();
   sh = live.sharing();
@@ -179,7 +180,7 @@ test("B10, B11: Engines — no “can be started for you” beside Running; a ba
   assert.match(S.custErr, /starts with http:\/\/ or https:\/\//);
   const dlg = modal("enginecustom");
   assert.match(dlg, /value="not a url"/, "what was typed is kept");
-  assert.match(dlg, /isn(&#39;|')t an address this computer can use/);
+  assert.match(dlg, /isn(&#39;|')t an address this device can use/);
   assert.deepEqual(clone(mk.saved || {}), saved, "nothing saved");
   assert.ok(!S.toasts.some((t) => /Save failed/.test(t.msg)));
   S.custEngine = "http://user:pw@127.0.0.1:8000";

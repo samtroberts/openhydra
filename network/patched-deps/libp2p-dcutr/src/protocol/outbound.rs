@@ -24,15 +24,21 @@ use asynchronous_codec::Framed;
 use futures::prelude::*;
 use futures_timer::Delay;
 use libp2p_core::{multiaddr::Protocol, Multiaddr};
+#[allow(unused_imports)] // the doc link
 use libp2p_swarm::Stream;
 use std::io;
 use thiserror::Error;
 use web_time::Instant;
 
-pub(crate) async fn handshake(
-    stream: Stream,
+/// OpenHydra patch (20 Dec 2026, work item A): any stream (the handler's is a [`Stream`]; the tests
+/// use an in-memory one). The caller reads `candidates` as it calls this, when the stream is up.
+pub(crate) async fn handshake<S>(
+    stream: S,
     candidates: Vec<Multiaddr>,
-) -> Result<(Vec<Multiaddr>, std::time::Duration), Error> {
+) -> Result<(Vec<Multiaddr>, std::time::Duration), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut stream = Framed::new(
         stream,
         quick_protobuf_codec::Codec::new(super::MAX_MESSAGE_SIZE_BYTES),

@@ -16,7 +16,7 @@ const cards = await import("../ui/app/s-cards.js");
 const { call } = await import("../ui/bridge.js");
 const mk = globalThis.__ohMock;
 const OWN = "5a1f".repeat(16);
-mk.swarms = [{ swarm_public_key: OWN, fingerprint: "5A1F", label: "Roberts family", role: "owner", created_at: 0, members: [], member_count: 0, pending: [], catalogue: [], catalogue_version: 0, proposed_models: [], advertised: [] }];
+mk.swarms = [{ swarm_public_key: OWN, fingerprint: "5A1F", label: "Family", role: "owner", created_at: 0, members: [], member_count: 0, pending: [], catalogue: [], catalogue_version: 0, proposed_models: [], advertised: [] }];
 for (const f of UI.boot || []) await f();
 await call("start_gateway");
 await live.refreshState(); await live.refreshEngines(); await live.refreshPolicy(); await live.refreshStatus();
@@ -79,7 +79,7 @@ test("a card that works as a key says so, in every share; the others don't", asy
 });
 
 test("X still fits: the longer message stays under 280 for an ordinary group name, and a too-long one is still refused", () => {
-  for (const group of [null, "Roberts family"]) assert.ok(cards.shareTarget("x", { name: "qwen2.5:0.5b", link: "https://openhydra.co/card#x", group }).url, String(group));
+  for (const group of [null, "Family"]) assert.ok(cards.shareTarget("x", { name: "qwen2.5:0.5b", link: "https://openhydra.co/card#x", group }).url, String(group));
   assert.ok(cards.shareTarget("x", { name: "m", link: "L", group: "g".repeat(200) }).why);
 });
 

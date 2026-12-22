@@ -238,7 +238,10 @@ struct RelayDialBackoff {
     why: &'static str,
 }
 
-/// How often a bootstrap may be re-dialled from a new port after an address-in-use refusal.
+/// How often a bootstrap may be re-dialled from a new port after an address-in-use refusal, unless
+/// a connection to it came up since (20 Dec, Windows: an idle node's pull redialled from a new port
+/// and connected; waking seconds later, its dial from the listen port met the same TIME_WAIT, and
+/// the redial was held back for 30 s).
 const IN_USE_REDIAL_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Peers in relayed-dial back-off at most (a back-off is dropped when it expires, on the reaper tick).
@@ -293,6 +296,17 @@ fn dial_ended_unreachable(
     none_left && !connected
 }
 
+/// Q3a (RESTART-RESTORE-1222, 22 Dec 2026): whether the 15 s bootstrap retry passes over `peer` because
+/// a dial of this node's to it is in flight. On a wake the wake's redial goes out and, on the first
+/// loop pass after it, the retry (its deadline ran out while idle; the home not connected yet) dialled
+/// the home again: two connections, the second from a new port, which nothing closed. Only with work
+/// item D on (`d_clock`: D's clock); with `--punch-tcp-repair off` or `--punch-legacy` the retry is
+/// today's, race included (the kill switch's contract). A connected bootstrap is passed over already
+/// ("already direct"). The marks end on every way a dial ends, and by age at the latest.
+fn retry_skips_dialling(d_clock: Option<u64>, marks: &mut crate::listen_port::BootstrapDialMarks, peer: &PeerId) -> bool {
+    d_clock.is_some_and(|now| marks.in_flight(peer, now))
+}
+
 /// A dial to a bootstrap whose connection is closed if it turns out to be a second one to that
 /// bootstrap (`LoopState::bootstrap_dial_ids`): noted only once the dial went out. One refused
 /// before it started (`Err`: its peer condition, the idle gate) never brings a connection, so its id
@@ -308,6 +322,21 @@ fn dial_bootstrap<B: libp2p::swarm::NetworkBehaviour>(
     swarm.dial_tracked(dials, opts)?;
     ids.insert(id);
     Ok(())
+}
+
+/// [`dial_bootstrap`], and with work item D on its "in flight" mark for the 15 s retry (Q3a).
+fn dial_bootstrap_marked(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, opts: libp2p::swarm::dial_opts::DialOpts) -> Result<(), libp2p::swarm::DialError> {
+    let (peer, conn) = (opts.get_peer_id(), opts.connection_id());
+    dial_bootstrap(swarm, &mut state.dials_in_flight, &mut state.bootstrap_dial_ids, opts)?;
+    if let (Some(peer), Some(now)) = (peer, d_now(state)) {
+        state.bootstrap_dial_marks.dialled(peer, conn, now);
+    }
+    Ok(())
+}
+
+/// Work item D's clock (ms), when D is on.
+fn d_now(state: &LoopState) -> Option<u64> {
+    state.tcp_guard.as_ref().map(|g| g.with(|_, now| now))
 }
 
 /// Fail the forwards queued for `peer` (its dial failed and nothing else can reach it); keep the rest.
@@ -725,6 +754,11 @@ pub enum SwarmCommand {
     /// Tests only: connect to `peer` at `addr`.
     #[doc(hidden)]
     DialForTests { peer: PeerId, addr: Multiaddr },
+    /// Tests only, and only in builds with the `test-hooks` feature (this crate's own tests): the
+    /// hole-punch test hooks ([`crate::punch::TestHook`]).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    PunchTestHook(crate::punch::TestHook),
     /// Graceful shutdown.
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -983,6 +1017,52 @@ struct LoopState {
     /// DCUtR hole punch counters.
     dcutr_successes: u64,
     dcutr_failures: u64,
+    /// Hole-punch outcomes, both sides', for the status's `punch` block (hole-punch plan, work item G,
+    /// 20 Dec 2026).
+    punch: crate::punch::PunchBook,
+    /// This node's own outside addresses, verified (hole-punch plan, work item A); shared with DCUtR
+    /// and the TCP transport. `None` with `--punch-address-book off` (DCUtR keeps its own list).
+    own_addrs: Option<Arc<crate::own_addrs::OwnAddrs>>,
+    /// Work item B (hole-punch plan): the observation dials, a fresh QUIC v4 address before a punch.
+    /// `None` with `--punch-fresh-quic off`, `--punch-legacy` or the address book off.
+    observe: Option<crate::observe_dial::ObserveDials>,
+    /// Hole-punch plan work item E: the router kind, measured from the bootstraps' reports in the
+    /// address book (`None` with it off).
+    router: Option<crate::router_kind::RouterKind>,
+    /// Work item E's test hook: one bootstrap's reports of this node rewritten to another port.
+    #[cfg(feature = "test-hooks")]
+    router_rewrite: Vec<(PeerId, u16)>,
+    /// Work item B: each bootstrap's QUIC v4 address, from its identify, on the IP this node reaches
+    /// it at ([`crate::observe_dial::target_addr`]).
+    observe_targets: HashMap<PeerId, Multiaddr>,
+    /// Work item C (hole-punch plan): the punch as a retried procedure per peer. `None` with
+    /// `--punch-retry off`, `--punch-legacy` or the address book off (DCUtR then starts an exchange at
+    /// once on each inbound relayed connection, as before).
+    retry: Option<crate::punch_retry::Procedures>,
+    /// Work item C (owner's follow-up on empty rounds): whether the address book had something live to
+    /// offer at the last look while a peer was paused after empty rounds (`None`: no such pause).
+    retry_book_live: Option<bool>,
+    /// Work item D: the TCP guard `build_swarm` made for this node (`None` with D off), the home
+    /// bootstrap's connection from the listening port, the TCP dials to bootstraps (connection → peer),
+    /// and a sharing node's reservation being moved off a closed duplicate (relay, mark until, closed at).
+    tcp_guard: Option<std::sync::Arc<crate::tcp_guard::TcpGuard>>,
+    tcp_home: Option<crate::listen_port::HomeRepair>,
+    /// Q3a (22 Dec, with D on): this node's bootstrap dials in flight, for the 15 s retry.
+    bootstrap_dial_marks: crate::listen_port::BootstrapDialMarks,
+    tcp_bootstrap_dials: HashMap<libp2p::swarm::ConnectionId, PeerId>,
+    /// One home connection (22 Dec, with D on): this node's own direct QUIC connections to bootstraps.
+    quic_bootstrap_dials: HashMap<libp2p::swarm::ConnectionId, PeerId>,
+    tcp_reserve_again: Option<(PeerId, std::time::Instant, std::time::Instant)>,
+    tcp_reserve_gap: Option<(PeerId, std::time::Instant)>,
+    /// Work item D, one home connection (22 Dec): the reservation listener asked over the home's TCP
+    /// connection while its QUIC one is still open (listener, relay, accepted yet).
+    tcp_quic_move: Option<(libp2p::core::transport::ListenerId, PeerId, bool)>,
+    /// Work item C, consumer-side extra 1 (`--punch-hold-relay-dial`): relayed dials held for a fresh
+    /// QUIC address, with the observation dial they wait for and the latest moment they go.
+    held_relay_dials: Vec<HeldRelayDial>,
+    /// Work item C, consumer-side extra 2 (`--punch-retry-circuit`): the extra circuits' dials, whose
+    /// failure is no failure of the peer's requests.
+    retry_circuit_dials: HashMap<libp2p::swarm::ConnectionId, PeerId>,
     /// Tier-2 connection reversal (off unless `NodeConfig.enable_connection_reversal`).
     enable_connection_reversal: bool,
     /// `--no-openhydra-relays` ([`crate::relay::disable_openhydra_relays`]): never reserve on
@@ -1601,6 +1681,25 @@ impl LoopState {
             quic_dup_close_deadline: HashMap::new(),
             dcutr_successes: 0,
             dcutr_failures: 0,
+            punch: crate::punch::PunchBook::default(),
+            own_addrs: None,
+            observe: None,
+            router: None,
+            #[cfg(feature = "test-hooks")]
+            router_rewrite: Vec::new(),
+            observe_targets: HashMap::new(),
+            retry: None,
+            retry_book_live: None,
+            tcp_guard: None,
+            tcp_home: None,
+            bootstrap_dial_marks: Default::default(),
+            tcp_bootstrap_dials: HashMap::new(),
+            quic_bootstrap_dials: HashMap::new(),
+            tcp_reserve_again: None,
+            tcp_reserve_gap: None,
+            tcp_quic_move: None,
+            held_relay_dials: Vec::new(),
+            retry_circuit_dials: HashMap::new(),
             enable_connection_reversal: false,
             no_openhydra_relays: false,
             reversal_attempts: HashMap::new(),
@@ -1788,6 +1887,40 @@ pub async fn run_event_loop(
         info!(?remembered, "phase 3: holding the nearest bootstrap");
     }
     state.peer_rtts = peer_rtts;
+    // Hole-punch plan work item A: the address book `build_swarm` made for this node (if it is on).
+    state.own_addrs = crate::own_addrs::registered(swarm.local_peer_id());
+    if let Some(book) = &state.own_addrs {
+        let public = on_public_network(&state);
+        book.with(|b, _| b.set_public_network(public));
+        info!(public, "hole punch: offering addresses from the verified address book");
+        // Work item B feeds that book.
+        if crate::observe_dial::enabled(&crate::punch::config()) {
+            state.observe = Some(crate::observe_dial::ObserveDials::new());
+            info!("hole punch: a fresh QUIC address before each punch (observation dials, at most 4 a minute, 24 an hour)");
+        }
+        // Work item E reads it.
+        if crate::router_kind::enabled(&crate::punch::config()) {
+            state.router = Some(crate::router_kind::RouterKind::new());
+            info!("hole punch: measuring the router kind from what two or more bootstraps see (acted on only when two measurements agree)");
+        }
+        // Work item C reads it (`build_swarm` switched DCUtR's own start off to match).
+        if crate::punch_retry::enabled(&crate::punch::config()) {
+            let sw = crate::punch::PunchSwitches::from_config(&crate::punch::config());
+            let seed = rand::random::<u64>();
+            state.retry = Some(crate::punch_retry::Procedures::new(
+                seed,
+                crate::punch_retry::Os::this(),
+                crate::punch_retry::Extras { hold_relay_dial: sw.hold_relay_dial, retry_circuit: sw.retry_circuit },
+            ));
+            info!(hold_relay_dial = sw.hold_relay_dial, retry_circuit = sw.retry_circuit, "hole punch: a failed punch is tried again on the same relayed connection");
+        }
+    }
+    // Hole-punch plan work item D: the TCP guard `build_swarm` put under libp2p-tcp (if it is on).
+    state.tcp_guard = crate::tcp_guard::registered(swarm.local_peer_id());
+    if state.tcp_guard.is_some() {
+        state.tcp_home = Some(crate::listen_port::HomeRepair::with_seed(rand::random::<u64>()));
+        info!("hole punch: TCP repairs on (punch dials from the listening port only; the home connection kept on it)");
+    }
     // Cover the startup window with the rebootstrap cooldown: the inline startup
     // sequence below IS a bootstrap, so a reactive trigger from the initial
     // NewListenAddr burst must not immediately re-run it.
@@ -1833,7 +1966,7 @@ pub async fn run_event_loop(
         info!(%peer_id, %dial_addr, "bootstrap_dial: explicitly dialing bootstrap peer");
         let opts = bootstrap_dial_opts(*peer_id, addr);
         arm_bootstrap_fallback(&mut state, *peer_id);
-        if let Err(e) = dial_bootstrap(&mut swarm, &mut state.dials_in_flight, &mut state.bootstrap_dial_ids, opts) {
+        if let Err(e) = dial_bootstrap_marked(&mut swarm, &mut state, opts) {
             warn!(%peer_id, %dial_addr, %e, "bootstrap_dial: failed");
         }
     }
@@ -1959,7 +2092,10 @@ pub async fn run_event_loop(
             bootstrap_retry_count += 1;
             bootstrap_retry_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
             let mut all_connected = true;
-            let held = state.hold.held(hold_count(&state), std::time::Instant::now());
+            let held = held_bootstraps(&state, std::time::Instant::now());
+            // (Q3a's marks end with their dials and by age, not when Phase 3's home moves: 22 Dec,
+            // `ss-k3-k0`; see `BootstrapDialMarks`.)
+            let d_clock = d_now(&state);
             for (peer_id, addr) in &non_relay_bootstrap {
                 let already_direct = state.peer_connections.get(peer_id)
                     .map_or(false, |info| info.has_direct());
@@ -1968,6 +2104,12 @@ pub async fn run_event_loop(
                     continue;
                 }
                 all_connected = false;
+                // Q3a (22 Dec 2026, under work item D's switch): not while a dial of this node's to it
+                // is in flight (a wake's redial a moment ago), so a wake never dials its home twice.
+                if retry_skips_dialling(d_clock, &mut state.bootstrap_dial_marks, peer_id) {
+                    debug!(%peer_id, "bootstrap_retry: a dial to it is in flight; not dialled again");
+                    continue;
+                }
                 let dial_addr = addr.clone().with(libp2p::multiaddr::Protocol::P2p(*peer_id));
                 info!(
                     %peer_id, %dial_addr,
@@ -1975,8 +2117,15 @@ pub async fn run_event_loop(
                     max = MAX_BOOTSTRAP_RETRIES,
                     "bootstrap_retry: re-dialing (not yet direct)"
                 );
-                if let Err(e) = swarm.dial_tracked(&mut state.dials_in_flight, dial_addr.clone()) {
-                    warn!(%peer_id, %e, "bootstrap_retry: dial failed");
+                let retry_dial: libp2p::swarm::dial_opts::DialOpts = dial_addr.clone().into();
+                let retry_conn = retry_dial.connection_id();
+                match swarm.dial_tracked(&mut state.dials_in_flight, retry_dial) {
+                    Ok(()) => {
+                        if let Some(now) = d_clock {
+                            state.bootstrap_dial_marks.dialled(*peer_id, retry_conn, now);
+                        }
+                    }
+                    Err(e) => warn!(%peer_id, %e, "bootstrap_retry: dial failed"),
                 }
             }
             // Reset counter when all bootstrap peers are connected.
@@ -2004,7 +2153,7 @@ pub async fn run_event_loop(
                     .allocate_new_port()
                     .build();
                 arm_bootstrap_fallback(&mut state, peer_id);
-                if let Err(e) = dial_bootstrap(&mut swarm, &mut state.dials_in_flight, &mut state.bootstrap_dial_ids, opts) {
+                if let Err(e) = dial_bootstrap_marked(&mut swarm, &mut state, opts) {
                     debug!(%peer_id, %addr, %e, "bootstrap_dial: not dialled");
                 }
             }
@@ -2191,13 +2340,49 @@ pub async fn run_event_loop(
                         // deployment never uses them), and every server this node uses: whose word
                         // on this node's observed address counts as a server's.
                         let openhydra_servers: Vec<PeerId> = if on_public_network(&state) { crate::relay::bootstrap_relay_peer_ids() } else { Vec::new() };
-                        let mut server_ids: Vec<PeerId> = crate::on_demand::distinct_bootstraps(&state.bootstrap_peers);
-                        server_ids.extend(crate::relay::relay_peer_ids(&state.relays));
-                        server_ids.extend(openhydra_servers.iter().copied());
+                        let server_ids = observation_servers(&state);
                         let observed_addr = state.observed.pick(&server_ids);
                         let snapshot = StatusSnapshot {
                             openhydra_servers: openhydra_servers.iter().map(|p| p.to_base58()).collect(),
                             observed_addr,
+                            punch: {
+                                let mut p = match &state.own_addrs {
+                                    Some(book) => {
+                                        let (offers, total, withheld) = book.with(|b, now| b.status(now));
+                                        state.punch.status_from_book(offers, total, withheld, crate::punch::PunchSwitches::from_config(&crate::punch::config()))
+                                    }
+                                    None => state.punch.status(
+                                        &swarm.behaviour().dcutr.oh_candidates(),
+                                        crate::punch::PunchSwitches::from_config(&crate::punch::config()),
+                                    ),
+                                };
+                                // Work item B: the observation dials and why each was made or not.
+                                if let (Some(book), Some(o)) = (&state.own_addrs, state.observe.as_mut()) {
+                                    let (held, now) = book.with(|b, now| (b.confirmed_live_quic_v4(now).is_some(), now));
+                                    p.fresh_quic = Some(o.status(held, now));
+                                }
+                                // Work item C: each procedure, and each punch's next try as it stands now.
+                                if let Some(r) = state.retry.as_ref() {
+                                    let now = retry_now(&state);
+                                    p.retry = Some(r.status(now));
+                                    for e in p.peers.iter_mut() {
+                                        let next = e.peer_id.parse::<PeerId>().ok().and_then(|id| r.next_for(&id, now));
+                                        if let Some(n) = next {
+                                            e.next_try_in_s = n.in_s();
+                                            e.next_try_why = Some(n.why.as_str().to_string());
+                                        }
+                                    }
+                                }
+                                // Work item D: the home connection from the listening port, the guard.
+                                p.tcp_repair = tcp_repair_status(&swarm, &state);
+                                // Work item E: the router kind.
+                                if let Some(rk) = state.router.as_ref() {
+                                    p.router = rk.status(retry_now(&state));
+                                }
+                                // Work item F: which IPv6 addresses of this device are announced.
+                                p.ipv6 = crate::ipv6_announce::status(swarm.listeners());
+                                p
+                            },
                             on_demand: crate::types::OnDemandStatus {
                                 mode: format!("{:?}", state.consumer_mode).to_lowercase(),
                                 idle: state.idle_gate.is_idle(),
@@ -2541,6 +2726,67 @@ pub async fn run_event_loop(
                             debug!(%peer, %e, "test dial not started");
                         }
                     }
+                    #[cfg(feature = "test-hooks")]
+                    Some(SwarmCommand::PunchTestHook(hook)) => match hook {
+                        // Into DCUtR's candidate list, as if identify had reported it.
+                        crate::punch::TestHook::Candidate(addr) => {
+                            use libp2p::swarm::NetworkBehaviour as _;
+                            swarm.behaviour_mut().dcutr.on_swarm_event(libp2p::swarm::FromSwarm::NewExternalAddrCandidate(
+                                libp2p::swarm::NewExternalAddrCandidate { addr: &addr },
+                            ));
+                            // And into the address book, as a bootstrap's report from the listening socket.
+                            let port = crate::own_addrs::parse(&addr).map(|p| p.port).unwrap_or(0);
+                            test_candidate(&state, &addr, crate::own_addrs::ObserverKind::Bootstrap, crate::own_addrs::Socket::Listening(port));
+                        }
+                        crate::punch::TestHook::CandidateFrom { addr, kind, socket } => test_candidate(&state, &addr, kind, socket),
+                        crate::punch::TestHook::CloseCandidate(addr) => {
+                            if let Some(book) = &state.own_addrs {
+                                book.with(|b, now| b.close_test_observation(&addr, now));
+                            }
+                        }
+                        crate::punch::TestHook::FreshQuic => {
+                            want_fresh_quic(&mut swarm, &mut state, crate::observe_dial::Trigger::Procedure, None);
+                        }
+                        crate::punch::TestHook::CloseQuicV4 => {
+                            let ids: Vec<libp2p::swarm::ConnectionId> = state
+                                .conn_remote_addrs
+                                .iter()
+                                .filter(|(id, (_, a, _))| {
+                                    crate::own_addrs::parse(a).is_some_and(|p| p.transport == crate::own_addrs::Transport::Quic && p.family == crate::own_addrs::Family::V4)
+                                        && !state.observe.as_ref().is_some_and(|o| o.is_ours(id))
+                                })
+                                .map(|(id, _)| *id)
+                                .collect();
+                            for id in ids {
+                                state.idle_closed.insert(id);
+                                swarm.close_connection(id);
+                            }
+                        }
+                        crate::punch::TestHook::RouterRewrite { bootstrap, port } => {
+                            state.router_rewrite.retain(|(b, _)| *b != bootstrap);
+                            state.router_rewrite.push((bootstrap, port));
+                        }
+                        crate::punch::TestHook::DialFault { peer, punches, kind } => {
+                            if let Some(f) = crate::punch_fault::registered(swarm.local_peer_id()) {
+                                f.arm(peer, punches, kind);
+                            }
+                        }
+                        crate::punch::TestHook::Clock(clock) => {
+                            if let Some(book) = &state.own_addrs {
+                                let before = book.with(|_, now| now) as i64;
+                                book.set_clock(clock.clone());
+                                // Work item E's times move with the book's (reports carry the book's times).
+                                let after = book.with(|_, now| now) as i64;
+                                if let Some(r) = state.router.as_mut() {
+                                    r.shift_time(after - before);
+                                }
+                            }
+                            if let Some(g) = &state.tcp_guard {
+                                g.set_clock(clock.clone());
+                            }
+                            state.punch.set_clock(clock)
+                        }
+                    },
                     // Phase 4.1: Graceful shutdown — publish PEER_DEPARTED
                     // gossip and remove self from Kademlia before exiting.
                     Some(SwarmCommand::Shutdown { reply }) => {
@@ -2827,6 +3073,7 @@ pub async fn run_event_loop(
                     let restored_global = missing.iter().any(is_globally_reachable_addr);
                     for addr in missing {
                         info!(%addr, "R-DHT-4: re-asserting UPnP external addr (AutoNAT not Private)");
+                        own_addr_confirmed(&state, &addr, crate::own_addrs::ObserverKind::PortMapping);
                         swarm.add_external_address(addr);
                     }
                     // Audit fix: under R-DHT-2 explicit Kad mode, re-adding an
@@ -2845,6 +3092,11 @@ pub async fn run_event_loop(
             // the reactive ExpiredListenAddr / ListenerClosed handlers.
             // F-5: drive any due relay-RESERVATION retries (re-listen on
             // circuits whose reservation was lost).
+            // Work item C, extra 1 (off by default): a relayed dial held for a fresh QUIC address goes
+            // out when its wait (≤300 ms) is over, more precisely than the 250 ms ticker.
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_held_relay_dial(&state).unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(3600)))), if !state.held_relay_dials.is_empty() => {
+                drive_held_relay_dials(&mut swarm, &mut state);
+            }
             _ = relay_retry_ticker.tick() => {
                 drive_reservation_retries(&mut swarm, &mut state);
                 drive_reservation_reannounce(&mut state, std::time::Instant::now());
@@ -2853,6 +3105,8 @@ pub async fn run_event_loop(
                 drive_clock_check(&mut swarm, &mut state);
                 drive_snapshot(&mut swarm, &mut state);
                 drive_relay_v6_quic_closes(&mut swarm, &mut state);
+                drive_observe_closes(&mut swarm, &mut state);
+                drive_retry(&mut swarm, &mut state);
                 prune_refusals(&mut state, std::time::Instant::now());
                 sweep_held_failures(&mut state, std::time::Instant::now());
                 // Resends waiting for a connection they can go on (`resend_path_ready`): a new
@@ -2869,6 +3123,7 @@ pub async fn run_event_loop(
             _ = heal_ticker.tick() => {
                 drive_on_demand(&mut swarm, &mut state, std::time::Instant::now());
                 drive_heal(&mut swarm, &mut state);
+                drive_tcp_home(&mut swarm, &mut state);
                 drive_lan_dials(&mut swarm, &mut state);
                 // Private swarms: uploads waiting out a bootstrap's "come back later".
                 swarm_ops::tick(&mut swarm, &mut state);
@@ -2883,6 +3138,7 @@ pub async fn run_event_loop(
             Some(addr) = pcp_candidate_rx.recv() => {
                 if !state.external_addrs.iter().any(|a| a == &addr) {
                     info!(%addr, "pcp: adding confirmed external v6 addr (AutoNAT will verify)");
+                    own_addr_confirmed(&state, &addr, crate::own_addrs::ObserverKind::PortMapping);
                     swarm.add_external_address(addr.clone());
                     state.external_addrs.push(addr);
                 }
@@ -2947,7 +3203,7 @@ fn reannounce_for_bootstrap(state: &mut LoopState, peer: &PeerId, now: std::time
     }
     // Only one this node holds (with the rule on): a short-lived extra (a Kademlia dial, closed again
     // 20 s later) would make it announce network-wide every few seconds (review 1 Dec).
-    if state.hold.enabled && !state.hold.held(hold_count(state), now).contains(peer) {
+    if state.hold.enabled && !held_bootstraps(state, now).contains(peer) {
         return false;
     }
     if state.reannounced_for_bootstrap_at.is_some_and(|t| now.saturating_duration_since(t) < REANNOUNCE_FOR_BOOTSTRAP_EVERY) {
@@ -4387,7 +4643,7 @@ fn wake(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
     }
     for (peer_id, addr) in redials {
         let opts = bootstrap_redial_opts(state, peer_id, &addr);
-        if let Err(e) = dial_bootstrap(swarm, &mut state.dials_in_flight, &mut state.bootstrap_dial_ids, opts) {
+        if let Err(e) = dial_bootstrap_marked(swarm, state, opts) {
             debug!(%peer_id, %e, "on-demand: bootstrap dial not started");
         }
     }
@@ -4527,6 +4783,17 @@ fn go_idle(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState)
         .chain(state.relayed_conns.iter().filter(|(_, p)| peers.contains(p)).map(|(id, _)| *id))
         .collect();
     state.idle_closed.extend(ids);
+    // Q3a: every bootstrap dial's mark ends (the dials are cancelled or come back to nothing).
+    state.bootstrap_dial_marks.clear();
+    // Work item B: the observation dials close with everything else (this node closes them).
+    if let Some(o) = state.observe.as_mut() {
+        o.closing_all();
+    }
+    // Work item C: every procedure ends; nothing runs while idle.
+    let now = retry_now(state);
+    if let Some(r) = state.retry.as_mut() {
+        r.set_idle(true, now);
+    }
     for p in &peers {
         let _ = swarm.disconnect_peer_id(*p);
     }
@@ -5379,6 +5646,22 @@ fn reservation_p1_dials(state: &LoopState) -> Vec<(PeerId, Multiaddr)> {
     out
 }
 
+/// Work item F (P2 F.2.3): after the system rotated its temporary IPv6 address (`added`, a new
+/// listen address in a /64 already listened in), P1 once more for the new address: the relays this
+/// node reserves on are dialled over IPv6 QUIC again; for a node without a reservation the next
+/// identify from a relay does it. Only for a QUIC address that may be announced (one event per new
+/// address: its TCP twin does nothing).
+fn p1_after_v6_rotation(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, added: &Multiaddr) {
+    if !crate::ipv6_announce::announceable_v6_quic(added) {
+        return;
+    }
+    info!(%added, "IPv6: a new temporary address in the same network; no network change, P1 again");
+    state.relay_v6_quic_dialled.clear();
+    for (relay, addr) in reservation_p1_dials(state) {
+        dial_relay_v6_quic(swarm, state, relay, addr);
+    }
+}
+
 /// Whether we listen on a global IPv6 QUIC address (P1 needs one).
 fn has_global_v6_quic_listener(swarm: &libp2p::Swarm<OpenHydraBehaviour>) -> bool {
     any_global_v6_quic_listener(swarm.listeners())
@@ -5451,6 +5734,735 @@ fn is_v6_quic(addr: &Multiaddr) -> bool {
         && matches!(it.next(), Some(Protocol::QuicV1))
 }
 
+// ── Work item B (hole-punch plan): a fresh QUIC v4 address before the punch ──────────────────
+
+/// Work item B: a fresh outside QUIC v4 address is about to be needed: a punch with `peer` is about
+/// to start (`trigger`). Decided by the owner's rules ([`crate::observe_dial::ObserveDials::decide`]:
+/// the skip rule, one dial at a time, 4 a minute and 24 an hour), and the dial made: a QUIC v4
+/// connection to a bootstrap this node is connected to (the home first), from the listening UDP
+/// socket (port reuse, as P1's IPv6 dial; never `d57535d`'s new-port endpoint), its handshake within
+/// 1.5 s. Identify's answer on it goes into the address book as a bootstrap's observation on an open
+/// listening-socket connection; it is closed 2 s after that answer, or when the punch it serves ends ([`drive_observe_closes`]).
+///
+/// The interface work item C calls before a round (`Trigger::Procedure`): the answer says whether a
+/// dial went out ([`crate::observe_dial::Asked::Dialling`]: then
+/// [`crate::observe_dial::ObserveDials::progress`] on its connection tells when the address is in),
+/// or why not. `None` with the switch off.
+fn want_fresh_quic(
+    swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
+    state: &mut LoopState,
+    trigger: crate::observe_dial::Trigger,
+    peer: Option<PeerId>,
+) -> Option<crate::observe_dial::Asked> {
+    use crate::observe_dial::{Asked, Decided, Decision, Why};
+    use crate::own_addrs::{Family, Transport};
+    let book = state.own_addrs.clone()?;
+    state.observe.as_ref()?;
+    // The bootstraps in the order to try: the home, the ranking, then as configured; only those
+    // connected by a connection not being closed (an observation dial's own doesn't count).
+    let mut order: Vec<PeerId> = state.hold.ranked();
+    for b in crate::on_demand::distinct_bootstraps(&state.bootstrap_peers) {
+        if !order.contains(&b) {
+            order.push(b);
+        }
+    }
+    let connected: std::collections::HashSet<PeerId> = order.iter().copied().filter(|b| live_connected(swarm, state, b)).collect();
+    let target = crate::observe_dial::pick_target(state.hold.home(), &order, |b| connected.contains(b), &state.observe_targets);
+    // Work item E: while the UDP verdict is open, a companion to a second bootstrap at another IP
+    // (connected ones first), so two servers see the listening UDP socket at once.
+    let companion: Option<(PeerId, Multiaddr)> = match (&target, state.router.as_ref()) {
+        (Some((t, ta)), Some(rk)) if rk.wants_udp_pair(retry_now(state)) => {
+            let ip_of = |a: &Multiaddr| multiaddr_ip(a);
+            let (connected_first, others): (Vec<PeerId>, Vec<PeerId>) = order.iter().copied().filter(|b| b != t).partition(|b| connected.contains(b));
+            connected_first.into_iter().chain(others).find_map(|b| {
+                let a = state.observe_targets.get(&b)?;
+                let (x, y) = (ip_of(a)?, ip_of(ta)?);
+                (x != y || x.is_loopback()).then(|| (b, a.clone()))
+            })
+        }
+        _ => None,
+    };
+    let idle = state.idle_gate.is_idle();
+    let (situation, now) = book.with(|b, now| {
+        (
+            crate::observe_dial::Situation {
+                idle,
+                listening_quic_v4: b.listening_port(Transport::Quic, Family::V4).is_some(),
+                confirmed_quic_v4: b.confirmed_live_quic_v4(now),
+                target,
+            },
+            now,
+        )
+    });
+    let obs = state.observe.as_mut()?;
+    let decision = obs.decide(trigger, peer, &situation, now);
+    Some(match &decision {
+        Decision::Dial { target, addr } => {
+            let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(*target)
+                .addresses(vec![addr.clone()])
+                .condition(libp2p::swarm::dial_opts::PeerCondition::Always)
+                .build()
+                .with_attempt_timeout(std::time::Duration::from_millis(crate::observe_dial::HANDSHAKE_TIMEOUT_MS));
+            let id = opts.connection_id();
+            match swarm.dial(opts) {
+                Ok(()) => {
+                    obs.started(id, trigger, peer, *target, now);
+                    info!(bootstrap = %target, %addr, ?peer, ?trigger, "fresh QUIC address: observation dial from the listening port");
+                    // Work item E's companion, inside B's limits.
+                    if let Some((t2, a2)) = companion.filter(|_| obs.companion_allowed(now)) {
+                        let opts2 = libp2p::swarm::dial_opts::DialOpts::peer_id(t2)
+                            .addresses(vec![a2.clone()])
+                            .condition(libp2p::swarm::dial_opts::PeerCondition::Always)
+                            .build()
+                            .with_attempt_timeout(std::time::Duration::from_millis(crate::observe_dial::HANDSHAKE_TIMEOUT_MS));
+                        let id2 = opts2.connection_id();
+                        if swarm.dial(opts2).is_ok() {
+                            obs.started_companion(id2, id, trigger, t2, now);
+                            if let Some(rk) = state.router.as_mut() {
+                                rk.companion_started();
+                            }
+                            info!(bootstrap = %t2, addr = %a2, "router kind: a companion observation dial to a second bootstrap");
+                        }
+                    }
+                    Asked::Dialling(id)
+                }
+                Err(e) => {
+                    obs.not_started(trigger, peer, now);
+                    debug!(bootstrap = %target, %addr, error = %e, "fresh QUIC address: observation dial not started");
+                    Asked::NoDial { decided: Decided::Skipped, why: Why::DialNotStarted, conn: None }
+                }
+            }
+        }
+        Decision::NoDial { decided, why, conn } => {
+            debug!(?peer, ?trigger, decided = decided.as_str(), why = why.as_str(), "fresh QUIC address: no observation dial");
+            Asked::NoDial { decided: *decided, why: *why, conn: *conn }
+        }
+    })
+}
+
+/// Work item B: before a relayed dial to `peer` (not the own provider on loopback, which is never
+/// punched).
+fn fresh_quic_before_relayed_dial(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, peer: PeerId) {
+    if pinned_addrs(state, &peer).is_empty() {
+        want_fresh_quic(swarm, state, crate::observe_dial::Trigger::RelayedDial, Some(peer));
+    }
+}
+
+/// Work item B: close the observation dials that are due (2 s after their answer or when their punch ended, 15 s after they
+/// came up without one). Never put off: no standing QUIC link (owner's decision 7).
+fn drive_observe_closes(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    let Some(book) = state.own_addrs.clone() else { return };
+    let Some(obs) = state.observe.as_mut() else { return };
+    for id in obs.due(book.with(|_, now| now)) {
+        debug!(?id, "fresh QUIC address: closing the observation dial");
+        state.idle_closed.insert(id);
+        swarm.close_connection(id);
+    }
+}
+
+// ── Work item C: the punch as a retried procedure per peer ───────────────────
+
+/// Work item C, consumer-side extra 1: a relayed dial held (at most [`HOLD_RELAY_DIAL_MAX`]) for the
+/// fresh QUIC address of the observation dial `obs`.
+struct HeldRelayDial {
+    peer: PeerId,
+    opts: libp2p::swarm::dial_opts::DialOpts,
+    named: Vec<PeerId>,
+    obs: libp2p::swarm::ConnectionId,
+    until: std::time::Instant,
+}
+
+/// The longest a relayed dial is held for a fresh QUIC address (owner's decision 9: up to 300 ms).
+const HOLD_RELAY_DIAL_MAX: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Work item C's clock: the address book's (the punch clock the tests drive), in ms.
+fn retry_now(state: &LoopState) -> u64 {
+    use crate::punch::Clock as _;
+    match &state.own_addrs {
+        Some(book) => book.with(|_, now| now),
+        None => crate::punch::SystemClock.now_mono_ms(),
+    }
+}
+
+/// Run work item C's actions (and those they lead to): ask B, start exchanges, extra circuits, closes.
+fn run_retry(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, actions: Vec<crate::punch_retry::Action>) {
+    use crate::punch_retry::{Action, Trigger, Why};
+    let mut queue: std::collections::VecDeque<Action> = actions.into();
+    while let Some(a) = queue.pop_front() {
+        let now = retry_now(state);
+        match a {
+            Action::Prepare { peer, relayed: _, trigger } => {
+                // B's trigger name: the first round on a relayed connection's arrival is B's own.
+                let t = match trigger {
+                    Trigger::Arrival => crate::observe_dial::Trigger::RelayedInbound,
+                    Trigger::Procedure | Trigger::NewRelayed => crate::observe_dial::Trigger::Procedure,
+                };
+                let obs = match want_fresh_quic(swarm, state, t, Some(peer)) {
+                    Some(crate::observe_dial::Asked::Dialling(c)) => Some(c),
+                    Some(crate::observe_dial::Asked::NoDial { why: crate::observe_dial::Why::InFlight, conn: Some(c), .. }) => Some(c),
+                    _ => None,
+                };
+                if let Some(r) = state.retry.as_mut() {
+                    queue.extend(r.prepared(peer, obs, now));
+                }
+            }
+            Action::Start { peer, relayed } => {
+                // P1 A.2.4 rule 8: nothing live to offer, no exchange (DCUtR would send a fallback).
+                let live = state.own_addrs.as_ref().is_none_or(|b| b.with(|b, now| !b.offer(Some(&peer), false, now).addrs.is_empty()));
+                let started = live && swarm.behaviour_mut().dcutr.start_exchange(peer, relayed);
+                let Some(r) = state.retry.as_mut() else { continue };
+                if started {
+                    r.started(peer, relayed, now);
+                    debug!(%peer, ?relayed, "hole punch: exchange started");
+                } else if !live {
+                    r.not_started(peer, Why::NoLiveAddrHere, now);
+                    info!(%peer, "hole punch: no exchange, this device has no live address to offer; tried again later");
+                    // The owner's follow-up on empty rounds: the pause gets its own line (no punch ran, so
+                    // there is no outcome line), in the punch log the quiet filter keeps.
+                    if let Some(n) = r.next_for(&peer, now).filter(|n| n.why == Why::EmptyRounds) {
+                        tracing::info!(
+                            target: "openhydra_network::punch",
+                            "hole punch paused peer={peer} empty_rounds={} next_try={}s next_try_why={}",
+                            crate::punch_retry::PAUSE_AFTER_EMPTY,
+                            n.in_s().unwrap_or(0),
+                            n.why.as_str()
+                        );
+                    }
+                    // The round made no exchange: its observation dial (B) has served its purpose.
+                    if let Some(o) = state.observe.as_mut() {
+                        o.punch_ended(&peer, now);
+                    }
+                    drive_observe_closes(swarm, state);
+                } else {
+                    r.not_started(peer, Why::ExchangeRunning, now);
+                    debug!(%peer, ?relayed, "hole punch: exchange not started (one still runs, or the connection is gone)");
+                }
+            }
+            Action::Circuit { peer, addr } => {
+                // Extra 2: a fresh address for the exchange the new circuit brings, then the circuit.
+                want_fresh_quic(swarm, state, crate::observe_dial::Trigger::Procedure, Some(peer));
+                let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer)
+                    .addresses(vec![addr.clone()])
+                    .condition(libp2p::swarm::dial_opts::PeerCondition::Always)
+                    .build();
+                let id = opts.connection_id();
+                match swarm.dial(opts) {
+                    Ok(()) => {
+                        state.retry_circuit_dials.insert(id, peer);
+                        info!(%peer, "hole punch: a new circuit to prompt the peer's next punch (consumer-side extra)");
+                    }
+                    Err(e) => {
+                        if let Some(r) = state.retry.as_mut() {
+                            r.circuit_not_dialled(peer);
+                        }
+                        debug!(%peer, %e, "hole punch: extra circuit not dialled");
+                    }
+                }
+            }
+            Action::CloseRelayed { peer, conn } => {
+                debug!(%peer, ?conn, "hole punch: closing the older relayed connection after the new circuit");
+                state.idle_closed.insert(conn);
+                swarm.close_connection(conn);
+            }
+        }
+    }
+}
+
+/// Work item C: whether something is in flight with `peer` (a request either way, a push stream).
+fn retry_pending_with(
+    inflight: &HashMap<PeerId, usize>,
+    inbound: &HashMap<String, (request_response::ResponseChannel<ProxyResponse>, std::time::Instant, PeerId, request_response::InboundRequestId)>,
+    app: &crate::kad_idle::AppPeers,
+    peer: &PeerId,
+) -> bool {
+    inflight.get(peer).copied().unwrap_or(0) > 0 || inbound.values().any(|(_, _, p, _)| p == peer) || app.is_open(peer)
+}
+
+/// Work item C, trigger 2: a request to or from `peer`. A request `going_out` on the answering side
+/// (a relayed-only connection this node dialled) also asks B for a fresh QUIC address (P1 B.2.4's
+/// second trigger, which B left to C), so the peer's next round finds one.
+fn retry_used(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, peer: PeerId, going_out: bool) {
+    if state.retry.is_none() {
+        return;
+    }
+    let now = retry_now(state);
+    let relayed_only = state.peer_connections.get(&peer).is_some_and(|i| i.tcp_relay > 0 && !i.has_direct());
+    let answering = relayed_only && state.retry.as_ref().is_some_and(|r| r.answers(&peer));
+    let actions = state.retry.as_mut().map(|r| r.used(peer, now)).unwrap_or_default();
+    if going_out && answering && pinned_addrs(state, &peer).is_empty() {
+        want_fresh_quic(swarm, state, crate::observe_dial::Trigger::Procedure, Some(peer));
+    }
+    run_retry(swarm, state, actions);
+}
+
+/// Work item D: the home bootstrap, for its connection from the listening port: Phase 3's home, or
+/// (the rule off: one bootstrap) the first configured bootstrap that is connected.
+fn tcp_home_peer(swarm: &libp2p::Swarm<OpenHydraBehaviour>, state: &LoopState) -> Option<PeerId> {
+    if state.hold.enabled {
+        return state.hold.home();
+    }
+    state.bootstrap_peers.iter().map(|(p, _)| *p).find(|p| live_connected(swarm, state, p))
+}
+
+/// Work item D: whether the home bootstrap's connection is on the listening port, so nothing is to be
+/// restored. THE one place this is decided (the restore's facts, and through them the status, read it
+/// from here). Today: a connection from the listening port to the home's configured TCP address is open
+/// (`view`, the guard's ledger). (Fix 1 of 22 Dec, pending the restart investigation, would also count
+/// an inbound connection from the home that arrived on the listening port; it belongs here.)
+fn tcp_home_on_listening_port(_ledger: &crate::tcp_guard::Ledger, _home: std::net::SocketAddr, view: &crate::tcp_guard::PairView, _now: u64) -> bool {
+    view.open
+}
+
+/// Work item D, one home connection (22 Dec): this node's own direct QUIC connections to its home that
+/// are not being closed and are none of the short dials that close themselves (work item B's
+/// observation dials and E's companions, P1's IPv6 dial to a relay). A connection the bootstrap opened
+/// (its address test's dial-back) is not one: it is the bootstrap's to close. Oldest first.
+fn tcp_home_quic_conns(state: &LoopState, home: PeerId) -> Vec<libp2p::swarm::ConnectionId> {
+    let mut conns: Vec<(std::time::Instant, libp2p::swarm::ConnectionId)> = state
+        .quic_bootstrap_dials
+        .iter()
+        .filter(|(c, p)| **p == home && !state.idle_closed.contains(*c) && !state.relay_v6_quic_p1.contains(*c) && !state.observe.as_ref().is_some_and(|o| o.is_ours(c)))
+        .filter_map(|(c, _)| Some((state.conn_remote_addrs.get(c)?.2, *c)))
+        .collect();
+    conns.sort_by_key(|(since, _)| *since);
+    conns.into_iter().map(|(_, c)| c).collect()
+}
+
+/// Work item D: what the home's restore goes by now.
+fn tcp_home_facts(swarm: &libp2p::Swarm<OpenHydraBehaviour>, state: &LoopState, guard: &crate::tcp_guard::TcpGuard) -> crate::listen_port::Facts {
+    let home = tcp_home_peer(swarm, state);
+    let home_addr = home.and_then(|h| {
+        state
+            .bootstrap_peers
+            .iter()
+            .filter(|(p, _)| *p == h)
+            .filter_map(|(_, a)| crate::tcp_guard::tcp_socket_addr(a))
+            .find(|a| a.is_ipv4())
+    });
+    let (view, listening_open) = match home_addr {
+        Some(a) => guard.with(|l, now| {
+            let v = l.view(a, now);
+            let on = tcp_home_on_listening_port(l, a, &v, now);
+            (Some(v), on)
+        }),
+        None => (None, false),
+    };
+    let ours = |c: &libp2p::swarm::ConnectionId| state.tcp_home.as_ref().is_some_and(|r| r.is_ours(c));
+    let duplicates = home
+        .map(|h| {
+            state
+                .tcp_bootstrap_dials
+                .iter()
+                .filter(|(c, p)| **p == h && !state.idle_closed.contains(*c) && !ours(c))
+                .map(|(c, _)| *c)
+                .collect()
+        })
+        .unwrap_or_default();
+    let quic_home = home.map(|h| tcp_home_quic_conns(state, h)).unwrap_or_default();
+    crate::listen_port::Facts {
+        quic_home,
+        idle: state.idle_gate.is_idle(),
+        moving: state.hold.moving_to.is_some(),
+        home,
+        home_addr,
+        home_live: home.is_some_and(|h| live_connected(swarm, state, &h)),
+        listen_port: view.and_then(|v| v.listen_port),
+        listening_open,
+        lock: view.and_then(|v| v.lock),
+        lock_since: view.and_then(|v| v.lock_since),
+        relayed_through_home: home.is_some_and(|h| state.relayed_via.values().any(|r| *r == h))
+            || !state.pending_relay_forwards.is_empty()
+            || !state.wake_dials.is_empty()
+            || !state.held_relay_dials.is_empty(),
+        // (22 Dec: a listener on the home, whatever the reserve policy: under `AllRelays` a node holds
+        // one without `reserving`, and its reservation must move before its connection closes too.)
+        reserved_on_home: home.is_some_and(|h| relay_has_listener(state, h)),
+        duplicates,
+    }
+}
+
+/// Work item D, every heal tick: the home bootstrap's connection from the listening port, restored
+/// when the address pair's lock ends, and the new-port duplicate closed once the restored one answered.
+fn drive_tcp_home(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    let Some(guard) = state.tcp_guard.clone() else { return };
+    let facts = tcp_home_facts(swarm, state, &guard);
+    let now = guard.with(|l, now| {
+        l.prune(now);
+        now
+    });
+    let acts = state.tcp_home.as_mut().map(|r| r.tick(&facts, now)).unwrap_or_default();
+    for act in acts {
+        match act {
+            crate::listen_port::Act::Dial { peer, addr } => {
+                guard.with(|l, now| l.reuse_only(addr, now));
+                let ma = Multiaddr::from(addr.ip()).with(libp2p::multiaddr::Protocol::Tcp(addr.port()));
+                let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer)
+                    .addresses(vec![ma])
+                    .condition(libp2p::swarm::dial_opts::PeerCondition::Always)
+                    .build();
+                let id = opts.connection_id();
+                match swarm.dial(opts) {
+                    Ok(()) => {
+                        info!(%peer, listen_port = ?facts.listen_port, lock = ?facts.lock.map(|(_, w)| w.as_str()), "tcp repair: the home connection is not from the listening port; dialling the home from it");
+                        if let Some(r) = state.tcp_home.as_mut() {
+                            r.dialled(Some(id), facts.lock, now);
+                        }
+                    }
+                    Err(e) => {
+                        debug!(%peer, %e, "tcp repair: the dial from the listening port was not started");
+                        if let Some(r) = state.tcp_home.as_mut() {
+                            r.dialled(None, facts.lock, now);
+                        }
+                    }
+                }
+            }
+            crate::listen_port::Act::CloseRestored { peer, conn } => {
+                // Fix 2 (22 Dec): relayed connections held the duplicate 10 min; the restored connection
+                // (which carries none of them) goes instead: this node's own close, never a loss.
+                info!(%peer, "tcp repair: relayed connections through the home held the new-port duplicate for 10 min; closing the restored connection instead");
+                state.idle_closed.insert(conn);
+                swarm.close_connection(conn);
+            }
+            crate::listen_port::Act::PreferTcp { peer, conn, reserve } => {
+                // One home connection (22 Dec): the relay client sends over the TCP connection from
+                // now on; a reservation is asked again over it, and the QUIC one closes only once the
+                // bootstrap took it (`reservation_moved`).
+                let preferred = swarm.behaviour_mut().relay_client.prefer_connection(&peer, conn);
+                info!(%peer, preferred, reserve, "tcp repair: the relay client uses the listening-port connection to the home from now on");
+                if !reserve {
+                    continue;
+                }
+                let asked = reservation_circuit(&state.relays, peer, None).map(|c| reservation_family(state, peer, c)).and_then(|circuit| match swarm.listen_on(circuit.clone()) {
+                    Ok(id) if preferred => {
+                        state.relay_listeners.insert(id, peer);
+                        state.tcp_quic_move = Some((id, peer, false));
+                        info!(addr = %circuit, why = "tcp repair: the reservation moves off the QUIC connection to the home", "listening via relay (reservation requested)");
+                        Some(())
+                    }
+                    Ok(id) => {
+                        // (Not preferred: it would go over the QUIC connection again.)
+                        state.released_listeners.insert(id);
+                        swarm.remove_listener(id);
+                        None
+                    }
+                    Err(e) => {
+                        debug!(%peer, %e, "tcp repair: the reservation over the listening-port connection was not asked");
+                        None
+                    }
+                });
+                if asked.is_none() {
+                    if let Some(r) = state.tcp_home.as_mut() {
+                        r.reservation_moved(false, now);
+                    }
+                }
+            }
+            crate::listen_port::Act::CloseQuic { peer, conns, at_bound, release } => {
+                // The reservation is on the TCP connection by now (or there was none): the old
+                // listener, which rode the QUIC connection, is let go as this node's own (no retry, no
+                // replacement), then the QUIC connections close (this node's own close).
+                if release {
+                    let moved = state.tcp_quic_move.filter(|(_, r, ok)| *r == peer && *ok).map(|(id, _, _)| id);
+                    let old: Vec<libp2p::core::transport::ListenerId> = state.relay_listeners.iter().filter(|(id, r)| **r == peer && Some(**id) != moved).map(|(id, _)| *id).collect();
+                    for id in old {
+                        state.relay_listeners.remove(&id);
+                        state.released_listeners.insert(id);
+                        swarm.remove_listener(id);
+                    }
+                }
+                state.tcp_quic_move = None;
+                info!(%peer, closed = conns.len(), at_bound, "tcp repair: closing the QUIC connection to the home; the listening-port connection is its only one");
+                for c in conns {
+                    state.idle_closed.insert(c);
+                    swarm.close_connection(c);
+                }
+            }
+            crate::listen_port::Act::CloseDuplicates { peer, conns, reservation } => {
+                info!(%peer, closed = conns.len(), reservation, "tcp repair: the home connection is back on the listening port; closing the new-port duplicate");
+                if reservation {
+                    let t = std::time::Instant::now();
+                    state.tcp_reserve_again = Some((peer, t + std::time::Duration::from_secs(30), t));
+                }
+                for c in conns {
+                    state.idle_closed.insert(c);
+                    swarm.close_connection(c);
+                }
+            }
+        }
+    }
+}
+
+/// Work item D: whether a failed dial was refused by this system as an address pair still in use
+/// (`AddrInUse`; `AddrNotAvailable`, Linux's), on any of its addresses.
+/// TCP punch order: the decisions the TCP guard made for this punch's dials to the peer's TCP
+/// addresses, oldest first, consecutive repeats once, at most 4 (`None`: no TCP punch dial).
+fn tcp_order_text(guard: &crate::tcp_guard::TcpGuard, outcome: &crate::punch::Outcome) -> Option<String> {
+    let remotes: Vec<std::net::SocketAddr> = outcome.offered_by_peer.iter().filter_map(crate::tcp_guard::tcp_socket_addr).collect();
+    if remotes.is_empty() {
+        return None;
+    }
+    // The punch's own dials: since it began (its duration), with 2 s to spare; rounds are 10 s apart.
+    let orders = guard.with(|l, now| l.orders_since(&remotes, now.saturating_sub(outcome.took_ms.unwrap_or(0).saturating_add(2_000))));
+    let mut texts: Vec<String> = Vec::new();
+    for o in orders {
+        let t = o.text();
+        if texts.last() != Some(&t) {
+            texts.push(t);
+        }
+    }
+    texts.truncate(4);
+    (!texts.is_empty()).then(|| texts.join(","))
+}
+
+/// Work item D: why the home's restore dial failed: a pair still in use on this system (the short
+/// retry), the home's end (fix 4: refused, reset, closed in the handshake, no answer, another peer
+/// there), or this device (a local limit, the dial aborted or not made: the back-off).
+fn restore_failure(error: &libp2p::swarm::DialError) -> crate::listen_port::RestoreFailure {
+    use crate::listen_port::RestoreFailure;
+    if tcp_lock_refusal(error) {
+        return RestoreFailure::Locked;
+    }
+    match error {
+        libp2p::swarm::DialError::Transport(_) | libp2p::swarm::DialError::WrongPeerId { .. } => RestoreFailure::ByHome,
+        _ => RestoreFailure::Here,
+    }
+}
+
+fn tcp_lock_refusal(error: &libp2p::swarm::DialError) -> bool {
+    let libp2p::swarm::DialError::Transport(errors) = error else { return false };
+    errors.iter().any(|(_, e)| {
+        let libp2p::TransportError::Other(io) = e else { return false };
+        let mut lock = matches!(io.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable);
+        crate::transport::walk_errors(io, &mut |e| {
+            if e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable)) {
+                lock = true;
+            }
+        });
+        lock
+    })
+}
+
+/// Work item D: a reservation listener on `relay` closed because this node closed the duplicate it
+/// rode: ask the reservation again on the same relay at once (once; the mark lasts 30 s).
+fn take_tcp_reserve_again(state: &mut LoopState, relay: PeerId) -> bool {
+    match state.tcp_reserve_again {
+        Some((r, until, closed_at)) if r == relay => {
+            state.tcp_reserve_again = None;
+            if std::time::Instant::now() < until {
+                state.tcp_reserve_gap = Some((relay, closed_at));
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Work item D: the `punch.tcp_repair` status block (`None` with D off).
+fn tcp_repair_status(swarm: &libp2p::Swarm<OpenHydraBehaviour>, state: &LoopState) -> Option<crate::listen_port::TcpRepairStatus> {
+    let guard = state.tcp_guard.as_ref()?;
+    let r = state.tcp_home.as_ref()?;
+    let facts = tcp_home_facts(swarm, state, guard);
+    let (counters, pairs, listen_port_v4, now) = guard.with(|l, now| (l.counters.clone(), l.pair_count(), l.listen_port_v4(), now));
+    Some(crate::listen_port::TcpRepairStatus {
+        listen_port_v4,
+        home: r.status(&facts, now),
+        book_listening_tcp_v4: state.own_addrs.as_ref().map(|b| b.with(|b, _| b.tcp_listening_connections(crate::own_addrs::Family::V4))),
+        counters: r.counters.clone(),
+        guard: counters,
+        pairs,
+        last_reservation_gap_ms: r.last_reservation_gap_ms,
+        quic_home: facts.quic_home.len(),
+    })
+}
+
+/// Work item E: the bootstraps' reports in the address book, measured (after a bootstrap's identify
+/// answer was filed).
+fn router_feed(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    let (Some(book), Some(_)) = (state.own_addrs.clone(), state.router.as_ref()) else { return };
+    let (reports, now) = book.with(|b, now| (b.bootstrap_reports(now), now));
+    let reports: Vec<crate::router_kind::Report> = reports
+        .into_iter()
+        .filter_map(|r| {
+            let ip = state.conn_remote_addrs.get(&r.conn).and_then(|(_, a, _)| multiaddr_ip(a));
+            Some(crate::router_kind::Report {
+                conn: r.conn,
+                observer: crate::router_kind::ObserverKey::of(r.observer, ip)?,
+                transport: r.transport,
+                family: r.family,
+                local_port: r.local_port,
+                ip: r.ip,
+                port: r.port,
+                at_ms: r.at_ms,
+                ours: r.ours,
+            })
+        })
+        .collect();
+    let configured = crate::on_demand::distinct_bootstraps(&state.bootstrap_peers).len();
+    if let Some(c) = state.router.as_mut().and_then(|rk| rk.feed(&reports, configured, now)) {
+        router_changed(swarm, state, c);
+    }
+}
+
+/// Work item E's test hook (feature `test-hooks`): a bootstrap's report of this node's address as a
+/// router that gives that destination its own port would make it. Without the feature, as reported.
+fn test_rewritten_observation(state: &LoopState, observer: PeerId, addr: &Multiaddr) -> Multiaddr {
+    #[cfg(feature = "test-hooks")]
+    if let Some(&(_, port)) = state.router_rewrite.iter().find(|(b, _)| *b == observer) {
+        {
+            use libp2p::multiaddr::Protocol;
+            return addr
+                .iter()
+                .map(|p| match p {
+                    Protocol::Udp(_) => Protocol::Udp(port),
+                    Protocol::Tcp(_) => Protocol::Tcp(port),
+                    p => p,
+                })
+                .collect();
+        }
+    }
+    let _ = (state, observer);
+    addr.clone()
+}
+
+/// Work item E's line for a new verdict.
+fn router_verdict_line(state: &LoopState, c: &crate::router_kind::Change) {
+    if let Some(rk) = state.router.as_ref() {
+        info!(target: "openhydra_network::punch", "{}", crate::router_kind::verdict_line(c, rk));
+    }
+}
+
+/// Work item E: a new router verdict. The line, and work item C's release (DECISIONS: a new router
+/// verdict ends the empty rounds' pause; and every stop: the router kind's, the 8 failures').
+fn router_changed(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState, c: crate::router_kind::Change) {
+    router_verdict_line(state, &c);
+    if state.retry.is_some() {
+        let now = retry_now(state);
+        let (inflight, inbound, app) = (&state.proxy_inflight, &state.inbound_proxy_channels, &state.app_peers);
+        let pending = |p: &PeerId| retry_pending_with(inflight, inbound, app, p);
+        let actions = state.retry.as_mut().map(|r| r.router_verdict_changed(now, &pending)).unwrap_or_default();
+        run_retry(swarm, state, actions);
+    }
+}
+
+/// Work item C, every 250 ms: due rounds, preparations over, exchanges past their safety, extra
+/// circuits, and extra 1's held dials past their wait.
+fn drive_retry(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    drive_held_relay_dials(swarm, state);
+    // Work item E: a verdict without fresh evidence for 24 h goes.
+    if state.router.is_some() {
+        let now = retry_now(state);
+        if let Some(c) = state.router.as_mut().and_then(|r| r.tick(now)) {
+            router_changed(swarm, state, c);
+        }
+    }
+    if state.retry.is_none() {
+        return;
+    }
+    let now = retry_now(state);
+    let idle = state.idle_gate.is_idle();
+    let (inflight, inbound, app, obs) = (&state.proxy_inflight, &state.inbound_proxy_channels, &state.app_peers, &state.observe);
+    let pending = |p: &PeerId| retry_pending_with(inflight, inbound, app, p);
+    let obs_waiting = |c: libp2p::swarm::ConnectionId| {
+        matches!(obs.as_ref().and_then(|o| o.progress(&c)), Some(crate::observe_dial::Progress::Dialling | crate::observe_dial::Progress::Up))
+    };
+    let Some(r) = state.retry.as_mut() else { return };
+    r.set_idle(idle, now);
+    let mut actions = r.tick(now, &pending, &obs_waiting);
+    // The owner's follow-up on empty rounds: peers paused after empty rounds go again at once when this
+    // device's address book gains a live entry (device-wide; the caps spread the rounds out).
+    if r.has_empty_pauses() {
+        let live = state.own_addrs.as_ref().is_some_and(|b| b.with(|b, now| !b.offer(None, false, now).addrs.is_empty()));
+        if state.retry_book_live == Some(false) && live && !idle {
+            info!("hole punch: this device has a live address again; peers paused after empty rounds go again");
+            actions.extend(r.release_empty_pauses(now, &pending));
+        }
+        state.retry_book_live = Some(live);
+    } else {
+        state.retry_book_live = None;
+    }
+    run_retry(swarm, state, actions);
+}
+
+/// Work item C, extra 1: dial the held relayed dials whose observation is in, has ended, or whose
+/// wait is over.
+fn drive_held_relay_dials(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut LoopState) {
+    if state.held_relay_dials.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let obs = &state.observe;
+    let waiting = |c: &libp2p::swarm::ConnectionId| {
+        matches!(obs.as_ref().and_then(|o| o.progress(c)), Some(crate::observe_dial::Progress::Dialling | crate::observe_dial::Progress::Up))
+    };
+    let (due, held): (Vec<HeldRelayDial>, Vec<HeldRelayDial>) = std::mem::take(&mut state.held_relay_dials).into_iter().partition(|h| now >= h.until || !waiting(&h.obs));
+    state.held_relay_dials = held;
+    for h in due {
+        let peer = h.peer;
+        match swarm.dial_tracked(&mut state.dials_in_flight, h.opts) {
+            Ok(()) => {
+                note_record_relay_dial(state, peer, h.named);
+                debug!(%peer, "hole punch: held relayed dial goes out");
+            }
+            Err(e) => {
+                warn!(%peer, error = %e, "proxy_forward: relay dial failed");
+                let drained = std::mem::take(&mut state.pending_relay_forwards);
+                let (kept, _) = fail_relay_forwards_for(drained, peer, DIAL_FAILED_UNREACHABLE);
+                state.pending_relay_forwards = kept;
+            }
+        }
+    }
+}
+
+/// The next held relayed dial's deadline (the event loop's timer for extra 1: the 250 ms ticker is
+/// too coarse for a 300 ms hold).
+fn next_held_relay_dial(state: &LoopState) -> Option<std::time::Instant> {
+    state.held_relay_dials.iter().map(|h| h.until).min()
+}
+
+/// Work item C, extra 1 (`--punch-hold-relay-dial`, off by default): a relayed dial to `peer` that
+/// asks B for a fresh QUIC address first, and waits for it at most min(3 × the home's round trip,
+/// 300 ms) when B makes a dial. Returns the options back when the dial is not held (go now).
+fn hold_relay_dial(
+    swarm: &mut libp2p::Swarm<OpenHydraBehaviour>,
+    state: &mut LoopState,
+    peer: PeerId,
+    opts: libp2p::swarm::dial_opts::DialOpts,
+    named: Vec<PeerId>,
+) -> Option<(libp2p::swarm::dial_opts::DialOpts, Vec<PeerId>)> {
+    let on = state.retry.as_ref().is_some_and(|r| r.extras().hold_relay_dial);
+    if !on || !pinned_addrs(state, &peer).is_empty() {
+        return Some((opts, named));
+    }
+    let obs = match want_fresh_quic(swarm, state, crate::observe_dial::Trigger::RelayedDial, Some(peer)) {
+        Some(crate::observe_dial::Asked::Dialling(c)) => c,
+        _ => return Some((opts, named)),
+    };
+    let home_rtt = state.hold.home().and_then(|h| state.peer_rtts.get(&h.to_base58()));
+    let wait = home_rtt.map_or(HOLD_RELAY_DIAL_MAX, |rtt| (rtt * 3).min(HOLD_RELAY_DIAL_MAX));
+    state.held_relay_dials.push(HeldRelayDial { peer, opts, named, obs, until: std::time::Instant::now() + wait });
+    if let Some(r) = state.retry.as_mut() {
+        r.note_held_dial();
+    }
+    debug!(%peer, ?wait, "hole punch: relayed dial held for a fresh QUIC address (consumer-side extra)");
+    None
+}
+
+/// Phase 3 with work item B: whether the close of connection `closing` means `peer` has lost its last
+/// connection (`still_connected`: the swarm still holds one). An observation dial is none of its
+/// connections: its own close (`obs_closing`: this node's own close, or the bootstrap's shed or
+/// refusal) is never a loss, so never "full"; and one still open doesn't hide a real loss.
+fn bootstrap_connection_lost(state: &LoopState, peer: PeerId, closing: libp2p::swarm::ConnectionId, obs_closing: bool, still_connected: bool) -> bool {
+    !obs_closing && (!still_connected || only_observation_dials_left(state, peer, closing))
+}
+
+/// Work item B: whether every connection to `peer` other than `closing` is an observation dial (at
+/// least one): then `peer` has lost its last real connection with `closing`.
+fn only_observation_dials_left(state: &LoopState, peer: PeerId, closing: libp2p::swarm::ConnectionId) -> bool {
+    let Some(obs) = state.observe.as_ref() else { return false };
+    let mut others = state.conn_remote_addrs.iter().filter(|(id, (p, ..))| *p == peer && **id != closing).map(|(id, _)| *id).peekable();
+    others.peek().is_some() && others.all(|id| obs.is_ours(&id))
+}
+
 // ── #42: network-change resilience ────────────────────────────────────────
 /// How long connectivity must stay degraded (0 connected peers) before the
 /// watchdog rebuilds it. Long enough that a brief blip doesn't trigger a
@@ -5505,6 +6517,7 @@ fn expire_direct_external_addrs(
     }
     for a in &stale {
         swarm.remove_external_address(a);
+        own_addr_unconfirmed(state, a);
     }
     state
         .external_addrs
@@ -5836,7 +6849,7 @@ fn dial_bootstrap_fallback(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state:
         .addresses(addrs)
         .condition(libp2p::swarm::dial_opts::PeerCondition::Disconnected)
         .build();
-    if let Err(e) = dial_bootstrap(swarm, &mut state.dials_in_flight, &mut state.bootstrap_dial_ids, opts) {
+    if let Err(e) = dial_bootstrap_marked(swarm, state, opts) {
         debug!(%pid, %e, "bootstrap_dial: other family not dialled");
     }
 }
@@ -5849,6 +6862,13 @@ fn hold_count(state: &LoopState) -> usize {
     } else {
         1
     }
+}
+
+/// Phase 3: the bootstraps this node holds now ([`crate::bootstrap_hold::BootstrapHold::held`]):
+/// the home, and for a sharing node the relays it has reservations on, then the nearest.
+fn held_bootstraps(state: &LoopState, now: std::time::Instant) -> Vec<PeerId> {
+    let reserved: Vec<PeerId> = state.relay_listeners.values().copied().collect();
+    state.hold.held(hold_count(state), &reserved, now)
 }
 
 /// Phase 3: the bootstraps in the order the node prefers them: the home, then the rest of this
@@ -5874,7 +6894,7 @@ fn hold_wake_set(state: &LoopState) -> Option<Vec<PeerId>> {
         return None;
     }
     let now = std::time::Instant::now();
-    let mut keep = state.hold.held(hold_count(state), now);
+    let mut keep = held_bootstraps(state, now);
     if keep.is_empty() {
         let configured = crate::on_demand::distinct_bootstraps(&state.bootstrap_peers);
         keep.extend(state.hold.next_home(&configured, now, |_| false));
@@ -5977,7 +6997,7 @@ fn drive_bootstrap_hold(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &m
         .filter(|(b, _)| live_connected(swarm, state, b))
         .map(|(b, t)| (*b, *t))
         .collect();
-    let held = state.hold.held(hold_count(state), now);
+    let held = held_bootstraps(state, now);
     let extras = state.hold.extras_to_close(&up, &held, |b| bootstrap_needed(swarm, state, b), now);
     for b in extras {
         let ids: Vec<libp2p::swarm::ConnectionId> = state
@@ -6024,6 +7044,10 @@ fn drive_remeasure(
     match state.hold_remeasure_probe {
         None if now >= at => {
             state.hold_remeasure_probe = Some(now);
+            // Work item E: a re-measure is a new epoch (the UDP verdict gets one companion refresh).
+            if let Some(r) = state.router.as_mut() {
+                r.new_epoch();
+            }
             let to_dial: Vec<PeerId> =
                 configured.iter().copied().filter(|b| !live_connected(swarm, state, b) && !state.hold.avoided(b, now)).collect();
             debug!(n = to_dial.len(), "phase 3: re-measuring the bootstraps");
@@ -6079,7 +7103,7 @@ fn dial_held_bootstrap(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mu
         .addresses(addrs)
         .condition(redial_condition(state, &b))
         .build();
-    match dial_bootstrap(swarm, &mut state.dials_in_flight, &mut state.bootstrap_dial_ids, opts) {
+    match dial_bootstrap_marked(swarm, state, opts) {
         Ok(()) => {}
         Err(libp2p::swarm::DialError::DialPeerConditionFalse(_)) => {
             debug!(%b, "phase 3: a dial to it is under way already");
@@ -6277,6 +7301,32 @@ fn rebootstrap(
 ) {
     state.rebootstrap_count += 1;
     state.last_rebootstrap = Some(tokio::time::Instant::now());
+    // Work item D (owner, 20 Dec): a network change ends a short retry or a give-up of the home restore.
+    if let Some(r) = state.tcp_home.as_mut() {
+        r.network_changed();
+    }
+    // Q3a: and every bootstrap dial's mark.
+    state.bootstrap_dial_marks.clear();
+    // Work item F (router gate's finding, 21 Dec): this device's IPv6 addresses read again at once; the
+    // deprecation latch is kept for those still present (never cleared).
+    if crate::ipv6_announce::switched_on() {
+        crate::ipv6_announce::network_changed();
+    }
+    // Work item E: a new network, the router kind measured again (C's network change below ends its
+    // stops already).
+    let router_now = retry_now(state);
+    if let Some(c) = state.router.as_mut().and_then(|r| r.network_change(router_now)) {
+        router_verdict_line(state, &c);
+    }
+    // Work item C, trigger 4: rounds under way are abandoned (not counted), and every procedure with a
+    // relayed connection in use starts again at round 1.
+    if state.retry.is_some() {
+        let now = retry_now(state);
+        let (inflight, inbound, app) = (&state.proxy_inflight, &state.inbound_proxy_channels, &state.app_peers);
+        let pending = |p: &PeerId| retry_pending_with(inflight, inbound, app, p);
+        let actions = state.retry.as_mut().map(|r| r.network_change(now, &pending)).unwrap_or_default();
+        run_retry(swarm, state, actions);
+    }
     // Phase 3: a new network, a new race for the nearest bootstrap (bootstraps that couldn't be
     // dialled on the old one get a fresh chance; `start_epoch`). The ones still connected on this
     // network keep their places, the home among them.
@@ -6503,6 +7553,7 @@ fn handle_swarm_event(
                         }
                     }
                     swarm.add_external_address(ev.tested_addr.clone());
+                    own_addr_confirmed(state, &ev.tested_addr, crate::own_addrs::ObserverKind::AddressTest);
                     swarm.behaviour_mut().kademlia.set_mode(Some(kad::Mode::Server));
                     state.kad_server_mode = true;
                 }
@@ -6516,6 +7567,7 @@ fn handle_swarm_event(
                         "R-DHT-11: AutoNAT v2 says address not reachable");
                     if state.external_addrs.iter().any(|a| a == &ev.tested_addr) {
                         swarm.remove_external_address(&ev.tested_addr);
+                        own_addr_unconfirmed(state, &ev.tested_addr);
                         state.external_addrs.retain(|a| a != &ev.tested_addr);
                         let has_direct = state
                             .external_addrs
@@ -6531,7 +7583,11 @@ fn handle_swarm_event(
                             // ever timed out into `Unknown`).
                             swarm.behaviour_mut().kademlia.set_mode(Some(kad::Mode::Client));
                             state.kad_server_mode = false;
-                            state.nat_info.nat_type = "symmetric".into();
+                            // "unreachable", not a router kind (20 Dec 2026): a failed dial-back is
+                            // the normal case behind any home router, and the old word "symmetric"
+                            // was shown as the router's type. The value goes only into this node's
+                            // own status (records carry their own `nat_type`, never this one).
+                            state.nat_info.nat_type = "unreachable".into();
                             state.nat_info.is_public = false;
                             state.autonat_private = true; // R-DHT-4: suppress re-assert
                         }
@@ -6542,6 +7598,23 @@ fn handle_swarm_event(
 
         // ── Identify ──
         SwarmEvent::Behaviour(OpenHydraBehaviourEvent::Identify(identify_event)) => {
+            // Work item A: an identify answered, either way, is traffic both ways on that connection.
+            if let libp2p::identify::Event::Received { connection_id, .. } | libp2p::identify::Event::Sent { connection_id, .. } = &identify_event {
+                if let Some(book) = &state.own_addrs {
+                    book.with(|b, now| b.two_way_traffic(*connection_id, now));
+                }
+            }
+            // Work item D: the home answered on its restored connection.
+            if let (libp2p::identify::Event::Received { connection_id, .. }, Some(r), Some(g)) = (&identify_event, state.tcp_home.as_mut(), &state.tcp_guard) {
+                let ours = r.restored() == Some(*connection_id);
+                r.identified(*connection_id, g.with(|_, now| now));
+                // 22 Dec: with no TCP duplicate it settles at once, so a reservation riding a QUIC
+                // connection beside it moves before the next heal tick (a bootstrap over its soft limit
+                // sheds an unused connection after 5 s).
+                if ours {
+                    drive_tcp_home(swarm, state);
+                }
+            }
             if let libp2p::identify::Event::Received { peer_id, info, connection_id } = identify_event {
                 debug!(%peer_id, protocol = %info.protocol_version, "identify received");
                 // A peer we dialled because mDNS found it, that doesn't speak OpenHydra's protocol, is
@@ -6666,6 +7739,39 @@ fn handle_swarm_event(
                 // Kept only to place this node on the app's map (the local status), never as an
                 // address of ours: see `crate::observed`.
                 state.observed.note(peer_id, &info.observed_addr);
+                // Work item A: into the verified address book, with its connection (raw: identify's
+                // translated candidates are never used for a hole punch).
+                if let Some(book) = state.own_addrs.clone() {
+                    let server = observation_servers(state).contains(&peer_id);
+                    let kind = if server { crate::own_addrs::ObserverKind::Bootstrap } else { crate::own_addrs::ObserverKind::Peer };
+                    // Where a relay can be reached from tells where the peers that come through it are.
+                    if server {
+                        book.with(|b, _| b.server_listen_addrs(peer_id, &info.listen_addrs));
+                    }
+                    let observed = test_rewritten_observation(state, peer_id, &info.observed_addr);
+                    if let Err(why) = book.with(|b, now| b.observed(connection_id, peer_id, kind, &observed, now)) {
+                        debug!(%peer_id, addr = %info.observed_addr, why, "address book: observation not kept");
+                    }
+                }
+                // Work item B: a bootstrap's QUIC v4 address (the observation dial's target), and an
+                // observation dial's answer (the address exchange: it closes 2 s from now, or when its punch ends).
+                if state.observe.is_some() && state.bootstrap_peers.iter().any(|(b, _)| *b == peer_id) {
+                    if let Some(ip) = state.conn_remote_addrs.get(&connection_id).and_then(|(_, a, _)| multiaddr_ip(a)) {
+                        if let Some(a) = crate::observe_dial::target_addr(peer_id, ip, &info.listen_addrs) {
+                            state.observe_targets.insert(peer_id, a);
+                        }
+                    }
+                }
+                if let (Some(book), Some(o)) = (&state.own_addrs, state.observe.as_mut()) {
+                    if o.is_ours(&connection_id) {
+                        o.observed(connection_id, book.with(|_, now| now));
+                        info!(%peer_id, addr = %info.observed_addr, "fresh QUIC address: the bootstrap saw this node at");
+                    }
+                }
+                // Work item E: a server's report is in the book: measure.
+                if state.router.is_some() && observation_servers(state).contains(&peer_id) {
+                    router_feed(swarm, state);
+                }
 
                 // Fix 2/4: cache QUIC IPv6 addresses and auto-dial for hole-punch.
                 // F-9: on a host with no working IPv6, never collect (and thus
@@ -6719,10 +7825,8 @@ fn handle_swarm_event(
                                 state.reversal_pending.insert(peer_id);
                                 for addr in &candidates {
                                     use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
-                                    let opts = DialOpts::peer_id(peer_id)
-                                        .addresses(vec![addr.clone()])
-                                        .condition(PeerCondition::Always)
-                                        .build();
+                                    // (Work item D: from a new port, as every plain dial to a peer.)
+                                    let opts = plain_dial_port(DialOpts::peer_id(peer_id).addresses(vec![addr.clone()]).condition(PeerCondition::Always)).build();
                                     match swarm.dial_tracked(&mut state.dials_in_flight, opts) {
                                         Ok(()) => {
                                             state.reversal_dials += 1;
@@ -6864,6 +7968,7 @@ fn handle_swarm_event(
                 }
                 Err(ref e) => {
                     state.dcutr_failures += 1;
+                    // Kept for a release beside the outcome line below: scripts read it.
                     warn!(
                         %peer, error = %e,
                         successes = state.dcutr_successes,
@@ -6872,6 +7977,70 @@ fn handle_swarm_event(
                     );
                 }
             }
+            // Hole-punch plan, work item G (20 Dec 2026): what this side saw of the punch, on the side
+            // that started it and, since the patched DCUtR reports it there too, on the side that
+            // answered it: kept for the status's `punch` block, and written as one INFO line under
+            // `openhydra_network::punch`, which the app's quiet log filter keeps.
+            let relay = state.relayed_via.get(&dcutr_event.detail.relayed_connection).map(|p| p.to_base58());
+            let mut outcome = crate::punch::outcome_from_dcutr(&dcutr_event, relay);
+            // Work item A: what the address book knew of each address when it was sent.
+            if let Some(book) = &state.own_addrs {
+                let sent: Vec<String> = outcome.offered_here.iter().map(|a| a.to_string()).collect();
+                outcome.offered_here_notes = book.with(|b, _| b.notes_for(&dcutr_event.remote_peer_id, &sent));
+            }
+            // Work item B: what was decided about a fresh QUIC address for this peer.
+            outcome.fresh_quic = state.observe.as_ref().and_then(|o| o.note_for(&dcutr_event.remote_peer_id));
+            // Work item D: when the TCP guard's ledger expects the addresses refused "in use" to be free.
+            let tcp_lock = state.tcp_guard.as_ref().and_then(|g| {
+                g.with(|l, now| {
+                    let until = dcutr_event
+                        .detail
+                        .failed
+                        .iter()
+                        .filter(|f| f.io_kinds.iter().any(|k| matches!(k, std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable)))
+                        .filter_map(|f| crate::tcp_guard::tcp_socket_addr(&f.addr))
+                        .filter_map(|a| l.view(a, now).lock)
+                        .map(|(t, _)| t)
+                        .max()?;
+                    Some((until, now))
+                })
+            });
+            outcome.tcp_lock_s = tcp_lock.map(|(until, now)| u32::try_from(until.saturating_sub(now).div_ceil(1000)).unwrap_or(u32::MAX));
+            // TCP punch order (owner, 21 Dec 2026): the order this side's TCP punch dials of this punch
+            // took (at once after an unanswered SYN of its own to the pair, or after the wait).
+            outcome.tcp_order = state.tcp_guard.as_ref().and_then(|g| tcp_order_text(g, &outcome));
+            // Work item E: this device's confirmed router verdicts (the reasons, and C's stop).
+            outcome.router = state.router.as_ref().map(|r| r.facts());
+            // Work item C: the procedure takes the outcome and says when (and why) it tries next.
+            if state.retry.is_some() {
+                let now = retry_now(state);
+                let direct = matches!(outcome.ended, crate::punch::Ended::Direct);
+                let in_use = crate::punch::reason_of(&outcome) == Some(crate::punch::Reason::InUse);
+                let started = matches!(outcome.role, crate::punch::Role::Started);
+                let cannot_form = outcome.router.is_some_and(|f| crate::router_kind::cannot_form(f, &outcome.offered_here, &outcome.offered_by_peer));
+                if let Some(r) = state.retry.as_mut() {
+                    let next = r.outcome_full(peer, dcutr_event.detail.relayed_connection, started, direct, in_use, tcp_lock.map(|(t, _)| t), cannot_form, now);
+                    outcome.try_n = Some(next.try_n);
+                    outcome.next_try_in_s = next.in_s();
+                    outcome.next_try_why = Some(next.why.as_str().to_string());
+                }
+            }
+            // Work item B (decision 8 as revised after the load run): the observation dial made for this
+            // punch closes now that the punch has ended, if its 2 s after the answer have not run out.
+            if state.observe.is_some() {
+                let now = retry_now(state);
+                if let Some(o) = state.observe.as_mut() {
+                    o.punch_ended(&peer, now);
+                }
+                drive_observe_closes(swarm, state);
+            }
+            // Work item C's tests: one punch fewer for the dial-fault hook.
+            #[cfg(feature = "test-hooks")]
+            if let Some(f) = crate::punch_fault::registered(swarm.local_peer_id()) {
+                f.punch_ended(&peer);
+            }
+            let entry = state.punch.record(&outcome);
+            crate::punch::log_outcome(&entry);
         }
 
         // ── gRPC Proxy ──
@@ -7164,6 +8333,11 @@ fn handle_swarm_event(
             if ping_event.result.is_ok() {
                 state.relay_ping_failures.remove(&ping_event.connection);
                 state.relayed_ping_failures.remove(&ping_event.connection);
+                // Work item A: a ping answered is traffic both ways on that connection (evidence for
+                // the longer QUIC lifetime when more than 2 s after it opened).
+                if let Some(book) = &state.own_addrs {
+                    book.with(|b, now| b.two_way_traffic(ping_event.connection, now));
+                }
             }
             if let Err(ref e) = ping_event.result {
                 let peer = ping_event.peer;
@@ -7207,11 +8381,13 @@ fn handle_swarm_event(
                     // Remember it so the re-assert ticker can restore the advertised
                     // address if an AutoNAT-Private demotion later retracts it (the
                     // IGD behaviour only confirms once, not on renewal).
+                    own_addr_confirmed(state, &addr, crate::own_addrs::ObserverKind::PortMapping);
                     state.upnp_external_addrs.insert(addr);
                 }
                 libp2p::upnp::Event::ExpiredExternalAddr(addr) => {
                     info!(%addr, "R-DHT-4: UPnP mapping expired");
                     // The lease genuinely lapsed — stop re-asserting it.
+                    own_addr_unconfirmed(state, &addr);
                     state.upnp_external_addrs.remove(&addr);
                 }
                 libp2p::upnp::Event::GatewayNotFound => {
@@ -7244,6 +8420,29 @@ fn handle_swarm_event(
             // succeeded — clear any pending backoff retry for it.
             if address.to_string().contains("/p2p-circuit") {
                 clear_reservation_retry(state, &address);
+                // Work item D, one home connection (22 Dec): the reservation asked over the home's TCP
+                // connection was taken; the QUIC connection beside it may go.
+                if let Some((id, relay, false)) = state.tcp_quic_move {
+                    if id == listener_id {
+                        state.tcp_quic_move = Some((id, relay, true));
+                        let now = d_now(state).unwrap_or(0);
+                        if let Some(r) = state.tcp_home.as_mut() {
+                            r.reservation_moved(true, now);
+                        }
+                        drive_tcp_home(swarm, state);
+                    }
+                }
+                // Work item D: a reservation moved off a closed duplicate is back: how long it took.
+                if let Some((relay, closed_at)) = state.tcp_reserve_gap {
+                    if circuit_relay(&address) == Some(relay) {
+                        state.tcp_reserve_gap = None;
+                        let gap_ms = u64::try_from(closed_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        if let Some(r) = state.tcp_home.as_mut() {
+                            r.last_reservation_gap_ms = Some(gap_ms);
+                        }
+                        info!(%relay, gap_ms, "tcp repair: the reservation is back, on the listening-port connection");
+                    }
+                }
                 // #42: track live reservations so rebootstrap re-requests only
                 // the missing ones (avoids leaking duplicate circuit listeners).
                 state.reserved_circuits.insert(address.to_string());
@@ -7253,19 +8452,27 @@ fn handle_swarm_event(
                 // Phase 2: an own bootstrap's reservation landing past the target releases one.
                 release_extra_reservation(swarm, state);
             } else {
+                if let Some(book) = &state.own_addrs {
+                    book.with(|b, now| b.listen_added(&address, now));
+                }
                 for (peer_id, addr) in startup_dials_ready(&mut state.startup_dials, &address) {
                     let dial_addr = addr.clone().with(libp2p::multiaddr::Protocol::P2p(peer_id));
                     info!(%peer_id, %dial_addr, from = %address, "bootstrap_dial: explicitly dialing bootstrap peer");
                     let opts = bootstrap_dial_opts(peer_id, &addr);
                     arm_bootstrap_fallback(state, peer_id);
-                    if let Err(e) = dial_bootstrap(swarm, &mut state.dials_in_flight, &mut state.bootstrap_dial_ids, opts) {
+                    if let Err(e) = dial_bootstrap_marked(swarm, state, opts) {
                         debug!(%peer_id, %dial_addr, %e, "bootstrap_dial: not dialled");
                     }
                 }
                 if state.startup_dials.is_empty() && state.startup_dials_until.take().is_some() {
                     start_kad_bootstrap(swarm);
                 }
-                if is_real_interface_addr(&address) {
+                if is_real_interface_addr(&address) && crate::ipv6_announce::rotation_added(&address, swarm.listeners()) {
+                    // Work item F (P2 F.2.2): a new IPv6 address in a /64 already listened in is the
+                    // system rotating its temporary address, not a network change: no rebuild; P1
+                    // again so relays (and through them peers) see the new one.
+                    p1_after_v6_rotation(swarm, state, &address);
+                } else if is_real_interface_addr(&address) {
                     // #42: a real interface came up (roam / wake / new link) — arm a
                     // debounced rebuild so the routing table, bootstrap connections
                     // and relay reservations refresh for the new network.
@@ -7274,6 +8481,45 @@ fn handle_swarm_event(
             }
         }
         SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, num_established, .. } => {
+            // Work item B: an observation dial's connection. This node closes it within seconds, so
+            // it counts as closing from the start: nothing new is meant to go on it, it keeps no
+            // bootstrap "connected" for the rules below, and its close says nothing about the
+            // bootstrap (a refused or shed one included).
+            let obs_dial = match (&state.own_addrs, state.observe.as_mut()) {
+                (Some(book), Some(o)) if o.is_ours(&connection_id) => {
+                    o.established(connection_id, book.with(|_, now| now));
+                    true
+                }
+                _ => false,
+            };
+            if obs_dial {
+                state.idle_closed.insert(connection_id);
+                debug!(%peer_id, ?connection_id, addr = %endpoint.get_remote_address(), "fresh QUIC address: observation dial connected");
+            }
+            // Work item D: the TCP dials to bootstraps (the home's duplicates are among them), and the
+            // home's restore from the listening port coming up.
+            if endpoint.is_dialer() && !endpoint.is_relayed() && state.bootstrap_peers.iter().any(|(b, _)| *b == peer_id) {
+                if crate::tcp_guard::tcp_socket_addr(endpoint.get_remote_address()).is_some() {
+                    state.tcp_bootstrap_dials.insert(connection_id, peer_id);
+                } else if state.tcp_home.is_some() && matches!(dial_transport(endpoint.get_remote_address()), Some((_, _, true))) {
+                    // One home connection (22 Dec): this node's QUIC connections to bootstraps.
+                    state.quic_bootstrap_dials.insert(connection_id, peer_id);
+                }
+            }
+            if let (Some(r), Some(g)) = (state.tcp_home.as_mut(), &state.tcp_guard) {
+                if r.dial() == Some(connection_id) {
+                    let addr = crate::tcp_guard::tcp_socket_addr(endpoint.get_remote_address());
+                    let (open, now) = g.with(|l, now| (addr.is_some_and(|a| l.view(a, now).open), now));
+                    if r.established(connection_id, open, now) {
+                        info!(%peer_id, "tcp repair: the home connection is from the listening port again");
+                    } else {
+                        info!(%peer_id, "tcp repair: the dial to the home did not leave from the listening port; closed, tried again later");
+                        state.idle_closed.insert(connection_id);
+                        swarm.close_connection(connection_id);
+                    }
+                }
+            }
+            let tcp_restore = state.tcp_home.as_ref().is_some_and(|r| r.is_ours(&connection_id));
             // #4: a bootstrap reached, so no fallback for it; and if both of its families connected
             // (first choice and fallback), this later one goes.
             if state.bootstrap_fallback_at.remove(&peer_id).is_some() {
@@ -7301,7 +8547,8 @@ fn handle_swarm_event(
             state.lan_dialer.established(&connection_id, std::time::Instant::now());
             if endpoint.is_relayed() {
                 state.relayed_conns.insert(connection_id, peer_id);
-            } else if endpoint.is_dialer() && !crate::relay::relay_peer_ids(&state.relays).contains(&peer_id) {
+            } else if endpoint.is_dialer() && !obs_dial && !crate::relay::relay_peer_ids(&state.relays).contains(&peer_id) {
+                // (Work item B: an observation dial's close is never a refusal by the bootstrap.)
                 state.dialled_direct_since.insert(connection_id, std::time::Instant::now());
             }
             if !endpoint.is_relayed() && crate::relay::relay_peer_ids(&state.relays).contains(&peer_id) {
@@ -7309,7 +8556,11 @@ fn handle_swarm_event(
                 if !state.wake_dials.is_empty() {
                     release_wake_dials(swarm, state);
                 }
-                state.relay_conns.insert(connection_id, RelayConn { since: std::time::Instant::now(), seen_as: None });
+                // Work item B: an observation dial is none of the relay connections (their network
+                // checks compare the address each relay sees; P1's IPv6 dial follows them).
+                if !obs_dial {
+                    state.relay_conns.insert(connection_id, RelayConn { since: std::time::Instant::now(), seen_as: None });
+                }
                 if is_v6_quic(endpoint.get_remote_address()) {
                     state.relay_v6_quic_conns.insert(connection_id, peer_id);
                 }
@@ -7334,10 +8585,21 @@ fn handle_swarm_event(
                     state.dials_in_flight.remove(&peer_id);
                 }
             }
+            // Q3a: a bootstrap dial's mark ends with any connection to that bootstrap.
+            state.bootstrap_dial_marks.connected(peer_id, connection_id);
             // The address this connection really runs over (relayed ones have no IP of the peer's):
             // what identify's claims are checked against.
             if !endpoint.is_relayed() {
                 state.conn_remote_addrs.insert(connection_id, (peer_id, endpoint.get_remote_address().clone(), std::time::Instant::now()));
+            }
+            // Work item A: the connection's socket, for the observations identify will bring on it.
+            if let Some(book) = &state.own_addrs {
+                book.with(|b, now| b.on_established(connection_id, &endpoint, now));
+                // Work item A's decision 5 as corrected (20 Dec 2026): how the peer is reached decides
+                // who gets this device's loopback and home-network addresses.
+                if let Some(link) = own_addr_link(&endpoint) {
+                    book.with(|b, _| b.peer_link(connection_id, peer_id, link));
+                }
             }
             // Phase 2b: the bootstrap a pull dialled (or any, for registry queries that waited).
             if state.bootstrap_peers.iter().any(|(b, _)| *b == peer_id) {
@@ -7357,6 +8619,7 @@ fn handle_swarm_event(
             // Phase 2: a sharing node short of its relays reserves on this one if it's among the first to
             // connect (after the line above: the reservation goes over the family this connection uses).
             if !endpoint.is_relayed()
+                && !obs_dial
                 && state.reserve_policy == crate::relay::ReservePolicy::WhenSharing
                 && state.reserving
                 && state.relay_connected_at.contains_key(&peer_id)
@@ -7371,6 +8634,9 @@ fn handle_swarm_event(
             let endpoint_ip = extract_ip_from_multiaddr_str(&addr_str);
             if is_local_link(&addr_str, endpoint_ip.as_deref()) {
                 *state.local_link_peers.entry(peer_id).or_insert(0) += 1;
+                if let Some(book) = &state.own_addrs {
+                    book.with(|b, _| b.set_lan_peer(peer_id, true));
+                }
             }
             // Phase 2b: a connection that came up while the node is idle (a dial in flight when it went
             // idle, a peer dialling in) closes again, unless going idle would have kept it.
@@ -7383,13 +8649,34 @@ fn handle_swarm_event(
                 if let Some(relay) = circuit_relay(endpoint.get_remote_address()) {
                     state.relayed_via.insert(connection_id, relay);
                 }
-            } else if state.bootstrap_peers.iter().any(|(b, _)| *b == peer_id) {
+                // Work item C's tests: the dial-fault hook applies to this peer from now on.
+                #[cfg(feature = "test-hooks")]
+                if let Some(f) = crate::punch_fault::registered(swarm.local_peer_id()) {
+                    f.relayed_with(peer_id);
+                }
+                if state.retry.is_some() {
+                    // Work item C: the procedure with this peer decides when a punch runs (on this
+                    // side it starts them: after B's fresh address, on one relayed connection).
+                    let now = retry_now(state);
+                    let circuit = endpoint.is_dialer().then(|| endpoint.get_remote_address().clone());
+                    let direct = state.peer_connections.get(&peer_id).is_some_and(|i| i.has_direct());
+                    let actions = state.retry.as_mut().map(|r| r.relayed_up(peer_id, connection_id, !endpoint.is_dialer(), circuit, direct, now)).unwrap_or_default();
+                    run_retry(swarm, state, actions);
+                } else if !endpoint.is_dialer() {
+                    // Work item B: a peer reached us through a relay, and this side starts the punch
+                    // on it: a fresh QUIC v4 address for it.
+                    want_fresh_quic(swarm, state, crate::observe_dial::Trigger::RelayedInbound, Some(peer_id));
+                }
+            } else if !obs_dial && state.bootstrap_peers.iter().any(|(b, _)| *b == peer_id) {
+                // Connected: a later address-in-use refusal may be redialled at once.
+                state.in_use_redials.remove(&peer_id);
                 // Phase 3: a bootstrap connected; the first this epoch (or the remembered one, about
                 // as near) is the home.
                 let now = std::time::Instant::now();
                 state.bootstrap_up_since.entry(peer_id).or_insert(now);
-                // A clock check soon after a home connects (or the only bootstrap, the rule off).
-                if state.hold.home().is_none_or(|h| h == peer_id) || !state.hold.enabled {
+                // A clock check soon after a home connects (or the only bootstrap, the rule off); not for
+                // work item D's second connection to the home.
+                if (state.hold.home().is_none_or(|h| h == peer_id) || !state.hold.enabled) && !tcp_restore {
                     state.clock_skew.check_soon(now);
                 }
                 if state.hold.connected(peer_id, now) {
@@ -7428,7 +8715,7 @@ fn handle_swarm_event(
             // borrows disjoint. Every establishment counts (incl. AF-dup QUIC
             // that gets closed just after) — the metric measures which rung
             // reaches "established", which is the success signal we want.
-            {
+            if !obs_dial {
                 let _tier_is_ipv6 = endpoint_ip.as_ref().map_or(false, |ip| ip.contains(':'));
                 *state
                     .tier_connect_success
@@ -7436,95 +8723,108 @@ fn handle_swarm_event(
                     .or_insert(0) += 1;
             }
 
-            let is_our_relay = crate::relay::relay_peer_ids(&state.relays).contains(&peer_id);
-            let info = state.peer_connections.entry(peer_id).or_default();
-            if records_direct_ip(transport, reclassified) {
-                if let Some(ip) = &endpoint_ip {
-                    info.direct_ips.insert(connection_id, ip.clone());
-                }
-            }
-
-            // Fix 2: AF-aware QUIC dedup — if we already have a QUIC-direct
-            // connection on the *same* address family, close the new one to
-            // prevent 16+ parallel connections.
-            // Must increment BEFORE closing: ConnectionClosed will decrement,
-            // so the original connection's count stays >= 1.
-            let is_ipv6 = endpoint_ip.as_ref().map_or(false, |ip| ip.contains(':'));
-            if transport == TransportType::QuicDirect {
-                let same_af_count = if is_ipv6 { info.quic_direct_v6 } else { info.quic_direct_v4 };
-                if same_af_count >= 1 {
-                    if is_ipv6 {
-                        info.quic_direct_v6 += 1;
-                    } else {
-                        info.quic_direct_v4 += 1;
+            // Work item B: an observation dial is not one of the peer's connections for these counts
+            // (QUIC duplicates, direct and relay paths): it would be closed as a duplicate QUIC
+            // connection where the bootstrap's address isn't known as one, and it closes on its own.
+            if !obs_dial {
+                let is_our_relay = crate::relay::relay_peer_ids(&state.relays).contains(&peer_id);
+                let info = state.peer_connections.entry(peer_id).or_default();
+                if records_direct_ip(transport, reclassified) {
+                    if let Some(ip) = &endpoint_ip {
+                        info.direct_ips.insert(connection_id, ip.clone());
                     }
-                    let is_listener = matches!(endpoint, libp2p::core::ConnectedPoint::Listener { .. });
-                    match quic_dup_action(is_listener) {
-                        QuicDupAction::CloseNow => {
-                            debug!(%peer_id, %addr_str, v4=info.quic_direct_v4, v6=info.quic_direct_v6,
-                                "quic_dedup: closing duplicate QUIC connection (same AF)");
-                            let _ = swarm.close_connection(connection_id);
+                }
+
+                // Fix 2: AF-aware QUIC dedup — if we already have a QUIC-direct
+                // connection on the *same* address family, close the new one to
+                // prevent 16+ parallel connections.
+                // Must increment BEFORE closing: ConnectionClosed will decrement,
+                // so the original connection's count stays >= 1.
+                let is_ipv6 = endpoint_ip.as_ref().map_or(false, |ip| ip.contains(':'));
+                if transport == TransportType::QuicDirect {
+                    let same_af_count = if is_ipv6 { info.quic_direct_v6 } else { info.quic_direct_v4 };
+                    if same_af_count >= 1 {
+                        if is_ipv6 {
+                            info.quic_direct_v6 += 1;
+                        } else {
+                            info.quic_direct_v4 += 1;
                         }
-                        QuicDupAction::CloseAfterGrace => {
-                            debug!(%peer_id, %addr_str, v4=info.quic_direct_v4, v6=info.quic_direct_v6,
-                                grace_secs = QUIC_INBOUND_DUP_GRACE.as_secs(),
-                                "quic_dedup: inbound duplicate QUIC connection (same AF) — closing after grace (may be an AutoNAT dial-back)");
-                            state.quic_dup_close_deadline.insert(
-                                connection_id,
-                                (peer_id, is_ipv6, std::time::Instant::now() + QUIC_INBOUND_DUP_GRACE),
-                            );
+                        let is_listener = matches!(endpoint, libp2p::core::ConnectedPoint::Listener { .. });
+                        match quic_dup_action(is_listener) {
+                            QuicDupAction::CloseNow => {
+                                debug!(%peer_id, %addr_str, v4=info.quic_direct_v4, v6=info.quic_direct_v6,
+                                    "quic_dedup: closing duplicate QUIC connection (same AF)");
+                                let _ = swarm.close_connection(connection_id);
+                            }
+                            QuicDupAction::CloseAfterGrace => {
+                                debug!(%peer_id, %addr_str, v4=info.quic_direct_v4, v6=info.quic_direct_v6,
+                                    grace_secs = QUIC_INBOUND_DUP_GRACE.as_secs(),
+                                    "quic_dedup: inbound duplicate QUIC connection (same AF) — closing after grace (may be an AutoNAT dial-back)");
+                                state.quic_dup_close_deadline.insert(
+                                    connection_id,
+                                    (peer_id, is_ipv6, std::time::Instant::now() + QUIC_INBOUND_DUP_GRACE),
+                                );
+                            }
+                        }
+                    } else {
+                        if is_ipv6 {
+                            info.quic_direct_v6 += 1;
+                            info!(%peer_id, %addr_str, v6=info.quic_direct_v6, "quic_direct_v6_connected");
+                        } else {
+                            info.quic_direct_v4 += 1;
+                            // v6-pref: remember this v4 QUIC id so a later stable v6
+                            // direct can retire it precisely (see v4_close_deadline).
+                            info.quic_v4_conn_ids.push(connection_id);
+                            info!(%peer_id, %addr_str, v4=info.quic_direct_v4, "quic_direct_v4_connected");
                         }
                     }
                 } else {
-                    if is_ipv6 {
-                        info.quic_direct_v6 += 1;
-                        info!(%peer_id, %addr_str, v6=info.quic_direct_v6, "quic_direct_v6_connected");
-                    } else {
-                        info.quic_direct_v4 += 1;
-                        // v6-pref: remember this v4 QUIC id so a later stable v6
-                        // direct can retire it precisely (see v4_close_deadline).
-                        info.quic_v4_conn_ids.push(connection_id);
-                        info!(%peer_id, %addr_str, v4=info.quic_direct_v4, "quic_direct_v4_connected");
+                    match transport {
+                        TransportType::QuicDirect => unreachable!(), // handled above
+                        TransportType::TcpDirect => {
+                            info.tcp_direct += 1;
+                            info!(%peer_id, %addr_str, tcp=info.tcp_direct, "tcp_direct_connected");
+                        }
+                        TransportType::TcpRelay => {
+                            info.tcp_relay += 1;
+                            // C-N1: remember this relay connection so a later stable
+                            // direct path can close it precisely.
+                            info.relay_conn_ids.push(connection_id);
+                            debug!(%peer_id, %addr_str, relay=info.tcp_relay, "tcp_relay_connected");
+                        }
                     }
                 }
-            } else {
-                match transport {
-                    TransportType::QuicDirect => unreachable!(), // handled above
-                    TransportType::TcpDirect => {
-                        info.tcp_direct += 1;
-                        info!(%peer_id, %addr_str, tcp=info.tcp_direct, "tcp_direct_connected");
-                    }
-                    TransportType::TcpRelay => {
-                        info.tcp_relay += 1;
-                        // C-N1: remember this relay connection so a later stable
-                        // direct path can close it precisely.
-                        info.relay_conn_ids.push(connection_id);
-                        debug!(%peer_id, %addr_str, relay=info.tcp_relay, "tcp_relay_connected");
-                    }
+
+                // C-N1: if this peer now has BOTH a direct and a relay connection,
+                // arm the grace window after which the relay is closed. Only arm once
+                // (keep the earliest deadline) so a burst of duplicate connections
+                // can't keep pushing the close out. `info` is still borrowed here.
+                if should_arm_relay_close(info) {
+                    state
+                        .relay_close_deadline
+                        .entry(peer_id)
+                        .or_insert_with(|| std::time::Instant::now() + RELAY_CLOSE_GRACE);
+                }
+
+                // v6-pref: if this peer now has BOTH a v6 and a v4 QUIC direct, arm the
+                // grace window after which the redundant v4 is retired so traffic
+                // settles on v6. Same earliest-wins arming as the relay case.
+                // (Never for one of our relays: its v4 connection may hold our reservation, and P1 adds
+                // a v6 QUIC connection to it on purpose.)
+                if should_arm_v4_close(info) && !is_our_relay {
+                    state
+                        .v4_close_deadline
+                        .entry(peer_id)
+                        .or_insert_with(|| std::time::Instant::now() + RELAY_CLOSE_GRACE);
                 }
             }
 
-            // C-N1: if this peer now has BOTH a direct and a relay connection,
-            // arm the grace window after which the relay is closed. Only arm once
-            // (keep the earliest deadline) so a burst of duplicate connections
-            // can't keep pushing the close out. `info` is still borrowed here.
-            if should_arm_relay_close(info) {
-                state
-                    .relay_close_deadline
-                    .entry(peer_id)
-                    .or_insert_with(|| std::time::Instant::now() + RELAY_CLOSE_GRACE);
-            }
-
-            // v6-pref: if this peer now has BOTH a v6 and a v4 QUIC direct, arm the
-            // grace window after which the redundant v4 is retired so traffic
-            // settles on v6. Same earliest-wins arming as the relay case.
-            // (Never for one of our relays: its v4 connection may hold our reservation, and P1 adds
-            // a v6 QUIC connection to it on purpose.)
-            if should_arm_v4_close(info) && !is_our_relay {
-                state
-                    .v4_close_deadline
-                    .entry(peer_id)
-                    .or_insert_with(|| std::time::Instant::now() + RELAY_CLOSE_GRACE);
+            // Work item C: a direct connection to a peer with a procedure: nothing more to try.
+            if !obs_dial && !endpoint.is_relayed() && state.peer_connections.get(&peer_id).is_some_and(|i| i.has_direct()) {
+                let now = retry_now(state);
+                if let Some(r) = state.retry.as_mut() {
+                    r.direct_up(peer_id, now);
+                }
             }
 
             // Send any queued proxy forwards that were waiting for this connection.
@@ -7572,6 +8872,15 @@ fn handle_swarm_event(
             // the other seeing the peer close it. Taking either for a lost peer dropped the provider
             // from routing and, 30 s later, its records, until its next announcement. A relayed
             // connection that resets or fails is still a loss.
+            // Work item B: an observation dial's close (by this node 2 s after the answer or when its punch ended, or by the
+            // bootstrap: shed or refused): recorded there, and nothing more about the bootstrap.
+            let obs_closed = match (&state.own_addrs, state.observe.as_mut()) {
+                (Some(book), Some(o)) => o.closed(connection_id, book.with(|_, now| now)),
+                _ => None,
+            };
+            if let Some(p) = obs_closed {
+                debug!(%peer_id, ?connection_id, progress = p.as_str(), ?cause, "fresh QUIC address: observation dial closed");
+            }
             let closed_as_idle = state.idle_closed.remove(&connection_id)
                 || close_is_idle(state.relayed_conns.contains_key(&connection_id), cause.as_ref())
                 || (state.kad_idle_peers.contains(&peer_id)
@@ -7579,11 +8888,27 @@ fn handle_swarm_event(
                     && closed_as_idle_by_peer(cause.as_ref(), state.kad_idle_code_peers.contains(&peer_id)));
             state.relay_ping_failures.remove(&connection_id);
             state.relayed_via.remove(&connection_id);
+            // Work item D.
+            state.tcp_bootstrap_dials.remove(&connection_id);
+            state.quic_bootstrap_dials.remove(&connection_id);
+            if let Some(r) = state.tcp_home.as_mut() {
+                // Closed by the other end (or lost), not by this node or its own idle timeout: for the
+                // restored connection before it settled, a restore the home shed (fix 4, 22 Dec).
+                if !closed_as_idle && cause.is_some() {
+                    let now = state.tcp_guard.as_ref().map(|g| g.with(|_, now| now)).unwrap_or(0);
+                    r.closed_by_home(connection_id, now);
+                } else {
+                    r.closed(connection_id);
+                }
+            }
             if !swarm.is_connected(&peer_id) {
                 state.observed.forget(&peer_id);
             }
-            // Phase 3: a bootstrap's last connection gone; the home's means moving to the next.
-            if !swarm.is_connected(&peer_id) && state.bootstrap_peers.iter().any(|(b, _)| *b == peer_id) {
+            // Phase 3: a bootstrap's last connection gone; the home's means moving to the next. An
+            // observation dial (work item B) is not one of its connections here: one still open
+            // doesn't hide this loss, and its own close is never a loss (nor "full").
+            let bootstrap_gone = bootstrap_connection_lost(state, peer_id, connection_id, obs_closed.is_some(), swarm.is_connected(&peer_id));
+            if bootstrap_gone && state.bootstrap_peers.iter().any(|(b, _)| *b == peer_id) {
                 let now = std::time::Instant::now();
                 let up_for = state.bootstrap_up_since.remove(&peer_id).map(|t| now.saturating_duration_since(t));
                 let ours = closed_as_idle || state.idle_gate.is_idle();
@@ -7608,6 +8933,9 @@ fn handle_swarm_event(
             state.relayed_conns.remove(&connection_id);
             state.relayed_ping_failures.remove(&connection_id);
             state.conn_remote_addrs.remove(&connection_id);
+            if let Some(book) = &state.own_addrs {
+                book.with(|b, now| b.connection_closed(connection_id, now));
+            }
             state.lan_dialer.closed(&connection_id, std::time::Instant::now());
             // Work item 2: requests held for this connection's close, now that it is judged.
             release_held_failures(swarm, state, connection_id);
@@ -7624,6 +8952,9 @@ fn handle_swarm_event(
                     *n = n.saturating_sub(1);
                     if *n == 0 {
                         state.local_link_peers.remove(&peer_id);
+                        if let Some(book) = &state.own_addrs {
+                            book.with(|b, _| b.set_lan_peer(peer_id, false));
+                        }
                     }
                 }
             }
@@ -7638,7 +8969,8 @@ fn handle_swarm_event(
             };
 
             state.quic_dup_close_deadline.remove(&connection_id);
-            if let Some(info) = state.peer_connections.get_mut(&peer_id) {
+            // Work item B: an observation dial was never counted among the peer's connections.
+            if let Some(info) = state.peer_connections.get_mut(&peer_id).filter(|_| obs_closed.is_none()) {
                 info.direct_ips.remove(&connection_id);
                 match transport {
                     TransportType::QuicDirect => {
@@ -7676,6 +9008,22 @@ fn handle_swarm_event(
                     state.v4_close_deadline.remove(&peer_id);
                     debug!(%peer_id, "peer_fully_disconnected");
                 }
+            }
+            // Work item C: a relayed connection gone (the procedure ends with the last); a direct one
+            // gone (with none left and a relayed one still up: round 1 again at once; a TCP one leaves
+            // its address pair locked a while on the side that closed first).
+            if obs_closed.is_none() && state.retry.is_some() {
+                let now = retry_now(state);
+                let still_direct = state.peer_connections.get(&peer_id).is_some_and(|i| i.has_direct());
+                let tcp = (transport == TransportType::TcpDirect).then(|| !closed_by_peer(cause.as_ref()));
+                let (inflight, inbound, app) = (&state.proxy_inflight, &state.inbound_proxy_channels, &state.app_peers);
+                let pending = retry_pending_with(inflight, inbound, app, &peer_id);
+                let actions = match state.retry.as_mut() {
+                    Some(r) if endpoint.is_relayed() => r.relayed_down(peer_id, connection_id, now),
+                    Some(r) if matches!(transport, TransportType::TcpDirect | TransportType::QuicDirect) => r.direct_down(peer_id, still_direct, tcp, pending, now),
+                    _ => Vec::new(),
+                };
+                run_retry(swarm, state, actions);
             }
             // Clean up when fully disconnected: evict from Kademlia routing
             // table, known_peers cache, and tensor stream cache.
@@ -7740,6 +9088,8 @@ fn handle_swarm_event(
             // (including circuit) marked the peer public, which suppressed
             // AutoNAT's Private verdict and kept DCUtR dormant.
             if !is_circuit {
+                let kind = if state.upnp_external_addrs.contains(&address) { crate::own_addrs::ObserverKind::PortMapping } else { crate::own_addrs::ObserverKind::AddressTest };
+                own_addr_confirmed(state, &address, kind);
                 state.nat_info.is_public = true;
                 state.nat_info.nat_type = "open".into();
                 if let Some(ip) = extract_ip_from_multiaddr(&address) {
@@ -7764,6 +9114,7 @@ fn handle_swarm_event(
         // the list `/status` reports.
         SwarmEvent::ExternalAddrExpired { address } => {
             info!(%address, "external address expired");
+            own_addr_unconfirmed(state, &address);
             state.external_addrs.retain(|a| a != &address);
             // The last address we were reachable at going (a UPnP lease lapsing, say): a server
             // nobody can reach any more would hand out its own address in DHT answers and take
@@ -7781,6 +9132,8 @@ fn handle_swarm_event(
         // providers on transient dial failures; the TTL reaper owns cache lifecycle. See
         // [`evict_unreachable_peer`].
         SwarmEvent::OutgoingConnectionError { peer_id, connection_id, error } => {
+            // Q3a: a bootstrap dial's mark ends with its dial (failed, timed out, cancelled).
+            state.bootstrap_dial_marks.ended(connection_id);
             // A dial `ip_limits` holds back (the node idle, `HeldWhileIdle`; the peer refused us
             // lately, `RefusedUsLately`) never comes here: libp2p 0.45 denies it inside `Swarm::dial`,
             // which returns it as `Err` with no event (swarm lib.rs, `handle_pending_outbound_connection`),
@@ -7790,6 +9143,40 @@ fn handle_swarm_event(
             // that never started doesn't, `dial_relay_v6_quic`).
             state.relay_v6_quic_p1.remove(&connection_id);
             state.bootstrap_dial_ids.remove(&connection_id);
+            // Work item B: an observation dial that failed (no handshake within 1.5 s, an error) is
+            // recorded there and is nothing else: not "QUIC is blocked", and not a word about the
+            // bootstrap (no pass-over, no back-off, no routing change).
+            if state.observe.as_mut().is_some_and(|o| o.failed(connection_id)) {
+                info!(?peer_id, %error, "fresh QUIC address: the observation dial failed; the punch uses the addresses already known");
+                return;
+            }
+            // Work item D: the home's restore from the listening port failed (refused inside a lock, no
+            // answer): tried again when the lock ends or after its back-off, and nothing else (never from
+            // a new port, no pass-over, no back-off of the bootstrap: it is connected anyway).
+            if let (Some(r), Some(g)) = (state.tcp_home.as_mut(), &state.tcp_guard) {
+                if r.dial() == Some(connection_id) {
+                    let addr = state.bootstrap_peers.iter().filter(|(p, _)| Some(*p) == peer_id).find_map(|(_, a)| crate::tcp_guard::tcp_socket_addr(a).filter(|a| a.is_ipv4()));
+                    let (lock, now) = g.with(|l, now| (addr.and_then(|a| l.view(a, now).lock), now));
+                    // The owner's follow-up of 20 Dec: refused as still locked (`AddrInUse`, Linux's
+                    // `AddrNotAvailable`; the guard's own dial reports both as `AddrInUse`) → the short
+                    // retry. Fix 4 (22 Dec): refused or shed by the home (refused, reset, closed in the
+                    // handshake, no answer) → wait for a network change, a wake or 30 min. A failure on
+                    // this device (a local limit, aborted) → the back-off.
+                    let why = restore_failure(&error);
+                    r.dial_failed_as(connection_id, why, lock, now);
+                    info!(?peer_id, %error, ?why, lock = ?lock.map(|(_, w)| w.as_str()), "tcp repair: the dial from the listening port to the home failed; tried again later");
+                    return;
+                }
+            }
+            // Work item C, extra 2: the extra circuit failed. The peer is still reached over the relayed
+            // connection it was to replace: no back-off, no failed requests, no eviction.
+            if let Some(peer) = state.retry_circuit_dials.remove(&connection_id) {
+                if let Some(r) = state.retry.as_mut() {
+                    r.circuit_not_dialled(peer);
+                }
+                debug!(%peer, %error, "hole punch: the extra circuit failed");
+                return;
+            }
             // A bootstrap dial refused because our port's previous connection to it is still in
             // TIME_WAIT (just restarted, or a connection this node closed itself moments ago): dialled
             // again at once from a new port below, at most once per bootstrap per IN_USE_REDIAL_EVERY.
@@ -7845,8 +9232,21 @@ fn handle_swarm_event(
                         .condition(libp2p::swarm::dial_opts::PeerCondition::Always)
                         .allocate_new_port()
                         .build();
+                    // Idle, the node lets out only a pull's dial: this redial replaces it, so it is let
+                    // out too (20 Dec, Windows: the idle close leaves the port in TIME_WAIT for minutes,
+                    // longer than the time to the next pull; the gate refused this redial and the pull
+                    // waited out its time, so an idle gateway's swarm lists weren't read).
+                    let id = opts.connection_id();
+                    if state.idle_gate.is_idle() && state.pull.as_ref().is_some_and(|p| p.dialled && p.bootstrap == pid) {
+                        state.idle_gate.allow(id);
+                    }
                     if let Err(e) = swarm.dial_tracked(&mut state.dials_in_flight, opts) {
+                        state.idle_gate.revoke(id);
                         warn!(%pid, %e, "bootstrap_dial: failed");
+                        // Nothing else will connect the pull's bootstrap: the pull moves on now.
+                        if pull_dial_failed(state, pid, connection_id, swarm.is_connected(&pid)) {
+                            pull_failed(swarm, state, std::time::Instant::now());
+                        }
                     }
                 } else if !swarm.is_connected(&pid) && state.bootstrap_fallback.contains_key(&pid) {
                     // #4: its first-choice family failed and nothing connects us to it: the other.
@@ -7920,8 +9320,11 @@ fn handle_swarm_event(
         SwarmEvent::ExpiredListenAddr { address, .. } => {
             warn!(%address, "listen_addr_expired");
             if address.to_string().contains("/p2p-circuit") {
-                // #42: reservation is no longer live — stop treating it as held.
-                state.reserved_circuits.remove(&address.to_string());
+                // #42: reservation is no longer live — stop treating it as held (unless another
+                // listener of ours still holds it: work item D's reservation move, 22 Dec).
+                if !swarm.listeners().any(|a| *a == address) {
+                    state.reserved_circuits.remove(&address.to_string());
+                }
                 // (Defensive: libp2p-relay 0.18's listener doesn't expire circuit addresses on its own;
                 // they go with ListenerClosed.) The listener that held it renews it, or closes (and
                 // ListenerClosed schedules the retry). Only a relay none of our listeners is on needs one from here; listening
@@ -7934,13 +9337,32 @@ fn handle_swarm_event(
                         reservation_lost(swarm, state, relay, circuit, false);
                     }
                 }
+            } else if let Some(book) = state.own_addrs.clone().filter(|_| !is_real_interface_addr(&address)) {
+                // Work item A: a loopback or virtual interface's address: only its own entries go suspect.
+                book.with(|b, now| b.listen_expired(&address, now));
+            } else if is_real_interface_addr(&address) && crate::ipv6_announce::rotation_gone(&address, swarm.listeners()) {
+                // Work item F (P2 F.2.2): an old temporary IPv6 address gone while its /64 stays: the
+                // book lets its entries go; no network change.
+                if let Some(book) = &state.own_addrs {
+                    book.with(|b, now| b.listen_expired(&address, now));
+                }
             } else if is_real_interface_addr(&address) {
+                if let Some(book) = &state.own_addrs {
+                    book.with(|b, now| b.listen_expired(&address, now));
+                }
                 // #42: a real interface address went away (roam / interface
                 // down) — expire the stale direct external addrs tied to it and
                 // arm a debounced rebuild for the new network.
                 let remaining: Vec<Multiaddr> = swarm.listeners().cloned().collect();
                 if addr_loss_leaves_network(&address, &remaining) {
                     state.last_addr_loss = Some(std::time::Instant::now());
+                    // Work item E: the verdicts were about the network just left.
+                    if address.iter().any(|p| matches!(p, libp2p::multiaddr::Protocol::Ip4(_))) {
+                        let now = retry_now(state);
+                        if let Some(c) = state.router.as_mut().and_then(|r| r.listen_lost_v4(now)) {
+                            router_changed(swarm, state, c);
+                        }
+                    }
                 }
                 expire_direct_external_addrs(swarm, state);
                 arm_reactive_rebootstrap(state, "expired listen addr");
@@ -7949,10 +9371,28 @@ fn handle_swarm_event(
         SwarmEvent::ListenerClosed { listener_id, addresses, reason } => {
             warn!(?addresses, ?reason, "listener_closed");
             let mut real_interface_closed = false;
+            // Work item D, one home connection (22 Dec): the reservation asked over the home's TCP
+            // connection was refused (or its listener went): the QUIC connection stays, the move is
+            // asked again under the move rule.
+            if let Some((id, _, accepted)) = state.tcp_quic_move {
+                if id == listener_id {
+                    state.tcp_quic_move = None;
+                    if !accepted {
+                        let now = d_now(state).unwrap_or(0);
+                        if let Some(r) = state.tcp_home.as_mut() {
+                            r.reservation_moved(false, now);
+                        }
+                    }
+                }
+            }
             for addr in &addresses {
                 if addr.to_string().contains("/p2p-circuit") {
-                    // #42: reservation dropped — no longer held.
-                    state.reserved_circuits.remove(&addr.to_string());
+                    // #42: reservation dropped — no longer held. (Unless another listener of ours
+                    // holds the same circuit: work item D's move onto the home's TCP connection holds a
+                    // second reservation on that relay until the QUIC one is let go.)
+                    if !swarm.listeners().any(|a| a == addr) {
+                        state.reserved_circuits.remove(&addr.to_string());
+                    }
                     if let Err(e) = &reason {
                         if let Some(hint) = private_relay_hint(&state.relays, addr, &e.to_string()) {
                             if state.relay_hints_given.insert(addr.to_string()) {
@@ -7960,8 +9400,14 @@ fn handle_swarm_event(
                             }
                         }
                     }
-                } else if is_real_interface_addr(addr) {
-                    real_interface_closed = true;
+                } else {
+                    // Work item A: a closed listener's addresses are gone like expired ones.
+                    if let Some(book) = &state.own_addrs {
+                        book.with(|b, now| b.listen_expired(addr, now));
+                    }
+                    if is_real_interface_addr(addr) {
+                        real_interface_closed = true;
+                    }
                 }
             }
             let remaining: Vec<Multiaddr> = swarm.listeners().cloned().collect();
@@ -7977,6 +9423,14 @@ fn handle_swarm_event(
                 debug!(?listener_id, "released reservation closed");
             } else {
                 for (relay, circuit) in relays_to_re_reserve(state, listener_id, &addresses) {
+                    // Work item D: this node closed the duplicate the reservation rode; the relay is
+                    // still connected (from the listening port): the reservation again there, at once.
+                    if take_tcp_reserve_again(state, relay)
+                        && request_reservation(swarm, state, relay, circuit.clone(), "tcp repair: the reservation moves to the listening-port connection")
+                    {
+                        continue;
+                    }
+                    state.tcp_reserve_gap = None;
                     named_relay_lost(state, relay, std::time::Instant::now(), rand::random::<f64>());
                     reservation_lost(swarm, state, relay, circuit, refused);
                 }
@@ -8196,6 +9650,70 @@ fn drive_lan_dials(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut Lo
 fn on_public_network(state: &LoopState) -> bool {
     let production = crate::relay::bootstrap_relay_peer_ids();
     crate::relay::relay_peer_ids(&state.relays).iter().any(|p| production.contains(p))
+}
+
+/// The servers whose word on this node's own address counts alone: the bootstraps and relays it
+/// uses, and OpenHydra's own while on the public network (the app's map, `crate::observed`, and the
+/// verified address book, work item A).
+fn observation_servers(state: &LoopState) -> Vec<PeerId> {
+    let mut ids: Vec<PeerId> = crate::on_demand::distinct_bootstraps(&state.bootstrap_peers);
+    ids.extend(crate::relay::relay_peer_ids(&state.relays));
+    if on_public_network(state) {
+        ids.extend(crate::relay::bootstrap_relay_peer_ids());
+    }
+    ids
+}
+
+/// Work item A: how a connection reaches its peer: directly (the remote IP) or through a relay (the
+/// relay's id, from the circuit address on either side of the endpoint).
+fn own_addr_link(endpoint: &libp2p::core::ConnectedPoint) -> Option<crate::own_addrs::Link> {
+    use libp2p::multiaddr::Protocol;
+    let relay_of = |a: &Multiaddr| {
+        let mut last = None;
+        for p in a.iter() {
+            match p {
+                Protocol::P2p(id) => last = Some(id),
+                Protocol::P2pCircuit => return last,
+                _ => {}
+            }
+        }
+        None
+    };
+    if endpoint.is_relayed() {
+        let local = match endpoint {
+            libp2p::core::ConnectedPoint::Listener { local_addr, .. } => relay_of(local_addr),
+            libp2p::core::ConnectedPoint::Dialer { .. } => None,
+        };
+        return relay_of(endpoint.get_remote_address()).or(local).map(crate::own_addrs::Link::Relayed);
+    }
+    multiaddr_ip(endpoint.get_remote_address()).map(crate::own_addrs::Link::Direct)
+}
+
+/// Work item A: the address test or a port mapping confirmed `addr` (a direct one).
+fn own_addr_confirmed(state: &LoopState, addr: &Multiaddr, kind: crate::own_addrs::ObserverKind) {
+    if let Some(book) = &state.own_addrs {
+        book.with(|b, now| b.confirmed(addr, kind, now));
+    }
+}
+
+/// Work item A: a confirmation of `addr` no longer holds.
+fn own_addr_unconfirmed(state: &LoopState, addr: &Multiaddr) {
+    if let Some(book) = &state.own_addrs {
+        book.with(|b, _| b.unconfirmed(addr));
+    }
+}
+
+/// The test hook's observation (feature `test-hooks`): `addr` reported by an observer of `kind`
+/// from `socket`, on a test connection of its own.
+#[cfg(feature = "test-hooks")]
+fn test_candidate(state: &LoopState, addr: &Multiaddr, kind: crate::own_addrs::ObserverKind, socket: crate::own_addrs::Socket) {
+    if let Some(book) = &state.own_addrs {
+        book.with(|b, now| {
+            if b.test_observation(addr, PeerId::random(), kind, socket, now).is_none() && !matches!(kind, crate::own_addrs::ObserverKind::AddressTest | crate::own_addrs::ObserverKind::PortMapping) {
+                tracing::warn!(%addr, "test hook: the address book did not take this address");
+            }
+        });
+    }
 }
 
 /// What a trusted relay's identify says about its own addresses that we take as places it's known
@@ -8766,6 +10284,8 @@ pub(crate) fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
                 || (s[0] & 0xffc0) == 0xfe80
                 || (s[0] & 0xff00) == 0xff00
                 || (s[0], s[1]) == (0x2001, 0x0db8)
+                // Teredo (2001::/32): a tunnel, not this device's own reach (work item F, P2 F.2.3).
+                || (s[0], s[1]) == (0x2001, 0x0000)
                 || (s[0] & 0xfff0) == 0x3ff0
                 || s[..4] == [0x0100, 0, 0, 0]
                 || s[..3] == [0x0064, 0xff9b, 0x0001]
@@ -9078,6 +10598,8 @@ fn send_proxy_request(
     reply: Option<oneshot::Sender<Result<Vec<u8>, String>>>,
 ) {
     state.app_peers.note(peer);
+    // Work item C, trigger 2: a request goes out.
+    retry_used(swarm, state, peer, true);
     if state.proxy_inflight.get(&peer).copied().unwrap_or(0) >= proxy_slots(state, peer) {
         let waiting = state.proxy_waiting.entry(peer).or_default();
         if waiting.len() >= MAX_PROXY_WAITING_PER_PEER {
@@ -9221,6 +10743,8 @@ fn handle_grpc_proxy_event(
         request_response::Event::Message { peer, message } => {
             // A peer we exchange inference requests with: its connections are never closed as idle.
             state.app_peers.note(peer);
+            // Work item C, trigger 2: a request (or its answer) comes in.
+            retry_used(swarm, state, peer, false);
             match message {
                 request_response::Message::Request { request_id: rid, request, channel } => {
                     // Phase 2.4: per-peer inflight cap. Count this peer's live
@@ -9361,6 +10885,7 @@ fn handle_grpc_proxy_event(
             // Noted again when the reply goes out: a long request must not leave the peer looking
             // unused (review of #16, finding 2).
             state.app_peers.note(peer);
+            retry_used(swarm, state, peer, false);
             state.responses_writing.remove(&request_id);
             if let Some((f, _, _)) = state.pending_sent.remove(&request_id) {
                 f(true);
@@ -9480,13 +11005,25 @@ fn handle_proxy_forward(
             state.pending_relay_forwards.push((peer_id, data, reply, std::time::Instant::now()));
             return;
         }
+        // Work item C, extra 1: a relayed dial already held for a fresh address takes this one along.
+        if state.held_relay_dials.iter().any(|h| h.peer == peer_id) {
+            state.pending_relay_forwards.push((peer_id, data, reply, std::time::Instant::now()));
+            return;
+        }
         let (opts, named) = forward_dial_opts(state, peer_id);
+        // Work item C, extra 1 (off by default): held until B's fresh address is in (≤300 ms).
+        let Some((opts, named)) = hold_relay_dial(swarm, state, peer_id, opts, named) else {
+            state.pending_relay_forwards.push((peer_id, data, reply, std::time::Instant::now()));
+            return;
+        };
         match swarm.dial_tracked(&mut state.dials_in_flight, opts) {
             Ok(()) => {
                 note_record_relay_dial(state, peer_id, named);
                 state
                     .pending_relay_forwards
                     .push((peer_id, data, reply, std::time::Instant::now()));
+                // Work item B: the relayed connection this dial makes brings a punch.
+                fresh_quic_before_relayed_dial(swarm, state, peer_id);
             }
             Err(e) => {
                 warn!(%peer_id, error=%e, "proxy_forward: relay dial failed");
@@ -9565,6 +11102,9 @@ fn release_wake_dials(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &mut
             let drained = std::mem::take(&mut state.pending_relay_forwards);
             let (kept, _) = fail_relay_forwards_for(drained, peer, DIAL_FAILED_UNREACHABLE);
             state.pending_relay_forwards = kept;
+        } else {
+            // Work item B: the first relayed dial after waking from the on-demand idle.
+            fresh_quic_before_relayed_dial(swarm, state, peer);
         }
     }
 }
@@ -9718,15 +11258,28 @@ fn relay_dial_opts_when(
     cond: libp2p::swarm::dial_opts::PeerCondition,
 ) -> libp2p::swarm::dial_opts::DialOpts {
     use libp2p::swarm::dial_opts::DialOpts;
-    DialOpts::peer_id(peer_id)
+    let opts = DialOpts::peer_id(peer_id)
         .condition(cond)
         .addresses(addrs)
         .extend_addresses_through_behaviour()
         // The circuits come first, and on a dual-stack host there are eight (four relays, both
         // families): at libp2p's default of eight dials at once, the direct addresses only got a turn
         // after a circuit failed. Room for them to race too (review 2026-10-14, L10).
-        .override_dial_concurrency_factor(RELAY_DIAL_CONCURRENCY)
-        .build()
+        .override_dial_concurrency_factor(RELAY_DIAL_CONCURRENCY);
+    plain_dial_port(opts).build()
+}
+
+/// Work item D (P2 D.2.5): a plain dial to a peer leaves from a new port, so it never holds the address
+/// pair (listening port, peer) a punch needs (the 19 Dec 21:09 shape: this dial's SYN from the
+/// listening port, unanswered for up to 8 s, while the punch's dial to the same pair was refused). A
+/// direct address in it is still raced; a QUIC one goes through `d57535d`'s new-port endpoint. With D
+/// off, as before (port reuse).
+fn plain_dial_port(opts: libp2p::swarm::dial_opts::WithPeerIdWithAddresses) -> libp2p::swarm::dial_opts::WithPeerIdWithAddresses {
+    if crate::tcp_guard::enabled(&crate::punch::config()) {
+        opts.allocate_new_port()
+    } else {
+        opts
+    }
 }
 
 /// A dial to `peer` through the relay circuits `addrs` alone: none of the direct addresses the
@@ -9742,11 +11295,8 @@ fn relay_only_dial_opts_when(
     cond: libp2p::swarm::dial_opts::PeerCondition,
 ) -> libp2p::swarm::dial_opts::DialOpts {
     use libp2p::swarm::dial_opts::DialOpts;
-    DialOpts::peer_id(peer_id)
-        .condition(cond)
-        .addresses(addrs)
-        .override_dial_concurrency_factor(RELAY_DIAL_CONCURRENCY)
-        .build()
+    let opts = DialOpts::peer_id(peer_id).condition(cond).addresses(addrs).override_dial_concurrency_factor(RELAY_DIAL_CONCURRENCY);
+    plain_dial_port(opts).build()
 }
 
 /// How many of a relay dial's addresses are tried at once (see [`relay_dial_opts`]).
@@ -9824,8 +11374,19 @@ fn handle_proxy_forward_no_wait(
             debug!(%peer_id, "proxy_forward_no_wait: peer in relayed-dial back-off — dropped");
             return;
         }
+        // Work item C, extra 1: as a blocking forward.
+        if state.held_relay_dials.iter().any(|h| h.peer == peer_id) {
+            let (dummy_tx, _dummy_rx) = oneshot::channel();
+            state.pending_relay_forwards.push((peer_id, data, dummy_tx, std::time::Instant::now()));
+            return;
+        }
         // As a blocking forward dials ([`forward_dial_opts`]).
         let (opts, named) = forward_dial_opts(state, peer_id);
+        let Some((opts, named)) = hold_relay_dial(swarm, state, peer_id, opts, named) else {
+            let (dummy_tx, _dummy_rx) = oneshot::channel();
+            state.pending_relay_forwards.push((peer_id, data, dummy_tx, std::time::Instant::now()));
+            return;
+        };
         match swarm.dial_tracked(&mut state.dials_in_flight, opts) {
             Ok(()) => {
                 note_record_relay_dial(state, peer_id, named);
@@ -9833,6 +11394,7 @@ fn handle_proxy_forward_no_wait(
                 state
                     .pending_relay_forwards
                     .push((peer_id, data, dummy_tx, std::time::Instant::now()));
+                fresh_quic_before_relayed_dial(swarm, state, peer_id);
             }
             Err(e) => {
                 warn!(%peer_id, error=%e, "proxy_forward_no_wait: relay dial failed — data dropped");
@@ -10056,6 +11618,8 @@ fn handle_trigger_repunch(
     state: &mut LoopState,
 ) {
     pursue_v6_holepunch_debounced(swarm, state, peer_id, "repunch");
+    // Work item C (P1 C.2.3): re-pointed at the procedure, as its trigger 2 (a due round begins).
+    retry_used(swarm, state, peer_id, true);
 }
 
 // ── CP-3: Ring event handling + re-injection ─────────────────────────
@@ -12291,6 +13855,152 @@ mod tests {
         assert!(race.contains("extend_addresses_through_behaviour: true"), "{race}");
     }
 
+    /// Work item D (owner, 20 Dec): only a lock-type refusal starts the restore's short retry.
+    #[test]
+    fn only_a_pair_still_in_use_counts_as_a_lock_refusal() {
+        use libp2p::swarm::DialError;
+        let a: Multiaddr = "/ip4/203.0.113.7/tcp/4001".parse().unwrap();
+        let err = |k: std::io::ErrorKind| DialError::Transport(vec![(a.clone(), libp2p::TransportError::Other(std::io::Error::from(k)))]);
+        assert!(tcp_lock_refusal(&err(std::io::ErrorKind::AddrInUse)), "macOS, Windows, the guard's own dial");
+        assert!(tcp_lock_refusal(&err(std::io::ErrorKind::AddrNotAvailable)), "Linux");
+        let wrapped = DialError::Transport(vec![(a.clone(), libp2p::TransportError::Other(std::io::Error::new(std::io::ErrorKind::Other, std::io::Error::from(std::io::ErrorKind::AddrInUse))))]);
+        assert!(tcp_lock_refusal(&wrapped));
+        for k in [std::io::ErrorKind::ConnectionRefused, std::io::ErrorKind::TimedOut, std::io::ErrorKind::ConnectionReset, std::io::ErrorKind::Other] {
+            assert!(!tcp_lock_refusal(&err(k)), "{k:?} is not a lock");
+        }
+        assert!(!tcp_lock_refusal(&DialError::NoAddresses));
+    }
+
+    /// Q3a (22 Dec): with D on, the 15 s retry passes over a bootstrap with a dial in flight; with D off
+    /// (the kill switch: today's behaviour) it dials it again, as before.
+    #[test]
+    fn the_bootstrap_retry_passes_over_a_bootstrap_being_dialled_only_with_d_on() {
+        let (home, other) = (PeerId::random(), PeerId::random());
+        let mut marks = crate::listen_port::BootstrapDialMarks::default();
+        assert!(!retry_skips_dialling(Some(0), &mut marks, &home), "nothing in flight: dialled");
+        let conn = libp2p::swarm::dial_opts::DialOpts::peer_id(home).build().connection_id();
+        marks.dialled(home, conn, 1_000);
+        assert!(retry_skips_dialling(Some(1_001), &mut marks, &home), "the wake's dial in flight: passed over");
+        assert!(!retry_skips_dialling(Some(1_001), &mut marks, &other), "another bootstrap: dialled");
+        assert!(!retry_skips_dialling(None, &mut marks, &home), "D off: today's second dial");
+        // The dial ended: dialled again if still needed.
+        marks.ended(conn);
+        assert!(!retry_skips_dialling(Some(1_002), &mut marks, &home));
+    }
+
+    /// One home connection (22 Dec): after this node closed the QUIC connection to its home, its TCP
+    /// connection from the listening port open, no path that dials a bootstrap dials the home again
+    /// (no ping-pong). The paths with a decision of their own here: D itself (the closed connection is
+    /// no QUIC home connection any more), the 15 s retry and the mDNS dialler (they pass over a peer
+    /// with a direct connection: TCP is one), Phase 3 (`DisconnectedAndNotDialing` for a peer whose
+    /// connection is not being closed), P1's IPv6 dial (once per relay until a network change).
+    /// Kademlia, gossipsub/PEX and the relay client dial with libp2p's default
+    /// `DisconnectedAndNotDialing`, so a connected home is never dialled; identify and AutoNAT v2 dial
+    /// nothing of their own; B's observation dial is the punch-time dial it was before the restart
+    /// (closed 2 s after its answer); a wake comes after the idle close, which closes every
+    /// bootstrap connection. The end-to-end test `single_home_after_restart` watches the bootstrap
+    /// for any new connection from the node after the close.
+    #[test]
+    fn after_the_quic_home_connection_closes_no_dial_path_redials_the_home() {
+        let home = PeerId::random();
+        let mut state = LoopState::new();
+        let id = || libp2p::swarm::dial_opts::DialOpts::peer_id(home).build().connection_id();
+        let (tcp, quic, p1, obs) = (id(), id(), id(), id());
+        let t0 = std::time::Instant::now();
+        let at = |s: &str| -> Multiaddr { s.parse().unwrap() };
+        let inbound = id();
+        state.conn_remote_addrs.insert(tcp, (home, at("/ip4/203.0.113.7/tcp/4001"), t0));
+        state.tcp_bootstrap_dials.insert(tcp, home);
+        for (c, a) in [(quic, "/ip4/203.0.113.7/udp/4001/quic-v1"), (p1, "/ip6/2001:db8::7/udp/4001/quic-v1"), (obs, "/ip4/203.0.113.7/udp/4001/quic-v1")] {
+            state.conn_remote_addrs.insert(c, (home, at(a), t0));
+            state.quic_bootstrap_dials.insert(c, home);
+        }
+        state.relay_v6_quic_p1.insert(p1);
+        state.idle_closed.insert(obs); // B's observation dial: closing from the start
+        // The bootstrap's own QUIC dial-back (inbound): not this node's to close.
+        state.conn_remote_addrs.insert(inbound, (home, at("/ip4/203.0.113.7/udp/4001/quic-v1"), t0));
+        // The home's QUIC connection is the one that stays: P1's and B's close themselves.
+        assert_eq!(tcp_home_quic_conns(&state, home), vec![quic]);
+        // The close is this node's own: from then on nothing for D to close (or move) again.
+        state.idle_closed.insert(quic);
+        assert!(tcp_home_quic_conns(&state, home).is_empty());
+        state.conn_remote_addrs.remove(&quic);
+        state.quic_bootstrap_dials.remove(&quic);
+        state.idle_closed.remove(&quic);
+        assert!(tcp_home_quic_conns(&state, home).is_empty());
+        // The 15 s retry and the mDNS dialler: a direct connection (TCP) → passed over.
+        let info = PeerConnectionInfo { tcp_direct: 1, ..Default::default() };
+        assert!(info.has_direct());
+        // Phase 3 and the wake's redial: only a peer with no connection that stays.
+        assert!(!only_closing(&state, &home));
+        assert!(matches!(redial_condition(&state, &home), libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing));
+        // P1: once per relay until a network change (dialled already at the first reservation).
+        state.ipv6_capable = true;
+        let listener = libp2p::core::transport::ListenerId::next();
+        state.relay_listeners.insert(listener, home);
+        state.relay_v6_quic_dialled.insert(home);
+        let circuit: Multiaddr = format!("/ip6/2001:db8::7/udp/4001/quic-v1/p2p/{home}/p2p-circuit/p2p/{}", PeerId::random()).parse().unwrap();
+        assert_eq!(relay_v6_quic_dial(&state, listener, &circuit), None, "P1 is not made again by the reservation's move");
+        // Q3a's marks and the retry: a mark set by any of them still ends with its dial (D on).
+        let mut marks = crate::listen_port::BootstrapDialMarks::default();
+        assert!(!retry_skips_dialling(Some(0), &mut marks, &home));
+    }
+
+    /// The switch off (`--punch-tcp-repair off`, `--punch-legacy`): no TCP guard, so no restore machine:
+    /// no one-home-connection step, no shed retry, and the retry's marks are not consulted (today's
+    /// retry, race included). A loop state starts so and only D's start-up gives it a machine.
+    #[test]
+    fn with_d_off_none_of_the_one_home_rules_run() {
+        let state = LoopState::new();
+        assert!(state.tcp_guard.is_none() && state.tcp_home.is_none() && state.tcp_quic_move.is_none());
+        for c in [crate::punch::PunchConfig { tcp_repair: false, ..Default::default() }, crate::punch::PunchConfig { legacy: true, ..Default::default() }] {
+            assert!(!crate::tcp_guard::enabled(&c), "{c:?}");
+        }
+        assert!(crate::tcp_guard::enabled(&crate::punch::PunchConfig::default()));
+        let home = PeerId::random();
+        let mut marks = crate::listen_port::BootstrapDialMarks::default();
+        marks.dialled(home, libp2p::swarm::dial_opts::DialOpts::peer_id(home).build().connection_id(), 1_000);
+        assert!(!retry_skips_dialling(None, &mut marks, &home), "D off: the retry dials as today");
+        assert!(retry_skips_dialling(Some(2_000), &mut marks, &home), "D on: passed over while the dial runs");
+    }
+
+    /// Fix 4 (22 Dec): a restore refused or shed at the home's end waits for a trigger; a lock refusal by
+    /// this system keeps the short retry; a failure on this device keeps the back-off.
+    #[test]
+    fn a_restore_failure_is_the_lock_the_homes_or_this_devices() {
+        use crate::listen_port::RestoreFailure;
+        use libp2p::swarm::DialError;
+        let a: Multiaddr = "/ip4/203.0.113.7/tcp/4001".parse().unwrap();
+        let err = |k: std::io::ErrorKind| DialError::Transport(vec![(a.clone(), libp2p::TransportError::Other(std::io::Error::from(k)))]);
+        assert_eq!(restore_failure(&err(std::io::ErrorKind::AddrInUse)), RestoreFailure::Locked);
+        assert_eq!(restore_failure(&err(std::io::ErrorKind::AddrNotAvailable)), RestoreFailure::Locked);
+        for k in [std::io::ErrorKind::ConnectionRefused, std::io::ErrorKind::ConnectionReset, std::io::ErrorKind::UnexpectedEof, std::io::ErrorKind::TimedOut, std::io::ErrorKind::Other] {
+            assert_eq!(restore_failure(&err(k)), RestoreFailure::ByHome, "{k:?}");
+        }
+        let other = PeerId::random();
+        assert_eq!(restore_failure(&DialError::WrongPeerId { obtained: other, endpoint: libp2p::core::ConnectedPoint::Dialer { address: a.clone(), role_override: libp2p::core::Endpoint::Dialer, port_use: libp2p::core::transport::PortUse::Reuse } }), RestoreFailure::ByHome);
+        assert_eq!(restore_failure(&DialError::Aborted), RestoreFailure::Here);
+        assert_eq!(restore_failure(&DialError::NoAddresses), RestoreFailure::Here);
+    }
+
+    /// Work item D (P2 D.2.5, on by default): a plain dial to a peer leaves from a new port, so it never
+    /// holds the address pair a punch needs; a bootstrap dial keeps the listening port (its mapping).
+    #[test]
+    fn plain_dials_to_peers_leave_from_a_new_port_and_bootstrap_dials_keep_the_listening_port() {
+        assert!(crate::tcp_guard::enabled(&crate::punch::config()), "on by default");
+        let peer = PeerId::random();
+        let circuits = relay_circuit_addrs(&["/ip4/45.79.190.172/tcp/4001/p2p/12D3KooWEL5wEL3foSWUk1E1rXHLbveqTahoHKhAsEYhDsLUkyWb".parse().unwrap()], peer, false);
+        for opts in [relay_dial_opts(peer, circuits.clone()), relay_only_dial_opts(peer, circuits)] {
+            let dbg = format!("{opts:?}");
+            assert!(dbg.contains("port_use: New"), "{dbg}");
+        }
+        let boot = format!("{:?}", bootstrap_dial_opts(peer, &"/ip4/45.79.190.172/tcp/4001".parse().unwrap()));
+        assert!(boot.contains("port_use: Reuse"), "{boot}");
+        let state = LoopState::new();
+        let redial = format!("{:?}", bootstrap_redial_opts(&state, peer, &"/ip4/45.79.190.172/tcp/4001".parse().unwrap()));
+        assert!(redial.contains("port_use: Reuse"), "{redial}");
+    }
+
     /// Phase 2 (policy B): a node reserves nothing until it shares; then on the first two relays it
     /// connected to, passing over one that dropped it lately, and only as many as it is short of.
     #[test]
@@ -13567,5 +15277,73 @@ mod remeasure_tests {
         assert!(state.dials_in_flight.is_empty(), "the race dialled them already");
         let at = state.hold_remeasure_at.unwrap();
         assert!(at >= t0 + crate::bootstrap_hold::REMEASURE_FIRST / 2 && at <= t0 + crate::bootstrap_hold::REMEASURE_FIRST, "the first re-measure stays");
+    }
+}
+
+#[cfg(test)]
+mod observe_dial_tests {
+    use super::*;
+    use crate::observe_dial::{ObserveDials, Progress, Trigger};
+    use libp2p::swarm::ConnectionId;
+
+    fn cid(n: usize) -> ConnectionId {
+        ConnectionId::new_unchecked(n)
+    }
+
+    /// Work item B (owner, 20 Dec 2026): a refused, shed or dropped observation dial never counts
+    /// towards treating a home bootstrap as full, nor as its loss; a real loss still counts with an
+    /// observation dial open.
+    #[test]
+    fn an_observation_dials_close_or_failure_never_changes_how_the_home_is_judged() {
+        let mut state = LoopState::new();
+        let b: Vec<PeerId> = (0..2).map(|_| PeerId::random()).collect();
+        state.bootstrap_peers = b.iter().enumerate().map(|(i, p)| (*p, format!("/ip4/192.0.2.{}/tcp/4001", i + 1).parse().unwrap())).collect();
+        let t0 = std::time::Instant::now();
+        state.hold = crate::bootstrap_hold::BootstrapHold::new(true, None);
+        new_hold_race(&mut state, t0, &[]);
+        assert!(state.hold.connected(b[0], t0));
+        let (tcp, quic) = (cid(901), cid(902));
+        state.conn_remote_addrs.insert(tcp, (b[0], "/ip4/192.0.2.1/tcp/4001".parse().unwrap(), t0));
+        state.conn_remote_addrs.insert(quic, (b[0], "/ip4/192.0.2.1/udp/4001/quic-v1".parse().unwrap(), t0));
+        let mut o = ObserveDials::new();
+        o.started(quic, Trigger::RelayedDial, None, b[0], 0);
+        o.established(quic, 10);
+        state.observe = Some(o);
+
+        // The bootstrap closes the observation dial 5 s after it came up, before identify (a refusal),
+        // with the TCP connection still up, and as the last connection (TCP gone before): no loss.
+        assert!(only_observation_dials_left(&state, b[0], tcp), "beside the TCP one, only the dial");
+        let p = state.observe.as_mut().unwrap().closed(quic, 5_010);
+        assert_eq!(p, Some(Progress::Refused));
+        assert!(!bootstrap_connection_lost(&state, b[0], quic, p.is_some(), true));
+        assert!(!bootstrap_connection_lost(&state, b[0], quic, p.is_some(), false), "even as its last connection");
+        let later = t0 + std::time::Duration::from_secs(5);
+        assert_eq!(state.hold.home(), Some(b[0]), "the home stays home");
+        assert!(!state.hold.avoided(&b[0], later), "and is not passed over");
+        // What that close would have meant for a real connection: the home taken as full.
+        let mut real = crate::bootstrap_hold::BootstrapHold::new(true, None);
+        real.start_epoch(t0, &[]);
+        real.connected(b[0], t0);
+        assert_eq!(real.lost(b[0], later, Some(std::time::Duration::from_secs(5)), true, false), crate::bootstrap_hold::Lost::HomeFull);
+
+        // A real loss while an observation dial is still open: the TCP connection closes, and only
+        // the dial is left: that is the home's loss, as without it.
+        let quic2 = cid(903);
+        state.conn_remote_addrs.remove(&quic);
+        state.conn_remote_addrs.insert(quic2, (b[0], "/ip4/192.0.2.1/udp/4001/quic-v1".parse().unwrap(), t0));
+        state.observe.as_mut().unwrap().started(quic2, Trigger::RelayedInbound, None, b[0], 6_000);
+        assert!(bootstrap_connection_lost(&state, b[0], tcp, false, true), "the swarm still holds the dial; the loss counts");
+        // Another real connection left: no loss.
+        state.conn_remote_addrs.insert(cid(904), (b[0], "/ip4/192.0.2.1/tcp/4001".parse().unwrap(), t0));
+        assert!(!bootstrap_connection_lost(&state, b[0], tcp, false, true));
+
+        // A failed dial (no handshake: UDP dropped, a firewall's limit) is the observation dial's own
+        // business: the dial-error path returns on it before anything judges the bootstrap.
+        assert!(state.observe.as_mut().unwrap().failed(quic2));
+        assert_eq!(state.hold.home(), Some(b[0]));
+
+        // With the switch off nothing is an observation dial.
+        state.observe = None;
+        assert!(!only_observation_dials_left(&state, b[0], tcp));
     }
 }

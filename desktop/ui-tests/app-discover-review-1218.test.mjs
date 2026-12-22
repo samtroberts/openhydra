@@ -84,7 +84,7 @@ test("A2/D7: a model Hugging Face doesn't list: said before the download that it
 test("A5/D3: the address is said to be seen only where the app's download joins the swarm, with the tracker and the router", async () => {
   await reset(); mk.discoverTool = "ready"; await search();
   let s = await openModel(ST);
-  assert.match(s, /While it downloads, pirateface\.co, the people sharing or downloading this model, and computers on BitTorrent's public network \(DHT\), which help find them, can see your IP address\. The tool asks your router to open a port for it\./);
+  assert.match(s, /While it downloads, pirateface\.co, the people sharing or downloading this model, and devices on BitTorrent's public network \(DHT\), which help find them, can see your IP address\. The tool asks your router to open a port for it\./);
   assert.match(s, /data-act="dcShareFlip"/);
   // Share pieces off: the app's download asks only Hugging Face.
   await UI.acts.dcShareFlip(); s = sheet();
@@ -98,7 +98,7 @@ test("A5/D3: the address is said to be seen only where the app's download joins 
   S.settingsOpen = true; S.prefTab = "privacy";
   const p = plain(str(UI.settingsSheet()));
   S.settingsOpen = false;
-  assert.match(p, /Downloading models here<\/b><\/td><td class="mono sm">huggingface\.co, pirateface\.co, the people sharing the model, BitTorrent's public network \(DHT\)<\/td>[\s\S]*?it also joins BitTorrent's public network \(DHT\) to find the people sharing it: pirateface\.co, those people and computers on the DHT can see your IP address and which model it is, you send pieces, and the tool asks your router to open a port for it \(NAT-PMP; it can't be switched off\)\. Otherwise only Hugging Face is asked, and no DHT is used\./);
+  assert.match(p, /Downloading models here<\/b><\/td><td class="mono sm">huggingface\.co, pirateface\.co, the people sharing the model, BitTorrent's public network \(DHT\)<\/td>[\s\S]*?it also joins BitTorrent's public network \(DHT\) to find the people sharing it: pirateface\.co, those people and peers on the DHT can see your IP address and which model it is, you send pieces, and the tool asks your router to open a port for it \(NAT-PMP; it can't be switched off\)\. Otherwise only Hugging Face is asked, and no DHT is used\./);
 });
 
 // ── D4: Cancel, then open it again at once ──
@@ -139,7 +139,7 @@ test("D5: every control has an id, each step names the one to focus, the state i
   S._focus = false;
   mk.dcEmit({ repo: GGUF, version: "Q4_K_M", state: "running", done: 7, total: 10, via: "hf" });
   sheet(); assert.equal(S._focus, false);
-  mk.dcEmit({ repo: GGUF, version: "Q4_K_M", state: "failed", why: "This computer's disk is full." });
+  mk.dcEmit({ repo: GGUF, version: "Q4_K_M", state: "failed", why: "This device's disk is full." });
   assert.match(sheet(), /aria-live="polite">The download didn't finish</);
   // The dialog is modal.
   const shell = plain(str(UI.parts.over()));
@@ -187,7 +187,7 @@ test("D6: an image model is shown as one: not 'runs', not 'works with Ollama', n
   r = row("Qwen2.5-0.5B-Instruct");
   assert.match(r, /Nothing here runs it/); assert.doesNotMatch(r, /Runs well/);
   s = await openModel(ST);
-  assert.match(s, /<b>No<\/b><span>on this computer/); assert.doesNotMatch(s, /Runs well/);
+  assert.match(s, /<b>No<\/b><span>on this device/); assert.doesNotMatch(s, /Runs well/);
   // A GGUF of a model that reads images: its image part is said to be left out.
   await reset(); mk.dcVision = true; await search();
   assert.match(await openModel(GGUF), /This model also reads images, with a separate part \(an mmproj file\) that isn't downloaded here\. This copy works with text only\./);

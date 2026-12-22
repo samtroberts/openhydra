@@ -219,7 +219,7 @@ fn why(job: &Job, said: &[String], ended: Option<ExitStatus>, ready: bool) -> St
         return format!("Port {}, where OpenHydra looks for llama.cpp, is taken by another program.", job.port);
     }
     if has(&["out of memory", "failed to allocate", "unable to allocate", "cannot allocate", "insufficient memory", "outofmemory", "out of device memory"]) {
-        return "This computer doesn't have enough free memory for this model. Close other apps, or use a smaller version.".into();
+        return "This device doesn't have enough free memory for this model. Close other apps, or use a smaller version.".into();
     }
     if has(&["unknown model architecture", "unknown pre-tokenizer"]) {
         return "This version of llama.cpp doesn't know this kind of model. Update llama.cpp, then try again.".into();
@@ -468,8 +468,8 @@ mod tests {
         let said = |l: &str, ready| why(&job, &[l.to_string()], None, ready);
         for (line, words) in [
             ("0.00.104.802 E srv         start: couldn't bind HTTP server socket, hostname: 127.0.0.1, port: 8080", "Port 8080, where OpenHydra looks for llama.cpp, is taken by another program."),
-            ("ggml_metal_buffer: error: failed to allocate buffer, size = 9000 MiB", "This computer doesn't have enough free memory for this model. Close other apps, or use a smaller version."),
-            ("error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)", "This computer doesn't have enough free memory for this model. Close other apps, or use a smaller version."),
+            ("ggml_metal_buffer: error: failed to allocate buffer, size = 9000 MiB", "This device doesn't have enough free memory for this model. Close other apps, or use a smaller version."),
+            ("error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)", "This device doesn't have enough free memory for this model. Close other apps, or use a smaller version."),
             ("E llama_model_load: error loading model: error loading model architecture: unknown model architecture: 'new'", "This version of llama.cpp doesn't know this kind of model. Update llama.cpp, then try again."),
             ("E gguf_init_from_reader: invalid magic characters: 'hell', expected 'GGUF'", "llama.cpp couldn't load this model file."),
             // Said with any failure to load: not a word about memory is taken from it.
@@ -653,7 +653,7 @@ mod tests {
             let r = rig("echo \"error: failed to allocate buffer for '/Users/me/x'\" >&2; exit 1");
             let t = Instant::now();
             let why = r.k.start(r.job("a")).unwrap_err();
-            assert_eq!(why, "This computer doesn't have enough free memory for this model. Close other apps, or use a smaller version.");
+            assert_eq!(why, "This device doesn't have enough free memory for this model. Close other apps, or use a smaller version.");
             assert!(t.elapsed() < Duration::from_secs(5));
             assert_eq!((r.k.view().state, r.k.view().why), ("failed", why));
             assert!(r.k.job().is_none());

@@ -26,7 +26,7 @@ export function swarmChoices(owned, bound) {
   const known = new Set(owned.map((s) => s.swarm_public_key));
   const rows = owned.map((s) => ({ ...s, checked: bound.includes(s.swarm_public_key), gone: false }));
   for (const pk of bound) {
-    if (!known.has(pk)) rows.push({ swarm_public_key: pk, label: "Forgotten swarm", fingerprint: `…${pk.slice(-8)}`, checked: true, gone: true });
+    if (!known.has(pk)) rows.push({ swarm_public_key: pk, label: "Forgotten group", fingerprint: `…${pk.slice(-8)}`, checked: true, gone: true });
   }
   return rows;
 }

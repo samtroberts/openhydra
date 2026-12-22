@@ -56,17 +56,17 @@ test("My cards: a card whose model this computer doesn't serve now says 'Not wor
   mk.madeNotServing = { [M]: "engine_off" };
   await cards.loadMade();
   let page = plain(str(UI.screens.cards()));
-  assert.match(page, /title="People who hold this card are told the model isn't available\. Its engine isn't running, or no longer has this model\. The card works again by itself once the model runs on this computer again\.">Not working now: no engine is running on this computer<\/span>/);
+  assert.match(page, /title="People who hold this card are told the model isn't available\. Its engine isn't running, or no longer has this model\. The card works again by itself once the model runs on this device again\.">Not working now: no engine is running on this device<\/span>/);
   assert.doesNotMatch(page, /Active · /);
   // The share sheet says it too, and how it works again.
   S.modal = "cardshare|" + M;
   let d = plain(str(UI.modals.cardshare(M).b));
   S.modal = null;
-  assert.match(d, /<b>This card doesn't work now\.<\/b> no engine is running on this computer, so people who get it are told the model isn't available\. It works again by itself once the model runs on this computer again\./);
+  assert.match(d, /<b>This card doesn't work now\.<\/b> no engine is running on this device, so people who get it are told the model isn't available\. It works again by itself once the model runs on this device again\./);
   mk.madeNotServing = { [M]: "model_missing" };
   await cards.loadMade();
   page = plain(str(UI.screens.cards()));
-  assert.match(page, />Not working now: tinyllama:latest isn't available on this computer<\/span>/);
+  assert.match(page, />Not working now: tinyllama:latest isn't available on this device<\/span>/);
   // "Not working now" wins over "Out of date".
   mk.madeOutOfDate = { [M]: { out_of_date: ["fingerprint"], now: { weight_hash: "sha256:" + "22".repeat(32) } } };
   await cards.loadMade();
@@ -96,7 +96,7 @@ test("My cards: a key card says 'Not working now' too, after Cancelled, Expired 
   assert.match(plain(str(UI.screens.cards())), /Active · /);
   mk.madeNotServing = { [M]: "engine_off" };
   await cards.loadMade();
-  assert.match(plain(str(UI.screens.cards())), />Not working now: no engine is running on this computer<\/span>/);
+  assert.match(plain(str(UI.screens.cards())), />Not working now: no engine is running on this device<\/span>/);
   // Not shared with card holders now: Paused says that first.
   mk.sharePolicy = { ...POLICY, scopes: {} };
   await live.refreshPolicy(); await cards.loadMade();
@@ -116,7 +116,7 @@ test("a card you hold is called what it is in its drawer: a key card, a group ca
   mk.importedCards = [key, pub, grp];
   await UI.boot.find((f) => f.name === "loadCards")();
   const kd = plain(str(UI.drawers.cardin(key.model_id).b));
-  assert.match(kd, /<span class="pill br" title="Only people who hold a card for this model can use it, and only its own computer serves it\. This card works as a key: keep it to yourself\.">[\s\S]*?Card holders only<\/span>/);
+  assert.match(kd, /<span class="pill br" title="Only people who hold a card for this model can use it, and only its own peer serves it\. This card works as a key: keep it to yourself\.">[\s\S]*?Card holders only<\/span>/);
   assert.doesNotMatch(kd, /Public card/, "run 3: a key card was called a public card");
   assert.doesNotMatch(kd, /holder scope/i);
   assert.match(plain(str(UI.drawers.cardin(pub.model_id).b)), />Public card</);
@@ -181,7 +181,7 @@ test("My cards reads its list again every 30 s while it stays open, not under a 
     t += 3000; str(UI.screens.cards()); await settle();   // 30 s since the last read
     assert.equal(reads(), 1, "read again while the screen stays open");
     let page = plain(str(UI.screens.cards()));
-    assert.match(page, /Not working now: no engine is running on this computer/);
+    assert.match(page, /Not working now: no engine is running on this device/);
     assert.doesNotMatch(page, /Active · /);
     // The card's drawer is open: still read.
     S.drawer = { name: "card", arg: M }; mk.madeNotServing = undefined; mk.callLog = [];

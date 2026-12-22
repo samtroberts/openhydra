@@ -81,6 +81,10 @@ bytemuck = { version = "1", features = ["derive"] }
 prost = "0.13"
 thiserror = "1"
 quinn = { version = "0.11", default-features = false }
+# Hole-punch plan work item D (20 Dec 2026): the TCP guard dials a punch from the listening port with
+# libp2p-tcp 0.42's own socket set-up (its socket crate and version; already in the tree, and before
+# this a dev-dependency here).
+socket2 = { version = "0.5.10", features = ["all"] }
 
 
 [build-dependencies]
@@ -89,14 +93,16 @@ prost-build = "0.13"
 [dev-dependencies]
 tempfile = "3"
 # tests/mdns_discovery.rs reads the mDNS packets on the wire: the same DNS crate and features the
-# mDNS behaviour uses, and the socket options to share port 5353.
+# mDNS behaviour uses (tests/mdns_discovery.rs also takes its socket options from socket2, a normal
+# dependency now: see [dependencies]).
 hickory-proto = { version = "0.26.2", default-features = false, features = ["mdns", "std"] }
-socket2 = { version = "0.5.10", features = ["all"] }
 # tests/quic_peer_certificate.rs makes a libp2p TLS certificate (already in the tree through libp2p-quic).
 libp2p-tls = "=0.5.0"
 # Property tests of the private-swarm credentials (credentials v2, 2 Dec 2026): any claim changed
 # breaks the signature, downgrades are refused, magnets round-trip.
 proptest = { version = "1", default-features = false, features = ["std"] }
+# This crate's own tests (tests/punch_outcome.rs) use its hole-punch test hooks.
+openhydra-network = { path = ".", default-features = false, features = ["test-hooks"] }
 
 # NOTE: `[profile.*]` and `[patch.crates-io]` moved to the workspace root manifest
 # (../Cargo.toml) — Cargo honors them only there. The libp2p-quic patch path is now
@@ -110,9 +116,23 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 [features]
 default = ["bootstrap-jemalloc"]
 bootstrap-jemalloc = ["dep:tikv-jemallocator"]
+# Hole-punch test hooks (hole-punch plan, phase 0, 20 Dec 2026): inject an address into DCUtR's
+# candidate list, set the punch records' clock. Only this crate's own tests turn it on (the
+# dev-dependency on itself below); nothing of it is in a build of the agent, the app or the bootstrap.
+test-hooks = []
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemallocator = { version = "0.6", optional = true }
+
+# Hole-punch plan work item F (20 Dec 2026): which IPv6 addresses of this device are temporary, read
+# from the system (`src/ipv6_announce.rs`). Both already in the tree at these versions (socket2 0.5.10
+# depends on them); nothing new is downloaded. Linux reads /proc for the flags and, since 21 Dec
+# (the router gate's IPv6 finding), a netlink dump for the preferred lifetimes: libc there too.
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [[bin]]
 name = "openhydra-bootstrap"

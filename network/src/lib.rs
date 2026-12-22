@@ -72,6 +72,24 @@ pub mod swarm_store;
 pub mod nat;
 pub mod observed;
 pub mod pinned;
+pub mod punch;
+// Hole-punch plan work item A (20 Dec 2026): this node's own outside addresses, verified.
+pub mod own_addrs;
+// Hole-punch plan work item B (20 Dec 2026): a fresh outside QUIC address before the punch.
+pub mod observe_dial;
+/// Hole-punch plan, work item C (phase 1): the punch as a retried procedure per peer.
+pub mod punch_retry;
+pub mod router_kind;
+/// Hole-punch plan, work item D (phase 2): the TCP guard under libp2p-tcp, and the home bootstrap's
+/// connection kept on the listening port.
+pub mod tcp_guard;
+pub mod listen_port;
+/// Hole-punch plan, work item F (phase 4): which IPv6 addresses of this device are announced
+/// (temporary ones only), and the filter that keeps the others out of identify, mDNS and DCUtR.
+pub mod ipv6_announce;
+/// Hole-punch plan, work item C's tests: the dial-fault hook (`test-hooks` only, never in a release build).
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod punch_fault;
 pub mod node;
 /// M5: the signed `REMOTE_SCOPE_SET` remote-rig control command — a control-capable swarm member
 /// flips a model's share scope on an owner's rig from another device. Sibling of [`membership`].

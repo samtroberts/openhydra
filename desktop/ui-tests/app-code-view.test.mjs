@@ -34,7 +34,7 @@ const home = () => { S.screen = "home"; return draw(UI.screens.home); };
 test("the Code chip is live and selectable; the question box gives way to the tools", async () => {
   S.homeCode = false; S.mode = "chat";
   let page = home();
-  assert.match(page, /No account\. Free to use\./);
+  assert.match(page, /Peer-to-peer models\. Free to use, no account\./);
   assert.doesNotMatch(page, /Free for small models/);
   assert.match(page, /<button class="chip" aria-pressed="false" data-act="setMode" data-arg="code">/);
   assert.doesNotMatch(page, /<span class="planned inl"[^>]*><button class="chip">[^]*?Code/, "Code is no longer a Planned chip");
@@ -50,7 +50,7 @@ test("the Code chip is live and selectable; the question box gives way to the to
   assert.doesNotMatch(page, /id="ask-hp"/, "no question box");
   assert.doesNotMatch(page, /data-act="starter"/, "no suggestion chips");
   // The doors stay, and the footer points to the Connect screen with the address and key.
-  assert.match(page, /Share this computer/); assert.match(page, /Add a card/); assert.match(page, /Use it from my tools/);
+  assert.match(page, /Share this device/); assert.match(page, /Add a card/); assert.match(page, /Use it from my tools/);
   assert.match(page, /data-act="go" data-arg="connect">More options in Connect tools/);
   assert.match(page, /http:\/\/127\.0\.0\.1:16527\/v1/);
   assert.match(page, /The key is kept in <span class="mono">~\/\.openhydra\/gateway\.key<\/span>/);
@@ -101,7 +101,7 @@ test("Check again re-reads the tools; loading and a failed read are said", async
   assert.match(cards(home()).pi, /Installed, not connected/, "found after Check again");
   // The Retry note shows when the read failed and nothing is known.
   const src = readFileSync(new URL("../ui/app/s-home.js", import.meta.url), "utf8");
-  assert.match(src, /Looking for coding tools on this computer…/);
+  assert.match(src, /Looking for coding tools on this device…/);
   assert.match(src, /Couldn't look for your coding tools\.[^]*data-act="toolsReload">Retry/);
 });
 

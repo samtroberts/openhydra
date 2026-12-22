@@ -14,7 +14,7 @@ import { call } from "../bridge.js";
 import { engines, snap } from "../state.js";
 import { displayModelName, isDecisionModel } from "../models.js";
 import { S, UI, defaults, go, render, toast, failToast, confirmAsk, isCancelled } from "./core.js";
-import { mname, ic, tech, planned, plannedInline, plannedScreen, plannedTag, pill, sw, swAct, chk, opt, seg, segAct, tabs, sel, inp, fld, setrow, copyIc, code, empty, note, mlogo, ava, barChart, plural } from "./kit.js";
+import { mname, ic, tech, planned, plannedInline, plannedScreen, plannedTag, pill, sw, swAct, chk, opt, seg, segAct, tabs, sel, inp, fld, setrow, copyIc, code, empty, note, mlogo, ava, barChart, plural, more, moreLine, moreP, moreNote, hidePlanned } from "./kit.js";
 import { useButton } from "./s-models.js";
 import { sharing, device, boot, policyKnows } from "./live.js";
 
@@ -100,7 +100,7 @@ async function fingerprintOf(publicKeyHex) {
 const splitArg = (a) => { const s = String(a || ""), i = s.indexOf(":"); return i < 0 ? [s, ""] : [s.slice(0, i), s.slice(i + 1)]; };
 const dis = (on) => (on ? html`disabled` : "");
 const closeBtn = (label = "Close", cls = "pri") => html`<button class="btn sm ${cls}" data-act="close">${label}</button>`;
-const gone = (t) => ({ t, b: note("", "info", "That group isn't on this computer."), f: html`<span class="grow"></span>${closeBtn()}` });
+const gone = (t) => ({ t, b: note("", "info", "That group isn't on this device."), f: html`<span class="grow"></span>${closeBtn()}` });
 const dotRow = (kind, body, cta = "") => html`<div class="row sm nw" style="gap:10px" role="status">${kind === "spin" ? html`<span class="spin"></span>` : html`<span class="dot ${kind}"></span>`}<span class="grow">${body}</span>${cta}</div>`;
 
 // What a pending request asks for (its keys' roles, as the agent joins them: "consume + provide").
@@ -157,7 +157,7 @@ function capsText(caps) {
 function skewNote() {
   if (!skew || (skew.state !== "warn" && skew.state !== "error")) return "";
   const ms = Number(skew.skew_ms || 0), min = Math.round(Math.abs(ms) / 60000);
-  return note("warn", "clock", html`<b>This computer's clock is about ${min} min ${ms > 0 ? "ahead" : "behind"}.</b> Joining and renewing private groups need it within 5 minutes of the owner's: set the clock to update automatically.`);
+  return note("warn", "clock", html`<b>This device's clock is about ${min} min ${ms > 0 ? "ahead" : "behind"}.</b> Joining and renewing private groups need it within 5 minutes of the owner's: set the clock to update automatically.`);
 }
 
 // ── the list ──
@@ -178,7 +178,7 @@ function joinEndedText(g) {
 /** Join refusals that fix themselves: the join goes on (Try now), with what the user can do. "" for any other message. */
 function joinWaitText(g) {
   const t = String(g.joining || "");
-  if (/^this computer's clock is more than 5 minutes off/i.test(t)) return "This computer's clock is more than 5 minutes off the owner's. Set the clock, then try again.";
+  if (/^this (computer|device)'s clock is more than 5 minutes off/i.test(t)) return "This device's clock is more than 5 minutes off the owner's. Set the clock, then try again.";
   if (/^the owner has too many requests waiting/i.test(t)) return "The owner has many requests waiting. This app keeps asking.";
   return "";
 }
@@ -189,7 +189,7 @@ const LOOKUP_WARN_MS = 5 * 60 * 1000;
 function memberLine(g) {
   if (joinEnded(g)) return html`<span style="color:var(--warn)">Not let in: ask for a new invitation</span>`;
   if (joinReopen(g)) return html`<span style="color:var(--warn)">Open the invitation again to join</span>`;
-  if (g.joining && joinWaitText(g)) return html`<span style="color:var(--warn)">${/clock/.test(joinWaitText(g)) ? "Joining: set this computer's clock" : "Joining: the owner has many requests waiting"}</span>`;
+  if (g.joining && joinWaitText(g)) return html`<span style="color:var(--warn)">${/clock/.test(joinWaitText(g)) ? "Joining: set this device's clock" : "Joining: the owner has many requests waiting"}</span>`;
   if (g.joining) return html`<span>Joining: ${g.joining}</span>`;
   if (g.stranded) return html`<span style="color:var(--warn)">Cut off: join again with a new invitation</span>`;
   if (g.joined_after_backup) return html`<span style="color:var(--warn)">Needs a new invitation</span>`;
@@ -209,10 +209,11 @@ function groupCard(g) {
     ${names.length ? html`<div class="row tight">${names.slice(0, 6).map((m) => html`<span class="pill">${mname(m, { style: "font-size:11px" })}</span>`)}${names.length > 6 ? html`<span class="xs dim">+${names.length - 6}</span>` : ""}</div>` : ""}
     ${g.member_can_control ? html`<div class="row tight sm">${ic("server", "sm")}<span class="sub">Includes a rig you control from here</span></div>` : ""}</button>`;
 }
+// [icon, title, line, the rest behind More ("" for none), More key]
 const ABOUT = [
-  ["lock", "Stays inside", "A private model is never announced publicly. If its computer is offline the request fails; it is not sent elsewhere."],
-  ["key", "No passwords", "Each member holds a signed pass that expires and renews by itself. Remove a device and it is cut off within minutes, for good."],
-  ["server", "Your own machines", "Add a home rig or a work machine, use it from anywhere, and change what it shares from here."],
+  ["lock", "Stays inside", "A private model is never announced publicly.", "If its peer is offline the request fails; it is not sent elsewhere.", "groups.about.stays-inside"],
+  ["key", "No passwords", "Each member holds a signed pass that expires and renews by itself.", "Remove a device and it is cut off within minutes, for good.", "groups.about.no-passwords"],
+  ["server", "Your own devices", "Add a home rig or a work device, use it from anywhere, and change what it shares from here.", "", ""],
 ];
 function groupList() {
   const body = groups.length
@@ -220,18 +221,18 @@ function groupList() {
     : loaded
       ? html`<div class="panel">${empty("users", "No private groups yet", "Create one to share with people you choose, or join someone else's with an invitation.", html`<div class="row tight"><button class="btn sm pri" data-act="modal" data-arg="groupcreate">Create group</button><button class="btn sm out" data-act="modal" data-arg="groupjoin">Join a group</button></div>`)}</div>`
       : html`<div class="panel pad row sm sub"><span class="spin"></span>Reading your private groups…</div>`;
-  return html`<div class="pg"><div class="ph"><div><h2>Private groups</h2><p>Share only with people and devices you approve: a family, a team, your own machines. No password is passed around.${tech(html` In the command line a group is called a <span class="mono">swarm</span>: the group's signing key never leaves its owner's computer, and each member holds a signed pass.`)}</p></div><span class="grow"></span><button class="btn gh sm" data-act="modal" data-arg="grouprestore" title="Bring back a group you own from a backup file">Restore from backup</button><button class="btn out sm" data-act="modal" data-arg="groupjoin">Join a group</button><button class="btn pri sm" data-act="modal" data-arg="groupcreate">${ic("plus")}Create group</button></div>
+  return html`<div class="pg"><div class="ph"><div><h2>Private groups</h2>${moreP("groups.intro", "Share only with people and devices you approve: a family, a team, your own devices.", html`No password is passed around.${tech(html` In the command line a group is called a <span class="mono">swarm</span>: the group's signing key never leaves its owner's device, and each member holds a signed pass.`)}`, { name: "private groups" })}</div><span class="grow"></span><div class="row" style="flex-wrap:nowrap"><button class="btn gh sm" data-act="modal" data-arg="grouprestore" title="Bring back a group you own from a backup file">Restore from backup</button><button class="btn out sm" data-act="modal" data-arg="groupjoin">Join a group</button><button class="btn pri sm" data-act="modal" data-arg="groupcreate">${ic("plus")}Create group</button></div></div>
     ${skewNote()}
     ${loadError ? note("bad", "warn", html`<b>Couldn't read your private groups.</b> <span class="mono xs">${loadError}</span>`) : ""}
     ${body}
-    <div class="g3">${ABOUT.map(([i, a, b]) => html`<div class="panel pad col tight flat"><span style="color:var(--brand-text)">${ic(i)}</span><b>${a}</b><span class="sm sub">${b}</span></div>`)}</div></div>`;
+    <div class="g3">${ABOUT.map(([i, a, b, full, key]) => html`<div class="panel pad col tight flat"><span style="color:var(--brand-text)">${ic(i)}</span><b>${a}</b>${full ? html`<div class="sm sub">${moreLine(key, b, full, a.toLowerCase())}</div>` : html`<span class="sm sub">${b}</span>`}</div>`)}</div></div>`;
 }
 
 /** How others reach this computer (swarm_reach's `how`), as a sentence. */
 const reachWords = (how) => (how === "direct" ? "Reachable from outside, directly." : how === "relay" ? "Reachable from outside, through a relay." : "Reachable from outside.");
 // ── one group: the status line under its name ──
 const GRACE_MS = 7 * 24 * 3600 * 1000;   // an expired pass may still renew for this long
-const tryNow = (pk) => html`<button class="btn sm out" data-act="groupTry" data-arg="${pk}" title="Ask the owner's computer again now">Try now</button>`;
+const tryNow = (pk) => html`<button class="btn sm out" data-act="groupTry" data-arg="${pk}" title="Ask the owner's device again now">Try now</button>`;
 const joinAgain = (label = "Join again") => html`<button class="btn sm out" data-act="modal" data-arg="groupjoin">${label}</button>`;
 /** This device's code, to read out to the owner (a member that joined by invite). */
 const codeLine = (g) => (g.device_code ? html`<div class="sm">Your device code: <b class="mono">${g.device_code}</b>. Read this code to the owner so they can check it is you.</div>` : "");
@@ -250,19 +251,19 @@ function memberState(g) {
   if (g.joining && joinWaitText(g)) return dotRow("warn", html`${joinWaitText(g)}${codeLine(g)}`, tryNow(pk));
   if (g.joining) {
     return dotRow(g.owner_unreachable_since ? "off" : "warn", html`${g.owner_unreachable_since
-      ? `Asked to join. The owner's computer has been offline ${offline}: you are let in once it is back and they approve.`
+      ? `Asked to join. The owner's device has been offline ${offline}: you are let in once it is back and they approve.`
       : `Asked to join: ${g.joining}.`}${codeLine(g)}`, tryNow(pk));
   }
   if (exp && exp < now) {
     if (now - exp > GRACE_MS) return dotRow("bad", `Your pass expired on ${day(exp)}, too long ago to renew. Ask the owner for a new invite.`, joinAgain());
-    const why = g.renew_declined ? html` The owner didn't renew this device: ${g.renew_declined}.` : g.owner_unreachable_since ? ` The owner's computer has been offline ${offline}.` : "";
-    return dotRow("warn", html`Your pass expired on ${day(exp)}.${why} It renews when the owner's computer answers, until ${day(exp + GRACE_MS)}.`, tryNow(pk));
+    const why = g.renew_declined ? html` The owner didn't renew this device: ${g.renew_declined}.` : g.owner_unreachable_since ? ` The owner's device has been offline ${offline}.` : "";
+    return dotRow("warn", html`Your pass expired on ${day(exp)}.${why} It renews when the owner's device answers, until ${day(exp + GRACE_MS)}.`, tryNow(pk));
   }
   if (g.renew_failing_since || g.renew_declined) {
     return dotRow("warn", html`The owner didn't renew this device${g.renew_declined ? html`: ${g.renew_declined}` : ""}. ${exp ? `Your pass still works until ${day(exp)}. ` : ""}It asks again every hour.`, tryNow(pk));
   }
   if (g.owner_unreachable_since) {
-    return dotRow("off", `The owner's computer has been offline ${offline}. ${exp ? `Your pass still works until ${day(exp)} and renews` : "This device renews its pass"} once the owner's computer is back.`, tryNow(pk));
+    return dotRow("off", `The owner's device has been offline ${offline}. ${exp ? `Your pass still works until ${day(exp)} and renews` : "This device renews its pass"} once the owner's device is back.`, tryNow(pk));
   }
   // Failed lookups are the cause when both are set (after an hour of them the device also counts itself a step behind).
   if (g.lookup_failing_since && now - Number(g.lookup_failing_since) >= LOOKUP_WARN_MS) {
@@ -271,8 +272,8 @@ function memberState(g) {
   if (g.secret_behind) {
     return dotRow("warn", `This device is ${plural(Number(g.secret_behind), "step")} behind the group's secret, so it may not see every model. It catches up when its pass renews.`, tryNow(pk));
   }
-  if (exp) return dotRow("", html`Your pass renews by itself. ${g.member_can_provide ? "This computer may serve models to the group." : "This computer uses the group's models; it doesn't serve to it."}`);
-  return g.control_credential_expires_at ? "" : dotRow("off", "This computer holds no pass for this group.");
+  if (exp) return dotRow("", html`Your pass renews by itself. ${g.member_can_provide ? "This device may serve models to the group." : "This device uses the group's models; it doesn't serve to it."}`);
+  return g.control_credential_expires_at ? "" : dotRow("off", "This device holds no pass for this group.");
 }
 function statusLine(g) {
   const pk = g.swarm_public_key, rows = [];
@@ -285,12 +286,12 @@ function statusLine(g) {
       rows.push(dotRow("spin", html`Restoring: catching up with the group before signing anything (a minute or two, online).${h ? html` ${h.bootstraps} of 2 of the network's servers answered so far${h.members ? `, and ${plural(h.members, "member")}` : ""}.${last}` : ""}`, backup));
     } else if (active && reach) {
       rows.push(reach.reachable
-        ? dotRow("", `${reachWords(reach.how)} Members can join and renew while this computer is awake with OpenHydra open.`, backup)
+        ? dotRow("", `${reachWords(reach.how)} Members can join and renew while this device is awake with OpenHydra open.`, backup)
         : dotRow("warn", "Not reachable from outside right now: invitations and renewals wait until it is. This app keeps trying.", backup));
     } else if (active) {
-      rows.push(dotRow("off", "Members can join and renew while this computer is awake with OpenHydra open.", backup));
+      rows.push(dotRow("off", "Members can join and renew while this device is awake with OpenHydra open.", backup));
     } else {
-      rows.push(dotRow("off", "No members yet. This computer makes itself reachable when you invite someone.", backup));
+      rows.push(dotRow("off", "No members yet. This device makes itself reachable when you invite someone.", backup));
     }
     if (g.publish_problem) rows.push(dotRow("warn", g.publish_problem));
     if (g.backup_stale && !g.restoring) rows.push(dotRow("warn", "Your backup is out of date (the group's keys changed since): make a new one.", html`<button class="btn sm out" data-act="modal" data-arg="${"groupbackup|" + pk}">Back up…</button>`));
@@ -325,6 +326,13 @@ function cappedNote(p) {
   if ((inv === "consume" && a.serve) || (inv === "provide" && a.use)) return `Their invite lets them ${allowsText(inv)} only.`;
   return "";
 }
+/** A note under a table in a panel: the "About this list" button, set off from the table as the old footnote was. */
+const listNote = (m) => html`<div class="listnote">${m}</div>`;
+/** The removed-devices line under the members table: the count in view, what happens next behind More. */
+function removedRow(g, removed) {
+  const m = more("groups.removed-line", "removed devices", `Other members stop accepting ${removed === 1 ? "it" : "them"} within minutes.`);
+  return html`<div class="row sm sub" style="padding:9px 16px 0;border-top:1px solid var(--line)"><span class="grow">${plural(removed, "device")} removed. ${m.btn}</span>${(g.revoked_members || []).length ? html`<button class="lnk" data-act="toggle" data-arg="grpRemoved">${S.grpRemoved ? "Hide" : "Show"}</button>` : ""}</div><div class="sm sub" style="padding:0 16px 9px">${m.body}</div>`;
+}
 function membersTab(g) {
   const own = isOwner(g), pk = g.swarm_public_key;
   if (!own) {
@@ -332,8 +340,8 @@ function membersTab(g) {
       ? empty("users", "Not in this group", joinEndedText(g), joinAgain("Join with a new invite"))
       : joinReopen(g) ? empty("link", "Open the invitation again", REOPEN_TEXT, joinAgain("Open the invitation again"))
       : g.joining
-      ? empty("clock", "Waiting for the owner", html`${g.joining}. You are in as soon as the owner's computer answers.${g.device_code ? html` Your device code is <b class="mono">${g.device_code}</b>: read it to the owner so they can check it is you.` : ""}`, html`<button class="btn sm out" data-act="groupTry" data-arg="${pk}">Try now</button>`)
-      : empty("users", "You are a member here", "The owner sees the member list. You can use the group's models from your model menu.")}</div>`;
+      ? empty("clock", "Waiting for the owner", html`${g.joining}. You are in as soon as the owner's device answers.${g.device_code ? html` Your device code is <b class="mono">${g.device_code}</b>: read it to the owner so they can check it is you.` : ""}`, html`<button class="btn sm out" data-act="groupTry" data-arg="${pk}">Try now</button>`)
+      : empty("users", "You are a member here", "The owner sees the member list.", "You can use the group's models from your model menu.", "groups.member-empty")}</div>`;
   }
   const pending = g.pending || [], members = g.members || [], removed = removedCount(g), old = g.needs_update || [];
   const pend = pending.length ? html`<div class="panel" style="border-color:var(--warn)"><div class="phd"><h3 class="grow">Waiting for your approval</h3></div>${pending.map((p) => html`<div class="row" style="padding:10px 16px">${ava(p.label || "?", "n")}<div class="grow"><b style="font-weight:500">${p.label || "A device"}</b><div class="xs dim">Check this code matches what they see: <span class="mono">${p.device_code || p.fingerprint}</span></div><div class="xs dim">Asks ${asks(p.role)}${p.keys && p.keys.length > 1 ? " · one device" : ""} · asked ${ago(p.received_at)}</div>${existingText(g, p) ? html`<div class="xs">${existingText(g, p)}</div>` : ""}${cappedNote(p) ? html`<div class="xs" style="color:var(--warn)">${cappedNote(p)}</div>` : ""}</div><button class="btn sm gh" data-act="groupDeny" data-arg="${pk + ":" + p.member_public_key}">Deny</button><button class="btn sm pri" data-act="groupApprove" data-arg="${pk + ":" + p.member_public_key}">Approve…</button></div>`)}</div>` : "";
@@ -342,7 +350,7 @@ function membersTab(g) {
     const when = left <= 0
       ? html`<span style="color:var(--warn)">Expired ${day(exp)}</span><div class="xs dim">${guest ? "guest: not renewed" : "it can still renew for 7 days after that"}</div>`
       : left < SOON_MS
-        ? html`<span style="color:var(--warn)">${day(exp)} · soon</span><div class="xs dim">${guest ? "guest: ends then" : "renews when their computer is next online with yours"}</div>`
+        ? html`<span style="color:var(--warn)">${day(exp)} · soon</span><div class="xs dim">${guest ? "guest: ends then" : "renews when their device is next online with yours"}</div>`
         : guest ? html`${day(exp)}<div class="xs dim">guest: ends then</div>` : day(exp);
     const lim = [(m.teams || []).length ? `Teams: ${m.teams.join(", ")}` : "", (m.models || []).length ? `Models: ${m.models.map(displayModelName).join(", ")}` : ""].filter(Boolean).join(" · ");
     // Renewed by hand: waiting for the device (its request stays recorded until it renews). A guest is never renewed.
@@ -357,9 +365,9 @@ function membersTab(g) {
   // One Invite button: the page header's, or, while there are no members, the empty list's in its place.
   const list = html`<div class="panel"><div class="phd"><h3 class="grow">Members</h3><button class="btn sm out" data-act="groupAddOpen" data-arg="${pk}">Add from a request code</button></div>
     ${members.length ? html`<div class="tw memtab"><table><thead><tr><th>Member</th><th>Pass expires</th><th>Added</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : empty("users", "No members yet", "Invite someone with a link, or add them from a request code they send you.", html`<button class="btn sm pri" data-act="modal" data-arg="${"groupinvite|" + pk}">${ic("link")}Invite</button>`)}
-    ${removed ? html`<div class="row sm sub" style="padding:9px 16px;border-top:1px solid var(--line)"><span class="grow">${plural(removed, "device")} removed. Other members stop accepting ${removed === 1 ? "it" : "them"} within minutes.</span>${(g.revoked_members || []).length ? html`<button class="lnk" data-act="toggle" data-arg="grpRemoved">${S.grpRemoved ? "Hide" : "Show"}</button>` : ""}</div>` : ""}
-    ${removed && S.grpRemoved ? html`<div class="col tight sm" style="padding:0 16px 10px">${(g.revoked_members || []).map((m) => html`<div class="row nw tight"><span class="grow">${m.label || "Member"} <span class="xs dim mono">${m.device_code || m.fingerprint}</span></span><span class="sub">${m.revoked_at ? "removed " + day(m.revoked_at) : "removed"}</span></div>`)}<span class="sub">A removed device stays refused for good. The person can join again from another device.</span></div>` : ""}
-    <div class="sm sub" style="padding:9px 16px;border-top:1px solid var(--line)">A pass lasts 90 days and renews by itself while this computer is awake with OpenHydra open. A guest's pass doesn't: it ends on its date. A computer's keys count as one device: approved and removed together.</div></div>`;
+    ${removed ? removedRow(g, removed) : ""}
+    ${removed && S.grpRemoved ? html`<div class="col tight sm" style="padding:0 16px 10px">${(g.revoked_members || []).map((m) => html`<div class="row nw tight"><span class="grow">${m.label || "Member"} <span class="xs dim mono">${m.device_code || m.fingerprint}</span></span><span class="sub">${m.revoked_at ? "removed " + day(m.revoked_at) : "removed"}</span></div>`)}${moreNote("groups.removed-note", "A removed device stays refused for good. The person can join again from another device.", { label: "About removed devices", name: "removed devices" })}</div>` : ""}
+    ${listNote(moreNote("groups.members-note", "A pass lasts 90 days and renews by itself while this device is awake with OpenHydra open. A guest's pass doesn't: it ends on its date. Several keys on one device count as one device: approved and removed together.", { name: "the Members list" }))}</div>`;
   const update = old.length ? html`<div class="panel"><div class="phd"><h3 class="grow">Need to update</h3></div>${old.map((o) => html`<div class="row" style="padding:10px 16px">${ava(o.label || "?", "n")}<div class="grow"><b style="font-weight:500">${o.label || "Member"}</b><div class="xs dim">Joined with an older OpenHydra, which private groups no longer accept. They update, then join again.</div></div><button class="btn sm out" data-act="modal" data-arg="${"groupinvite|" + pk}" title="Make an invitation link to send them">Invite again</button></div>`)}</div>` : "";
   return html`${pend}${list}${update}${tech(usagePanel(g))}`;
 }
@@ -379,10 +387,10 @@ function usagePanel(g) {
   const body = rows.length
     ? html`<div class="tw"><table><thead><tr><th>Class of member</th><th class="n">Requests</th><th class="n">Tokens</th></tr></thead><tbody>${rows.map((r) => html`<tr><td>${r.quota_class === "default" || r.quota_class === "other" ? classLabel(r.quota_class) : html`<span class="mono">${r.quota_class}</span>`}</td><td class="n">${n0(r.requests)}</td><td class="n">${n0(r.tokens)}</td></tr>`)}<tr><td><b style="font-weight:500">All of this group</b></td><td class="n"><b style="font-weight:500">${n0(req)}</b></td><td class="n"><b style="font-weight:500">${n0(tok)}</b></td></tr></tbody></table></div>`
     : sharing().running
-      ? empty("chart", "Nothing served to this group yet", "No member has used a model from this computer since sharing last started.")
-      : empty("chart", "Not counted while sharing is off", "Use by this group's members is counted while this computer shares.");
-  return html`<div class="panel"><div class="phd"><h3 class="grow">Use of this computer's models</h3>${rows.length ? html`<span class="xs dim">${plural(req, "request")} · ${n0(tok)} tokens</span>` : ""}</div>${body}
-    <div class="sm sub" style="padding:9px 16px;border-top:1px solid var(--line)">What this computer served to the group's members since sharing last started, by the class on each member's pass. It is only counted: nothing is limited by it.</div></div>`;
+      ? empty("chart", "Nothing served to this group yet", "No member has used a model from this device since sharing last started.")
+      : empty("chart", "Not counted while sharing is off", "Use by this group's members is counted while this device shares.");
+  return html`<div class="panel"><div class="phd"><h3 class="grow">Use of this device's models</h3>${rows.length ? html`<span class="xs dim">${plural(req, "request")} · ${n0(tok)} tokens</span>` : ""}</div>${body}
+    ${listNote(moreNote("groups.usage-note", "What this device served to the group's members since sharing last started, by the class on each member's pass. It is only counted: nothing is limited by it.", { name: "the use of this device's models" }))}</div>`;
 }
 
 // A member row's menu: its limits (not for a serving key, which isn't limited) and guest or member.
@@ -402,10 +410,10 @@ function modelsTab(g) {
   const rows = list.map((e, i) => html`<tr><td><div class="row nw tight">${mlogo(e.name, "sm")}${mname(e.name)}${mine[i] ? weightsMark(wm(mine[i][0], mine[i][1])) : ""}</div>${tech(e.canonical_id || e.digest ? html`<div class="xs dim mono">${e.canonical_id || ""}${e.canonical_id && e.digest ? " · " : ""}${e.digest ? shortId(e.digest) : ""}</div>` : "")}</td>
     <td class="act">${useButton(e.name, "Chat")}${own ? html`<button class="btn sm gh" data-act="groupCatRemove" data-arg="${pk + ":" + e.name}" title="Stop using this name in the group">Take off the list</button>` : ""}</td></tr>`);
   return html`<div class="panel"><div class="phd"><h3 class="grow">Models in this group</h3>${tech(html`<span class="xs dim">list version ${g.catalogue_version || 0}</span>`)}<button class="btn sm out" data-act="go" data-arg="share|shareTab=models">Share one of mine</button></div>
-    ${list.length ? html`<div class="tw"><table><thead><tr><th>Model</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : empty("layers", "No models on the list yet", own ? "Share a model with this group and it joins the list by itself. Models that members offer show up here to add." : "The owner hasn't put a model on the group's list yet.")}
+    ${list.length ? html`<div class="tw"><table><thead><tr><th>Model</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : (own ? empty("layers", "No models on the list yet", "Share a model with this group and it joins the list by itself.", "Models that members offer show up here to add.", "groups.models-empty") : empty("layers", "No models on the list yet", "The owner hasn't put a model on the group's list yet."))}
     ${proposed.map((n) => html`<div class="row sm" style="padding:9px 16px;border-top:1px solid var(--line)"><span class="grow">${mname(n)} <span class="sub">offered by a member, not on the group's list yet</span></span><button class="btn sm out" data-act="groupCatAdd" data-arg="${pk + ":" + n}">Add to the list</button><button class="btn sm gh" data-act="groupCatIgnore" data-arg="${pk + ":" + n}">Ignore</button></div>`)}
-    <div class="sm sub" style="padding:9px 16px;border-top:1px solid var(--line)">Members see every model on the group's list without adding cards, and a member allowed to serve can share one. Only names on the list are used; the owner keeps it, and models the owner's computer shares join it by themselves.</div></div>
-    ${note("", "lock", html`<b>Chats that use these models stay in the group.</b> Best available never falls back to the public network for them.`)}`;
+    ${listNote(moreNote("groups.models-note", "Members see every model on the group's list without adding cards, and a member allowed to serve can share one. Only names on the list are used; the owner keeps it, and models the owner's device shares join it by themselves.", { name: "the group's model list" }))}</div>
+    ${note("", "lock", html`<b>Chats that use these models stay in the group.</b>`, "", "Best available never falls back to the public network for them.", "groups.models-stay")}`;
 }
 
 // ── one group: devices and rigs ──
@@ -436,48 +444,50 @@ function rigsTab(g) {
   const off = (t) => html`<div class="row tight"><span class="dot off"></span>${t}</div>`;
   const state = !canServe ? off("Member")
     : adv.length ? html`<div class="col tight" style="gap:2px"><div class="row tight"><span class="dot"></span>Sharing now</div><span class="xs sub mname">${adv.map(displayModelName).join(", ")}</span></div>`
-    : !on ? off("Not sharing: sharing is off on this computer")
+    : !on ? off("Not sharing: sharing is off on this device")
     : mine === null ? off("Not announced to the group right now")
     : !mine.length ? off("Not sharing: nothing is shared with this group")
     : off("Shared, but not announced to the group yet");
   const rig = g.member_can_control ? html`<tr><td><div class="row nw tight">${ic("server")}<b style="font-weight:500">The group's rigs</b></div></td><td class="sub">Change one from here</td><td><div class="row tight"><span class="dot"></span>${g.control_credential_expires_at ? "You may control them until " + day(g.control_credential_expires_at) : "You may control them"}</div></td><td class="act"><button class="btn sm out" data-act="modal" data-arg="${"rig|" + pk}">Control rig</button></td></tr>` : "";
   return html`<div class="panel"><div class="phd"><h3 class="grow">Devices and rigs</h3>${canServe ? html`<button class="btn sm out" data-act="go" data-arg="share|shareTab=models">Share one of mine</button>` : ""}</div><div class="tw"><table><thead><tr><th>Device</th><th>Shares with this group</th><th>Status</th><th></th></tr></thead><tbody>
-    <tr><td><div class="row nw tight">${ic("home")}<b style="font-weight:500">${device().name}</b></div></td><td>${shares}</td><td>${state}</td><td class="act">This computer</td></tr>${rig}</tbody></table></div>
-    ${own ? html`<div class="sm sub" style="padding:9px 16px;border-top:1px solid var(--line)">The other devices in this group are under Members. To change what this computer shares from another of your devices, add that device from a request code with “Control rig”.</div>` : g.member_can_control ? "" : html`<div class="sm sub" style="padding:9px 16px;border-top:1px solid var(--line)">To change what a rig in this group shares from here, this device needs a pass to control it: under “Join a group”, ask for “Control rig”.</div>`}</div>
-    ${note("br", "server", html`<b>Use your rig from anywhere.</b> A machine at home with a big graphics card can serve this group. Your laptop reaches it through the network, and from here you can change what the rig shares.`)}`;
+    <tr><td><div class="row nw tight">${ic("home")}<b style="font-weight:500">${device().name}</b></div></td><td>${shares}</td><td>${state}</td><td class="act">This device</td></tr>${rig}</tbody></table></div>
+    ${own ? listNote(moreNote("groups.rigs-note", "The other devices in this group are under Members. To change what this device shares from another of your devices, add that device from a request code with “Control rig”.", { name: "the Devices and rigs list" })) : g.member_can_control ? "" : listNote(moreNote("groups.rigs-note", "To change what a rig in this group shares from here, this device needs a pass to control it: under “Join a group”, ask for “Control rig”.", { name: "the Devices and rigs list" }))}</div>
+    ${note("br", "server", html`<b>Use your rig from anywhere.</b>`, "", "A device at home with a big graphics card can serve this group. Your laptop reaches it through the network, and from here you can change what the rig shares.", "groups.rigs-anywhere")}`;
 }
 
 // ── one group: settings ──
 function settingsTab(g) {
   const own = isOwner(g), pk = g.swarm_public_key;
   const ownerRows = own ? html`
-    ${setrow("How long a member's pass lasts", "90 days today. Passes renew by themselves while this computer is on.", plannedInline(sel("grpTtl", [["30", "30 days"], ["90", "90 days"], ["365", "1 year"]], { cls: "auto", label: "How long a pass lasts" }), "Choosing the lifetime is planned: a pass lasts 90 days"))}
-    ${setrow("Renew members' passes automatically", "When off, a member's pass isn't renewed when it asks; you renew each device by hand from its row. Changing this clears any requests to renew that are waiting.", swAct(g.auto_renew !== false, "groupAutoRenew", pk, "Renew members' passes automatically"))}
-    ${setrow("New members may serve models", "Chosen for each invitation today; this would set the starting choice.", plannedInline(sw("grpServe", "Members serve"), "A starting choice for new members is planned"))}
-    ${setrow("Back up this group", html`Its keys in one file, sealed with a passphrase you choose. Without a backup, losing this computer ends the group. Back up again after you remove someone. ${g.backup_stale ? html`<b style="color:var(--warn)">Your backup is out of date: make a new one.</b>` : g.backed_up_at ? `Last backed up ${day(g.backed_up_at)}.` : "Not backed up yet."}`, html`<button class="btn sm out" data-act="modal" data-arg="${"groupbackup|" + pk}">Back up…</button>`)}
-    ${setrow("Replace the group's keys", "If a device that held them may have been copied. Members pick up the change by themselves.", html`<span class="row tight nw"><button class="btn sm out" data-act="groupNewSecret" data-arg="${pk}" title="Members get the new secret when they next renew">New secret…</button><button class="btn sm out" data-act="groupNewRoot" data-arg="${pk}" title="Members follow the signed handover. Older backups can't restore the group afterwards.">New root key…</button></span>`)}
-    ${setrow("New locator key", "Seals where this app says it is under a new key. Invitation links made before stop finding it (their addresses still work); members get the new key on their own.", html`<button class="btn sm out" data-act="groupNewLocator" data-arg="${pk}">New locator key…</button>`)}` : "";
+    ${setrow("How long a member's pass lasts", "90 days. Passes renew by themselves while this device is on.", plannedInline(sel("grpTtl", [["30", "30 days"], ["90", "90 days"], ["365", "1 year"]], { cls: "auto", label: "How long a pass lasts" }), "Choosing the lifetime is planned: a pass lasts 90 days"))}
+    ${setrow("Renew members' passes automatically", "When off, you renew each member's pass by hand from its row.", swAct(g.auto_renew !== false, "groupAutoRenew", pk, "Renew members' passes automatically"), "When off, a member's pass isn't renewed when it asks; you renew each device by hand from its row. Changing this clears any requests to renew that are waiting.")}
+    ${setrow("New members may serve models", "Currently chosen for each invitation; this would set the starting choice.", plannedInline(sw("grpServe", "Members serve"), "A starting choice for new members is planned"))}
+    ${setrow("Back up this group", "Its keys in one file, sealed with a passphrase you choose.", html`<button class="btn sm out" data-act="modal" data-arg="${"groupbackup|" + pk}">Back up…</button>`, "Without a backup, losing this device ends the group. Back up again after you remove someone.", html`<div>${g.backup_stale ? html`<b style="color:var(--warn)">Your backup is out of date: make a new one.</b>` : g.backed_up_at ? `Last backed up ${day(g.backed_up_at)}.` : "Not backed up yet."}</div>`)}
+    ${setrow("Replace the group's keys", "If a device that held them may have been copied.", html`<span class="row tight nw"><button class="btn sm out" data-act="groupNewSecret" data-arg="${pk}" title="Members get the new secret when they next renew">New secret…</button><button class="btn sm out" data-act="groupNewRoot" data-arg="${pk}" title="Members follow the signed handover. Older backups can't restore the group afterwards.">New root key…</button></span>`, "Members pick up the change by themselves.")}
+    ${setrow("New locator key", "Seals where this app says it is under a new key.", html`<button class="btn sm out" data-act="groupNewLocator" data-arg="${pk}">New locator key…</button>`, "Invitation links made before stop finding it (their addresses still work); members get the new key on their own.")}` : "";
   const draft = S.grpName[pk] ?? g.label ?? "", newName = String(draft).trim();
   const rename = html`<span class="row tight nw"><input class="inp w-m" id="grp-name" data-bind="${"grpName." + pk}" data-filter data-enter="groupRename" maxlength="64" value="${draft}" placeholder="Group name" aria-label="Group name" autocomplete="off" spellcheck="false"><button class="btn sm out" data-act="groupRename" ${dis(S.grpBusy || !newName || newName === (g.label || ""))}>Rename</button></span>`;
-  return html`<div class="panel pad">${setrow("Group name", "This computer's own name for the group, up to 64 characters. Other members keep the name they have.", rename)}
+  return html`<div class="panel pad">${setrow("Group name", "This device's own name for the group, up to 64 characters.", rename, "Other members keep the name they have.")}
     ${setrow("Group code", "A short fingerprint of the group key. Members can check it matches.", html`<span><span class="mono">${g.fingerprint}</span> ${copyIc(g.fingerprint)}</span>`)}
-    ${setrow("Group key", html`The group's public key. Send it to someone who joins with a request code: with it, you see their device as one row with one code to check.${tech(html` In the command line it is the <span class="mono">swarm</span> key.`)}`, html`<span><span class="mono">${shortId(pk)}</span> ${copyIc(pk)}</span>`)}
+    ${setrow("Group key", "The group's public key.", html`<span><span class="mono">${shortId(pk)}</span> ${copyIc(pk)}</span>`, html`Send it to someone who joins with a request code: with it, you see their device as one row with one code to check.${tech(html` In the command line it is the <span class="mono">swarm</span> key.`)}`)}
     ${ownerRows}
-    ${setrow(own ? "Delete this group" : "Leave this group", own ? "Destroys the group key on this computer. Nobody can be added or renewed, and this computer serves the group nothing. Passes already issued keep working between other members until they expire." : "You lose access to its models. The owner can invite you again.", html`<button class="btn sm gh bad" data-act="groupDelete" data-arg="${pk}">${own ? "Delete group…" : "Leave group…"}</button>`)}</div>`;
+    ${setrow(own ? "Delete this group" : "Leave this group", own ? "Destroys the group key on this device. Nobody can be added or renewed, and this device serves the group nothing." : "You lose access to its models. The owner can invite you again.", html`<button class="btn sm gh bad" data-act="groupDelete" data-arg="${pk}">${own ? "Delete group…" : "Leave group…"}</button>`, own ? "Passes already issued keep working between other members until they expire." : "")}</div>`;
 }
 
 // ── organisation mode (planned: the design, with example values) ──
-const ORG_WHY = "Organisation mode (company sign-in, approved models, allowances) isn't built yet. What you see is the design, with example values.";
+const ORG_WHY = "Organisation mode (company sign-in, approved models, allowances) isn't built yet. The values shown are examples.";
 function orgTab() {
-  return html`${plannedScreen(html`${note("info", "build", html`<b>Managed by your organisation.</b> Code Easy Labs set this app up through device management. Approved models only; the public network is switched off on this computer.`)}
-    <div class="g2"><div class="panel pad col"><h3>Your sign-in</h3><div class="row nw">${ava("Sam Roberts", "r")}<div class="grow"><b style="font-weight:500">sam@codeeasylabs.example</b><div class="sm sub">Signed in with the company's identity provider. Your pass renews by itself.</div></div><button class="btn sm out">Sign out</button></div></div>
+  return html`${plannedScreen(html`${note("info", "build", html`<b>Managed by your organisation.</b> Acme Labs set this app up through device management. Approved models only; the public network is switched off on this device.`)}
+    <div class="g2"><div class="panel pad col"><h3>Your sign-in</h3><div class="row nw">${ava("Asha Rao", "r")}<div class="grow"><b style="font-weight:500">asha@acme.example</b><div class="sm sub">Signed in with the company's identity provider. Your pass renews by itself.</div></div><button class="btn sm out">Sign out</button></div></div>
     <div class="panel pad col"><h3>What your organisation set</h3><dl class="kv sm"><dt>Models</dt><dd>2 approved</dd><dt>Public network</dt><dd>Off</dd><dt>Your monthly allowance</dt><dd><div class="row nw tight"><div class="prog grow"><i style="width:38%"></i></div><span class="num">380k of 1M tokens</span></div></dd><dt>Chat text in audit</dt><dd>Not recorded</dd><dt>This laptop as a provider</dt><dd>Idle and plugged in only; you can opt out</dd></dl></div></div>`, ORG_WHY)}
-    <div class="panel pad row">${ic("build", "lg")}<div class="grow"><b>Admin console</b> ${plannedTag()}<div class="sm sub">For administrators: fleet, models, policy, people, usage and audit. It is a web page, not part of this app.</div></div><button class="btn sm out" data-act="modal" data-arg="admin">Preview it</button></div>`;
+    <div class="panel pad row">${ic("build", "lg")}<div class="grow"><b>Admin console</b> ${plannedTag()}<div class="sm sub">${moreLine("groups.org.console", "For administrators: fleet, models, policy, people, usage and audit.", "It is a web page, not part of this app.", "the admin console")}</div></div><button class="btn sm out" data-act="modal" data-arg="admin">Preview it</button></div>`;
 }
 
 function groupDetail(g) {
+  // Organisation is planned as a whole: a build without Planned parts has no such tab, and shows Members in its place.
+  if (hidePlanned() && S.groupTab === "org") S.groupTab = "members";
   const own = isOwner(g), pk = g.swarm_public_key, t = S.groupTab;
-  const tb = [["members", "Members"], ["models", "Models"], ["rigs", "Devices and rigs"], ["org", "Organisation", plannedTag()], ["settings", "Settings"]];
+  const tb = [["members", "Members"], ["models", "Models"], ["rigs", "Devices and rigs"], ...(hidePlanned() ? [] : [["org", "Organisation", plannedTag()]]), ["settings", "Settings"]];
   const about = own ? `You created this group on ${day(g.created_at)}.`
     : g.joining ? "You have asked to join this group."
     : g.credential_expires_at ? `Your place lasts until ${day(g.credential_expires_at)}.`
@@ -502,7 +512,7 @@ UI.after.push(() => { if (!S.modal && (S.gb.p1 || S.gb.p2 || S.gr.pass)) { S.gb.
 // ── dialogs ──
 UI.modals.groupcreate = () => ({
   t: "Create a private group",
-  b: html`${fld("Group name", html`<input class="inp" id="gc-name" data-bind="gc.name" data-enter="groupCreate" data-autofocus maxlength="128" value="${S.gc.name || ""}" placeholder="For example: Home rig" aria-label="Group name" autocomplete="off" spellcheck="false">`, "Members see this name.")}<p class="sm sub">A key for the group is made on this computer and never leaves it. You are the owner: only you can add or remove members.${tech(html` In the command line this is <span class="mono">swarm create</span>.`)}</p>`,
+  b: html`${fld("Group name", html`<input class="inp" id="gc-name" data-bind="gc.name" data-enter="groupCreate" data-autofocus maxlength="64" value="${S.gc.name || ""}" placeholder="For example: Home rig" aria-label="Group name" autocomplete="off" spellcheck="false">`, "Members see this name. Up to 64 characters.")}${moreP("groups.create.about", "A key for the group is made on this device and never leaves it.", html`You are the owner: only you can add or remove members.${tech(html` In the command line this is <span class="mono">swarm create</span>.`)}`, { cls: "sm sub", name: "the group's key" })}`,
   f: html`<button class="btn sm gh" data-act="close">Cancel</button><span class="grow"></span><button class="btn sm pri" data-act="groupCreate" ${dis(S.gc.busy)}>Create</button>`,
 });
 
@@ -536,20 +546,20 @@ UI.modals.groupinvite = (id) => {
   watchInvite(pk);
   const fresh = d.link && d.madeFor === inviteKey(d);
   const reachLine = d.ready ? html`<span class="dot"></span><span class="grow">${reachWords(d.how)}</span>`
-    : d.ready === null ? html`<span class="spin"></span><span class="grow">Checking whether others can reach this computer…</span>`
+    : d.ready === null ? html`<span class="spin"></span><span class="grow">Checking whether others can reach this device…</span>`
     : d.lan ? html`<span class="dot warn"></span><span class="grow">Not reachable from outside yet: a link made now works only for someone on this network.</span>`
     : html`<span class="spin"></span><span class="grow">Not reachable from outside yet: getting a relay slot (a few seconds)…</span>`;
   const steps = [["You send the link", "Now"], ["They paste it under “Join a group” and choose a device name", "Their app makes a request"], d.auto ? ["The first device is let in without asking you", "Any device after it waits for your approval"] : ["You approve, checking a short code", "Under Members, “Waiting for your approval”"], ["Their app receives a pass", "It works for 90 days and renews by itself"]];
   return {
     t: html`Invite to ${nameOf(g)}`, label: "Invite to a private group", w: "wide",
-    b: html`<div class="row top wide" style="flex-wrap:nowrap"><div class="col grow"><p class="sub">Send this link. The person pastes it under “Join a group”, you see their request here, and you approve it. Nothing is shared until you approve. It works while this computer is awake with OpenHydra open.</p>
+    b: html`<div class="row top wide" style="flex-wrap:nowrap"><div class="col grow">${moreP("groups.invite.about", "Send this link.", "The person pastes it under “Join a group”, you see their request here, and you approve it. Nothing is shared until you approve. It works while this device is awake with OpenHydra open.", { cls: "sub", name: "how an invitation works" })}
       <div class="g2">${fld("They may", sel("gi.grant", [["serve", "Use and serve models"], ["use", "Use models only"]], { label: "They may" }), "Control of a rig is granted from a request code.")}${fld("The invitation works for", sel("gi.ttl", [["1", "1 day"], ["7", "7 days"]], { label: "The invitation works for" }))}</div>
-      ${chk("gi.auto", "Approve by itself, for one device")}<p class="xs dim" style="margin:0">${d.auto ? "It lets in one device without asking you: the first one to use it. Any device that uses it after that waits for your approval. Only send it somewhere private." : "A link you approve by hand works for up to 10 people. Up to 8 requests wait at once; one you don't answer lapses after 7 days."}</p>
+      ${chk("gi.auto", "Approve by itself, for one device")}${d.auto ? html`<p class="xs dim" style="margin:0">It lets in one device without asking you: the first one to use it. Any device that uses it after that waits for your approval. Only send it somewhere private.</p>` : moreP("groups.invite.by-hand-limits", "A link you approve by hand works for up to 10 people.", "Up to 8 requests wait at once; one you don't answer lapses after 7 days.", { cls: "xs dim", name: "a link you approve by hand" })}
       ${chk("gi.lan", "Also name this network's local addresses (for someone on the same Wi-Fi)")}
       <div class="row sm nw" style="gap:10px" role="status">${reachLine}</div>
       ${fresh ? html`<div class="row nw"><code class="code one grow">${d.link}</code><button class="btn pri sm" data-act="copy" data-arg="${d.link}">${ic("copy")}Copy link</button></div><p class="xs dim" style="margin:0">Anyone holding it can ask to join${d.auto ? "; the first one is let in at once, and anyone after waits for you" : ""}.</p>` : html`<div class="row"><button class="btn pri sm" data-act="groupInviteMake" data-arg="${pk}" ${dis(d.busy || !(d.ready || d.lan))}>${ic("link")}${d.link ? "Make a new link" : "Make the link"}</button>${d.link ? html`<span class="xs dim">The choices changed since the last link was made.</span>` : ""}</div>`}
       <div class="tl sm" style="margin-top:4px">${steps.map((r) => html`<div class="ti"><span class="td"></span><div><b style="font-weight:500">${r[0]}</b><div class="sub">${r[1]}</div></div></div>`)}</div></div></div>
-      <p class="sm sub"><b style="font-weight:500">No link? Do it by hand with codes.</b> They choose “Join a group” and send you their request code. You paste it under “Add from a request code” and send back the pass it gives you.</p>`,
+      ${moreP("groups.invite.by-hand", html`<b style="font-weight:500">No link? Do it by hand with codes.</b>`, "They choose “Join a group” and send you their request code. You paste it under “Add from a request code” and send back the pass it gives you.", { cls: "sm sub", name: "adding someone by hand" })}`,
     f: html`<span class="grow"></span>${closeBtn("Done")}`,
   };
 };
@@ -582,9 +592,9 @@ UI.modals.groupadd = (id) => {
         ${existingText(null, p) ? html`<span class="sm"><b style="font-weight:500">${existingText(null, p)}</b></span>` : ""}
         ${check}${choice}
         <button class="lnk" data-act="toggle" data-arg="ga.lim" aria-expanded="${a.lim ? "true" : "false"}">${ic(a.lim ? "chev" : "right", "sm")}Limit what they can use</button>${limits}
-        ${fld("Name for this member", inp("ga.label", "For example: Sam's MacBook", { id: "ga-label" }))}</div>`;
+        ${fld("Name for this member", inp("ga.label", "For example: Work laptop", { id: "ga-label" }))}</div>`;
   }
-  const out = done && a.out ? html`${note("ok", "check", html`<b>Approved.</b> ${a.label || "They"} can now: ${GRANT_WORDS[a.granted] || a.granted}.${a.preview && a.preview.bundled && !a.preview.one_device ? ` Their ${a.preview.keys.length > 1 ? "rows" : "row"} under Members will show ${a.preview.keys.length > 1 ? "each key's own fingerprint" : "the key's own fingerprint"}, not the code you just checked.` : ""}`)}${fld("Their pass code: send this back to them", code(a.out, false, true))}<p class="sm sub">They paste it under “Join a group” › “Paste the pass the owner sent back”. It works for 90 days and renews by itself. It is useless to anyone else.</p>` : "";
+  const out = done && a.out ? html`${note("ok", "check", html`<b>Approved.</b> ${a.label || "They"} can now: ${GRANT_WORDS[a.granted] || a.granted}.${a.preview && a.preview.bundled && !a.preview.one_device ? ` Their ${a.preview.keys.length > 1 ? "rows" : "row"} under Members will show ${a.preview.keys.length > 1 ? "each key's own fingerprint" : "the key's own fingerprint"}, not the code you just checked.` : ""}`)}${fld("Their pass code: send this back to them", code(a.out, false, true))}${moreP("groups.add.pass-how", "They paste it under “Join a group” › “Paste the pass the owner sent back”.", "It works for 90 days and renews by itself. It is useless to anyone else.", { cls: "sm sub", name: "their pass code" })}` : "";
   return {
     t: html`Add a member to ${nameOf(g)}`, label: "Add a member",
     b: html`${box}${holds}${out}`,
@@ -654,16 +664,18 @@ UI.modals.groupjoin = () => {
   const j = S.gj;
   let b;
   if (j.step === 1) {
+    const grantMore = more("groups.join.grant-help", "these choices", "Control rig lets this device change what the owner's rigs share.");
+    const keyMore = more("groups.join.key-help", "the group's key", "With the group's key, the owner sees this device as one device; without it, one line for each key it uses.");
     const asked = j.asked ? html`<b>Asked to join ${j.asked.name}.</b> ${j.asked.auto ? "This link lets the first device in directly. If another device used it first, this one waits for the owner to approve." : "Waiting for the owner to approve. The group's page shows when you are in."}${j.asked.code ? html`<br>Your device code: <b class="mono">${j.asked.code}</b>. Read this code to the owner so they can check it is you.` : ""}` : "";
     b = html`${j.already ? note("info", "info", html`<b>You are already in this group${j.already.name ? html` (“${j.already.name}”)` : ""}.</b> Nothing more to do with this link.`, j.already.pk ? html`<button class="btn sm out" data-act="groupShow" data-arg="${j.already.pk}">Open the group</button>` : "") : ""}${j.asked ? note("ok", "check", asked, j.asked.pk ? html`<button class="btn sm out" data-act="groupShow" data-arg="${j.asked.pk}">Open the group</button>` : "") : ""}
-      ${fld("A name for this device", html`<input class="inp" id="gj-label" data-bind="gj.label" maxlength="128" value="${j.label ?? device().name}" placeholder="For example: Sam's MacBook" aria-label="A name for this device" autocomplete="off" spellcheck="false">`, "The owner sees it.")}
+      ${fld("A name for this device", html`<input class="inp" id="gj-label" data-bind="gj.label" maxlength="128" value="${j.label ?? device().name}" placeholder="For example: Work laptop" aria-label="A name for this device" autocomplete="off" spellcheck="false">`, "The owner sees it.")}
       ${fld("Have an invitation link? Paste it here", html`<textarea class="ta mono" id="gj-invite" data-bind="gj.invite" rows="2" placeholder="openhydra:invite:…" aria-label="Invitation link" spellcheck="false" data-autofocus ${j.inviteErr ? html`aria-invalid="true"` : ""}>${j.invite || ""}</textarea>`, "Your app asks the owner's, and you are in once they approve.")}
       ${j.inviteErr ? html`<div role="alert">${note("bad", "warn", j.inviteErr)}</div>` : ""}
       <div class="row"><button class="btn sm pri" data-act="groupJoinInvite" ${dis(j.busy)}>Join with the invitation</button></div>
       <hr class="hr">
       <p class="sub">No invitation? Make a request and send it to the group's owner.</p>
-      ${fld("What you want", seg("gj.grant", JOIN_GRANTS), "Use and serve lets this computer share its models with the group too. Control rig lets this device change what the owner's rigs share.")}
-      ${fld("The group's key, if the owner gave it to you", html`<input class="inp mono" id="gj-pin" data-bind="gj.pin" value="${j.pin || ""}" placeholder="64 letters and digits" aria-label="The group's key" autocomplete="off" spellcheck="false" ${j.pinErr ? html`aria-invalid="true"` : ""}>`, "There is a code to read out to the owner either way. With the group's key, the owner sees this computer as one device; without it, one line for each key it uses.")}
+      ${fld("What you want", seg("gj.grant", JOIN_GRANTS), html`Use and serve lets this device share its models with the group too. ${grantMore.btn}`)}${grantMore.body}
+      ${fld("The group's key, if the owner gave it to you", html`<input class="inp mono" id="gj-pin" data-bind="gj.pin" value="${j.pin || ""}" placeholder="64 letters and digits" aria-label="The group's key" autocomplete="off" spellcheck="false" ${j.pinErr ? html`aria-invalid="true"` : ""}>`, html`There is a code to read out to the owner either way. ${keyMore.btn}`)}${keyMore.body}
       ${j.pinErr ? html`<div role="alert">${note("bad", "warn", j.pinErr)}</div>` : ""}
       ${j.reqErr ? html`<div role="alert">${note("bad", "warn", j.reqErr)}</div>` : ""}
       <p class="sm sub">Already sent a request? <button class="lnk" data-act="set" data-arg="gj.step=2">Paste the pass the owner sent back</button></p>`;
@@ -691,14 +703,14 @@ UI.modals.groupbackup = (id) => {
   if (!g || !isOwner(g)) return gone("Back up a private group");
   return {
     t: html`Back up “${nameOf(g)}”`, label: "Back up a private group",
-    b: html`<p class="sub">The backup holds this group's keys, sealed with a passphrase. Anyone with both can run your group, so keep them apart. <b>A lost passphrase can't be recovered.</b></p>${fld("Passphrase", inp("gb.p1", "12 characters or more; a few unrelated words", { type: "password", id: "gb-p1", autofocus: true }))}${fld("The passphrase again", inp("gb.p2", "", { type: "password", id: "gb-p2", enter: "groupBackupEnter" }))}<p class="sm sub">Invitations you have sent aren't kept in a backup. Make a new backup after you remove someone or replace the keys: the app tells you when yours is out of date.</p>`,
+    b: html`<p class="sub">The backup holds this group's keys, sealed with a passphrase. Anyone with both can run your group, so keep them apart. <b>A lost passphrase can't be recovered.</b></p>${fld("Passphrase", inp("gb.p1", "12 characters or more; a few unrelated words", { type: "password", id: "gb-p1", autofocus: true, label: "Passphrase" }))}${fld("The passphrase again", inp("gb.p2", "", { type: "password", id: "gb-p2", enter: "groupBackupEnter", label: "The passphrase again" }))}${moreP("groups.backup.more", "Invitations you have sent aren't kept in a backup.", "Make a new backup after you remove someone or replace the keys: the app tells you when yours is out of date.", { cls: "sm sub", name: "what a backup keeps" })}`,
     f: html`<button class="btn sm gh" data-act="close">Cancel</button><span class="grow"></span><button class="btn sm pri" data-act="groupBackupSave" data-arg="${g.swarm_public_key}" ${dis(S.gb.busy)}>Save backup…</button>`,
   };
 };
 
 UI.modals.grouprestore = () => ({
   t: "Restore a group from a backup",
-  b: html`<p class="sub">Is this a new computer, with the old one still yours, or is the old one lost?</p><div role="radiogroup" class="col">${opt("grMachine", "new", "A new computer", "The old one is still mine")}${opt("grMachine", "lost", "The old computer is lost or stolen", "Cut it off: its keys are removed and the group's root key replaced")}</div>${fld("The backup's passphrase", inp("gr.pass", "", { type: "password", id: "gr-pass", enter: "groupRestoreGo" }))}${note("", "info", html`<b>It signs nothing until it has caught up.</b> The group is read from two of the network's servers, and from members who are online, so nothing newer is undone. That takes a minute or two.`)}`,
+  b: html`<p class="sub">Is this a new device, with the old one still yours, or is the old one lost?</p><div role="radiogroup" class="col">${opt("grMachine", "new", "A new device", "The old one is still mine")}${opt("grMachine", "lost", "The old device is lost or stolen", "Cut it off: its keys are removed and the group's root key replaced")}</div>${fld("The backup's passphrase", inp("gr.pass", "", { type: "password", id: "gr-pass", enter: "groupRestoreGo", label: "The backup's passphrase" }))}${note("", "info", html`<b>It signs nothing until it has caught up.</b>`, "", "The group is read from two of the network's servers, and from members who are online, so nothing newer is undone. That takes a minute or two.", "groups.restore.catch-up")}`,
   f: html`<button class="btn sm gh" data-act="close">Cancel</button><span class="grow"></span><button class="btn sm pri" data-act="groupRestoreGo" ${dis(S.gr.busy)}>Choose the backup file…</button>`,
 });
 
@@ -717,7 +729,7 @@ UI.modals.rig = (id) => {
     : "";
   return {
     t: "Change what the rig shares",
-    b: html`<p class="sub">Send a change to a rig in <b>${nameOf(g)}</b> from here. It applies there within seconds. The rig checks this device's pass first.</p>
+    b: html`${moreP("groups.rig.about", html`Send a change to a rig in <b>${nameOf(g)}</b> from here.`, "It applies there within seconds. The rig checks this device's pass first.", { cls: "sub", name: "changing a rig" })}
       ${fld("The rig's peer ID", inp("rig.provider", "12D3KooW…", { cls: "mono", id: "rig-provider", autofocus: true }), "Copy it from OpenHydra on the rig.")}
       ${fld("Model on the rig", inp("rig.model", "For example: llama3.1:8b", { id: "rig-model", enter: "rigEnter" }))}
       <div role="radiogroup" class="col">${opt("rig.scope", "private", "Private", "Members of this group only")}${opt("rig.scope", "global", "Everyone", "Listed on the public network. The rig must allow remote publishing.")}${opt("rig.scope", "device", "The rig only", "Only chats on the rig itself")}</div>${result}`,
@@ -729,7 +741,7 @@ UI.modals.rig = (id) => {
 const ADMIN = {
   fleet: [["gpu-a1", "Engineering", "qwen3-coder:30b", 62, "Serving"], ["gpu-a2", "Engineering", "mistral-small:24b", 18, "Serving"], ["ws-design-04", "Workstations", "qwen3:8b", 0, "Idle, plugged in"], ["gpu-b1", "Batch", "llama3.3:70b", 91, "Draining"]],
   models: [["qwen3-coder:30b", "Approved", "Engineering", "Internal code"], ["mistral-small:24b", "Approved", "All", "General"], ["llama3.3:70b", "Pending review", "Batch", "—"], ["dolphin-mistral:7b-abliterated", "Blocked", "—", "—"]],
-  people: [["Sam Roberts", "Platform", 2, "380k"], ["Asha Menon", "Design", 1, "120k"], ["Dev Patel", "Engineering", 3, "910k"]],
+  people: [["Asha Rao", "Platform", 2, "380k"], ["Asha Menon", "Design", 1, "120k"], ["Dev Patel", "Engineering", 3, "910k"]],
   audit: [["21:25", "dev.patel", "qwen3-coder:30b", "gpu-a1", 1840], ["21:24", "asha.menon", "mistral-small:24b", "gpu-a2", 212]],
 };
 function adminBody(t) {
@@ -740,6 +752,7 @@ function adminBody(t) {
   if (t === "audit") return html`<div class="row"><div class="srch grow">${ic("search", "sm")}<input class="inp" placeholder="Search by person, model, node or time" aria-label="Search the audit log"></div></div><div class="tw"><table><thead><tr><th>When</th><th>Who</th><th>Model</th><th>Node</th><th class="n">Tokens</th></tr></thead><tbody>${ADMIN.audit.map((r) => html`<tr><td>${r[0]}</td><td>${r[1]}</td><td class="mname">${r[2]}</td><td class="mono">${r[3]}</td><td class="n">${r[4]}</td></tr>`)}</tbody></table></div>`;
   return html`<div class="tw"><table><thead><tr><th>Node</th><th>Pool</th><th>Models</th><th class="n">Load</th><th>State</th><th></th></tr></thead><tbody>${ADMIN.fleet.map((r) => html`<tr><td class="mono">${r[0]}</td><td>${r[1]}</td><td class="mname">${r[2]}</td><td class="n"><div class="row nw tight"><div class="prog ${r[3] > 85 ? "warn" : ""}" style="width:60px"><i style="${"width:" + r[3] + "%"}"></i></div>${r[3]}%</div></td><td>${r[4]}</td><td class="act"><button class="btn sm out">Drain</button></td></tr>`)}</tbody></table></div>`;
 }
+UI.planned.modals.add("admin");
 UI.modals.admin = () => ({
   t: "Admin console (web)", w: "xl", tag: plannedTag(),
   b: html`<p class="sub">A preview of the paid console an organisation's administrators use in a browser. It is separate from this app, and it isn't built yet: every value here is an example.</p>${seg("adminTab", [["fleet", "Fleet"], ["models", "Models"], ["policy", "Policy"], ["people", "People"], ["usage", "Usage"], ["audit", "Audit"]])}${planned(html`<div class="panel pad">${adminBody(S.adminTab)}</div><p class="xs dim">Licence: 40 of 50 seats in use. Going over warns the administrator; it never stops serving.</p>`, "The admin console is planned: a preview with example values")}`,
@@ -835,11 +848,11 @@ Object.assign(UI.acts, {
     const oneKey = !!m.device_code && m.device_code === m.fingerprint && (m.keys || []).length <= 1;
     const twins = oneKey ? (g.members || []).filter((x) => x !== m && (x.label || "") === (m.label || "") && x.device_code === x.fingerprint).length : 0;
     const scope = !oneKey ? "All of the device's keys are removed together."
-      : twins ? `Only this row is removed: it is a single key. ${twins === 1 ? "Another row is" : `${twins} other rows are`} also named “${who}”: if ${twins === 1 ? "it is" : "they are"} the same computer's other ${twins === 1 ? "key, remove that one" : "keys, remove them"} too.`
+      : twins ? `Only this row is removed: it is a single key. ${twins === 1 ? "Another row is" : `${twins} other rows are`} also named “${who}”: if ${twins === 1 ? "it is" : "they are"} the same device's other ${twins === 1 ? "key, remove that one" : "keys, remove them"} too.`
       : "Only this row is removed: it is a single key.";
     const ok = await confirmAsk({
       title: `Remove ${who}?`,
-      body: html`<p>This computer refuses ${oneKey ? "this key" : "the device"} at once. Other members stop accepting it within minutes, once they are online.</p><p class="sm sub"><b>This is permanent for that ${oneKey ? "key" : "device"}.</b> It can't be approved again; the person can join from another device. ${scope}</p>`,
+      body: html`<p>This device refuses ${oneKey ? "this key" : "the device"} at once. Other members stop accepting it within minutes, once they are online.</p><p class="sm sub"><b>This is permanent for that ${oneKey ? "key" : "device"}.</b> It can't be approved again; the person can join from another device. ${scope}</p>`,
       yes: "Remove", danger: true,
     });
     if (!ok) return;
@@ -1056,7 +1069,7 @@ Object.assign(UI.acts, {
       const v = await call("swarm_backup_import", { passphrase: r.pass || "", lostMachine: lost });
       if (v) {
         r.pass = "";
-        toast(lost ? "Restoring: catching up with the group, then the lost computer is cut off" : "Restoring: catching up with the group before signing anything", { ms: 6000 });
+        toast(lost ? "Restoring: catching up with the group, then the lost device is cut off" : "Restoring: catching up with the group before signing anything", { ms: 6000 });
         if (modalIs("grouprestore")) S.modal = null;
         await refresh();
         if (v.swarm_public_key && S.screen === "groups") openGroup(v.swarm_public_key);

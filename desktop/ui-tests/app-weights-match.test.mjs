@@ -17,7 +17,7 @@ const weights = await import("../ui/app/weights.js");
 const { call } = await import("../ui/bridge.js");
 const mk = globalThis.__ohMock;
 const OWN = "5a1f".repeat(16);
-mk.swarms = [{ swarm_public_key: OWN, fingerprint: "5A1F", label: "Roberts family", role: "owner", created_at: 0, members: [], member_count: 0, pending: [], catalogue: [{ name: "tinyllama:latest" }, { name: "qwen2.5:7b" }], catalogue_version: 2, proposed_models: [], advertised: [] }];
+mk.swarms = [{ swarm_public_key: OWN, fingerprint: "5A1F", label: "Family", role: "owner", created_at: 0, members: [], member_count: 0, pending: [], catalogue: [{ name: "tinyllama:latest" }, { name: "qwen2.5:7b" }], catalogue_version: 2, proposed_models: [], advertised: [] }];
 for (const f of UI.boot || []) await f();
 await call("start_gateway");
 await live.refreshState(); await live.refreshEngines(); await live.refreshPolicy(); await live.refreshStatus();
@@ -38,7 +38,7 @@ function reset(state = undefined) { mk.weightsState = state; mk.weightsStates = 
 test("Model details: 'Published file' with the label and line for a model on this computer; nothing for one only others run", async () => {
   reset();
   let d = await details("tinyllama:latest");
-  assert.match(row(d), /<dt>Published file<\/dt><dd><div class="row tight"><span>Matches the published file<\/span><button class="btn sm out" data-act="weightsNow" data-arg="ollama\|tinyllama:latest" title="Asks registry\.ollama\.ai for the published fingerprint\. registry\.ollama\.ai learns that this computer has this model\.">Check now<\/button><\/div><div class="xs dim">Same file as tinyllama:latest in the Ollama library\. Checked \d{1,2} [A-Z][a-z]{2} \d{4}\.<\/div>/);
+  assert.match(row(d), /<dt>Published file<\/dt><dd><div class="row tight"><span>Matches the published file<\/span><button class="btn sm out" data-act="weightsNow" data-arg="ollama\|tinyllama:latest" title="Asks registry\.ollama\.ai for the published fingerprint\. registry\.ollama\.ai learns that this device has this model\.">Check now<\/button><\/div><div class="xs dim">Same file as tinyllama:latest in the Ollama library\. Checked \d{1,2} [A-Z][a-z]{2} \d{4}\.<\/div>/);
   d = await details("qwen2.5:7b");
   assert.doesNotMatch(d, /Published file/, "not on this computer: no label, no lookup");
 });
@@ -58,7 +58,7 @@ test("every state shows its label and line; Check now only where the contract al
   reset("hashing");
   const r = row(await details("tinyllama:latest"));
   // 159123174 of 397807936 is 39.99…%: rounded down, as the backend does (Changed, 9 Dec).
-  assert.match(r, /Checking this computer's copy… 39%/);
+  assert.match(r, /Checking this device's copy… 39%/);
   assert.match(r, /<div class="wbar" role="progressbar" aria-valuenow="39"[^>]*><i style="width:39%"><\/i><\/div>/);
   // A private deployment: never checked, no button.
   mk.saved = { ...(mk.saved || {}), public_network: false }; await live.refreshState(); reset();
@@ -95,7 +95,7 @@ test("Check now: asks, shows the steps as they come, and shows the result when t
   await wait(5);
   assert.deepEqual(mk.weightsAsked, [["ollama", "llama3.2:1b"]]);
   let r = row(await details("llama3.2:1b"));
-  assert.match(r, /Asking the Ollama library…|Checking this computer's copy…/);
+  assert.match(r, /Asking the Ollama library…|Checking this device's copy…/);
   // The event: read again, without waiting for the half-minute refresh.
   // (well before the once-a-second re-read: the result arrives within ~50 ms here, the next re-read after a second)
   for (let i = 0; i < 12 && !/Matches the published file/.test(r); i++) { await wait(25); r = row(await details("llama3.2:1b")); }
@@ -118,7 +118,7 @@ test("Share models › Models: a check for a match, a warning for a different or
   assert.ok(mk.weightsLog.length && mk.weightsLog.every((c) => c === "weights_checks"), "only the cache-only command");
   const page = plain(str(UI.screens.share()));
   assert.match(page, /<span class="mname mcut" title="tinyllama:latest"><span class="mn-h">tinyllama<\/span><span class="mn-t">:latest<\/span><\/span><span class="wmark ok" title="Matches the published file">/);
-  assert.match(page, /<span class="mname mcut" title="llama3\.2:1b"><span class="mn-h">llama3\.2<\/span><span class="mn-t">:1b<\/span><\/span><span class="wmark warn" title="This computer's copy is damaged">/);
+  assert.match(page, /<span class="mname mcut" title="llama3\.2:1b"><span class="mn-h">llama3\.2<\/span><span class="mn-t">:1b<\/span><\/span><span class="wmark warn" title="This device's copy is damaged">/);
   mk.weightsStates = { "tinyllama:latest": "not_checked", "llama3.2:1b": "unreachable" }; weights.forgetWeights();
   str(UI.screens.share()); await wait(20);
   assert.doesNotMatch(plain(str(UI.screens.share())), /class="wmark/, "no mark for anything else");
@@ -201,7 +201,7 @@ test("card maker: the label above Create; a different or damaged file asks first
 test("Settings › Privacy: the Model file check row, on by default, its hosts and words; off in a private deployment", async () => {
   S.settingsOpen = true; S.prefTab = "privacy";
   let p = plain(str(UI.settingsSheet()));
-  assert.match(p, /<b style="font-weight:500">Model file check<\/b><\/td><td class="mono sm">huggingface\.co, registry\.ollama\.ai<\/td><td class="sm sub"><span class="setline">Sends a model's public name, which tells them this computer has it\. <button[\s\S]*?<div class="setfull" id="[^"]+" hidden>To see whether a model's file on this computer is the one its publisher put out\. Only the model's public name is sent, for example qwen2\.5:0\.5b, which tells them this computer has that model\. Done by itself for models you share with everyone; for any other model, only when you press Check now\. Never your files or your questions\.<\/div><\/td><td class="act"><button class="sw" role="switch" aria-checked="true" data-act="prefToggle" data-arg="weights_lookup" aria-label="Check model files against where they were published"/);
+  assert.match(p, /<b style="font-weight:500">Model file check<\/b><\/td><td class="mono sm">huggingface\.co, registry\.ollama\.ai<\/td><td class="sm sub"><span class="setline">Sends a model's public name, which tells them this device has it\. <button[\s\S]*?<div class="setfull" id="[^"]+" hidden>To see whether a model's file on this device is the one its publisher put out\. Only the model's public name is sent, for example qwen2\.5:0\.5b, which tells them this device has that model\. Done by itself for models you share with everyone; for any other model, only when you press Check now\. Never your files or your questions\.<\/div><\/td><td class="act"><button class="sw" role="switch" aria-checked="true" data-act="prefToggle" data-arg="weights_lookup" aria-label="Check model files against where they were published"/);
   await UI.acts.prefToggle("weights_lookup");
   assert.equal(mk.saved.weights_lookup, false, "saved off");
   await live.refreshState();
@@ -222,7 +222,7 @@ test("a card you added: the weights fingerprint is the sharer's own statement", 
   S.adv = true;
   const d = plain(str(UI.drawers.cardin(card.model_id).b));
   assert.match(d, /<dt>Weights fingerprint<\/dt><dd><span class="mono">sha256:abab[^<]*<\/span> — stated by whoever signed the card\. This app hasn't checked it\.<\/dd>/);
-  assert.match(d, /The weights fingerprint is the sharer's own statement\. This app can't see which file their computer runs\./);
+  assert.match(d, /The weights fingerprint is the sharer's own statement\. This app can't see which file their peer runs\./);
   S.adv = false; mk.importedCards = [];
 });
 
@@ -239,9 +239,9 @@ test("a logo from a model's own link says where it comes from; a family logo nam
   const root = { querySelectorAll: () => list };
   await logos.loadLogosNow(root, ["hf.co/unsloth/gemma-3-4b-GGUF:Q4_K_M", "qwen2.5:7b", "hf.co/bartowski/Qwen3-8B-GGUF:Q4_K_M"]);
   logos.loadLogosNow(root, []);
-  assert.equal(list[0].title, "unsloth on Hugging Face, from this computer's files");
+  assert.equal(list[0].title, "unsloth on Hugging Face, from this device's files");
   // qwen2.5:7b is only on other computers here, which state hf:Qwen/… (get_state.model_sources): third round.
-  assert.equal(list[1].title, "Qwen on Hugging Face, as its computer states", "another computer's stated source");
+  assert.equal(list[1].title, "Qwen on Hugging Face, as its peer states", "another computer's stated source");
   assert.equal(logos.logoOf("hf.co/bartowski/Qwen3-8B-GGUF:Q4_K_M").from_link, true);
   assert.equal(list[2].dataset.on, undefined, "a personal account: no picture, the two-letter mark stays");
   mk.extraOllama = []; await live.refreshEngines();
@@ -284,7 +284,7 @@ test("a folder model's settings file: its own row, labelled by its Git blob id, 
 test("the note says why the settings file wasn't compared, as the backend words it; empty when it was", async () => {
   S.adv = true;
   reset("folder_noconfig");
-  assert.match(await details("tinyllama:latest"), /<span class="xs dim">The settings file \(config\.json\) wasn't compared: it isn't on this computer\.<\/span>/);
+  assert.match(await details("tinyllama:latest"), /<span class="xs dim">The settings file \(config\.json\) wasn't compared: it isn't on this device\.<\/span>/);
   reset("folder_bigconfig");
   assert.match(await details("tinyllama:latest"), /<span class="xs dim">The settings file \(config\.json\) wasn't compared: it is larger than a settings file should be\.<\/span>/);
   reset("folder");

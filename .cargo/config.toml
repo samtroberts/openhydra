@@ -5,3 +5,9 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# No incremental compilation anywhere in this repository (22 Dec 2026): the project builds with
+# CARGO_INCREMENTAL=0 by rule, but commands that did not set it (the desktop app's Tauri build among
+# them) re-created multi-GB target/*/incremental folders. The environment variable still overrides this.
+[build]
+incremental = false

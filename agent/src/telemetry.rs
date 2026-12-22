@@ -8,7 +8,7 @@
 //! Tracing initialization, with an optional OpenTelemetry/OTLP span-export layer (#33).
 //!
 //! The default build installs a single stderr `fmt` layer filtered by `RUST_LOG` (default
-//! `warn`) — identical to the old inline init, just composed over a `Registry` so another
+//! `warn,openhydra_network::punch=info`: warnings and the hole-punch outcome lines) — identical to the old inline init, just composed over a `Registry` so another
 //! layer can slot in. The request path is instrumented with `tracing` spans
 //! (`complete` → `discover` / `serve_attempt`), so a trace already exists; this module only
 //! decides where it goes.
@@ -25,7 +25,9 @@ pub fn init() {
     use tracing_subscriber::prelude::*;
     use tracing_subscriber::{fmt, EnvFilter};
 
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    // Without RUST_LOG: warnings, plus the one INFO line per hole-punch outcome (hole-punch plan, work
+    // item G, 20 Dec 2026), a few lines an hour.
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(openhydra_network::punch::QUIET_FILTER));
     let registry = tracing_subscriber::registry()
         .with(filter)
         // A log line that can't be written (no reader on the output pipe: see

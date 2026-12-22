@@ -41,7 +41,7 @@ pub const MAX_IMAGE_PROMPT_CHARS: usize = 32_000;
 pub const MAX_SPEECH_INPUT_CHARS: usize = 4_096;
 
 /// What a request for more than one picture is told (the app's Create tab says the same).
-pub const NO_MANY: &str = "n must be 1: providers make the same picture for the same words today, so more than \
+pub const NO_MANY: &str = "n must be 1: providers currently make the same picture for the same words, so more than \
     one would be copies of the first. Ask once per picture.";
 
 /// An OpenAI-shaped error with its `param` and `code`.
@@ -173,7 +173,7 @@ pub(super) fn no_media_model_message(kind: MediaKind, known: &[String]) -> Strin
         list.push("…".to_string());
     }
     format!(
-        "openhydra/auto found no model that {} it can trust (none from your own machine, an imported card, or a provider \
+        "openhydra/auto found no model that {} it can trust (none from your own device, an imported card, or a provider \
          you've used or verified before). Name one to choose it yourself: {}",
         kind.makes(),
         list.join(", ")
@@ -310,7 +310,7 @@ pub(super) async fn images_generations(
     };
     if given(&req.negative_prompt) {
         return bad(
-            "negative_prompt isn't carried to providers today (a request carries one prompt), so it was refused rather than \
+            "negative_prompt isn't carried to providers (a request carries one prompt), so it was refused rather than \
              left out: say what you don't want in the prompt, or send the request without it",
             "negative_prompt",
         );
@@ -461,7 +461,7 @@ pub(super) async fn not_supported(uri: axum::http::Uri) -> Response {
     media_error(
         StatusCode::BAD_REQUEST,
         &format!(
-            "POST {} isn't supported by this gateway: a request can't carry a picture or sound to a provider today. \
+            "POST {} isn't supported by this gateway: a request can't currently carry a picture or sound to a provider. \
              Supported: POST /v1/images/generations and POST /v1/audio/speech.",
             uri.path()
         ),

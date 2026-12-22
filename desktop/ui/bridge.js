@@ -152,8 +152,8 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
     switch (state) {
       case "matches": f.published = W_DIGEST; f.same = true; set({ label: "Matches the published file", line: `Same file as ${v.source_text}. Checked ${date}.`, mark: "match", checked_at_ms: checked, can_check_now: true }); break;
       case "differs": f.published = W_OTHER; f.same = false; set({ label: "Different from the published file", line: `This file isn't the one ${pub} lists for ${name} now. It may be an older version or a copy from somewhere else. To get the published file, download the model again.`, mark: "warn", checked_at_ms: checked, can_check_now: true }); break;
-      case "damaged": f.local = W_OTHER; f.published = W_DIGEST; f.same = false; set({ label: "This computer's copy is damaged", line: "The file no longer matches the fingerprint it was downloaded with, so part of it has changed. Download the model again.", mark: "warn", can_check_now: true }); break;
-      case "not_listed": set({ source: { ...ollama, name: "library/" + base }, label: "Can't be checked: not listed", line: `${Pub} doesn't list ${name}. It may have been made on this computer.`, can_check_now: true }); break;
+      case "damaged": f.local = W_OTHER; f.published = W_DIGEST; f.same = false; set({ label: "This device's copy is damaged", line: "The file no longer matches the fingerprint it was downloaded with, so part of it has changed. Download the model again.", mark: "warn", can_check_now: true }); break;
+      case "not_listed": set({ source: { ...ollama, name: "library/" + base }, label: "Can't be checked: not listed", line: `${Pub} doesn't list ${name}. It may have been made on this device.`, can_check_now: true }); break;
       case "unknown_source": set({ source: null, source_text: "", host: "", digest: "", line: "Where this file came from isn't known." }); break;
       case "guess_unmatched": set({ source: { kind: "huggingface", host: "huggingface.co", name: "lmstudio-community/Qwen3-0.6B-MLX-4bit", revision: "main", file: null, guessed: true }, source_text: "lmstudio-community/Qwen3-0.6B-MLX-4bit on Hugging Face", host: "huggingface.co", line: "No published file matching it was found at lmstudio-community/Qwen3-0.6B-MLX-4bit.", can_check_now: true }); break;
       case "not_public": set({ source: null, source_text: "", host: "", line: "Where it came from isn't public." }); break;
@@ -163,10 +163,10 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       // Ollama's store belongs to its service account; Ollama's own record is compared (contract, Changed 11 Dec 2026).
       case "record_matches": f.published = W_DIGEST; f.same = true; f.size = 0; set({ label: "Published file, by Ollama's record", line: `Ollama's own record of this model lists the same fingerprints as ${v.source_text}. The model files belong to the Ollama service account, so this app didn't read the file itself: it relied on Ollama's record. Checked ${date}. To let it check the file itself, add your account to the ollama group (sudo usermod -aG ollama $USER), then sign out and back in.`, mark: null, checked_at_ms: checked, can_check_now: true }); break;
       case "record_differs": f.published = W_OTHER; f.same = false; f.size = 0; set({ label: "Different from the published file, by Ollama's record", line: `Ollama's own record of this model doesn't list the fingerprints ${pub} lists for ${name} now. The model files belong to the Ollama service account, so this app didn't read the file itself: it relied on Ollama's record. It may be an older version or a copy from somewhere else. To get the published file, download the model again.`, mark: "warn", checked_at_ms: checked, can_check_now: true }); break;
-      case "engine_off": set({ source: null, source_text: "", host: "", digest: "", files: [], line: `${eng} isn't answering on this computer.` }); break;
-      case "not_checked": set({ label: "Not checked", line: `Asks registry.ollama.ai for the published fingerprint. registry.ollama.ai learns that this computer has this model.`, can_check_now: true }); break;
+      case "engine_off": set({ source: null, source_text: "", host: "", digest: "", files: [], line: `${eng} isn't answering on this device.` }); break;
+      case "not_checked": set({ label: "Not checked", line: `Asks registry.ollama.ai for the published fingerprint. registry.ollama.ai learns that this device has this model.`, can_check_now: true }); break;
       case "private_deployment": set({ label: "Not checked", line: "Never checked in a private deployment.", can_check_now: false }); break;
-      case "hashing": { const done = now?.done ?? 159123174, total = 397807936; set({ label: `Checking this computer's copy… ${Math.floor((done * 100) / total)}%`, progress: { done, total } }); break; }
+      case "hashing": { const done = now?.done ?? 159123174, total = 397807936; set({ label: `Checking this device's copy… ${Math.floor((done * 100) / total)}%`, progress: { done, total } }); break; }
       case "asking": set({ label: `Asking ${pub}…` }); break;
       case "unreachable": set({ label: `Couldn't reach ${pub}`, line: "Try again later.", can_check_now: true }); break;
       case "bad_answer": set({ label: "Couldn't check", line: `${Pub} sent an answer this app couldn't read.`, can_check_now: true }); break;
@@ -179,7 +179,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
         const cfgRow = noCfg ? [] : [{ name: "config.json", role: "config", size: big ? 400000 : 1234, local: big ? null : CFG, published: differs ? OTHER_CFG : CFG, same: big ? null : !differs, id_kind: "git_blob" }];
         set({ state: differs ? "differs" : "matches", source: { kind: "huggingface", host: "huggingface.co", name: "mlx-community/Qwen3-0.6B-4bit", revision: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678", file: null, guessed: false }, source_text: "mlx-community/Qwen3-0.6B-4bit on Hugging Face (version a1b2c3d)", host: "huggingface.co",
           files: [...cfgRow, { name: "model.safetensors", role: "weights", size: 335000000, local: W_DIGEST, published: W_DIGEST, same: true, id_kind: "sha256" }],
-          note: noCfg ? "The settings file (config.json) wasn't compared: it isn't on this computer." : big ? "The settings file (config.json) wasn't compared: it is larger than a settings file should be." : "",
+          note: noCfg ? "The settings file (config.json) wasn't compared: it isn't on this device." : big ? "The settings file (config.json) wasn't compared: it is larger than a settings file should be." : "",
           label: differs ? "Different from the published file" : "Matches the published file",
           line: differs ? "This file isn't the one Hugging Face lists for mlx-community/Qwen3-0.6B-4bit now. It may be an older version or a copy from somewhere else. To get the published file, download the model again." : `Same file as mlx-community/Qwen3-0.6B-4bit on Hugging Face (version a1b2c3d). Checked ${date}.`,
           mark: differs ? "warn" : "match", checked_at_ms: checked, can_check_now: true });
@@ -212,11 +212,11 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
   const PF_CHECK = {
     not_checked: ["Not checked with Pirate Face", ""],
     no_source: ["Can't be checked with Pirate Face", "Where this model came from on Hugging Face isn't known, so there is no repository to compare with."],
-    no_file: ["Can't be checked with Pirate Face", "This app can't tell which file on this computer is this model's."],
-    unreadable: ["Can't be checked with Pirate Face", "This computer's copy can't be read by the app, and this check needs the app's own reading of the file."],
-    hashing: ["Checking this computer's copy… 39%", ""],
+    no_file: ["Can't be checked with Pirate Face", "This app can't tell which file on this device is this model's."],
+    unreadable: ["Can't be checked with Pirate Face", "This device's copy can't be read by the app, and this check needs the app's own reading of the file."],
+    hashing: ["Checking this device's copy… 39%", ""],
     asking: ["Asking Pirate Face…", ""],
-    pf_listed: ["Published file, by Pirate Face's record", "This computer's copy has the same fingerprint as the file Pirate Face lists under Qwen/Qwen2.5-0.5B-Instruct-GGUF, this model's source. The app read the file itself. Pirate Face keeps its own record of the files published there, so this check works even when the publisher's own page is gone or can't be reached. Checked 11 Dec 2026."],
+    pf_listed: ["Published file, by Pirate Face's record", "This device's copy has the same fingerprint as the file Pirate Face lists under Qwen/Qwen2.5-0.5B-Instruct-GGUF, this model's source. The app read the file itself. Pirate Face keeps its own record of the files published there, so this check works even when the publisher's own page is gone or can't be reached. Checked 11 Dec 2026."],
     pf_elsewhere: ["Listed on Pirate Face, not under this model's source", "Pirate Face lists this file under myxcoder/xcoder, not under Qwen/Qwen2.5-0.5B-Instruct-GGUF. It may be a copy or a re-upload; this doesn't show it is the file Qwen/Qwen2.5-0.5B-Instruct-GGUF published. Checked 11 Dec 2026."],
     pf_not_listed: ["Not listed on Pirate Face", "Pirate Face doesn't list this file's fingerprint under any repository. It lists only some models, so this says nothing for or against the file. Checked 11 Dec 2026."],
     unreachable: ["Couldn't reach Pirate Face", "Try again later."],
@@ -248,9 +248,9 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
     const typed = mk.typedSources?.[model];
     const st = mk.modelSourceState || (typed ? "typed" : model === "tinyllama:latest" ? "local" : "none");
     if (st === "typed" && typed) return { link: typed.link, found: "typed", text: `From ${typed.words}. You added this source; others see it as your statement.` };
-    if (st === "local") return { link: "ollama:library/tinyllama@latest", found: "local", text: "From tinyllama:latest in the Ollama library. Found on this computer." };
+    if (st === "local") return { link: "ollama:library/tinyllama@latest", found: "local", text: "From tinyllama:latest in the Ollama library. Found on this device." };
     if (st === "guess") return { link: "hf:lmstudio-community/Llama-3.2-1B-Instruct-GGUF@main", found: "guess", text: "Probably from lmstudio-community/Llama-3.2-1B-Instruct-GGUF on Hugging Face (from the folder it is in)." };
-    return { link: "", found: "none", text: "Not known. Where this file came from isn't recorded on this computer." };
+    return { link: "", found: "none", text: "Not known. Where this file came from isn't recorded on this device." };
   }
   // The contract's test vector (network/src/card_summary.rs and the website's summary.js agree on it).
   const MOCK_SUMMARY = "AVADoQe_884Qvh1w3RjnS8CZZ-TWMJulDV8d3IZkElUxuAARIjNEVWZ3iJmqu8zd7v8AAAGi8phYAAAAAAAAAYagAAAAAAAEk-AMcXdlbjIuNTowLjViBFF3ZW55gB_hrSml0Wn_x4j6Ouuihk2tFstjZn4OEVej3ega3Jaymnz_-JuyCvFkfp4h4A_Om9-sLLXrR_BW0UAaMgsN";
@@ -268,7 +268,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
   function mockReceipt(r) {
     const settled = Date.now() - r.at_ms > (mk.receiptDelay ?? 1500);
     const st = !settled ? "pending" : mk.receiptState || "co_signed";
-    return { nonce: r.nonce, state: st, reason: st === "not_co_signed" ? "the computer that answered didn't sign it" : null, provider: r.provider, model: r.model, tokens: r.tokens, credits: st === "co_signed" ? Math.floor(r.tokens * 2.5) : null, at_ms: r.at_ms };
+    return { nonce: r.nonce, state: st, reason: st === "not_co_signed" ? "the peer that answered didn't sign it" : null, provider: r.provider, model: r.model, tokens: r.tokens, credits: st === "co_signed" ? Math.floor(r.tokens * 2.5) : null, at_ms: r.at_ms };
   }
   // Made cards live in the preview's storage (a reload keeps them, as a restart keeps the real file).
   const MADE_KEY = "oh_mock_made_cards";
@@ -276,7 +276,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
   const saveMockMade = (list) => { try { localStorage.setItem(MADE_KEY, JSON.stringify(list)); } catch { /* no storage */ } };
   function mockMadeCards() {
     // `mk.madeCardsDamaged` / `mk.madeCardsNewer`: the list can't be read, or a newer app wrote it (left as it is).
-    if (mk.madeCardsDamaged) return { state: "damaged", note: "Your list of cards can't be read, so cards that work as a key made on this computer don't work until it is fixed. It was left as it is. Public and group cards still work.", skipped: 0, cards: [] };
+    if (mk.madeCardsDamaged) return { state: "damaged", note: "Your list of cards can't be read, so cards that work as a key made on this device don't work until it is fixed. It was left as it is. Public and group cards still work.", skipped: 0, cards: [] };
     if (mk.madeCardsNewer) return { state: "newer", note: "Your list of cards was written by a newer version of OpenHydra. Update the app to see it. It was left as it is.", skipped: 0, cards: [] };
     const now = Date.now();
     const cards = loadMockMade().map((m) => {
@@ -325,7 +325,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
   }
   // Private groups the preview starts with (`mk.demoGroups = false` starts with none, as the UI tests
   // do through localStorage.oh_mock; a test may also set `mk.swarms` itself):
-  // - "Roberts family", owned: automatic renewal off, a member asking to be renewed, one renewed by
+  // - "Family", owned: automatic renewal off, a member asking to be renewed, one renewed by
   //   hand, one with limits, a device added by request code (two rows), and two requests waiting
   //   (one whose invite allows use only, so it is capped; one whose invite allows nothing it asks).
   // - "Studio rig", owned, being restored from a backup.
@@ -384,7 +384,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
     const member = (k, label, issued, more = {}) => ({ member_public_key: k, fingerprint: mockFpOf(k), device_code: mockCode(k), member_openhydra_peer_id: "oh_" + k.slice(0, 6), label, issued_at: now - issued * day, expires_at: now + (90 - issued) * day, renewable: true, keys: [k], grant: "member", teams: [], models: [], renew_asked_at: null, renew_allowed: false, ...more });
     const asha = "4b2a".repeat(16), dev = "71c0".repeat(16), mira = "c3d4".repeat(16), tab1 = "d1e2".repeat(16), tab2 = "f3a4".repeat(16);
     return [
-      { swarm_public_key: MOCK_FAMILY, fingerprint: mockFpOf(MOCK_FAMILY), label: "Roberts family", role: "owner", created_at: now - 40 * day, backed_up_at: now - 10 * day, backup_stale: false, restoring: false, auto_renew: false, device_code: null,
+      { swarm_public_key: MOCK_FAMILY, fingerprint: mockFpOf(MOCK_FAMILY), label: "Family", role: "owner", created_at: now - 40 * day, backed_up_at: now - 10 * day, backup_stale: false, restoring: false, auto_renew: false, device_code: null,
         members: [
           member(asha, "Asha's laptop", 30, { teams: ["research"], models: ["qwen2.5:7b"] }),
           member(dev, "Dev's desktop", 12, { renewable: false }),   // a guest: never asks to renew
@@ -426,7 +426,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       // "Book club"'s join in the state `mk.joinState` names: "waiting" (default), "refused", "expired",
       // "reopen" (ended), "clock", "queue" (still asking). `mk.noJoinEnded` leaves `join_ended` out, as an older backend would.
       if (s.swarm_public_key === MOCK_CLUB && mk.joinState && mk.joinState !== "waiting") {
-        v.joining = { refused: "refused: this device isn't on the list for this group", expired: "this invite has expired; ask the owner for a new one", reopen: "open the invite again to join: this request was made by an older OpenHydra", clock: "this computer's clock is more than 5 minutes off the owner's; check this computer's clock", queue: "the owner has too many requests waiting; asking again later" }[mk.joinState] || v.joining;
+        v.joining = { refused: "refused: this device isn't on the list for this group", expired: "this invite has expired; ask the owner for a new one", reopen: "open the invite again to join: this request was made by an older OpenHydra", clock: "this device's clock is more than 5 minutes off the owner's; check this device's clock", queue: "the owner has too many requests waiting; asking again later" }[mk.joinState] || v.joining;
         v.join_ended = !["clock", "queue"].includes(mk.joinState);   // those two fix themselves: the app keeps asking
         if (mk.noJoinEnded) delete v.join_ended;
       }
@@ -495,7 +495,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
   function mockFacts(args) {
     const engine = String(args?.engine || ""), model = String(args?.model || "");
     const base = { engine, model, cached: false, detail: null };
-    if (!engine) return { ...base, state: "not_local", detail: "Only other computers run this model.", facts: mockNameFacts(model) };
+    if (!engine) return { ...base, state: "not_local", detail: "Only other peers run this model.", facts: mockNameFacts(model) };
     if (engine !== "ollama" || mk.factsEngine === "not_supported") return { ...base, state: "not_supported", detail: `${engine} can't say anything about its models.`, facts: mockNameFacts(model) };
     if (mk.factsEngine === "unreachable") return { ...base, state: "engine_unreachable", detail: "Ollama didn't answer at http://127.0.0.1:11434.", facts: mockNameFacts(model) };
     const known = MOCK_FACTS[model];
@@ -520,9 +520,9 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
   // backend still says "running" for it); `__ohMock.engineNotStarted = true` (with sharing off) is a
   // sharing helper that ended because the service is stopped. Flip it between two presses of Share:
   // Share reads the engines again at once (12 Dec 2026, after the second Linux run).
-  const OLLAMA_STOPPED = "Ollama is installed on this computer as a system service, and that service is stopped. OpenHydra doesn't start a second copy of Ollama beside it.";
+  const OLLAMA_STOPPED = "Ollama is installed on this device as a system service, and that service is stopped. OpenHydra doesn't start a second copy of Ollama beside it.";
   const mockOllamaService = (st) => (st === "stopped" ? { state: "stopped", text: OLLAMA_STOPPED, command: "sudo systemctl start ollama" }
-    : { state: "running", text: "Ollama runs on this computer as a system service, which is starting. It shows as running once it answers.", command: null });
+    : { state: "running", text: "Ollama runs on this device as a system service, which is starting. It shows as running once it answers.", command: null });
   const MOCK_NOT_STARTED = { reason: "service_stopped", engine: "Ollama", text: OLLAMA_STOPPED, command: "sudo systemctl start ollama" };
   // ── Settings › Network (docs/plans-2026-12-09/settings-network-contract.md) ──
   // Try states from the console: `__ohMock.netRestart = { gateway: true, sharing: true }` forces the
@@ -581,7 +581,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
   function mockArrivalView(kind) {
     const base = { bytes: 1200, source: "link", check: "ok", message: null, expired_at: null, notes: [] };
     const card = (model = "granite4.1:3b", verdict = "public", more = {}) => ({ ...mockCard(model, verdict === "group" ? "f".repeat(64) : ""), verdict, text: "", ...more });
-    const holder = () => card("granite4.1:3b", "holder", { holder_key: "ab12".repeat(16), schema_version: 3, source: "hf:ibm-granite/granite-4.1-3b-GGUF@main", text: "A card that works as a key. Anyone who has this link can use granite4.1:3b on its owner's computer. The owner can see how often this card is used." });
+    const holder = () => card("granite4.1:3b", "holder", { holder_key: "ab12".repeat(16), schema_version: 3, source: "hf:ibm-granite/granite-4.1-3b-GGUF@main", text: "A card that works as a key. Anyone who has this link can use granite4.1:3b on the peer that made it. The owner can see how often this card is used." });
     const n = (code, text, at) => ({ code, text, ...(at ? { at } : {}) });
     const day = Date.now() - 3 * 86400000;
     switch (kind) {
@@ -591,17 +591,17 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       case "group_unknown": return { ...base, card: card("granite4.1:3b", "group"), notes: [n("group_unknown", "Private to a group. Only its members can use it. Your groups couldn't be read just now, so the app can't tell whether you are one.")] };
       case "held": return { ...base, card: card(), notes: [n("held", "You already have this card.")] };
       case "replaces": return { ...base, card: card(), notes: [n("replaces", "This replaces the card you added on 6 Dec 2026.", day)] };
-      case "older": return { ...base, card: card(), notes: [n("older", "You already have a newer card from this computer for granite4.1:3b. Adding this one replaces it with this older one.", day)] };
-      case "serves": return { ...base, card: card("tinyllama:latest"), notes: [n("serves", "This computer shares tinyllama:latest itself, so it answers requests for tinyllama:latest first. Other computers are used only when it can't.")] };
-      case "route_either": return { ...base, card: card(), notes: [n("route_either", "After adding, requests for granite4.1:3b can go to either this card's computer or your other card's computer.")] };
-      case "route_key": return { ...base, card: holder(), notes: [n("route_key", "After adding, requests for granite4.1:3b go only to this card's computer. Your other card for granite4.1:3b stops being used.")] };
-      case "route_group": return { ...base, card: card("granite4.1:3b", "group"), notes: [n("route_group", "After adding, requests for granite4.1:3b go only to the computers of your group cards for granite4.1:3b, this one included.")] };
-      case "route_unused": return { ...base, card: card(), notes: [n("route_unused", "This card won't be used: requests for granite4.1:3b go only to the computer of your card that works as a key for granite4.1:3b, while you keep it.")] };
-      case "runs_here": return { ...base, card: card("tinyllama:latest"), notes: [n("runs_here", "This computer runs tinyllama:latest but doesn't share it, so OpenHydra doesn't send requests for tinyllama:latest to this computer.")] };
-      case "same_time": return { ...base, card: card(), notes: [n("same_time", "You already have a different card from this computer for granite4.1:3b, made at the same moment. Adding this one replaces it.", day)] };
-      case "repair_key": return { ...base, card: holder(), notes: [n("repair_key", "You have this card, but its key isn't on this computer any more, so granite4.1:3b can't be used with it. Add it again to put the key back.")] };
-      case "own": return { ...base, card: card(), notes: [n("own", "This is your own model's card. You don't need to add it: your computer already uses its own models first.")] };
-      case "private_deployment": return { ...base, card: card(), notes: [n("private_deployment", "This app is set to your organisation's private network, so it can't reach this card's computer.")] };
+      case "older": return { ...base, card: card(), notes: [n("older", "You already have a newer card from this peer for granite4.1:3b. Adding this one replaces it with this older one.", day)] };
+      case "serves": return { ...base, card: card("tinyllama:latest"), notes: [n("serves", "This device shares tinyllama:latest itself, so it answers requests for tinyllama:latest first. Other peers are used only when it can't.")] };
+      case "route_either": return { ...base, card: card(), notes: [n("route_either", "After adding, requests for granite4.1:3b can go to either this card's peer or your other card's peer.")] };
+      case "route_key": return { ...base, card: holder(), notes: [n("route_key", "After adding, requests for granite4.1:3b go only to this card's peer. Your other card for granite4.1:3b stops being used.")] };
+      case "route_group": return { ...base, card: card("granite4.1:3b", "group"), notes: [n("route_group", "After adding, requests for granite4.1:3b go only to the peers of your group cards for granite4.1:3b, this one included.")] };
+      case "route_unused": return { ...base, card: card(), notes: [n("route_unused", "This card won't be used: requests for granite4.1:3b go only to the peer of your card that works as a key for granite4.1:3b, while you keep it.")] };
+      case "runs_here": return { ...base, card: card("tinyllama:latest"), notes: [n("runs_here", "This device runs tinyllama:latest but doesn't share it, so OpenHydra doesn't send requests for tinyllama:latest to this device.")] };
+      case "same_time": return { ...base, card: card(), notes: [n("same_time", "You already have a different card from this peer for granite4.1:3b, made at the same moment. Adding this one replaces it.", day)] };
+      case "repair_key": return { ...base, card: holder(), notes: [n("repair_key", "You have this card, but its key isn't on this device any more, so granite4.1:3b can't be used with it. Add it again to put the key back.")] };
+      case "own": return { ...base, card: card(), notes: [n("own", "This is your own model's card. You don't need to add it: your device already uses its own models first.")] };
+      case "private_deployment": return { ...base, card: card(), notes: [n("private_deployment", "This app is set to your organisation's private network, so it can't reach this card's peer.")] };
       case "expired": return { ...base, check: "expired", expired_at: Date.now() - 86400000, card: null, message: "Genuine, but this card has expired. Ask the person who sent it for a new card." };
       case "newer": return { ...base, check: "newer", card: null, message: "This card was made by a newer version of OpenHydra. Update the app to add it." };
       case "tampered": return { ...base, check: "tampered", card: null, message: "Not a genuine card. Do not use it. The signature does not match the provider key inside it, so it was changed after it was made." };
@@ -718,7 +718,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       }
       case "discover_magnet": case "discover_open_magnet": {
         const open = cmd === "discover_open_magnet", v = r && dcVersions(r, true).find((x) => x.id === args?.version);
-        const WHY = { no_app: "No app on this computer opens torrent links.", terms: "Its licence, Gemma Terms of Use, must be accepted on Pirate Face first.", failed: "Couldn't reach Pirate Face. Try again later.", not_listed: "Pirate Face doesn't have this version.", private_deployment: "Pirate Face is never contacted in a private deployment." };
+        const WHY = { no_app: "No app on this device opens torrent links.", terms: "Its licence, Gemma Terms of Use, must be accepted on Pirate Face first.", failed: "Couldn't reach Pirate Face. Try again later.", not_listed: "Pirate Face doesn't have this version.", private_deployment: "Pirate Face is never contacted in a private deployment." };
         const no = priv ? "private_deployment" : !v?.on_pf ? "not_listed" : mk.dcMagnet === "no_app" && !open ? "" : mk.dcMagnet || "";
         return later(no ? { state: no, magnet: null, why: WHY[no] || "" } : { state: open ? "opened" : "ok", magnet: open ? null : "magnet:?xt=urn:btih:0000000000000000000000000000000000000000&dn=preview", why: "" });
       }
@@ -731,7 +731,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       }
       case "discover_add": {
         const name = `hf.co/${r?.[0]}:${args?.version}`;
-        const WHY = { name_taken: `Ollama already has a model named ${name} with a different file. Nothing was changed.`, no_room: "Ollama makes its own copy, which needs 2.2 GB free. This disk has 0.9 GB.", not_answering: "Ollama isn't answering on this computer. Start it, then try again.", failed: "Ollama didn't add it: unsupported architecture." };
+        const WHY = { name_taken: `Ollama already has a model named ${name} with a different file. Nothing was changed.`, no_room: "Ollama makes its own copy, which needs 2.2 GB free. This disk has 0.9 GB.", not_answering: "Ollama isn't answering on this device. Start it, then try again.", failed: "Ollama didn't add it: unsupported architecture." };
         if (mk.dcAdd && mk.dcAdd !== "already") return later({ state: mk.dcAdd, model: null, why: WHY[mk.dcAdd] || "" });
         // mk.dcAddName: Ollama had the name spelled otherwise (18 Dec 2026), said with mk.dcAddWhy.
         const named = mk.dcAddName || name;
@@ -791,7 +791,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       }
       case "discover_run": {
         const file = r && `${r[0].split("/")[1].toLowerCase().replace(/-gguf$/, "")}-${String(args?.version).toLowerCase()}`, now = mk.run;
-        if (mk.dcLlama) return later({ state: mk.dcLlama, model: mk.dcLlama === "foreign" ? "llama-3.1-8b-instruct-q4_k_m" : "", shared: false, why: { port_taken: "Port 8080, where OpenHydra looks for llama.cpp, is taken by another program.", failed: "This computer doesn't have enough free memory for this model. Close other apps, or use a smaller version." }[mk.dcLlama] || "" });
+        if (mk.dcLlama) return later({ state: mk.dcLlama, model: mk.dcLlama === "foreign" ? "llama-3.1-8b-instruct-q4_k_m" : "", shared: false, why: { port_taken: "Port 8080, where OpenHydra looks for llama.cpp, is taken by another program.", failed: "This device doesn't have enough free memory for this model. Close other apps, or use a smaller version." }[mk.dcLlama] || "" });
         if (now && now.model !== file && !args.replace) return later({ state: "other", model: now.model, shared: mockOffered(now.model), why: "" });
         mockRun({ state: "starting", model: file, repo: r[0], version: args.version });
         return later(0).then(() => { if (!mk.run) return { state: "stopped", model: "", shared: false, why: "" }; mockRun({ ...mk.run, state: "running" }); return { state: "running", model: file, shared: false, why: "" }; });
@@ -1094,8 +1094,8 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
     if (cmd === "blocked_peers") return [...(mk.blocked ||= [])];
     if (cmd === "block_peer") { if (!/^12D3KooW/.test(args?.peer || "")) throw "That isn't a peer id."; mk.blocked = [...new Set([...(mk.blocked || []), args.peer])].sort(); return [...mk.blocked]; }
     if (cmd === "unblock_peer") { mk.blocked = (mk.blocked || []).filter((p) => p !== args?.peer); return [...mk.blocked]; }
-    if (cmd === "disconnect_peer") { if (!mk.provider && !mk.gateway) throw "This computer isn't on the network."; mk.gone = [...(mk.gone || []), args?.peer]; return true; }
-    if (cmd === "groups_with_peer") return args?.peer === "12D3KooWM2qsVg5WbR6Asusn2XN7" ? [{ label: "Roberts family", fingerprint: "a1b2-c3d4", their_role: "member" }] : [];
+    if (cmd === "disconnect_peer") { if (!mk.provider && !mk.gateway) throw "This device isn't on the network."; mk.gone = [...(mk.gone || []), args?.peer]; return true; }
+    if (cmd === "groups_with_peer") return args?.peer === "12D3KooWM2qsVg5WbR6Asusn2XN7" ? [{ label: "Family", fingerprint: "a1b2-c3d4", their_role: "member" }] : [];
     if (cmd === "internet_check") return mk.offline ? { tested: true, ok: false, detail: "The name openhydra.co couldn't be looked up: the internet, or its name service, isn't reachable.", ms: null } : { tested: true, ok: true, detail: "Connected to openhydra.co in 41 ms.", ms: 41 };
     if (cmd === "resume_sharing") {
       if (!mk.provider || mk.stopping) throw "Start sharing first";
@@ -1197,13 +1197,13 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       return { card, magnet, summary: mk.cardSummaryPlain ? undefined : MOCK_SUMMARY };
     }
     // ── prices (mock): this computer's prices file, and what two made-up computers ask ──
-    if (cmd === "read_prices") return JSON.parse(JSON.stringify(mk.prices ||= { version: 1, pay_to: null, models: {} }));
+    if (cmd === "read_prices") return JSON.parse(JSON.stringify(mk.prices ||= { version: 1, models: {} }));
     if (cmd === "save_prices") {
       const f = args?.prices || {}, models = {};
       const tidy = (t) => { const x = String(t ?? "").trim(); if (!/^(\d{1,4}(\.\d{0,6})?|\.\d{1,6})$/.test(x || "0")) throw `'${x}' isn't a price: use plain decimals such as 0.10`; return Number(x || 0); };
-      if (f.pay_to && !/^0x[0-9a-fA-F]{40}$/.test(String(f.pay_to).trim())) throw '"pay_to" must be an address on Base: 0x and 40 hex digits';
+      // An old `pay_to` (an address on Base) is taken and dropped, as the backend does (prices.rs PriceFile).
       for (const [m, p] of Object.entries(f.models || {})) { const i = tidy(p.in_per_mtok), o = tidy(p.out_per_mtok); if (i || o) models[m] = { in_per_mtok: i.toFixed(6).replace(/0{1,4}$/, ""), out_per_mtok: o.toFixed(6).replace(/0{1,4}$/, "") }; }
-      mk.prices = { version: 1, pay_to: f.pay_to ? String(f.pay_to).trim() : null, models };
+      mk.prices = { version: 1, models };
       return JSON.parse(JSON.stringify(mk.prices));
     }
     // ── payment channels (mock): settings, a wallet, channels this computer pays from and is paid by ──
@@ -1233,11 +1233,11 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
     if (cmd === "seller_channels") return (mk.sellerChannels || []).map((c) => ({ ...c }));
     if (cmd === "model_prices") {
       if (!mk.gateway && !mk.provider) return null;
-      const offer = (provider, i, o, pay, ch) => ({ provider, input_usdc_per_mtok: (i / 1e6).toFixed(2), output_usdc_per_mtok: (o / 1e6).toFixed(2), input_micros: i, output_micros: o, pay_to: pay || null, channels: ch ? { network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", asset: "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU", min_deposit: "1000000", pay_to: "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin" } : null });
+      const offer = (provider, i, o, ch) => ({ provider, input_usdc_per_mtok: (i / 1e6).toFixed(2), output_usdc_per_mtok: (o / 1e6).toFixed(2), input_micros: i, output_micros: o, pay_to: null, channels: ch ? { network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", asset: "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU", min_deposit: "1000000", pay_to: "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin" } : null });
       const entry = (offers) => ({ from: offers[0], offers, priced_providers: offers.length });
-      return { unit: "usdc_per_mtok", asset: "USDC", network: "eip155:8453", settlement: "not-live", refreshing: false, models: mk.noPrices ? {} : {
-        "qwen2.5:7b": entry([offer("12D3KooWEzegXr4qcjEW3WT", 150000, 600000, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", true)]),
-        "tinyllama:latest": entry([offer("12D3KooWSecondTiny99xyz", 20000, 40000, null)]),
+      return { unit: "usdc_per_mtok", asset: "USDC", network: null, settlement: "not-live", refreshing: false, models: mk.noPrices ? {} : {
+        "qwen2.5:7b": entry([offer("12D3KooWEzegXr4qcjEW3WT", 150000, 600000, true)]),
+        "tinyllama:latest": entry([offer("12D3KooWSecondTiny99xyz", 20000, 40000)]),
       } };
     }
     // A private-card magnet (from a private export) previews/imports as a swarm-bound card so the UI
@@ -1247,7 +1247,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       const c = mockCard("granite4.1:3b", /card:priv\./.test(t || "") ? "f".repeat(64) : "");
       if (/card:(holder|nokey)\./.test(t || "")) { c.holder_key = "ab12".repeat(16); c.schema_version = 3; c.source = "hf:ibm-granite/granite-4.1-3b-GGUF@main"; }
       const verdict = /card:nokey\./.test(t || "") ? "nokey" : c.holder_key ? "holder" : c.swarm_public_key ? "group" : "public";
-      const text = verdict === "holder" ? "A card that works as a key. Anyone who has this link can use granite4.1:3b on its owner's computer. The owner can see how often this card is used."
+      const text = verdict === "holder" ? "A card that works as a key. Anyone who has this link can use granite4.1:3b on the peer that made it. The owner can see how often this card is used."
         : verdict === "nokey" ? "This card is missing its key. Ask the person who sent it for the full link." : "";
       return { ...c, verdict, text };
     };
@@ -1308,8 +1308,13 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
     const findSwarm = () => (mk.swarms || []).find((x) => x.swarm_public_key === args?.swarmPublicKey);
     const lim = (v) => (Array.isArray(v) ? [...new Set(v.map((x) => String(x).trim()).filter(Boolean))] : null);
     if (cmd === "create_swarm") {
+      // The backend's one rule for a group's name, making or renaming (swarms::checked_swarm_label).
+      const label = String(args?.label ?? "").trim();
+      if (!label) return Promise.reject("give the group a name");
+      if ([...label].length > 64) return Promise.reject("a group's name is 64 characters at most");
+      if (/[\u0000-\u001f\u007f-\u009f]/.test(label)) return Promise.reject("a group's name can't hold line breaks or control characters");
       const pk = mockHex(64);
-      const v = { swarm_public_key: pk, fingerprint: mockFp(pk), label: args?.label || "Swarm", role: "owner", members: [], member_count: 0, revoked_count: 0, credential_expires_at: null, created_at: Date.now(), auto_renew: true, device_code: null, advertised: [], pending: [], catalogue: [] };
+      const v = { swarm_public_key: pk, fingerprint: mockFp(pk), label, role: "owner", members: [], member_count: 0, revoked_count: 0, credential_expires_at: null, created_at: Date.now(), auto_renew: true, device_code: null, advertised: [], pending: [], catalogue: [] };
       (mk.swarms || (mk.swarms = [])).push(v);
       return v;
     }
@@ -1368,14 +1373,14 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       if (t.startsWith("openhydra:enroll:")) {
         const r = mockDec(t, "openhydra:enroll:") || {};
         const k = mockKeyOf(t);
-        return { bundled: false, label: r.label || "Sam's MacBook", swarm_public_key: r.swarm || "", code: fp(k), existing: mockExisting(mockArgs?.swarmPublicKey || r.swarm, [k]), one_device: false, roles: [""], keys: [{ role: "", member_public_key: k, fingerprint: fp(k), member_openhydra_peer_id: "oh_mockmember" }] };
+        return { bundled: false, label: r.label || "Work laptop", swarm_public_key: r.swarm || "", code: fp(k), existing: mockExisting(mockArgs?.swarmPublicKey || r.swarm, [k]), one_device: false, roles: [""], keys: [{ role: "", member_public_key: k, fingerprint: fp(k), member_openhydra_peer_id: "oh_mockmember" }] };
       }
     }
     if (cmd === "preview_enroll_request") {
       const t = (args?.request || "").trim();
       if (!(t.startsWith("openhydra:enroll:") || t.startsWith("{"))) return Promise.reject("not an openhydra:enroll: string");
       const r = mockDec(t, "openhydra:enroll:") || {};
-      return { schema_version: 1, swarm_public_key: r.swarm || "", member_openhydra_peer_id: "oh_mockmember", member_public_key: mockKeyOf(t), label: r.label || "Sam's MacBook", requested_at: Date.now(), sig_alg: 1, signature: "mock" };
+      return { schema_version: 1, swarm_public_key: r.swarm || "", member_openhydra_peer_id: "oh_mockmember", member_public_key: mockKeyOf(t), label: r.label || "Work laptop", requested_at: Date.now(), sig_alg: 1, signature: "mock" };
     }
     if (cmd === "swarm_approve_member") {
       const grant = args?.grant || "consume", req = String(args?.request || "").trim();
@@ -1520,7 +1525,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       return v;
     }
     // Automatic renewal (H17), renewing by hand, and a member's limits (H18).
-    if (cmd === "swarm_set_auto_renew") { const s = findSwarm(); if (!s) return Promise.reject("no such group on this computer");
+    if (cmd === "swarm_set_auto_renew") { const s = findSwarm(); if (!s) return Promise.reject("no such group on this device");
       // The agent's words as the app rewords them.
       if (s.role !== "owner") return Promise.reject("only the group owner changes its renewals");
       if (args?.on && s.auto_renew === false && mk.declineNative) return Promise.reject("Cancelled");   // turning it on is asked
@@ -1565,7 +1570,8 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
     if (cmd === "swarm_rename") {
       const label = (args?.label || "").trim();
       if (!label) return Promise.reject("give the group a name");
-      if (label.length > 64) return Promise.reject("a group's name is 64 characters at most");
+      if ([...label].length > 64) return Promise.reject("a group's name is 64 characters at most");
+      if (/[\u0000-\u001f\u007f-\u009f]/.test(label)) return Promise.reject("a group's name can't hold line breaks or control characters");
       const sw = mockSwarm(); if (!sw) return Promise.reject("no swarm on this node");
       sw.label = label;
       return null;
@@ -1767,12 +1773,47 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       return {
         libp2p_peer_id: "12D3KooWQvXm4cAsusDEuXRH",
         uptime_secs: 8123,
+        // The connection check's tests: what the gateway lists (`mk.gatewayModels`, its /v1/models) and
+        // the imported cards' providers it can use (`mk.cardProviders`).
+        ...(mk.gateway && Array.isArray(mk.gatewayModels) ? { gateway_models: mk.gatewayModels } : {}),
+        ...(mk.gateway && Array.isArray(mk.cardProviders) ? { card_providers: mk.cardProviders } : {}),
         // Held cards whose computer now describes the model differently (`mk.cardDrift`, 11 Dec 2026).
         ...(mk.gateway && Array.isArray(mk.cardDrift) ? { card_drift: mk.cardDrift } : {}),
         // `mk.gateUnanswered`: a helper that runs but hasn't answered yet ("Starting…").
         ...(mk.provider && !mk.gateUnanswered ? { gate: mockGate() } : {}),
         network: {
-          nat: { nat_type: "cone", is_public: false }, autonat_private: true, ipv6_capable: true, kad_server_mode: false, kad_routing_peers: 12, network_generation: 0,
+          // `unreachable`: the address test's dial-back failed, the usual case behind a home router (the
+          // agent's word since 20 Dec 2026; before, `symmetric`).
+          nat: { nat_type: "unreachable", is_public: false }, autonat_private: true,
+          // Hole punches (work item G's data, 20 Dec 2026), both helpers merged as the backend does. The
+          // page shows kinds, reasons and states from it, never a peer's address (owner's decision 13):
+          // those go to the exported log file only.
+          punch: {
+            reasons_version: 1, offers_total: 3, router: { udp_mapping: "unknown", tcp_mapping: "unknown" },
+            offers: [
+              { addr: "/ip4/49.36.1.2/tcp/4111", transport: "tcp", family: "v4", age_s: 360, live: "live", source: "bootstrap", socket: "listening:4111", observers: 1, confirmed: false, class: "tcp_v4_single", conn_open: true, side: "provider" },
+              { addr: "/ip4/49.36.1.2/udp/38438/quic-v1", transport: "quic", family: "v4", age_s: 12, live: "live", source: "bootstrap", socket: "listening:4112", observers: 1, confirmed: false, class: "quic_v4_open", conn_open: true, side: "gateway" },
+            ],
+            peers: [{ peer_id: "12D3KooWEzegXr4qcjEW3WT", at_unix_ms: Date.now() - 20000, role: "answered", result: "relay", transport: null, reason: "timed_out", rounds: 3, took_ms: 8123, try: 2,
+              offered_here: ["/ip4/49.36.1.2/tcp/4112"], offered_by_peer: ["/ip4/203.0.113.77/tcp/43303", "/ip4/203.0.113.77/udp/43853/quic-v1"],
+              tried: [{ addr: "/ip4/203.0.113.77/udp/43853/quic-v1", result: "timed_out" }, { addr: "/ip4/203.0.113.77/tcp/43303", result: "refused" }], side: "gateway" },
+              { peer_id: "12D3KooWM2qsVg5WbR6Asusn2XN7", at_unix_ms: Date.now() - 300000, role: "started", result: "direct", transport: "quic_v4", reason: null, rounds: 1, try: 1,
+              offered_here: ["/ip4/49.36.1.2/udp/38438/quic-v1"], offered_by_peer: ["/ip4/49.36.7.9/udp/4111/quic-v1"], tried: [{ addr: "/ip4/49.36.7.9/udp/4111/quic-v1", result: "connected" }], side: "provider" }],
+            counters: { ok: { quic_v4: 1, quic_v6: 0, tcp: 2, other: 0 }, failed: 1, by_reason: { timed_out: 1 }, started: 3, answered: 1 },
+            switches: { legacy: false, address_book: true, fresh_quic: true, retry: true, tcp_repair: true, router_probe: true, ipv6: true, built: ["address_book", "fresh_quic", "retry", "tcp_repair", "router_probe", "ipv6"] },
+            switches_by_side: { gateway: { legacy: false, address_book: true, fresh_quic: true, retry: true, tcp_repair: true, router_probe: true, ipv6: true, built: ["address_book", "fresh_quic", "retry", "tcp_repair", "router_probe", "ipv6"] } },
+            fresh_quic_by_side: { gateway: { limits: { per_minute: 4, per_hour: 24 }, last_minute: 1, last_hour: 3, open: false, held: false,
+              recent: [{ age_s: 20, trigger: "relayed_dial", peer_id: "12D3KooWEzegXr4qcjEW3WT", result: "dialled", why: "no_confirmed_quic_v4", progress: "closed", observed_after_ms: 31, open_ms: 2031 }],
+              counters: { dialled: 3, skipped: 1, limited: 0, observed: 3, failed: 0, refused: 0, shed: 0, no_answer: 0, companions: 0 } } },
+            retry_by_side: { gateway: { limits: { backoff_s: [15, 45, 120, 300, 600], then_every_s: 600, jitter_pct: 20, per_peer_hour: 8, node_minute: 30, min_gap_s: 10, stop_after_failed: 8, stop_for_s: 1800, pause_after_empty: 6, prepare_deadline_ms: 1500, due_use_s: 270, lockout_own_close_s: 33, lockout_in_use_s: 33, lockout_peer_closed_s: 125 },
+              extras: { hold_relay_dial: false, retry_circuit: false },
+              peers: [{ peer_id: "12D3KooWEzegXr4qcjEW3WT", side: "answers", state: "waiting", try: 2, why: "peer_starts", rounds_last_hour: 2, failed_last_hour: 2, last_use_s_ago: 20, relayed: 1, last_result: "failed" }],
+              counters: { rounds_started: 4, rounds_direct: 3, rounds_failed: 1, rounds_abandoned: 0, extra_rounds: 0, stopped: 0, empty_paused: 0, empty_released: 0, router_stopped: 0, router_released: 0, not_started: {}, circuits: 0, held_dials: 0 } } },
+            tcp_repair_by_side: { gateway: { listen_port_v4: 4112, home: { peer_id: "12D3KooWEL", listening: true, state: "ok" }, book_listening_tcp_v4: 1,
+              counters: { restores_started: 1, restores_ok: 1, restores_failed: 0, duplicates_closed: 1, duplicates_kept: 0, reservations_moved: 0, lock_refusals: 0, gave_up: 0 },
+              guard: { refused_already_connected: 0, refused_busy: 0, refused_locked: 0, refused_by_system: 0, own_dials: 1, ports_moved: 0 }, pairs: 1 } },
+            ipv6_by_side: { gateway: { rule: "temporary_only", state: "announcing", announced: ["2001:4860:4860:9e97:3c1a:9d2e:7f40:1b8c"], withheld: 1 } },
+          }, ipv6_capable: true, kad_server_mode: false, kad_routing_peers: 12, network_generation: 0,
           // `mk.noConfirmedAddr`: a computer behind a home router, with no confirmed public address.
           listen_addrs: ["/ip4/0.0.0.0/udp/4111/quic-v1"], external_addrs: mk.noConfirmedAddr ? [] : ["/ip4/49.36.1.2/udp/4111/quic-v1"], relay_reservations: ["/ip4/45.79.190.172/tcp/4001/p2p/12D3KooWEL/p2p-circuit"],
           // Where the others say they see this computer (identify's observed address), for the map
@@ -1794,15 +1835,18 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
             { peer_id: "12D3KooWEzegXr4qcjEW3WT", quic_direct_v4: 0, quic_direct_v6: 0, tcp_direct: 0, tcp_relay: 1, failure_streak: 0, path: "relay", ...(mk.relayVia === false ? {} : { relayed_via: ["12D3KooWEL"] }), sides: ["gateway"] },
             ...Array.from({ length: 10 }, (_, i) => ({ peer_id: "12D3KooWPeer" + String(i).padStart(2, "0") + "abcd", quic_direct_v4: i % 2, quic_direct_v6: (i + 1) % 2, tcp_direct: 0, tcp_relay: i % 3 === 0 ? 1 : 0, failure_streak: 0, path: i % 3 === 0 ? "relay" : i % 3 === 1 ? "direct" : "mixed", ...(i % 3 === 0 ? (mk.relayVia === false ? {} : { relayed_via: [i === 9 ? "12D3KooWHNQ9nMedT3ZaMjj4xX7Mf4dxmTZ3cAX3tnJfyERV9Bua" : "12D3KooWEL"] }) : { direct_ips: [`${20 + i * 23}.4.5.6`], rtt_ms: 20 + i * 17, addrs: [`/ip4/${20 + i * 23}.4.5.6/udp/4001/quic-v1`] }), sides: mk.provider && i % 2 ? ["provider"] : ["gateway"] })),
           ].filter((p) => !(mk.gone || []).includes(p.peer_id) && !(mk.blocked || []).includes(p.peer_id)),
-          known_models: ["tinyllama:latest", "llama3:latest", "qwen2.5:7b", "/home/user/models/Qwen3.5-9B-UD-Q4_K_XL.gguf"],
-          known_providers: [
+          // The connection check's tests: `mk.servers` ([{ model, id, route }]) replaces who serves what
+          // (here and in chat_completion).
+          ...(mk.servers ? { known_models: [...new Set(mk.servers.map((p) => p.model))], known_providers: mk.servers.map((p) => ({ model_id: p.model, openhydra_peer_id: "oh_" + p.id.slice(-6), libp2p_peer_id: p.id })) } : {}),
+          ...(mk.servers ? {} : { known_models: ["tinyllama:latest", "llama3:latest", "qwen2.5:7b", "/home/user/models/Qwen3.5-9B-UD-Q4_K_XL.gguf"] }),
+          ...(mk.servers ? {} : { known_providers: [
             { model_id: "tinyllama:latest", openhydra_peer_id: "oh_asus", libp2p_peer_id: "12D3KooWM2qsVg5WbR6Asusn2XN7", updated_unix_ms: Date.now() - 95000 },
             { model_id: "tinyllama:latest", openhydra_peer_id: "oh_mac2", libp2p_peer_id: "12D3KooWSecondTiny99xyz" },
             { model_id: "qwen2.5:7b", openhydra_peer_id: "oh_gpu3", libp2p_peer_id: "12D3KooWEzegXr4qcjEW3WT" },
             // A path-addressed (llama.cpp) provider, to verify the display normalisation strips the
             // path (and never leaks a home dir / username) while keeping the raw id for routing.
             { model_id: "/home/user/models/Qwen3.5-9B-UD-Q4_K_XL.gguf", openhydra_peer_id: "oh_llamacpp", libp2p_peer_id: "12D3KooWLlamaCppPathModel99" },
-          ],
+          ] }),
           counters: { dcutr_successes: 1, dcutr_failures: 0, reversal_dials: 0, reversal_successes: 0, tier_connect_success: { direct_quic_v4: 2, relay: 1 } },
         },
         transfers: {
@@ -1866,16 +1910,18 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       // reply, as the real one does (otherwise the stand-in answers any name, for the older previews).
       const avoid = args?.avoid || [];
       const ownServes = (mk.hereServes || []).includes(asked) && !avoid.includes(MOCK_OWN_PEER);
-      if (args?.here && !ownServes) return Promise.reject(`gateway 503 not_here: ${asked} isn't available on this computer now. Start the engine that has it, and make sure sharing is on, then try again. The chat wasn't sent anywhere else.`);
+      if (args?.here && !ownServes) return Promise.reject(`gateway 503 not_here: ${asked} isn't available on this device now. Start the engine that has it, and make sure sharing is on, then try again. The chat wasn't sent anywhere else.`);
       if (ownServes) return new Promise((r) => setTimeout(() => r({
-        choices: [{ message: { content: "Answered on this computer.", role: "assistant" } }],
+        choices: [{ message: { content: "Answered on this device.", role: "assistant" } }],
         usage: { completion_tokens: 5 }, openhydra: { engine: { native_tps: 40 }, served_on_text: "on your machine", route: "this_computer" }, model: asked,
       }), 20));
-      if (avoid.length > 8 || avoid.some((a) => !/^12D3KooW/.test(String(a)))) return Promise.reject("avoid: at most 8 computer ids, each a peer id");
-      const servers = MOCK_SERVERS.filter((p) => p.model === asked);
+      if (avoid.length > 8 || avoid.some((a) => !/^12D3KooW/.test(String(a)))) return Promise.reject("avoid: at most 8 peer ids");
+      // The connection check's tests: `mk.chatFail[model]` is the gateway's error for that model.
+      if (mk.chatFail && Object.prototype.hasOwnProperty.call(mk.chatFail, asked)) return Promise.reject(mk.chatFail[asked]);
+      const servers = (mk.servers || MOCK_SERVERS).filter((p) => p.model === asked);
       const left = servers.filter((p) => !avoid.includes(p.id));
       const ownHad = (mk.hereServes || []).includes(asked) && avoid.includes(MOCK_OWN_PEER);
-      if ((servers.length || ownHad) && !left.length) return Promise.reject(`gateway 503 no_provider: no provider of '${asked}' other than the computer this request avoids is available right now`);
+      if ((servers.length || ownHad) && !left.length) return Promise.reject(`gateway 503 no_provider: no provider of '${asked}' other than the peer this request avoids is available right now`);
       if (mk.strictRoute && !servers.length) return Promise.reject(`gateway 503 no_provider: no provider found for model '${asked}'`);
       var answerFacts = mk.noAnswerFacts || !left.length ? {} : (() => {
         const nonce = Array.from({ length: 32 }, () => "0123456789abcdef"[Math.floor(Math.random() * 16)]).join("");
@@ -1956,7 +2002,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       if (!it) return Promise.reject("No card that works as a key has that id in your list.");
       if (it.access.state === "cancelled") return Promise.reject("This card was cancelled. Its link no longer works.");
       if (it.access.state === "expired") return Promise.reject("This card has expired. Make a new one.");
-      if (mk.cardLinkLost) return Promise.reject("This card's link can't be shown again on this computer (its card-links key changed). The card still works; to send it again, make a new card and cancel this one.");
+      if (mk.cardLinkLost) return Promise.reject("This card's link can't be shown again on this device (its card-links key changed). The card still works; to send it again, make a new card and cancel this one.");
       const secret = ("MOCKKEY" + it.access.card_id).padEnd(43, "Z");
       mk.lastLink = "openhydra:card:holder." + btoa(JSON.stringify({ ...it.card, holder_secret: secret })).replace(/\+/g, "-").replace(/\//g, "_");
       return mk.lastLink;
@@ -1989,7 +2035,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       if (/notfound/i.test(t)) return Promise.reject(`${t} wasn't found, or isn't public. Check the name and try again.`);
       const link = hf ? `hf:${hf[1]}/${hf[2]}@main` : `ollama:library/${ol[1]}@${ol[2]}`;
       mk.typedSources[m] = { link, words: hf ? `${hf[1]}/${hf[2]} on Hugging Face` : `${ol[1]}:${ol[2]} in the Ollama library` };
-      if (mk.saved?.public_network === false) return { link, exists: null, file_in_repo: null, text: "Saved. This computer isn't on the public network, so the source wasn't checked. Others see it as your statement." };
+      if (mk.saved?.public_network === false) return { link, exists: null, file_in_repo: null, text: "Saved. This device isn't on the public network, so the source wasn't checked. Others see it as your statement." };
       const inRepo = /inrepo/i.test(t);
       return { link, exists: true, file_in_repo: inRepo, text: inRepo ? "Your file is in this repository." : "Your file isn't in this repository. It will be shown as your statement." };
     }
@@ -2017,7 +2063,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       return JSON.stringify({ models });
     }
     if (cmd === "save_stats") return null;                        // #7
-    if (cmd === "device_hostname") return "Sam’s MacBook Air";    // #9
+    if (cmd === "device_hostname") return "Work laptop";    // #9
     if (cmd === "app_version") return "0.3.10";                   // mock bundle version
     if (cmd === "appimage_status") return { is_appimage: localStorage.getItem("oh_mock_appimage") === "1", integrated: mk.integrated || false };
     if (cmd === "integrate_appimage") { mk.integrated = true; return null; }

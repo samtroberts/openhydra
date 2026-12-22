@@ -342,10 +342,10 @@ fn unreachable_kind(e: &crate::adapter::AdapterError) -> Option<bool> {
 fn failure_text(e: &crate::adapter::AdapterError, model: &str) -> String {
     match unreachable_kind(e) {
         Some(false) => format!(
-            "The computer that shares {model} couldn't be reached. It may be off or asleep, or both computers are behind routers and no relay could connect them. Try again later."
+            "The peer that shares {model} couldn't be reached. It may be off or asleep, or this device and the peer are both behind routers and no relay could connect them. Try again later."
         ),
         Some(true) => format!(
-            "The computer that shares {model} couldn't be reached: the relays are turning away new connections from this computer for now. Try again in a minute."
+            "The peer that shares {model} couldn't be reached: the relays are turning away new connections from this device for now. Try again in a minute."
         ),
         None => e.to_string(),
     }
@@ -782,7 +782,7 @@ pub(crate) fn pick_auto_model(c: &crate::consumer::AutoCandidates, preferred: Op
 
 /// The reply when a swarm member's `auto` found nothing on this machine or in its swarms.
 const NOTHING_IN_SWARM: &str = "openhydra/auto stays inside your private swarm, and found no model there: none \
-    on this machine and none from your swarm's cards. Share a model from this machine, ask your swarm \
+    on this device and none from your swarm's cards. Share a model from this device, ask your swarm \
     to share one, or name a model to choose it yourself.";
 
 /// Added to [`NOTHING_IN_SWARM`] when the member's credentials have all expired.
@@ -792,7 +792,7 @@ const SWARM_CREDENTIAL_EXPIRED: &str = "Your swarm membership has expired: ask t
 /// Added to a `/model` reply when the chosen model isn't on this machine or one of the swarm's cards.
 fn pin_outside_swarm_note(model: &str) -> String {
     format!(
-        "Note: you're in a private swarm, so `{model}` is used only while it's on this machine or on one \
+        "Note: you're in a private swarm, so `{model}` is used only while it's on this device or on one \
          of your swarm's cards. Until then `auto` keeps choosing inside your swarm."
     )
 }
@@ -824,7 +824,7 @@ fn no_auto_model_message(known: &[String]) -> String {
         list.push("…".to_string());
     }
     format!(
-        "openhydra/auto found no model it can trust (none from your own machine, an imported card, or a \
+        "openhydra/auto found no model it can trust (none from your own device, an imported card, or a \
          provider you've used or verified before). Choose a model explicitly — after one good answer \
          from a provider, auto can pick it; available: {}",
         list.join(", ")
@@ -1089,7 +1089,9 @@ fn price_entry(offers: &[(String, crate::prices::Quoted)]) -> Value {
             "output_usdc_per_mtok": format_usdc(q.price.out_micros),
             "input_micros": q.price.in_micros,
             "output_micros": q.price.out_micros,
-            "pay_to": q.pay_to,
+            // Kept for its shape, always null: no address on Base is quoted any more (19 Dec 2026);
+            // where a provider is paid is its channel offer's `pay_to`.
+            "pay_to": Value::Null,
             // It takes payment from channels (x402 batch-settlement on Solana): the network, the
             // token and the smallest deposit a channel opens with.
             "channels": q.channel_offer.as_ref().map(|o| json!({ "network": o.network, "asset": o.asset, "min_deposit": o.extra.min_deposit, "pay_to": o.pay_to })),
@@ -1102,7 +1104,9 @@ fn price_entry(offers: &[(String, crate::prices::Quoted)]) -> Value {
 /// cheapest first. Prices are each provider's own statement (an x402 v2 quote it answered with);
 /// `"settlement": "not-live"` says this version charges nothing for them. The call returns what is
 /// known now and, when some providers haven't been asked lately, starts asking them in the
-/// background (`"refreshing": true`): ask again in a few seconds for the rest.
+/// background (`"refreshing": true`): ask again in a few seconds for the rest. `"network"` is null
+/// (it was Base, for the address on Base quotes carried until 19 Dec 2026): an offer that takes
+/// payment names its own network under `channels`.
 async fn list_prices(State(state): State<AppState>) -> Response {
     let node = state.node.clone();
     // Ask only when some provider's prices are unknown or old; say so, so the caller knows to ask
@@ -1116,7 +1120,7 @@ async fn list_prices(State(state): State<AppState>) -> Response {
     }
     let models: serde_json::Map<String, Value> = node.price_list().iter().map(|(m, offers)| (m.clone(), price_entry(offers))).collect();
     let live = node.channels().is_some();
-    Json(json!({ "unit": "usdc_per_mtok", "asset": "USDC", "network": crate::prices::NETWORK_BASE, "settlement": if live { "live" } else { "not-live" }, "refreshing": due || node.prices_refreshing(), "models": models })).into_response()
+    Json(json!({ "unit": "usdc_per_mtok", "asset": "USDC", "network": Value::Null, "settlement": if live { "live" } else { "not-live" }, "refreshing": due || node.prices_refreshing(), "models": models })).into_response()
 }
 
 /// `GET /v1/openhydra/channels`: this node's payment channels (x402 `batch-settlement` on Solana),
@@ -1755,8 +1759,8 @@ fn own_machine_failure(model: &str, e: crate::adapter::AdapterError) -> crate::a
         return e;
     }
     AdapterError::Route(format!(
-        "openhydra/auto picked {model} because this machine serves it, but this machine's own provider \
-         couldn't be reached ({}). Check that this machine is sharing {model} (in the app: Share; on \
+        "openhydra/auto picked {model} because this device serves it, but this device's own provider \
+         couldn't be reached ({}). Check that this device is sharing {model} (in the app: Share; on \
          the command line: openhydra-agent provide), or name a model to send the request to the network.",
         e.message()
     ))
@@ -1867,11 +1871,11 @@ pub(crate) fn decision_words(model: &str) -> String {
 
 /// What a request for this computer only is told when it doesn't serve the model now.
 fn not_here_words(model: &str) -> String {
-    format!("{model} isn't available on this computer now. Start the engine that has it, and make sure sharing is on, then try again. The chat wasn't sent anywhere else.")
+    format!("{model} isn't available on this device now. Start the engine that has it, and make sure sharing is on, then try again. The chat wasn't sent anywhere else.")
 }
 
 /// What a request with a bad `openhydra.avoid` is told.
-pub const BAD_AVOID: &str = "openhydra.avoid must list at most 8 computer ids (libp2p peer ids)";
+pub const BAD_AVOID: &str = "openhydra.avoid must list at most 8 peer ids (libp2p peer ids)";
 
 /// The request header a client sets to require a minimum authenticity tier (`A0`–`A3`) for its
 /// request: providers below it aren't used, and a request no provider qualifies for fails saying so.
@@ -3643,7 +3647,7 @@ mod tests {
         let e = AdapterError::Network(format!("proxy_forward: {}", openhydra_network::event_loop::DIAL_FAILED_UNREACHABLE));
         assert_eq!(error_class(&e), (StatusCode::SERVICE_UNAVAILABLE, "provider_unreachable"));
         let text = failure_text(&e, "qwen2.5:0.5b");
-        assert!(text.starts_with("The computer that shares qwen2.5:0.5b couldn't be reached."), "{text}");
+        assert!(text.starts_with("The peer that shares qwen2.5:0.5b couldn't be reached."), "{text}");
         assert!(!text.contains("proxy_forward") && !text.contains("dial") && !text.contains("network:"), "{text}");
         let busy = AdapterError::Network(format!("proxy_forward: {}", openhydra_network::event_loop::DIAL_FAILED_RELAY_LIMIT));
         assert_eq!(error_class(&busy), (StatusCode::SERVICE_UNAVAILABLE, "relays_busy"));
@@ -3908,7 +3912,7 @@ mod tests {
         let body: Value = serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap_or("")).expect("a JSON body");
         assert_eq!(body["settlement"], "not-live", "it says nothing is charged");
         assert_eq!(body["unit"], "usdc_per_mtok");
-        assert_eq!(body["network"], crate::prices::NETWORK_BASE);
+        assert_eq!(body["network"], Value::Null, "no chain of its own: each offer's channels name theirs");
         assert_eq!(body["refreshing"], false, "nobody to ask");
         assert!(body["models"].as_object().is_some_and(|m| m.is_empty()));
         // The models list still answers too (its prices come from the same cache).
@@ -4083,7 +4087,7 @@ mod tests {
             }
         });
         for (port, here, words, etype) in [
-            (stopped, true, "m isn't available on this computer now", "not_here"),
+            (stopped, true, "m isn't available on this device now", "not_here"),
             (stopped, false, crate::adapter::NOT_RUNNING_THERE, "upstream_error"),
             (failing, true, "couldn't finish the answer", "upstream_error"),
         ] {
@@ -4152,7 +4156,7 @@ mod tests {
             let mut out = String::new();
             s.read_to_string(&mut out).await.unwrap();
             assert!(out.lines().next().unwrap_or_default().contains(" 503 "), "{out}");
-            assert!(out.contains("isn't available on this computer now") && out.contains("not_here"), "{out}");
+            assert!(out.contains("isn't available on this device now") && out.contains("not_here"), "{out}");
         }
     }
 
@@ -4973,7 +4977,7 @@ mod tests {
         use crate::adapter::AdapterError;
         let e = own_machine_failure("qwen2.5:0.5b", AdapterError::Network("proxy_forward: dial failed (peer unreachable)".into()));
         let msg = e.to_string();
-        assert!(msg.starts_with("openhydra/auto picked qwen2.5:0.5b because this machine serves it"), "{msg}");
+        assert!(msg.starts_with("openhydra/auto picked qwen2.5:0.5b because this device serves it"), "{msg}");
         assert!(msg.contains("(proxy_forward: dial failed (peer unreachable))") && msg.contains("Share"), "{msg}");
         assert_eq!(error_class(&e), (StatusCode::BAD_GATEWAY, "upstream_error"));
         // Not found at all (no provider record left): the same advice, still "no provider".

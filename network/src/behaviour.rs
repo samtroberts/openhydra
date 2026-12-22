@@ -74,8 +74,9 @@ pub struct OpenHydraBehaviour {
     /// NATted peers and enforces the SAME caps + F-6 leech lockout as the Linode
     /// bootstraps. Noise keeps relayed payloads E2E-encrypted (transport-only).
     pub relay_server: Toggle<relay::Behaviour>,
-    /// DCUtR — Direct Connection Upgrade through Relay (hole punching).
-    pub dcutr: dcutr::Behaviour,
+    /// DCUtR — Direct Connection Upgrade through Relay (hole punching). Behind work item F's filter:
+    /// its own list (used with the address book off) holds no IPv6 address that may not be announced.
+    pub dcutr: crate::ipv6_announce::V6Announce<dcutr::Behaviour>,
     /// AutoNAT **v2 client** (the only AutoNAT — v1 retired). Asks v2 servers to
     /// dial-back a *specific* candidate address and returns a per-address verdict
     /// (`result: Ok` ⇒ that exact address is reachable by an arbitrary peer). This
@@ -85,10 +86,11 @@ pub struct OpenHydraBehaviour {
     /// positive per-address result, and the consumer-facing `nat_info` /
     /// UPnP-re-assert suppression that v1's `StatusChanged` used to own.
     pub autonat_v2_client: autonat::v2::client::Behaviour,
-    /// Identify — exchange peer metadata on connect.
-    pub identify: identify::Behaviour,
-    /// mDNS — zero-config LAN peer discovery (absent with `--no-mdns`).
-    pub mdns: Toggle<mdns::tokio::Behaviour>,
+    /// Identify — exchange peer metadata on connect. Behind work item F's filter: of this device's
+    /// IPv6 addresses it sends peers only those that may be announced ([`crate::ipv6_announce`]).
+    pub identify: crate::ipv6_announce::V6Announce<identify::Behaviour>,
+    /// mDNS — zero-config LAN peer discovery (absent with `--no-mdns`). Behind the same filter.
+    pub mdns: crate::ipv6_announce::V6Announce<Toggle<mdns::tokio::Behaviour>>,
     /// gRPC proxy — tunnels gRPC through libp2p for cross-ISP inference.
     pub grpc_proxy: request_response::Behaviour<GrpcProxyCodec>,
     /// C7: `/openhydra/registry/1.0.0` — consumer→bootstrap "who serves model X?" query. This

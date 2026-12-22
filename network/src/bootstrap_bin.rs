@@ -1324,8 +1324,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = registry_sync_ticker.tick(), if registry_sync_every.is_some() => {
                 for peer in configured_peers.iter().copied().collect::<Vec<_>>() {
                     registry_sync.start(&mut swarm.behaviour_mut().registry_query, peer, now_ms());
+                    // Only over a link that is up (the phase-3 dialler makes it): a request to a peer
+                    // we aren't connected to dials it, and that dial is refused while another is in
+                    // flight (at every start, phase 3 dials the peers in the same moment), which
+                    // fails the request as a dial failure and backed the blob sync off for 30 s.
+                    let connected = swarm.is_connected(&peer);
                     if let Some(rr) = swarm.behaviour_mut().swarm_req.as_mut() {
-                        swarm_sync.start(rr, peer, std::time::Instant::now());
+                        swarm_sync.start(rr, peer, connected, std::time::Instant::now());
                     }
                 }
             }
@@ -2338,8 +2343,10 @@ struct SwarmSync {
 }
 
 impl SwarmSync {
-    fn start(&mut self, rr: &mut request_response::Behaviour<SwarmCodec>, peer: libp2p::PeerId, now: std::time::Instant) {
-        if self.open.contains_key(&peer) || self.backoff.get(&peer).is_some_and(|(until, _)| *until > now) {
+    /// Ask `peer` for the next page, if it is `connected`, no pass from it is under way and its
+    /// back-off is over.
+    fn start(&mut self, rr: &mut request_response::Behaviour<SwarmCodec>, peer: libp2p::PeerId, connected: bool, now: std::time::Instant) {
+        if !connected || self.open.contains_key(&peer) || self.backoff.get(&peer).is_some_and(|(until, _)| *until > now) {
             return;
         }
         let after = self.cursors.get(&peer).copied();
@@ -2375,6 +2382,7 @@ impl SwarmSync {
             self.open.insert(peer, rr.send_request(&peer, SwarmRequest::Sync { after: Some(page.cursor) }));
         } else {
             self.passes += 1;
+            debug!(%peer, blobs = store.len(), "swarm sync: pass complete");
         }
     }
 

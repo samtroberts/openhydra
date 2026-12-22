@@ -52,7 +52,9 @@ export function logoAsk(name, src = "", origin = "") {
     const st = own(state?.model_sources, name) ? state.model_sources[name] : null;
     if (st && st.basis !== "own" && st.basis !== "none") { origin = st.basis === "card" ? "card" : "network"; src = st.disagree ? "" : st.link || ""; }
   }
-  if (src) return { key: name + "\u0000" + src, reply: name + "\u0000" + src, ask: { name, source: src, ...(origin ? { origin } : {}) } };
+  // "discover" (Models › Discover's rows) is the page's own word: the backend hears only the link,
+  // which it treats as stated elsewhere (its rules and budgets for those apply).
+  if (src) return { key: name + "\u0000" + src, reply: name + "\u0000" + src, ask: { name, source: src, ...(origin && origin !== "discover" ? { origin } : {}) } };
   if (origin) return { key: name + "\u0001" + origin, reply: name, ask: { name, origin } };
   return { key: name, reply: name, ask: name };
 }
@@ -60,6 +62,33 @@ const askOfEl = (src, el) => (src === ENGINES ? (el.dataset.eng ? { key: "engine
 /** Two letters of an organisation's name ("bartowski" → "Ba"). */
 export const orgLetters = (org) => { const a = String(org || "").replace(/[^A-Za-z0-9]/g, ""); return a ? a[0].toUpperCase() + (a[1] || "") : "?"; };
 
+// A logo picture is loaded in the background before it is drawn: the mark keeps its letters until the
+// picture has loaded, so a slow or broken picture never leaves an empty box. `loaded`: pictures that
+// loaded once (drawn at once after that); `loading`: one load per picture, its marks waiting on it.
+const loaded = new Set();
+const loading = new Map();   // picture → Set of [mark, sig]
+function paint(el, url) {
+  el.style.backgroundImage = `url("${url}")`;
+  el.classList.add("img");
+  el.dataset.on = "1";
+}
+function showPicture(el, url, sig) {
+  const Img = globalThis.Image;
+  if (loaded.has(url) || typeof Img !== "function") { paint(el, url); return; }
+  const waiting = loading.get(url);
+  if (waiting) { waiting.add([el, sig]); return; }
+  const marks = new Set([[el, sig]]);
+  loading.set(url, marks);
+  const img = new Img();
+  img.onload = () => {
+    loading.delete(url);
+    loaded.add(url);
+    // Only a mark that still wants this answer (not cleared or repainted since).
+    for (const [m, s] of marks) if (m.dataset.sig === s) paint(m, url);
+  };
+  img.onerror = () => { loading.delete(url); };
+  img.src = url;
+}
 function clearMark(el, keepTitle = false) {
   el.style.backgroundImage = ""; el.classList.remove("img"); delete el.dataset.on; delete el.dataset.sig; if (!keepTitle) el.removeAttribute("title");
   if (el.dataset.ini0 != null) { el.textContent = el.dataset.ini0; delete el.dataset.ini0; }
@@ -75,14 +104,12 @@ function applyOne(src, root) {
     if (el.dataset.sig != null && el.dataset.sig !== sig) clearMark(el, src.plain);
     if (!k || el.dataset.sig === sig) continue;
     el.dataset.sig = sig;
-    if (!src.plain) el.title = logoTitle(k, el.dataset.link || "");
+    if (!src.plain) el.title = logoTitle(k, el.dataset.link || "", el.dataset.origin || "");
     if (k.basis === "initials") {
       if (el.dataset.ini0 == null) el.dataset.ini0 = el.textContent;
       el.textContent = orgLetters(k.org || k.company);
     } else if (k.logo && src.safe.test(k.logo)) {
-      el.style.backgroundImage = `url("${k.logo}")`;
-      el.classList.add("img");
-      el.dataset.on = "1";
+      showPicture(el, k.logo, sig);
     }
   }
   if (src.queue.size && !src.timer && !src.asking) src.timer = setTimeout(() => flush(src), 120);
@@ -93,16 +120,18 @@ function apply(root) {
 }
 /**
  * The mark's tooltip: the organisation, and on whose word (never "verified"). `src` is the mark's
- * stated link, when it has one (an Ollama namespace isn't on Hugging Face).
+ * stated link, when it has one (an Ollama namespace isn't on Hugging Face); `origin` the mark's own.
  */
-export function logoTitle(k, src = "") {
+export function logoTitle(k, src = "", origin = "") {
   const org = k.org || k.company;
   const where = /^ollama:/.test(src) ? "on Ollama" : "on Hugging Face";
   if (k.basis === "family") return `${org} (from the model's name)`;
-  if (k.basis === "initials") return k.stated ? `${org} ${where} (stated by its computer)` : `${org} ${where}`;
-  if (k.basis === "source") return k.stated ? `${org} ${where}, as its computer states` : `${org} ${where}, from this computer's files`;
+  // A Discover row: the repository the search listed, not something a peer states.
+  if (origin === "discover" && (k.basis === "source" || k.basis === "initials")) return `${org} on Hugging Face`;
+  if (k.basis === "initials") return k.stated ? `${org} ${where} (stated by its peer)` : `${org} ${where}`;
+  if (k.basis === "source") return k.stated ? `${org} ${where}, as its peer states` : `${org} ${where}, from this device's files`;
   // The first version's answer: company and logo only.
-  return k.from_link ? `${org} on Hugging Face, from this computer's files` : org;
+  return k.from_link ? `${org} on Hugging Face, from this device's files` : org;
 }
 // The backend finds the links of at most this many new local models a call; the rest are answered
 // from the family list until asked again. Those are asked again once (never in a loop).
@@ -199,7 +228,7 @@ export function hideLogoControl(name, src = "", origin = "") {
   if (!k || !k.stated || (k.basis !== "source" && k.basis !== "initials")) return "";
   const org = k.org || k.company;
   if (!org || hiddenLogos().includes(String(org).toLowerCase())) return "";
-  return html`<div class="xs dim row tight nw">Logo: ${logoTitle(k, src)}.<button class="lnk xs" data-act="hideLogo" data-arg="${org}" title="${"Never show " + org + "'s logo on this computer"}">Hide this logo</button></div>`;
+  return html`<div class="xs dim row tight nw">Logo: ${logoTitle(k, src)}.<button class="lnk xs" data-act="hideLogo" data-arg="${org}" title="${"Never show " + org + "'s logo on this device"}">Hide this logo</button></div>`;
 }
 Object.assign(UI.acts, {
   hideLogo: async (org) => {

@@ -36,10 +36,10 @@ const rowOf = (pg, name) => { const i = pg.indexOf(`<b>${name}</b>`); assert.ok(
 
 test("the rows the contract made real are real controls; the private ones apply only off the public network", async () => {
   const pg = await page();
-  assert.match(rowOf(pg, "Find computers on my local network"), /role="switch" aria-checked="true" data-act="prefToggle" data-arg="lan_discovery"/);
-  assert.doesNotMatch(rowOf(pg, "Find computers on my local network").split("</div>")[0], /planned/);
+  assert.match(rowOf(pg, "Find peers on my local network"), /role="switch" aria-checked="true" data-act="prefToggle" data-arg="lan_discovery"/);
+  assert.doesNotMatch(rowOf(pg, "Find peers on my local network").split("</div>")[0], /planned/);
   const priv = pg.slice(pg.indexOf("<h3>Private deployment</h3>"), pg.indexOf("<h3>Experimental</h3>"));
-  assert.match(priv, /Applies only when the public network is off\.<\/b> On the public network these are kept but not used\./);
+  assert.match(priv, /Applies only when the public network is off\.<\/b> <button class="lnk setmore" id="mb-prefs-private-applies-note"[\s\S]*?<div class="setfull" id="more-prefs-private-applies-note" hidden>On the public network these are kept but not used\./);
   assert.match(priv, /<input class="inp w-m mono" type="text" id="pf-netid" data-bind="prefDraft.network_id" data-key="network_id"/);
   assert.match(priv, /data-act="netKeyMake"[^>]*>Make a key…<\/button><button class="btn sm gh" data-act="netKeyLoad"[^>]*>Load…<\/button>/);
   assert.match(priv, /data-act="netPeersLoad"[^>]*>Choose file…<\/button>/);
@@ -63,17 +63,17 @@ test("the rows the contract made real are real controls; the private ones apply 
 
 test("the contract's Planned rows keep their tag and their reason", async () => {
   const pg = await page();
-  assert.match(rowOf(pg, "Help other computers connect through mine"), /class="planned inl" inert aria-disabled="true" title="Other computers can't find relays run by people yet/);
+  assert.match(rowOf(pg, "Help other peers connect through this device"), /class="planned inl" inert aria-disabled="true" title="Other peers can't find relays run by people yet/);
   // ("OpenHydra's relay servers" and "Check they answer" are real since the contract's 9 Dec addition: tested below.)
 });
 
 test("switches save at once: local discovery, connection reversal", async () => {
   await UI.acts.prefToggle("lan_discovery");
   assert.equal(mk.saved.lan_discovery, false);
-  assert.match(rowOf(await page(), "Find computers on my local network"), /Off: computers on the same Wi-Fi are found only through the bootstrap servers\./);
+  assert.match(rowOf(await page(), "Find peers on my local network"), /Off: peers on the same Wi-Fi are found only through the bootstrap servers\./);
   await UI.acts.prefToggle("lan_discovery");
   assert.equal(mk.saved.lan_discovery, true);
-  assert.match(rowOf(await page(), "Find computers on my local network"), /They learn this computer's peer id and addresses\./);
+  assert.match(rowOf(await page(), "Find peers on my local network"), /They learn this device's peer id and addresses\./);
   await UI.acts.prefToggle("connection_reversal");
   assert.equal(mk.saved.connection_reversal, true);
   await UI.acts.prefToggle("connection_reversal");
@@ -92,7 +92,7 @@ test("each field's check is said under it in plain words; good values save", asy
   assert.doesNotMatch(await page(), /A network name is 1 to 64/, "fixed: the words go");
   await under("listen_extra", "/ip4/0.0.0.0/tcp/80", "“/ip4/0.0.0.0/tcp/80” uses a port the app can't give: choose 1024 to 65535, but not 4112, 9464, 9465 or the local API port (16527). Nothing was saved.");
   await under("listen_extra", "/ip4/0.0.0.0/tcp/4112", "uses a port the app can't give");
-  await under("listen_extra", "0.0.0.0:5000", "“0.0.0.0:5000” isn't an address this computer can listen on. It looks like /ip4/0.0.0.0/tcp/4111 or /ip6/::/udp/4111/quic-v1. Nothing was saved.");
+  await under("listen_extra", "0.0.0.0:5000", "“0.0.0.0:5000” isn't an address this device can listen on. It looks like /ip4/0.0.0.0/tcp/4111 or /ip6/::/udp/4111/quic-v1. Nothing was saved.");
   await under("listen_extra", "/ip4/0.0.0.0/tcp/4111", "“/ip4/0.0.0.0/tcp/4111” is listed twice, or is one the app always uses. Nothing was saved.");
   await under("listen_extra", Array.from({ length: 9 }, (_, i) => `/ip4/0.0.0.0/tcp/${5000 + i}`).join("\n"), "At most 8 extra addresses can be listed. Nothing was saved.");
   await type("listen_extra", "/ip6/::/tcp/4111\n/ip4/10.0.0.2/udp/5001/quic-v1");
@@ -118,26 +118,28 @@ test("choices that can cut this computer off say so before and after", async () 
   // Leaving the public network: asked first, with what it does; Cancel keeps it.
   let p = UI.acts.prefToggle("public_network");
   assert.equal(S.confirm.title, "Leave OpenHydra's public network?");
-  assert.match(S.confirm.body, /^This computer is off OpenHydra's public network: it reaches only your own bootstrap servers/);
+  assert.match(S.confirm.body, /^This device is off OpenHydra's public network: it reaches only your own bootstrap servers/);
   UI.acts.confirmNo(); await p;
   assert.notEqual(mk.saved.public_network, false);
   p = UI.acts.prefToggle("public_network"); UI.acts.confirmYes(); await p;
   assert.equal(mk.saved.public_network, false);
   const pg = await page();
-  assert.match(rowOf(pg, "Use OpenHydra's public network"), /<div class="said bad">This computer is off OpenHydra's public network/);
+  assert.match(rowOf(pg, "Use OpenHydra's public network"), /<div class="said bad">This device is off OpenHydra's public network/);
   assert.match(pg, /<b>In force now:<\/b> the public network is off\./);
   // Only group members: asked first too.
   p = UI.acts.prefToggle("allow_swarm_peers");
-  assert.equal(S.confirm.title, "Only computers in your groups?");
+  assert.equal(S.confirm.title, "Only peers in your groups may connect?");
   UI.acts.confirmYes(); await p;
   assert.equal(mk.saved.allow_swarm_peers, true);
   await UI.acts.prefToggle("allow_swarm_peers");   // turning it off isn't asked here (the backend asks natively)
   assert.equal(mk.saved.allow_swarm_peers, false);
   // The warnings are in the rows themselves.
-  assert.match(rowOf(pg, "Network key"), /Every computer of the deployment needs a copy of the same file; anyone who has it can join, and losing it loses access\./);
-  assert.match(rowOf(pg, "Only these computers may connect"), /Every computer not listed, except your bootstrap servers, is refused, in both directions, for sharing and for chat\./);
-  assert.match(rowOf(pg, "Network name"), /Computers on your local network with another name are disconnected\./);
-  assert.match(rowOf(pg, "Ask the router to allow incoming IPv6"), /add \/ip6\/::\/tcp\/4111 under Listen on/);
+  assert.match(rowOf(pg, "Network key"), /Every device of the deployment needs a copy of the same file; anyone who has it can join, and losing it loses access\./);
+  assert.match(rowOf(pg, "Only these peers may connect"), /Every peer not listed, except your bootstrap servers, is refused, in both directions, for sharing and for chat\./);
+  assert.match(rowOf(pg, "Network name"), /Peers on your local network with another name are disconnected\./);
+  // Work item G (owner, 21 Dec 2026): sharing listens on IPv6 by itself, so the hint to add an IPv6 listen address went.
+  assert.match(rowOf(pg, "Ask the router to allow incoming IPv6"), /Asks your router \(PCP\) to open the sharing ports to incoming IPv6 connections from anyone\. Leave it empty to not ask\./);
+  assert.doesNotMatch(rowOf(pg, "Ask the router to allow incoming IPv6"), /under Listen on/);
   await UI.acts.prefToggle("public_network");   // back on: not asked
   assert.equal(mk.saved.public_network, true);
 });
@@ -146,7 +148,7 @@ test("the key and allow-list files go through the native dialogs; what they say 
   const calls = [];
   const keepCall = globalThis.window.__TAURI__;
   let pg = await page();
-  assert.match(rowOf(pg, "Network key"), /No key: any computer using your bootstrap servers can connect\./);
+  assert.match(rowOf(pg, "Network key"), /No key: any peer using your bootstrap servers can connect\./);
   // Make: asked in the app first, then the backend's Save dialog.
   let p = UI.acts.netKeyMake();
   assert.equal(S.confirm.title, "Make a network key?");
@@ -154,7 +156,7 @@ test("the key and allow-list files go through the native dialogs; what they say 
   assert.equal(mk.saved.network_key_file, "/Users/me/openhydra-network.key");
   assert.match(toasts(), /Network key made: \/Users\/me\/openhydra-network\.key/);
   pg = await page();
-  assert.match(rowOf(pg, "Network key"), /Using <span class="mono pfid">\/Users\/me\/openhydra-network\.key<\/span>, fingerprint <span class="mono">QmNw7Z4p[^<]*<\/span>\. Computers on the same network show the same fingerprint\. Kept, but not used while the public network is on\./);
+  assert.match(rowOf(pg, "Network key"), /Using <span class="mono pfid">\/Users\/me\/openhydra-network\.key<\/span>, fingerprint <span class="mono">QmNw7Z4p[^<]*<\/span>\. Peers on the same network show the same fingerprint\. Kept, but not used while the public network is on\./);
   assert.match(rowOf(pg, "Network key"), /data-act="netFileClear" data-arg="network_key"[^>]*>Stop using it…/);
   // Load the allow-list; a cancelled dialog changes nothing and says nothing.
   mk.cancelDialog = true; S.toasts = [];
@@ -163,7 +165,7 @@ test("the key and allow-list files go through the native dialogs; what they say 
   delete mk.cancelDialog;
   await UI.acts.netPeersLoad(); await settle();
   assert.equal(mk.saved.allow_peers_file, "/Users/me/allowed-peers.txt");
-  assert.match(rowOf(await page(), "Only these computers may connect"), /3 computers in <span class="mono pfid">\/Users\/me\/allowed-peers\.txt<\/span>/);
+  assert.match(rowOf(await page(), "Only these peers may connect"), /3 peers in <span class="mono pfid">\/Users\/me\/allowed-peers\.txt<\/span>/);
   // A file the backend can't read any more.
   mk.netFileError = "the file was moved";
   await UI.acts.netKeyLoad(); await settle();
@@ -196,7 +198,7 @@ test("Restart needed: Apply now restarts what needs it; mid-answer it asks: Wait
   await type("network_id", "acme");
   await live.refreshState();
   let b = banners();
-  assert.match(b, /<b>Restart needed\.<\/b> The local API and sharing are still running with the old settings\. Restarting the local API cuts off a chat in progress on this computer\./);
+  assert.match(b, /<b>Restart needed\.<\/b> The local API and sharing are still running with the old settings\. Restarting the local API cuts off a chat in progress on this device\./);
   assert.match(b, /data-act="netApply" >Apply now<\/button>/);
   assert.match(await page(), /<b>Restart needed\.<\/b>[\s\S]*data-act="netApply" >Apply now/, "and in the Network tab");
   // 1: nothing mid-answer: restarted, the banner goes.
@@ -224,7 +226,7 @@ test("Restart needed: Apply now restarts what needs it; mid-answer it asks: Wait
 test("leftovers: a card is a link or a file; nothing about web search remains", async () => {
   S.modal = { name: "glossary" };
   const g = plain(str(UI.modals.glossary().b));
-  assert.match(g, /A signed pointer to one model on one computer: a link or a \.openhydra file\./);
+  assert.match(g, /A signed pointer to one model on one peer: a link or a \.openhydra file\./);
   assert.doesNotMatch(g, /QR code/);
   const src = readFileSync(new URL("../ui/app/s-prefs.js", import.meta.url), "utf8");
   assert.doesNotMatch(src, /search_url|[Ww]eb search/);
@@ -242,7 +244,7 @@ test("OpenHydra's relay servers: a real choice; off is asked first and warns; it
   let p = UI.acts.prefRelays("off");
   await settle();
   assert.equal(S.confirm.title, "Stop using OpenHydra's relay servers?");
-  assert.match(S.confirm.body, /^Without OpenHydra's relays, a computer behind a home router can only be reached directly/);
+  assert.match(S.confirm.body, /^Without OpenHydra's relays, a device behind a home router can only be reached directly/);
   UI.acts.confirmNo(); await p;
   assert.notEqual(mk.saved.openhydra_relays, false);
   p = UI.acts.prefRelays("off"); await settle(); UI.acts.confirmYes(); await p;
@@ -292,7 +294,7 @@ test("Check they answer: each saved server's answer in plain words; failures say
   delete mk.bootCheck;
   for (const [err, words] of [
     ["The check took too long and was stopped", "The check took too long and was stopped. Try again in a moment."],
-    ["openhydra-agent binary not found (looked in /Applications/OpenHydra.app/Contents/MacOS)", "The check couldn't run: OpenHydra's helper program is missing. Reinstalling OpenHydra puts it back."],
+    ["openhydra-agent binary not found (looked in /Applications/OpenHydra.app/Contents/MacOS)", "The check couldn't run: a program that comes with OpenHydra is missing. Reinstalling OpenHydra puts it back."],
     ["the check's answer couldn't be read: expected value at line 1 column 1", "The check ran, but its answer couldn't be read."],
     ["error: unrecognized subcommand 'check-bootstraps'\n\nUsage: openhydra-agent [OPTIONS] <COMMAND>", "The check couldn't run. Try again, or export the logs from Advanced to see why."],
   ]) {
@@ -309,20 +311,20 @@ test("Check they answer: each saved server's answer in plain words; failures say
   delete mk.bootCheck;
 });
 
-test("Help other computers connect through mine stays Planned, with the contract's reason", async () => {
-  const row = rowOf(await page(), "Help other computers connect through mine");
-  const why = "Other computers can't find relays run by people yet, so turning this on would use your bandwidth without helping anyone.";
+test("Help other peers connect through this device stays Planned, with the contract's reason", async () => {
+  const row = rowOf(await page(), "Help other peers connect through this device");
+  const why = "Other peers can't find relays run by people yet, so turning this on would use your bandwidth without helping anyone.";
   assert.ok(row.includes(`never sees their chats. ${why}</div>`), "in the row's words");
   assert.ok(row.includes(`<span class="planned inl" inert aria-disabled="true" title="${why}">`), "and as the Planned tag's reason");
 });
 
 test("Privacy › Model logos contacts only huggingface.co; the tools' logos come with the app", async () => {
   let pg = await page("privacy");
-  assert.match(pg, /<b style="font-weight:500">Model logos<\/b><\/td><td class="mono sm">huggingface\.co, cdn-avatars\.huggingface\.co<\/td><td class="sm sub"><span class="setline">To show who made a model\. Hugging Face learns whose models you see\. <button[\s\S]*?<div class="setfull" id="[^"]+" hidden>To show who made or packaged a model\. Logos come from Hugging Face: for models on this computer, from the repository they were downloaded from; for models on other computers and on cards, from the source those computers state, and only for organisations with at least 1,000 followers \(Hugging Face is asked once for that number\)\. huggingface\.co learns which organisations' models you see, never your questions or your files\. The coding tools' logos come with the app and contact nothing\.<\/div><\/td>/);
+  assert.match(pg, /<b style="font-weight:500">Model logos<\/b><\/td><td class="mono sm">huggingface\.co, cdn-avatars\.huggingface\.co<\/td><td class="sm sub"><span class="setline">To show who made a model\. Hugging Face learns whose models you see\. <button[\s\S]*?<div class="setfull" id="[^"]+" hidden>To show who made or packaged a model\. Logos come from Hugging Face: for models on this device, from the repository they were downloaded from; for models on other peers and on cards, from the source those peers state; in Models › Discover, from the organisation each listed repository is under\. For those two, only organisations with at least 1,000 followers \(Hugging Face is asked once for that number\)\. huggingface\.co learns which organisations' models you see, never your questions or your files\. The coding tools' logos come with the app and contact nothing\.<\/div><\/td>/);
   // (A host name on its own: "api.devnet.solana.com", the payment channels row of 11 Dec, isn't pi.dev.)
   assert.doesNotMatch(pg, /claude\.ai|opencode\.ai|(?<![\w.])pi\.dev|nousresearch/);
   mk.saved.public_network = false; await live.refreshState();
   pg = await page("privacy");
-  assert.match(pg, /Never fetched in a private deployment; logos already on this computer are still shown\. The coding tools' logos come with the app and contact nothing\./);
+  assert.match(pg, /Never fetched in a private deployment; logos already on this device are still shown\. The coding tools' logos come with the app and contact nothing\./);
   mk.saved.public_network = true; await live.refreshState();
 });

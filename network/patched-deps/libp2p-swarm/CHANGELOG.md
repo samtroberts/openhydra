@@ -13,6 +13,20 @@
   that doesn't speak it is reported as unsupported (not as an I/O error after the request went out),
   and a peer that never answers is caught by the 10 s upgrade timeout rather than the request's
   own (review, 18 Nov 2026). Every later request on the connection saves the round trip.
+- (20 Dec 2026) A dial with several addresses no longer ends when one address answers as another
+  peer than the one dialled, or as this node itself: that connection is dropped and counted as the
+  address's failure (`WrongPeer`, "Unexpected peer ID …"), and the other addresses are still tried
+  (`ConcurrentDial::rejecting`, `src/connection/pool/concurrent_dial.rs`). Before, the pool's peer-id
+  check failed the whole dial with `WrongPeerId` and the attempts held back for QUIC were never
+  started (router test of 20 Dec: a loopback QUIC address belonging to another node on the dialling
+  host hid a peer's good TCP address on every round). A dial of one address is unchanged
+  (`DialError::WrongPeerId`).
+- (22 Dec 2026) An address is expired to the behaviours (`FromSwarm::ExpiredListenAddr`) only once
+  no listener has it any more. Two relay reservations on one relay (OpenHydra moving its reservation
+  onto another connection before the old one closes) report the same circuit addresses; the first
+  listener's close expired them for identify while the second still held them. The `SwarmEvent`s are
+  unchanged. With one listener per address (always, unless a reservation is being moved) nothing
+  changes.
 
 ## 0.45.1
 

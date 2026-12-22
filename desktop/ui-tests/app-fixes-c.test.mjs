@@ -93,7 +93,7 @@ test("C2 + C10: a card's price shows on its tile and in Details; the preview goe
   assert.match(page, /\$0\.25 in · \$0\.75 out/, "on the tile");
   const det = drawer("card", MODEL);
   assert.match(det, /\$0\.25 in · \$0\.75 out, in USDC for a million tokens/);
-  assert.match(det, /nothing is charged yet/);
+  assert.match(det, /Nothing is charged unless payment channels are on/);
   assert.doesNotMatch(det, /<dd>Paid<\/dd>/);
   // Preview the page, then Back: the same sheet (the card made, not a fresh dialog).
   const sheet = S.modal;
@@ -129,7 +129,7 @@ test("C3 + B5: model details: paths in plain words, a count that matches the row
   assert.match(d, />Direct</, "an open connection keeps its path");
   const ths = (d.match(/<th[ >]/g) || []).length;
   assert.equal(ths, 4, "four columns: trust sits under the computer's id");
-  assert.match(d, /3 computers share it/, "the heading counts the rows");
+  assert.match(d, /3 peers share it/, "the heading counts the rows");
   // Shared with everyone, but paused by a rule: say paused, not "not with everyone".
   ST.snap.share.announced_models = [];
   ST.snap.gate = { ...(ST.snap.gate || {}), state: "held", hold: "in_use" };
@@ -139,7 +139,7 @@ test("C3 + B5: model details: paths in plain words, a count that matches the row
   assert.match(d, /sharing is paused now \(Paused while in use\)/);
   const rows = (d.match(/<tr>/g) || []).length - 1;   // minus the header row
   assert.equal(rows, 3);
-  assert.match(d, /3 computers have it · 2 share it now/, "the count matches the rows");
+  assert.match(d, /3 peers have it · 2 share it now/, "the count matches the rows");
   // Shared with a group only: that is what "not with everyone" means.
   mk.sharePolicy = { ...mk.sharePolicy, default_scope: "swarm" }; await live.refreshPolicy();
   ST.snap.share.announced_models = [];
@@ -160,7 +160,7 @@ test("C4 + C5: a model on this computer is never over the cap; trusted counts sa
   S.modal = { name: "pricecap" }; modal("pricecap"); await UI.acts.capSave("clear");
   let page = draw(UI.screens.models);
   assert.match(page, /2 of 2 others trusted/);
-  assert.match(page, /This computer isn(&#39;|')t counted/);
+  assert.match(page, /This device isn(&#39;|')t counted/);
   S.mf.view = "tiles";
   page = draw(UI.screens.models);
   assert.match(page, /2 of 2 others trusted/);

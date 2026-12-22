@@ -66,7 +66,7 @@ test("a new result is kept on this computer as it arrives, with its prompt and m
   assert.deepEqual({ ...saves[0][1], dataUrl: undefined }, { kind: "image", prompt: "a kiln at dusk", model: "qwen3.5-4b-mlx", dataUrl: undefined });
   assert.match(saves[0][1].dataUrl, /^<\d+ chars>$/, "the bytes went to the backend (the log keeps only their length)");
   const p = page();
-  assert.match(p, /<div class="row cr-head"><h3>Your image results<\/h3><span class="sm sub">Kept only on this computer, in OpenHydra's own folder\.<\/span><button class="btn sm gh" data-act="createOpenFolder" title="[^"]*created"/);
+  assert.match(p, /<div class="row cr-head"><h3>Your image results<\/h3><span class="sm sub">Kept only on this device, in OpenHydra's own folder\.<\/span><button class="btn sm gh" data-act="createOpenFolder" title="[^"]*created"/);
   assert.equal((p.match(/data-arg="createview\|k-/g) || []).length, 1, "shown once, as the kept one");
   assert.match(p, /title="a kiln at dusk"/);
   assert.match(p, /qwen3\.5-4b-mlx · /);
@@ -142,18 +142,18 @@ test("a save that is refused never loses the result: it stays on screen and says
   await make("image", PNG, "too big");
   let p = page();
   assert.match(p, /title="too big"/, "still on screen");
-  assert.match(p, /<div class="xs cr-notkept" role="status">Not kept on this computer: It is larger than 64 MB, so it wasn't kept\.<\/div>/);
-  assert.match(S.toasts.map((t) => t.msg).join("|"), /Not kept on this computer: It is larger than 64 MB/);
+  assert.match(p, /<div class="xs cr-notkept" role="status">Not kept on this device: It is larger than 64 MB, so it wasn't kept\.<\/div>/);
+  assert.match(S.toasts.map((t) => t.msg).join("|"), /Not kept on this device: It is larger than 64 MB/);
   // The folder full: words that say how to make room.
   delete mk.crRefuse; mk.crFolderMax = 10;
   await make("image", PNG, "no room");
   p = page();
-  assert.match(p, /Not kept on this computer: What you made isn't kept: the folder for Create is full\. Delete some results in Create, or all of them in Settings › Privacy and data\./);
+  assert.match(p, /Not kept on this device: What you made isn't kept: the folder for Create is full\. Delete some results in Create, or all of them in Settings › Privacy and data\./);
   assert.match(p, /title="no room"/);
   // A result that wasn't kept can still be copied and deleted (asks first, says it is gone for good).
   const id = /data-act="createRemove" data-arg="(g\d+)"/.exec(p)[1];
   const asked = await confirm(() => UI.acts.createRemove(id), false);
-  assert.match(asked.body, /wasn't kept on this computer/);
+  assert.match(asked.body, /wasn't kept on this device/);
   assert.match(page(), /title="no room"/, "No keeps it");
 });
 
@@ -177,7 +177,7 @@ test("Delete asks first; yes deletes it from this computer; Copy prompt copies t
   assert.equal(copied.at(-1), "to delete");
   let asked = await confirm(() => UI.acts.createRemove(id), false);
   assert.equal(asked.title, "Delete this result?");
-  assert.equal(asked.body, "It is deleted from this computer. This can't be undone.");
+  assert.equal(asked.body, "It is deleted from this device. This can't be undone.");
   assert.equal(log("created_delete").length, 0);
   asked = await confirm(() => UI.acts.createRemove(id), true);
   assert.deepEqual(log("created_delete").map((x) => x[1]), [{ id: id.slice(2) }]);
@@ -247,7 +247,7 @@ test("Settings › Privacy and data: the switch, the size used, and Delete all (
   await reset();
   const sheet = async () => { S.settingsOpen = true; S.prefTab = "privacy"; str(UI.settingsSheet()); await wait(10); return plain(str(UI.settingsSheet())); };
   let p = await sheet();
-  assert.match(p, /<b>Keep what I make in Create<\/b><div class="setline">Kept only on this computer\. Nothing is sent anywhere\. <button class="lnk setmore"/);
+  assert.match(p, /<b>Keep what I make in Create<\/b><div class="setline">Kept only on this device\. Nothing is sent anywhere\. <button class="lnk setmore"/);
   assert.match(p, /<div class="said" role="status">Nothing is kept now\.<\/div>/);
   assert.match(p, /data-act="createClearAll" disabled>Delete all…/);
   assert.match(p, /role="switch" aria-checked="true" data-act="prefToggle" data-arg="keep_created" aria-label="Keep what I make in Create"/);
@@ -258,7 +258,7 @@ test("Settings › Privacy and data: the switch, the size used, and Delete all (
   // No keeps them; yes deletes all.
   let asked = await confirm(() => UI.acts.createClearAll(), false);
   assert.equal(asked.title, "Delete everything you made?");
-  assert.equal(asked.body, "All 2 results kept from Create are deleted from this computer. This can't be undone.");
+  assert.equal(asked.body, "All 2 results kept from Create are deleted from this device. This can't be undone.");
   assert.equal(log("created_clear").length, 0);
   await confirm(() => UI.acts.createClearAll(), true);
   assert.equal(log("created_clear").length, 1);

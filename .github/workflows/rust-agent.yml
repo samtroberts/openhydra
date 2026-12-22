@@ -73,7 +73,7 @@ jobs:
           --test swarm_wire_e2e --test swarm_blobs_e2e --test registry_concurrent_streams
           --test bootstrap_state_and_catalogue --test phase3_one_bootstrap --test phase3_idle
           --test phase3_keepalive --test phase4_gossip_only --test reservation_timeout
-          --test swarm_watch_idle
+          --test swarm_watch_idle --test punch_outcome --test punch_address_book_off --test punch_fresh_quic --test punch_retry --test punch_retry_off --test punch_tcp_repair --test punch_tcp_repair_off --test punch_tcp_repair_legacy --test wake_home_dial --test wake_home_dial_off --test single_home_after_restart --test punch_wrong_peer --test punch_router_kind --test punch_router_kind_off --test punch_ipv6 --test punch_ipv6_off
         env:
           CARGO_INCREMENTAL: '0'
 

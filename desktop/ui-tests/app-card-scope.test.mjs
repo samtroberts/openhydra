@@ -21,7 +21,7 @@ const { call } = await import("../ui/bridge.js");
 const mk = globalThis.__ohMock;
 const OWN = "5a1f".repeat(16), OTHER = "9c3e".repeat(16);
 const group = (pk, label, role = "owner") => ({ swarm_public_key: pk, fingerprint: pk.slice(0, 16), label, role, created_at: 0, members: [], member_count: 0, pending: [], catalogue: [], catalogue_version: 0, proposed_models: [], advertised: [] });
-mk.swarms = [group(OWN, "Roberts family"), group(OTHER, "Studio rig")];
+mk.swarms = [group(OWN, "Family"), group(OTHER, "Studio rig")];
 for (const f of UI.boot || []) await f();
 await call("start_gateway");
 await live.refreshState(); await live.refreshEngines(); await live.refreshPolicy(); await live.refreshStatus();
@@ -230,7 +230,7 @@ test("the card just made says who it works for and until when; the lifetime chos
   await UI.acts.cardCreate();
   assert.equal(mk.exports.at(-1).ttlSecs, 7 * 86400);
   let d = dialog();
-  assert.match(d, /<dt>Works for<\/dt><dd>Members of Roberts family only<\/dd><dt>Until<\/dt><dd>[^<]+ \(7 days from when it was made\)<\/dd>/);
+  assert.match(d, /<dt>Works for<\/dt><dd>Members of Family only<\/dd><dt>Until<\/dt><dd>[^<]+ \(7 days from when it was made\)<\/dd>/);
   assert.doesNotMatch(d, /It works for 30 days/);
   await setPolicy({ mode: "all", models: [] }, true);
   freshMaker("tinyllama:latest"); await UI.acts.cwNext(); S.cw.consent = true; await UI.acts.cwNext();
@@ -243,7 +243,7 @@ test("share targets send the card as a web address; X takes it; Copy link stays 
   const magnet = "openhydra:card:" + "A".repeat(1100);
   const web = cards.webLinkOf(magnet);
   assert.equal(web, "https://openhydra.co/card#" + magnet);
-  for (const group of [null, "Roberts family"]) {
+  for (const group of [null, "Family"]) {
     const f = { name: "qwen3:8b", link: web, group };
     const x = cards.shareTarget("x", f);
     assert.ok(x.url, "X is on");
@@ -276,7 +276,7 @@ test("share targets send the card as a web address; X takes it; Copy link stays 
 test("Telegram, Discord and Slack: Telegram's own share page; Discord and Slack copy the message and open their web app; the order; the group line everywhere", async () => {
   assert.deepEqual(cards.SHARE_TARGETS.map(([k]) => k), ["whatsapp", "telegram", "x", "reddit", "discord", "slack", "email"]);
   const web = cards.webLinkOf("openhydra:card:pGJ+b2/RlbF9=&?#x");
-  for (const group of [null, "Roberts family"]) {
+  for (const group of [null, "Family"]) {
     const f = { name: "qwen3:8b", link: web, group }, text = cards.shareText("qwen3:8b", group);
     const tg = new URL(cards.shareTarget("telegram", f).url);
     assert.equal(tg.origin + tg.pathname, "https://t.me/share/url");
@@ -289,7 +289,7 @@ test("Telegram, Discord and Slack: Telegram's own share page; Discord and Slack 
     }
     if (group) for (const k of ["whatsapp", "telegram", "x", "reddit", "discord", "slack", "email"]) {
       const t = cards.shareTarget(k, f);
-      assert.match(decodeURIComponent(t.copy || t.url), /It only works for members of the private group “Roberts family”\./, k);
+      assert.match(decodeURIComponent(t.copy || t.url), /It only works for members of the private group “Family”\./, k);
     }
   }
   // In the sheet: the buttons in order, the note; a click copies, then opens, then says so.

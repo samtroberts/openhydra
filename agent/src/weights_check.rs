@@ -251,7 +251,7 @@ pub enum ConfigNote {
 impl ConfigNote {
     fn words(self) -> &'static str {
         match self {
-            ConfigNote::Missing => "The settings file (config.json) wasn't compared: it isn't on this computer.",
+            ConfigNote::Missing => "The settings file (config.json) wasn't compared: it isn't on this device.",
             ConfigNote::TooLarge => "The settings file (config.json) wasn't compared: it is larger than a settings file should be.",
         }
     }
@@ -1595,22 +1595,22 @@ fn words(state: State, engine: &str, source: Option<&Source>, loc: &Located, che
             format!("This file isn't the one {publisher} lists for {name} now. It may be an older version or a copy from somewhere else. To get the published file, download the model again."),
         ),
         State::Damaged => (
-            s("This computer's copy is damaged"),
+            s("This device's copy is damaged"),
             s("The file no longer matches the fingerprint it was downloaded with, so part of it has changed. Download the model again."),
         ),
-        State::NotListed => (s("Can't be checked: not listed"), capitalised(&format!("{publisher} doesn't list {name}. It may have been made on this computer."))),
+        State::NotListed => (s("Can't be checked: not listed"), capitalised(&format!("{publisher} doesn't list {name}. It may have been made on this device."))),
         State::UnknownSource => (s("Can't be checked"), s("Where this file came from isn't known.")),
         State::GuessUnmatched => (s("Can't be checked"), format!("No published file matching it was found at {}.", source.map(|x| x.name.as_str()).unwrap_or(""))),
         State::NotPublic => (s("Can't be checked"), s("Where it came from isn't public.")),
-        State::NoFile if remote => (s("Can't be checked"), s("It runs on another computer.")),
+        State::NoFile if remote => (s("Can't be checked"), s("It runs on another peer.")),
         State::NoFile => (s("Can't be checked"), format!("{} doesn't say which file it runs.", crate::model_facts::engine_words(engine))),
-        State::Unreadable => (s("Can't be checked"), s("This computer's copy can't be read by the app.")),
-        State::EngineOff => (s("Can't be checked"), format!("{} isn't answering on this computer.", crate::model_facts::engine_words(engine))),
-        State::NotChecked => (s("Not checked"), format!("Asks {host} for the published fingerprint. {host} learns that this computer has this model.")),
+        State::Unreadable => (s("Can't be checked"), s("This device's copy can't be read by the app.")),
+        State::EngineOff => (s("Can't be checked"), format!("{} isn't answering on this device.", crate::model_facts::engine_words(engine))),
+        State::NotChecked => (s("Not checked"), format!("Asks {host} for the published fingerprint. {host} learns that this device has this model.")),
         State::PrivateDeployment => (s("Not checked"), s("Never checked in a private deployment.")),
         State::Hashing => {
             let pct = if progress.1 == 0 { 0 } else { (progress.0.min(progress.1) * 100 / progress.1) as u32 };
-            (format!("Checking this computer's copy… {pct}%"), String::new())
+            (format!("Checking this device's copy… {pct}%"), String::new())
         }
         State::Asking => (format!("Asking {publisher}…"), String::new()),
         State::Unreachable => (format!("Couldn't reach {publisher}"), s("Try again later.")),
@@ -2596,7 +2596,7 @@ mod tests {
         assert_eq!((c.state, c.config_note), (State::Matches, Some(ConfigNote::Missing)));
         let entry = PubEntry { key: String::new(), at_ms: 0, pinned: true, outcome: Lookup::Published { set: same.clone() } };
         let v = make_view("vllm", "Org/Repo", &lm, c.state, Some(&entry), Some(&c), true, &read, &jiff::tz::TimeZone::UTC);
-        assert_eq!(v.note, "The settings file (config.json) wasn't compared: it isn't on this computer.");
+        assert_eq!(v.note, "The settings file (config.json) wasn't compared: it isn't on this device.");
         // Line endings are a real difference.
         let tc = hf_tree(&[("config.json", b"{\"hidden_size\": 896}\r\n", false), ("model.safetensors", &tensors, true)]);
         assert_eq!(compare(&locate_path(&tc.snap, None), &same, &read).state, State::Differs);
@@ -2734,7 +2734,7 @@ mod tests {
         let v = r.checker.view("ollama", "m:tag", &loc, public(false), Trigger::Look);
         assert_eq!(v.state, State::NotChecked);
         assert!(v.can_check_now);
-        assert_eq!(v.line, "Asks registry.ollama.ai for the published fingerprint. registry.ollama.ai learns that this computer has this model.");
+        assert_eq!(v.line, "Asks registry.ollama.ai for the published fingerprint. registry.ollama.ai learns that this device has this model.");
         assert!(!r.checker.hasher().run_one_for_tests(), "nothing read either");
         assert_eq!(r.calls.load(Ordering::SeqCst), 0);
     }
@@ -2750,7 +2750,7 @@ mod tests {
         assert_eq!(v.state, State::Asking, "the first answer");
         let v = r.checker.view("ollama", "m:tag", &loc, public(false), Trigger::CacheOnly);
         assert_eq!(v.state, State::Hashing);
-        assert_eq!(v.label, "Checking this computer's copy… 0%");
+        assert_eq!(v.label, "Checking this device's copy… 0%");
         assert_eq!(v.progress, Some(Progress { done: 0, total: 7 }));
         r.checker.hasher().run_queued();
         let v = r.checker.view("ollama", "m:tag", &loc, public(false), Trigger::CacheOnly);
@@ -2798,7 +2798,7 @@ mod tests {
         r.checker.hasher().run_queued();
         let v = r.checker.view("ollama", "m:tag", &loc, public(false), Trigger::CacheOnly);
         assert_eq!(v.state, State::Damaged);
-        assert_eq!((v.label.as_str(), v.mark), ("This computer's copy is damaged", Some("warn")));
+        assert_eq!((v.label.as_str(), v.mark), ("This device's copy is damaged", Some("warn")));
     }
 
     #[test]
@@ -2824,7 +2824,7 @@ mod tests {
         let loc = locate_ollama("m:tag", &r.tree.blob);
         r.checker.check_now("ollama", "m:tag", &loc, public(false));
         let v = r.checker.view("ollama", "m:tag", &loc, public(false), Trigger::CacheOnly);
-        assert_eq!(v.line, "The Ollama library doesn't list m:tag. It may have been made on this computer.");
+        assert_eq!(v.line, "The Ollama library doesn't list m:tag. It may have been made on this device.");
         assert!(v.can_check_now);
     }
 
@@ -2851,13 +2851,13 @@ mod tests {
         let v = |l: Located, engine: &str| r.checker.view(engine, "m", &l, public(true), Trigger::User);
         let x = v(Located::why(WhyNot::NoFile), "exo");
         assert_eq!((x.state, x.line.as_str(), x.can_check_now), (State::NoFile, "Exo doesn't say which file it runs.", false));
-        assert_eq!(v(Located::why(WhyNot::Remote), "ollama").line, "It runs on another computer.");
-        assert_eq!(v(Located::why(WhyNot::EngineOff), "ollama").line, "Ollama isn't answering on this computer.");
+        assert_eq!(v(Located::why(WhyNot::Remote), "ollama").line, "It runs on another peer.");
+        assert_eq!(v(Located::why(WhyNot::EngineOff), "ollama").line, "Ollama isn't answering on this device.");
         assert_eq!(v(Located::why(WhyNot::EngineLost), "lm-studio").line, "LM Studio doesn't have this model any more.");
         assert_eq!(v(Located::why(WhyNot::EngineLost), "ollama").state, State::EngineOff);
         assert_eq!(v(Located::why(WhyNot::UnknownSource), "llama.cpp").line, "Where this file came from isn't known.");
         assert_eq!(v(Located::why(WhyNot::NotPublic), "ollama").line, "Where it came from isn't public.");
-        assert_eq!(v(Located::why(WhyNot::Unreadable), "ollama").line, "This computer's copy can't be read by the app.");
+        assert_eq!(v(Located::why(WhyNot::Unreadable), "ollama").line, "This device's copy can't be read by the app.");
         assert_eq!(r.calls.load(Ordering::SeqCst), 0);
         // A folder model: the settings file is compared by its git blob id (D13).
         let files_dir = tempfile::tempdir().unwrap();
@@ -2912,7 +2912,7 @@ mod tests {
         // floor(done * 100 / total): the contract's example.
         let l = Located::default();
         let (label, _) = words(State::Hashing, "ollama", None, &l, None, (159_123_174, 397_807_936), false, &jiff::tz::TimeZone::UTC);
-        assert_eq!(label, "Checking this computer's copy… 39%");
+        assert_eq!(label, "Checking this device's copy… 39%");
     }
 
     #[test]
@@ -3266,6 +3266,12 @@ mod tests {
     #[test]
     #[ignore = "asks registry.ollama.ai and the local Ollama"]
     fn live_ollama_matches_differs_and_damaged() {
+        // Reads the engines on their DEFAULT addresses: run only when asked for in so many words
+        // (21 Dec: on a developer's machine those are their own engines).
+        if std::env::var("OPENHYDRA_LIVE_DEFAULT_ENGINES").as_deref() != Ok("1") {
+            eprintln!("skipped: set OPENHYDRA_LIVE_DEFAULT_ENGINES=1 to read the engines on their default addresses");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let mk = |name: &str| {
             Checker::new(

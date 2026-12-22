@@ -71,6 +71,7 @@ impl Bootstrap {
     }
 
     /// SIGTERM, as systemd stops it, and wait for it to exit.
+    #[cfg(unix)]
     fn terminate(&mut self) {
         let ok = Command::new("kill").args(["-TERM", &self.child.id().to_string()]).status().unwrap().success();
         assert!(ok, "kill -TERM");
@@ -152,6 +153,9 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
 }
 
+/// Unix only: Windows has no SIGTERM (the bootstrap watches for it only on Unix, and a test has no
+/// `kill` there to send it), and the bootstrap runs as a systemd service.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn sigterm_saves_the_memory_a_restart_resumes_its_grace_and_refusals_say_when_to_come_back() {
     let dir = tempfile::tempdir().unwrap();

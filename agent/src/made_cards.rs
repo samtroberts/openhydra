@@ -272,7 +272,7 @@ impl Unreadable {
     pub fn note(self) -> &'static str {
         match self {
             Unreadable::Newer => "Your list of cards was written by a newer version of OpenHydra. Update the app to see it. It was left as it is.",
-            _ => "Your list of cards can't be read, so cards that work as a key made on this computer don't work until it is fixed. It was left as it is. Public and group cards still work.",
+            _ => "Your list of cards can't be read, so cards that work as a key made on this device don't work until it is fixed. It was left as it is. Public and group cards still work.",
         }
     }
 
@@ -476,7 +476,7 @@ fn view(entries: Vec<StoredCard>, own: Option<&str>, now_ms: u64) -> MadeCards {
         .collect();
     let skipped = total - cards.len();
     let note = (skipped > 0).then(|| {
-        format!("{skipped} saved card{} left out: changed after it was made, or not made on this computer.", if skipped == 1 { " was" } else { "s were" })
+        format!("{skipped} saved card{} left out: changed after it was made, or not made on this device.", if skipped == 1 { " was" } else { "s were" })
     });
     MadeCards { state: "ok", note, skipped, cards }
 }
@@ -607,7 +607,7 @@ pub fn holder_link(path: &Path, links_key: &Path, id: &str, own: Option<&str>, n
     let salt = access.salt_bytes().expect("consistent holder entry has a salt");
     let secret = derive_secret(links_key, &salt)?;
     if secret.public_key_hex() != e.card.holder_key {
-        return Err("This card's link can't be shown again on this computer (its card-links key changed). The card still works; to send it again, make a new card and cancel this one.".into());
+        return Err("This card's link can't be shown again on this device (its card-links key changed). The card still works; to send it again, make a new card and cancel this one.".into());
     }
     Ok(CardLink { card: e.card.clone(), holder_secret: Some(secret) })
 }

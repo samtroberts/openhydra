@@ -165,18 +165,19 @@ test("D: exporting the logs: cancelled says nothing, saved says where with Show,
 
 test("D: the text beside each Export says what the file holds", async () => {
   const logs = await net("logs");
-  assert.match(logs, /data-act="netExportLogs"[^>]*title="Save both logs as one file, in a place you choose\. The file holds peer ids, IP addresses \(this computer's public one too\) and file paths that include your user name\. It never holds keys or the text of your chats\."/);
-  assert.match(logs, /Logs never include keys or the text of your chats\. An exported file holds peer ids, IP addresses and file paths\./);
+  assert.match(logs, /data-act="netExportLogs"[^>]*title="Save both logs as one file, in a place you choose\. The file holds the latest lines from sharing and chat \(up to 500 each\): peer ids, IP addresses \(this device's public one too\) and file paths that include your user name\. It never holds keys or the text of your chats\."/);
+  assert.match(logs, />The file holds the latest lines from sharing and chat \(up to 500 each\): peer ids, IP addresses \(this device's public one too\) and file paths that include your user name\. It never holds keys or the text of your chats\.</);
   assert.doesNotMatch(logs, /show it in its folder/);
   S.settingsOpen = true; S.prefTab = "advanced";
   const prefs = plain(str(UI.settingsSheet()));
   S.settingsOpen = false;
   if (prefs.includes("Send logs to the developers")) {
-    assert.match(prefs, /Saves recent logs to a file in a place you choose, for you to send\. The file holds peer ids, IP addresses \(this computer's public one too\) and file paths that include your user name\. It never holds keys or the text of your chats\./);
+    assert.match(prefs, /Saves recent logs to a file in a place you choose, for you to send\./);
+    assert.match(prefs, /The file holds the latest lines from sharing and chat \(up to 500 each\): peer ids, IP addresses \(this device's public one too\) and file paths that include your user name\. It never holds keys or the text of your chats\./);
   }
   const src = (await import("node:fs")).readFileSync(new URL("../ui/app/s-prefs.js", import.meta.url), "utf8");
   // 18 Dec 2026: one short line on the row; the whole text, with what the file holds, behind More, and what it holds in view.
-  assert.match(src, /setrow\("Send logs to the developers", "Saves recent logs to a file for you to send\.", [\s\S]*?"Saves recent logs to a file in a place you choose, for you to send\. " \+ LOGS_HOLD, warn\("It holds IP addresses and paths with your user name, never keys or chats\."\)\)/);
+  assert.match(src, /setrow\("Send logs to the developers", "Saves recent logs to a file for you to send\.", [\s\S]*?"Saves recent logs to a file in a place you choose, for you to send\.", warn\(LOGS_HOLD\)\)/);
 });
 
 test("E: a log line with a time and no level word shows its time and counts as information", async () => {

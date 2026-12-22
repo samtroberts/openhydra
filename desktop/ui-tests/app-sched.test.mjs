@@ -110,7 +110,7 @@ test("the rules, light sharing, the time zone and the memory cap are saved as th
   assert.equal((await file()).light_requests, 8, "capped");
   await UI.acts.schedZone("Europe/Berlin");
   assert.equal((await file()).timezone, "Europe/Berlin");
-  assert.match(tab(), /This computer's clock is on <b>Asia\/Kolkata<\/b> time; the schedule runs on <b>Europe\/Berlin<\/b> time/);
+  assert.match(tab(), /This device's clock is on <b>Asia\/Kolkata<\/b> time; the schedule runs on <b>Europe\/Berlin<\/b> time/);
   assert.match(tab(), /data-act="schedZone" data-arg="Asia\/Kolkata"/, "offered when they differ");
   await UI.acts.schedZone("Asia/Kolkata");
   assert.doesNotMatch(tab(), /data-act="schedZone"/);

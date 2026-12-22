@@ -23,7 +23,7 @@ const plain = (s) => s.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&
 test("the hello note: public network, shown with Discord and GitHub Discussions; × hides it for good", () => {
   localStorage.removeItem("oh_hello_dismissed");
   const n = plain(str(share.helloNote()));
-  assert.match(n, /We'd love to hear from you/);
+  assert.match(n, /The people behind OpenHydra would love to hear from you/);
   assert.match(n, /the network never records where you are/);
   assert.match(n, /data-act="openLink" data-arg="discord"/);
   assert.match(n, /data-act="openLink" data-arg="discussions"/);

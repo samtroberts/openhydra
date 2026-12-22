@@ -844,7 +844,7 @@ impl SharePolicy {
     /// one, an error, and the hold stays (the caller takes the model away again).
     pub fn release_new_models(path: &Path, new: &[String], renamed: &[(String, String)]) -> std::io::Result<()> {
         if let Some(m) = new.iter().chain(renamed.iter().map(|(_, to)| to)).find(|m| migrate_key(m) != **m) {
-            return Err(std::io::Error::other(format!("{m} can't be kept to this computer only")));
+            return Err(std::io::Error::other(format!("{m} can't be kept to this device only")));
         }
         let r = Self::update(path, |p| {
             p.hold_new = None;

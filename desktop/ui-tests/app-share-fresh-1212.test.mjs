@@ -31,8 +31,8 @@ await live.refreshState(); await live.refreshEngines(); await live.refreshPolicy
 const str = (m) => markupString(html`${m}`);
 const plain = (s) => s.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
 
-const STOPPED = "Ollama is installed on this computer as a system service, and that service is stopped. OpenHydra doesn't start a second copy of Ollama beside it.";
-const STARTING = "Ollama runs on this computer as a system service, which is starting. It shows as running once it answers.";
+const STOPPED = "Ollama is installed on this device as a system service, and that service is stopped. OpenHydra doesn't start a second copy of Ollama beside it.";
+const STARTING = "Ollama runs on this device as a system service, which is starting. It shows as running once it answers.";
 const LINUX = { os: "linux", arch: "x86_64", cpu: "AMD EPYC", ram_bytes: 34359738368, gpus: [] };
 const MAC = { os: "macos", arch: "aarch64", cpu: "Apple M1", ram_bytes: 8589934592, gpus: [{ name: "Apple M1 (7-core GPU)", vram_bytes: 8589934592, unified: true }] };
 // One model shared with everyone (consent recorded), so a listed provider says "1 model".

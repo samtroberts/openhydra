@@ -95,7 +95,7 @@ test("Add and start a chat: import_pending_card, then the model and a new chat, 
   assert.equal(mk.importedCards.length, 1);
   assert.equal(S.model, "granite4.1:3b"); assert.equal(S.screen, "home"); assert.equal(S.modal, null);
   assert.deepEqual(cleared(), [id], "acknowledged once it was dealt with");
-  assert.match(banners(), /Using granite4\.1:3b on the computer that shared the card\. That computer can read what you send\./);
+  assert.match(banners(), /Using granite4\.1:3b on the peer that shared the card\. That peer can read what you send\./);
   after(); after(); await settle();
   assert.deepEqual(cleared(), [id], "and only once");
 });
@@ -106,8 +106,8 @@ test("a key card's computer isn't announced: added, and nothing is said about wh
   await UI.acts.cardOpenChat(); await settle();
   assert.equal(mk.importedCards.length, 1);
   const b = banners();
-  assert.match(b, /Using granite4\.1:3b on the computer that shared the card\./);
-  assert.doesNotMatch(b, /isn't on the network|doesn't see|another computer/i);
+  assert.match(b, /Using granite4\.1:3b on the peer that shared the card\./);
+  assert.doesNotMatch(b, /isn't on the network|doesn't see|another (computer|peer)/i);
 });
 
 test("decline leaves nothing behind: Cancel, and closing the check another way", async () => {
@@ -189,24 +189,24 @@ test("each case's wording and buttons come from the backend", async () => {
     assert.ok(!cmds().some((c) => /import/.test(c)), kind);
   };
   await check("public", /Signature valid/, { main: /data-act="cardOpenChat" >[\s\S]*Add and start a chat</ });
-  await check("holder", /A card that works as a key\. Anyone who has this link can use granite4\.1:3b on its owner's computer\./, { main: /Add and start a chat</ });
+  await check("holder", /A card that works as a key\. Anyone who has this link can use granite4\.1:3b on the peer that made it\./, { main: /Add and start a chat</ });
   await check("nokey", /This card is missing its key\. Ask the person who sent it for the full link\./, { none: true });
   await check("group", /Private to a group you are not in\. You are not a member, so this card gives you nothing yet\. Ask its owner to invite you\./, { main: /data-act="cardArrivalAdd" >Add anyway</, chat: false });
   await check("group_unknown", /Your groups couldn't be read just now/, { main: /Add anyway</, chat: false });
   await check("held", /You already have this card\./, { main: /data-act="cardHeldChat">[\s\S]*Start a chat</ });
   await check("replaces", /This replaces the card you added on 6 Dec 2026\./, { main: /Replace and start a chat</ });
-  await check("older", /You already have a newer card from this computer for granite4\.1:3b\. Adding this one replaces it with this older one\./, { main: /Add anyway</, chat: false });
-  await check("serves", /This computer shares tinyllama:latest itself, so it answers requests for tinyllama:latest first\. Other computers are used only when it can't\./, { main: /Add anyway</, chat: false });
-  await check("runs_here", /This computer runs tinyllama:latest but doesn't share it, so OpenHydra doesn't send requests for tinyllama:latest to this computer\./, { main: /Add and start a chat</ });
-  await check("route_either", /After adding, requests for granite4\.1:3b can go to either this card's computer or your other card's computer\./, { main: /Add and start a chat</ });
-  await check("route_key", /go only to this card's computer\. Your other card for granite4\.1:3b stops being used\./, { main: /Add and start a chat</ });
-  await check("route_group", /go only to the computers of your group cards for granite4\.1:3b, this one included\./, { main: /Add and start a chat</ });
-  await check("route_unused", /This card won't be used: requests for granite4\.1:3b go only to the computer of your card that works as a key/, { main: /data-act="cardArrivalAdd" >Add anyway</, chat: false });
+  await check("older", /You already have a newer card from this peer for granite4\.1:3b\. Adding this one replaces it with this older one\./, { main: /Add anyway</, chat: false });
+  await check("serves", /This device shares tinyllama:latest itself, so it answers requests for tinyllama:latest first\. Other peers are used only when it can't\./, { main: /Add anyway</, chat: false });
+  await check("runs_here", /This device runs tinyllama:latest but doesn't share it, so OpenHydra doesn't send requests for tinyllama:latest to this device\./, { main: /Add and start a chat</ });
+  await check("route_either", /After adding, requests for granite4\.1:3b can go to either this card's peer or your other card's peer\./, { main: /Add and start a chat</ });
+  await check("route_key", /go only to this card's peer\. Your other card for granite4\.1:3b stops being used\./, { main: /Add and start a chat</ });
+  await check("route_group", /go only to the peers of your group cards for granite4\.1:3b, this one included\./, { main: /Add and start a chat</ });
+  await check("route_unused", /This card won't be used: requests for granite4\.1:3b go only to the peer of your card that works as a key/, { main: /data-act="cardArrivalAdd" >Add anyway</, chat: false });
   await check("same_time", /made at the same moment\. Adding this one replaces it\./, { main: /Replace and start a chat</ });
   assert.doesNotMatch(dialog(), /newer|older/i, "same time: neither newer nor older");
-  await check("repair_key", /You have this card, but its key isn't on this computer any more/, { main: /data-act="cardArrivalAdd" >[\s\S]*Add again</, chat: false });
+  await check("repair_key", /You have this card, but its key isn't on this device any more/, { main: /data-act="cardArrivalAdd" >[\s\S]*Add again</, chat: false });
   await check("own", /This is your own model's card\./, { none: true });
-  await check("private_deployment", /This app is set to your organisation's private network, so it can't reach this card's computer\./, { main: /data-act="go" data-arg="prefs\|prefTab=network">Open settings</, none: true });
+  await check("private_deployment", /This app is set to your organisation's private network, so it can't reach this card's peer\./, { main: /data-act="go" data-arg="prefs\|prefTab=network">Open settings</, none: true });
   await check("expired", /Genuine, but this card has expired\. Ask the person who sent it for a new card\./, { none: true });
   await check("newer", /This card was made by a newer version of OpenHydra\. Update the app to add it\./, { none: true });
   assert.match(dialog(), /data-act="modal" data-arg="update">Update</);
@@ -259,7 +259,7 @@ test("a key card's arrival: the page never has its link or key, in any command o
 });
 
 test("C3: the key in the start-up details is said whenever get_state says so (not only after an add); never on macOS", async () => {
-  const LINE = /OpenHydra was started with a card link, which may hold a card's key: it stays in OpenHydra's start-up details, which other programs on this computer can read while it runs, even if the link couldn't be read\. Restart OpenHydra to clear it\. Restarting clears it from OpenHydra, but your system's own logs or security tools may have kept a copy of how OpenHydra was started\.<\/span><button class="btn sm out" data-act="cardRestart" >Restart now<\/button><button class="btn sm gh" data-act="cardKeyLater">Later<\/button>/;
+  const LINE = /OpenHydra was started with a card link, which may hold a card's key: it stays in OpenHydra's start-up details, which other programs on this device can read while it runs, even if the link couldn't be read\. Restart OpenHydra to clear it\. Restarting clears it from OpenHydra, but your system's own logs or security tools may have kept a copy of how OpenHydra was started\.<\/span><button class="btn sm out" data-act="cardRestart" >Restart now<\/button><button class="btn sm gh" data-act="cardKeyLater">Later<\/button>/;
   for (const [os, shows] of [["win", true], ["linux", true], ["mac", false]]) {
     await fresh();
     S.os = os; mk.keyInArgs = true; await live.refreshState();
@@ -286,7 +286,7 @@ test("Restart now: straight away, or asked first while answering someone; its re
   await call("start_provider"); mk.inFlight = 2; await live.refreshState(); await live.refreshStatus();
   let p = UI.acts.cardRestart(); await settle();
   assert.equal(S.confirm?.title, "Restart OpenHydra now?");
-  assert.equal(S.confirm.body, "This computer is answering 2 people right now. Restarting cuts those answers off.");
+  assert.equal(S.confirm.body, "This device is answering 2 people right now. Restarting cuts those answers off.");
   UI.acts.confirmNo(); await p;
   assert.equal(mk.restarted, 1);
   mk.inFlight = 0; await call("stop_provider_now").catch(() => {}); await live.refreshState(); await live.refreshStatus();
@@ -315,7 +315,7 @@ test("an update's restart says that waiting cards aren't kept across it", async 
 test("on Windows the update says that Windows asks for permission to install it", async () => {
   await fresh();
   const was = live.boot.system;
-  const words = "Windows then asks for permission to install it, as it installs for everyone on this computer. If permission isn't given, nothing is changed and OpenHydra stays closed: open it again to go on with this version.";
+  const words = "Windows then asks for permission to install it, as it installs for everyone on this device. If permission isn't given, nothing is changed and OpenHydra stays closed: open it again to go on with this version.";
   try {
     S.update = "ready";
     for (const [system, says] of [[{ os: "windows" }, true], [{ os: "Windows" }, true], [{ os: "macos" }, false], [{ os: "linux" }, false], [null, false]]) {
@@ -390,7 +390,7 @@ test("first run: 'Did someone send you a card?' asks the backend to open the wai
   await fresh();
   S.screen = "cards"; S.cardTab = "received";
   const page = plain(str(UI.screens.cards()));
-  assert.match(page, /<b>Did someone send you a card\?<\/b><div class="row tight"><button class="btn sm out" data-act="cardOpenWaiting">[\s\S]*Open it from your browser<\/button><button class="btn sm out" data-act="cardPasteLink">Paste a card link<\/button><\/div><span class="xs dim">Your browser keeps a card for 7 days if you opened it there before installing\. Cards that work as keys aren't kept\.<\/span>/);
+  assert.match(page, /<b>Did someone send you a card\?<\/b><div class="row tight"><button class="btn sm out" data-act="cardOpenWaiting">[\s\S]*Open it from your browser<\/button><button class="btn sm out" data-act="cardPasteLink">Paste a card link<\/button><\/div><div class="xs dim"><span class="setline">Your browser keeps a card for 7 days if you opened it there before installing\. <button class="lnk setmore" id="mb-cards-received-firstrun"[\s\S]*?<\/button><\/span><div class="setfull" id="more-cards-received-firstrun" hidden>Cards that work as keys aren't kept\.<\/div><\/div>/);
   mk.callLog = [];
   const keep = globalThis.window.open; globalThis.window.open = () => {};
   try { UI.acts.cardOpenWaiting(); await settle(); } finally { globalThis.window.open = keep; }

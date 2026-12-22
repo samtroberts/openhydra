@@ -11,6 +11,14 @@ Vendored from crates.io `libp2p-relay` 0.18.0 (MIT, unchanged apart from this):
   ended so are counted in `OPENHYDRA_CIRCUITS_CLOSED_IDLE`, and each circuit's bytes and lifetime are
   logged when it ends (target `oh_relay_circuit`, debug).
 
+- Client (2026-12-22, hole-punch work item D, "one home connection"): `Behaviour::prefer_connection`
+  makes a given direct connection to a relay the one new reservations and circuits go over (upstream
+  always uses the first connection made); and a confirmed reservation's address is not expired when
+  its connection closes while another connection's confirmed reservation holds the same address.
+  Unused unless the agent moves a reservation (its `--punch-tcp-repair` switch on).
+- Test only (2026-12-22): `copy_future`'s quickcheck test reads the buffers by reference
+  (`get_ref()`), as `CopyFuture` has a `Drop` impl since the 30 Nov patch and can no longer be moved out of.
+
 ## 0.18.0
 
 <!-- Update to libp2p-swarm v0.45.0 -->

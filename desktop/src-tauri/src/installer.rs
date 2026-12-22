@@ -98,7 +98,7 @@ pub fn model_to_download(recipe: &Recipe, asked: bool) -> Option<FirstModel> {
 
 /// The question before anything is downloaded, outside the page.
 pub fn install_question(engine: &str, model: Option<FirstModel>) -> String {
-    let mut q = format!("Download and install {engine}? It's fetched from its official source and installed on this machine.");
+    let mut q = format!("Download and install {engine}? It's fetched from its official source and installed on this device.");
     if let Some(m) = model {
         q.push_str(&format!(" The model {} ({:.1} GB) is downloaded from Ollama's library after that.", m.name, m.bytes as f64 / 1e9));
     }
@@ -238,7 +238,7 @@ pub fn docker_only_command(engine: &str) -> Option<String> {
 fn docker_next_steps(engine: &str, image: &str) -> String {
     const MODEL: &str = "<hf-model>";
     format!(
-        "1. Have the model on this computer: download it in Models › Discover, or run `{}`. 2. Start it: `{}`. \
+        "1. Have the model on this device: download it in Models › Discover, or run `{}`. 2. Start it: `{}`. \
          The engine only reads your Hugging Face folder, so it leaves no files there that belong to another user.",
         docker_download_command(image, MODEL),
         docker_serve_command(engine, MODEL).unwrap_or_default()
@@ -335,8 +335,7 @@ fn vllm_metal_recipe() -> Result<Recipe, String> {
     Ok(Recipe {
         engine: "vllm",
         summary: "Install vLLM for Apple Silicon via the community vllm-metal plugin (MLX backend, \
-                  PREBUILT wheels — no source compile, unlike the CPU build which doesn't compile on \
-                  a Mac). Runs the official install.sh into ~/.venv-vllm-metal. Needs native arm64 \
+                  prebuilt wheels: nothing is compiled from source). Runs the official install.sh into ~/.venv-vllm-metal. Needs native arm64 \
                   Python 3.12. Then `source ~/.venv-vllm-metal/bin/activate` and `vllm serve <model>`."
             .into(),
         steps: vec![Step::Run {
@@ -362,7 +361,7 @@ fn vllm_plan(_os: Os, p: &crate::hostinfo::Prereqs) -> Result<Recipe, String> {
     // (1) System prereq we cannot install for the user (needs sudo/reboot): the GPU driver.
     let Some(driver) = p.nvidia_driver.as_deref() else {
         return Err("vLLM needs an NVIDIA GPU with drivers, but `nvidia-smi` isn't present. \
-                    Install the NVIDIA driver + CUDA toolkit (a system step we can't do for \
+                    Install the NVIDIA driver + CUDA toolkit (a system step OpenHydra can't do for \
                     you), then retry."
             .into());
     };
@@ -412,8 +411,7 @@ fn vllm_plan(_os: Os, p: &crate::hostinfo::Prereqs) -> Result<Recipe, String> {
         engine: "vllm",
         summary: format!(
             "uv path: create an isolated venv at {venv_s} and install vLLM. NVIDIA driver \
-             {driver} + uv detected. (A hash-pinned lockfile is the reliability follow-up — \
-             this is the guided \"may take minutes / may fail\" path.)"
+             {driver} + uv detected. (This can take several minutes, and may fail.)"
         ),
         steps: vec![
             Step::Run { program: "uv".into(), args: vec!["venv".into(), venv_s] },
@@ -447,7 +445,7 @@ fn sglang_recipe(os: Os) -> Result<Recipe, String> {
 fn sglang_plan(p: &crate::hostinfo::Prereqs) -> Result<Recipe, String> {
     let Some(driver) = p.nvidia_driver.as_deref() else {
         return Err("SGLang needs an NVIDIA GPU with drivers, but `nvidia-smi` isn't present. \
-                    Install the NVIDIA driver + CUDA toolkit (a system step we can't do for \
+                    Install the NVIDIA driver + CUDA toolkit (a system step OpenHydra can't do for \
                     you), then retry."
             .into());
     };
@@ -492,7 +490,7 @@ fn sglang_plan(p: &crate::hostinfo::Prereqs) -> Result<Recipe, String> {
         engine: "sglang",
         summary: format!(
             "uv path: create an isolated Python 3.12 venv at {venv_s} and install SGLang. NVIDIA \
-             driver {driver} + uv detected. (The guided \"may take minutes / may fail\" path.)"
+             driver {driver} + uv detected. (This can take several minutes, and may fail.)"
         ),
         steps: vec![
             Step::Run { program: "uv".into(), args: vec!["venv".into(), "--python".into(), "3.12".into(), venv_s] },
@@ -1656,8 +1654,8 @@ mod tests {
             let r = recipe_for(e, Os::Macos, Accel::Auto).unwrap();
             assert!(r.first_model.is_none() && model_to_download(&r, true).is_none());
         }
-        assert_eq!(install_question("Ollama", None), "Download and install Ollama? It's fetched from its official source and installed on this machine.");
-        assert_eq!(install_question("Ollama", Some(OLLAMA_FIRST_MODEL)), "Download and install Ollama? It's fetched from its official source and installed on this machine. The model qwen2.5:7b (4.7 GB) is downloaded from Ollama's library after that.");
+        assert_eq!(install_question("Ollama", None), "Download and install Ollama? It's fetched from its official source and installed on this device.");
+        assert_eq!(install_question("Ollama", Some(OLLAMA_FIRST_MODEL)), "Download and install Ollama? It's fetched from its official source and installed on this device. The model qwen2.5:7b (4.7 GB) is downloaded from Ollama's library after that.");
     }
 
     /// 17 Dec 2026 (Linux run L11, finding 6): the engines' containers run as root and left files of
@@ -1931,7 +1929,7 @@ mod tests {
         let v = engine_service_view("Ollama", "ollama", SystemService::Stopped).unwrap();
         assert_eq!(v.state, "stopped");
         assert_eq!(v.command.as_deref(), Some("sudo systemctl start ollama"));
-        assert_eq!(v.text, "Ollama is installed on this computer as a system service, and that service is stopped. OpenHydra doesn't start a second copy of Ollama beside it.");
+        assert_eq!(v.text, "Ollama is installed on this device as a system service, and that service is stopped. OpenHydra doesn't start a second copy of Ollama beside it.");
         assert!(!v.text.contains("can be started for you"));
         let v = engine_service_view("Ollama", "ollama", SystemService::Running).unwrap();
         assert_eq!(v.state, "running");

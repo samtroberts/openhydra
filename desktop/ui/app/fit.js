@@ -37,7 +37,7 @@ export function fitHere(format, bytes) {
   return format === "mlx" && !apple ? "mac" : fitOf(bytes);
 }
 export const NEEDS_MAC = "Needs an Apple silicon Mac";
-const WHY = "An estimate from the model's size and this computer's memory.";
+const WHY = "An estimate from the model's size and this device's memory.";
 /** The label as a pill; nothing when the fit isn't known. `by`: the engine whose memory it was judged by, when not this computer's. */
 export function fitPill(f, by = "") {
   if (f === "mac") return html`<span class="pill " title="MLX models run on Macs with an Apple chip.">${NEEDS_MAC}</span>`;

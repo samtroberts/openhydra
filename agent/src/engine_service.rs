@@ -105,14 +105,14 @@ pub fn stopped_message(label: &str, unit: &str) -> String {
 /// the command apart, to copy; 12 Dec 2026, after the Linux run).
 pub fn stopped_reason(label: &str) -> String {
     format!(
-        "{label} is installed on this computer as a system service, and that service is stopped. \
+        "{label} is installed on this device as a system service, and that service is stopped. \
          OpenHydra doesn't start a second copy of {label} beside it."
     )
 }
 
 /// What the Engines screen says for `label` whose system service runs but doesn't answer yet.
 pub fn starting_reason(label: &str) -> String {
-    format!("{label} runs on this computer as a system service, which is starting. It shows as running once it answers.")
+    format!("{label} runs on this device as a system service, which is starting. It shows as running once it answers.")
 }
 
 /// The command that starts the system service `unit`.
@@ -351,12 +351,12 @@ mod tests {
         assert_eq!(why.command().as_deref(), Some("sudo systemctl start ollama"));
         assert_eq!(
             why.text(),
-            "Ollama is installed on this computer as a system service, and that service is stopped. OpenHydra doesn't start a second copy of Ollama beside it."
+            "Ollama is installed on this device as a system service, and that service is stopped. OpenHydra doesn't start a second copy of Ollama beside it."
         );
         assert_eq!(stopped_message("Ollama", OLLAMA_UNIT), format!("{} Start the service with: sudo systemctl start ollama", why.text()));
         assert_eq!(why.message(), stopped_message("Ollama", OLLAMA_UNIT));
         assert_eq!(label_of("other"), "other");
-        assert!(starting_reason("Ollama").starts_with("Ollama runs on this computer as a system service"));
+        assert!(starting_reason("Ollama").starts_with("Ollama runs on this device as a system service"));
     }
 
     /// 12 Dec 2026: an engine that doesn't answer, whose service is installed and stopped, is a

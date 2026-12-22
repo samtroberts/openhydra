@@ -54,8 +54,8 @@ test("My cards: a card whose model's files changed says so, offers 'Make a new o
   const d = plain(str(UI.drawers.card(M).b));
   assert.match(d, /<b>Out of date: this model's files changed since the card was made\.<\/b>/);
   // Run 3 (11 Dec): a fingerprint is shortened (the whole value on hover); other values wrap.
-  assert.match(d, new RegExp(`<b>Weights fingerprint:</b> the card says <span class="mono" style="overflow-wrap:anywhere" title="${H1}">11111111…</span>; this computer now says <span class="mono" style="overflow-wrap:anywhere" title="${H2}">22222222…</span>\\.`));
-  assert.match(d, /<b>Source:<\/b> the card says <span class="mono"[^>]*>[^<]*<\/span>; this computer now says <span class="mono" style="overflow-wrap:anywhere" title="hf:TinyLlama\/TinyLlama-1\.1B-Chat-v1\.0@main">hf:TinyLlama\/TinyLlama-1\.1B-Chat-v1\.0@main<\/span>\./);
+  assert.match(d, new RegExp(`<b>Weights fingerprint:</b> the card says <span class="mono" style="overflow-wrap:anywhere" title="${H1}">11111111…</span>; this device now says <span class="mono" style="overflow-wrap:anywhere" title="${H2}">22222222…</span>\\.`));
+  assert.match(d, /<b>Source:<\/b> the card says <span class="mono"[^>]*>[^<]*<\/span>; this device now says <span class="mono" style="overflow-wrap:anywhere" title="hf:TinyLlama\/TinyLlama-1\.1B-Chat-v1\.0@main">hf:TinyLlama\/TinyLlama-1\.1B-Chat-v1\.0@main<\/span>\./);
   assert.doesNotMatch(d, /<b>Description:/, "only the facts that differ");
 });
 
@@ -120,7 +120,7 @@ test("My cards: tool-calling alone has its own wording; 'Not working now' wins o
   let page = plain(str(UI.screens.cards()));
   assert.match(page, />Out of date: tool-calling for this model changed since the card was made<\/span>/);
   const d = plain(str(UI.drawers.card(M).b));
-  assert.match(d, /<b>Tool-calling:<\/b> the card says supported; this computer now says not supported\./);
+  assert.match(d, /<b>Tool-calling:<\/b> the card says supported; this device now says not supported\./);
   // The model isn't shared now: the card doesn't work, which is said instead.
   mk.sharePolicy = { ...mk.sharePolicy, mode: "list", models: [] };
   await live.refreshPolicy(); await live.refreshState();
@@ -153,9 +153,9 @@ test("A card you added: a warning when its computer now describes the model diff
   mk.cardDrift = [{ libp2p_peer_id: card.libp2p_peer_id, model_id: card.model_id, signed_at: card.signed_at, differs: ["fingerprint"], now: { weight_hash: H2 }, seen_at_ms: Date.now() }];
   await live.refreshStatus();
   page = plain(str(UI.screens.cards()));
-  assert.match(page, /data-ek="drift" title="This computer now describes this model differently from the card you hold\.">Described differently now<\/span>/);
+  assert.match(page, /data-ek="drift" title="The card's peer now describes this model differently from the card you hold\.">Described differently now<\/span>/);
   d = plain(str(UI.drawers.cardin(card.model_id).b));
-  assert.match(d, /<b>This computer now describes this model differently from the card you hold\.<\/b>/);
+  assert.match(d, /<b>The card's peer now describes this model differently from the card you hold\.<\/b>/);
   assert.match(d, new RegExp(`<b>Weights fingerprint:</b> the card says <span class="mono" style="overflow-wrap:anywhere" title="${H1}">11111111…</span>; now <span class="mono" style="overflow-wrap:anywhere" title="${H2}">22222222…</span>\\.`));
   assert.doesNotMatch(d, /<b>Tool-calling:/, "only the facts that differ");
   assert.doesNotMatch(d, /not supported/);

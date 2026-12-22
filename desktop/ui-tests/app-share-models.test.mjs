@@ -66,7 +66,7 @@ test("paused: the header says so beside the count, and “Announce now” is off
   assert.match(page, />Paused · \d+ announced</, "paused: not a bare count beside “1 of 2”");
   assert.match(page, /title="Sharing is paused, so nothing is listed now\./);
   assert.match(page, /data-act="shareAnnounce" disabled title="Sharing is paused, so nothing would be announced"/);
-  assert.match(page, /title="Switched on for sharing: 1 of 2 models on this computer\./);
+  assert.match(page, /title="Switched on for sharing: 1 of 2 models on this device\./);
   await call("resume_sharing"); await call("stop_provider_now"); await reread();
 });
 
@@ -191,7 +191,7 @@ test("Delete from this computer: Ollama only, never while shared, named with its
 
 test("a group this computer belongs to and may serve can be chosen for a model", async () => {
   const PK = "ab".repeat(32);
-  mk.swarms = [{ swarm_public_key: PK, fingerprint: "ABCD-EF01", label: "Roberts family", role: "member", member_can_provide: true, members: [], revoked_members: [], pending: [], catalogue: [] },
+  mk.swarms = [{ swarm_public_key: PK, fingerprint: "ABCD-EF01", label: "Family", role: "member", member_can_provide: true, members: [], revoked_members: [], pending: [], catalogue: [] },
     { swarm_public_key: "cd".repeat(32), fingerprint: "1111-2222", label: "Club", role: "member", member_can_provide: false, members: [], revoked_members: [], pending: [], catalogue: [] }];
   await fresh(LIST([MODEL], { [MODEL]: "private" }));
   assert.match(draw(UI.pops.reach, MODEL), /Choose which groups…/);
@@ -199,7 +199,7 @@ test("a group this computer belongs to and may serve can be chosen for a model",
   assert.equal(S.modal?.name, "groupscope", "no owned group, but one to serve: the dialog opens");
   assert.equal(S.gsMode, "some");
   const dlg = modal("groupscope", MODEL);
-  assert.match(dlg, /Roberts family/);
+  assert.match(dlg, /Family/);
   assert.match(dlg, /you're a member and may serve it/);
   assert.doesNotMatch(dlg, /Club/, "a group it may only use isn't offered");
   assert.doesNotMatch(dlg, /Planned/);

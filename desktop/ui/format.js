@@ -93,10 +93,10 @@ export function rateRange(id) {
 /** Why the range: for the column's tooltip and the details. */
 export function rateWhy(id) {
   const r = creditRate(id);
-  const verified = r.full > r.trusted ? ` A computer whose model is verified counts its full size: up to ${num(r.full)} a token.` : "";
+  const verified = r.full > r.trusted ? ` A peer whose model is verified counts its full size: up to ${num(r.full)} a token.` : "";
   const base = r.trusted === r.now
-    ? `Each token counts ${num(r.now)} credits, whichever computer answers.`
-    : `Each token counts ${num(r.now)} credits while your app is still checking the computer that answers, and ${num(r.trusted)} once your app trusts it.`;
+    ? `Each token counts ${num(r.now)} credits, whichever peer answers.`
+    : `Each token counts ${num(r.now)} credits while your app is still checking the peer that answers, and ${num(r.trusted)} once your app trusts it.`;
   const size = sizeWeight(id).stated ? "It comes from the size the model's name states." : "The model's name states no size, so it counts as the smallest.";
   return `${base}${verified} ${size} Credits are a count, not money.`;
 }
@@ -107,7 +107,7 @@ export function rateNow(id, label) {
   return num(r.now);
 }
 /** What a credit is, for tooltips beside every credits figure. */
-export const CREDITS_NOTE = "Credits are a count, not money, and nothing is bought with them. A chat counts 2.5 credits a token, question and answer together, times the model's size: ×1 up to 4B parameters, ×4 up to 12B, ×12 up to 36B, more above. While your app is still checking the computer that answers, it counts ×1 whatever the size; once your app trusts it, at most ×12. When your computer answers, it earns what the asking computer's app counts for that answer, so both keep the same number. Answers to apps older than this one still earn by the model's full size.";
+export const CREDITS_NOTE = "Credits are a count, not money, and nothing is bought with them. A chat counts 2.5 credits a token, question and answer together, times the model's size: ×1 up to 4B parameters, ×4 up to 12B, ×12 up to 36B, more above. While your app is still checking the peer that answers, it counts ×1 whatever the size; once your app trusts it, at most ×12. When your device answers, it earns what the asking peer's app counts for that answer, so both keep the same number. Answers to apps older than this one still earn by the model's full size.";
 // Stable per-model hue for the timeline + legend.
 export function modelColor(id) { let h = 0; for (const c of id) h = (h * 31 + c.charCodeAt(0)) % 360; return `hsl(${h} 60% 55%)`; }
 // Relative "Nm ago" timestamp for the ledger rows.

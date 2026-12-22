@@ -613,12 +613,20 @@ fn start_agent(key: &Path, port: u16, bootstrap: &str, role_args: &[&str], log: 
     Agent(child)
 }
 
-/// The local Ollama, with the small model this test uses (pulled with `ollama pull qwen2.5:0.5b`).
+/// The small model this test uses (pulled with `ollama pull qwen2.5:0.5b`).
 const OLLAMA_MODEL: &str = "qwen2.5:0.5b";
 
+/// The Ollama this test may use: named by `OPENHYDRA_TEST_OLLAMA` (for example a private test
+/// Ollama, `http://127.0.0.1:11535`), never found by default (20 Dec: on a Mac the test used
+/// whatever answered on 11434, the owner's own Ollama). Unset, the test is skipped, as in CI.
+fn test_ollama() -> Option<String> {
+    std::env::var("OPENHYDRA_TEST_OLLAMA").ok().map(|u| u.trim_end_matches('/').to_string()).filter(|u| !u.is_empty())
+}
+
 fn ollama_has_model() -> bool {
+    let Some(base) = test_ollama() else { return false };
     reqwest::blocking::Client::new()
-        .get("http://127.0.0.1:11434/api/tags")
+        .get(format!("{base}/api/tags"))
         .timeout(Duration::from_secs(3))
         .send()
         .ok()
@@ -634,7 +642,7 @@ fn ollama_has_model() -> bool {
 #[test]
 fn an_idle_gateway_serves_a_swarm_model_on_the_first_http_request() {
     if !ollama_has_model() {
-        eprintln!("skipped: no local Ollama with {OLLAMA_MODEL}");
+        eprintln!("skipped: OPENHYDRA_TEST_OLLAMA does not name an Ollama with {OLLAMA_MODEL}");
         return;
     }
     let root = tempfile::tempdir().unwrap();
@@ -652,7 +660,7 @@ fn an_idle_gateway_serves_a_swarm_model_on_the_first_http_request() {
         &okey,
         oport,
         &baddr,
-        &["provide", "--engine-kind", "ollama", "--share-policy-file", policy.to_str().unwrap(), "--swarms-dir", odir.to_str().unwrap()],
+        &["provide", "--engine-kind", "ollama", "--engine", &test_ollama().unwrap(), "--share-policy-file", policy.to_str().unwrap(), "--swarms-dir", odir.to_str().unwrap()],
         &root.path().join("provider.log"),
     );
     // The model's name in the swarm, from the provider's advert (as any member reads it).

@@ -5,6 +5,7 @@ import { html } from "../html.js";
 import { ic } from "../icons.js";
 import { S, UI, get } from "./core.js";
 import { displayModelName } from "../models.js";
+import { hidePlanned } from "./flags.js";
 
 export { ic };
 
@@ -12,23 +13,46 @@ export { ic };
 export const tech = (m) => (S.adv ? m : "");
 
 // ── not built yet ──
+// In a build made with OH_HIDE_PLANNED=1 (flags.js) every helper here draws nothing: it returns
+// HIDDEN, an empty piece of markup that the row helpers below (setrow, fld) recognise, so a row whose
+// only control is planned goes with it. A tab list drops its planned tabs (liveTabs).
+export { hidePlanned };
+/** What a planned part is in a build without them: nothing, and recognisably so. */
+export const HIDDEN = html``;
+/** Is `m` a planned part that this build leaves out? */
+export const isHidden = (m) => m === HIDDEN;
 /** The tag on anything the app shows but doesn't do yet. */
-export const plannedTag = (label = "Planned") => html`<span class="st planned" title="Shown so you can see what's coming. It doesn't do anything yet.">${label}</span>`;
+export const plannedTag = (label = "Planned") => (hidePlanned() ? HIDDEN : html`<span class="st planned" title="Shown so you can see what's coming. It doesn't do anything yet.">${label}</span>`);
 /**
  * A part of a screen that isn't built: drawn as designed, dimmed, tagged and inert (it can't be
  * clicked, focused or typed in). Anything inside may use example values; `why` says what is missing.
  */
 export function planned(m, why = "") {
+  if (hidePlanned()) return HIDDEN;
   return html`<div class="planned" inert aria-disabled="true" title="${why || "Planned: not built yet"}"><span class="ptag">${plannedTag()}</span>${m}</div>`;
 }
 /** The same for something inline (a button, a chip, a row's control). */
 export function plannedInline(m, why = "") {
+  if (hidePlanned()) return HIDDEN;
   return html`<span class="planned inl" inert aria-disabled="true" title="${why || "Planned: not built yet"}">${m}${plannedTag()}</span>`;
 }
 /** A whole screen or tab that isn't built: a line saying so, then the design with example values. */
-export function plannedScreen(m, why = "This part of OpenHydra isn't built yet. What you see is the design, with example values.") {
+export function plannedScreen(m, why = "This part of OpenHydra isn't built yet. The values shown are examples.") {
+  if (hidePlanned()) return HIDDEN;
   return html`<div class="note info plnote">${ic("info")}<div class="nb"><b>Planned.</b> ${why}</div></div>${planned(m, why)}`;
 }
+/** `live` in a build without Planned parts, else `full`: for a sentence that names a planned part. */
+export const unlessPlanned = (full, live = "") => (hidePlanned() ? live : full);
+/**
+ * Is tab entry [id, label, planned?, plannedContent?] planned? The third element badges the tab as
+ * Planned; the fourth marks a tab that isn't badged but whose whole content is planned (Cards ›
+ * Directory, Connect › Your own keys): both leave a build without Planned parts.
+ */
+export const isPlannedTab = (t) => !!(t && (t[2] || t[3]));
+/** A screen's tab list as this build shows it: without its planned tabs when they are hidden. */
+export const liveTabs = (list) => (hidePlanned() ? list.filter((t) => !isPlannedTab(t)) : list);
+/** Tab `cur` of `list`; in a build without Planned parts, its first live tab when `cur` is planned or unknown. */
+export const liveTab = (list, cur) => { if (!hidePlanned()) return cur; const l = liveTabs(list); return l.some((t) => t[0] === cur) ? cur : (l[0] || [cur])[0]; };
 
 // ── small pieces ──
 export const pill = (t, cls = "") => html`<span class="pill ${cls}">${t}</span>`;
@@ -37,7 +61,7 @@ export const kbd = (t) => html`<span class="kbd">${t}</span>`;
 export const mod = () => (S.os === "mac" ? "⌘" : "Ctrl");
 
 /** A switch bound to S[path] (flipped by the core "toggle" action). */
-export const sw = (path, label = "") => html`<button class="sw" role="switch" aria-checked="${get(path) ? "true" : "false"}" data-act="toggle" data-arg="${path}" aria-label="${label || path}"></button>`;
+export const sw = (path, label = "") => html`<button class="sw" role="switch" aria-checked="${get(path) ? "true" : "false"}" data-act="toggle" data-arg="${path}" ${label ? html`aria-label="${label}"` : ""}></button>`;
 /** A switch whose state and action the caller owns (a live setting). */
 export const swAct = (on, act, arg = "", label = "", disabled = false) =>
   html`<button class="sw" role="switch" aria-checked="${on ? "true" : "false"}" data-act="${act}" data-arg="${arg}" aria-label="${label}" ${disabled ? html`disabled` : ""}></button>`;
@@ -60,7 +84,7 @@ export const segAct = (key, cur, act, items) =>
  * A screen's tabs as [id, label, planned?]: one list for its tab row and its sidebar sub-items.
  * As tab-row items: a Planned tab gets the Planned tag; `extra` adds markup to a tab by id (a count).
  */
-export const tabItems = (list, extra = {}) => list.map(([v, l, p]) => [v, l, p ? plannedTag() : Object.prototype.hasOwnProperty.call(extra, v) ? extra[v] : ""]);
+export const tabItems = (list, extra = {}) => liveTabs(list).map(([v, l, p]) => [v, l, p ? plannedTag() : Object.prototype.hasOwnProperty.call(extra, v) ? extra[v] : ""]);
 /** A screen's tab row over S[path]: items are [value, label, extraMarkup?]. */
 export const tabs = (path, items) =>
   html`<div class="tabs" role="tablist">${items.map(([v, l, extra]) => html`<button role="tab" aria-selected="${get(path) === v ? "true" : "false"}" data-act="set" data-arg="${path + "=" + v}">${l}${extra || ""}</button>`)}</div>`;
@@ -69,53 +93,86 @@ export const stepper = (path, min = 0, max = 99, step = 1) =>
 /** A select bound to S[path]: items are values or [value, label]. `change` names an action run with the new value. */
 export function sel(path, items, { cls = "", change = "", label = "" } = {}) {
   const cur = String(get(path));
-  return html`<select class="sel ${cls}" data-bind="${path}" data-live data-change="${change}" aria-label="${label || path}">${items.map((i) => {
+  return html`<select class="sel ${cls}" data-bind="${path}" data-live data-change="${change}" ${label ? html`aria-label="${label}"` : ""}>${items.map((i) => {
     const [v, l] = Array.isArray(i) ? i : [i, i];
     return String(v) === cur ? html`<option value="${v}" selected>${l}</option>` : html`<option value="${v}">${l}</option>`;
   })}</select>`;
 }
-/** A text input bound to S[path]. `enter` names an action run with the value on Enter; `change` on blur. */
-export function inp(path, ph = "", { cls = "", type = "text", id = "", enter = "", change = "", filter = false, autofocus = false } = {}) {
-  return html`<input class="inp ${cls}" type="${type}" id="${id || "i-" + path.replace(/\W/g, "-")}" data-bind="${path}" data-enter="${enter}" data-change="${change}" ${filter ? html`data-filter` : ""} ${autofocus ? html`data-autofocus` : ""} value="${get(path) ?? ""}" placeholder="${ph}" aria-label="${ph || path}" autocomplete="off" spellcheck="false">`;
+/**
+ * A text input bound to S[path]. `enter` names an action run with the value on Enter; `change` on blur.
+ * `label`: what a screen reader calls it (else its placeholder; never the internal path).
+ */
+export function inp(path, ph = "", { cls = "", type = "text", id = "", enter = "", change = "", filter = false, autofocus = false, label = "" } = {}) {
+  const name = label || ph;
+  return html`<input class="inp ${cls}" type="${type}" id="${id || "i-" + path.replace(/\W/g, "-")}" data-bind="${path}" data-enter="${enter}" data-change="${change}" ${filter ? html`data-filter` : ""} ${autofocus ? html`data-autofocus` : ""} value="${get(path) ?? ""}" placeholder="${ph}" ${name ? html`aria-label="${name}"` : ""} autocomplete="off" spellcheck="false">`;
 }
-export const fld = (label, ctl, help = "") => html`<div class="fld"><span class="lb">${label}</span>${ctl}${help ? html`<span class="hp">${help}</span>` : ""}</div>`;
+export const fld = (label, ctl, help = "") => isHidden(ctl) ? HIDDEN : html`<div class="fld"><span class="lb">${label}</span>${ctl}${help ? html`<span class="hp">${help}</span>` : ""}</div>`;
 // ── the full explanation behind "More" (owner, 18 Dec 2026: one line each, the rest a click away) ──
 // Opened in place by a small chevron that a keyboard and a screen reader can use. Which are open is
 // kept only while the app runs (never saved). The button has an id, so a repaint keeps its focus.
 const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "x";
 /** Is the explanation `key` open now? */
 export const moreOpen = (key) => !!S.moreOpen && Object.prototype.hasOwnProperty.call(S.moreOpen, key) && S.moreOpen[key] === true;
-/** `key`'s "More" button ({ btn }) and the explanation it opens ({ body }, hidden while closed). `name` is what it is about, for a screen reader. */
-export function more(key, name, full) {
+/**
+ * `key`'s "More" button ({ btn }) and the explanation it opens ({ body }, hidden while closed). `name` is what it is about, for a screen reader.
+ * `label`: the button's words in place of "More" / "Less" (a note under a list: "About this list"); the chevron still turns.
+ * `keep`: inside a pop-up, the click leaves the pop-up open (`data-keep`, core.js), so it can open in place.
+ */
+export function more(key, name, full, label = "", { keep = false } = {}) {
   const id = "more-" + slug(key), open = moreOpen(key);
   return {
-    btn: html`<button class="lnk setmore" id="${"mb-" + slug(key)}" aria-expanded="${open ? "true" : "false"}" aria-controls="${id}" aria-label="${(open ? "Less about " : "More about ") + name}" data-act="moreToggle" data-arg="${key}">${open ? "Less" : "More"}${ic("chev", "sm")}</button>`,
+    btn: keep
+      ? html`<button class="lnk setmore" id="${"mb-" + slug(key)}" aria-expanded="${open ? "true" : "false"}" aria-controls="${id}" aria-label="${(open ? "Less about " : "More about ") + name}" data-act="moreToggle" data-arg="${key}" data-keep>${label || (open ? "Less" : "More")}${ic("chev", "sm")}</button>`
+      : html`<button class="lnk setmore" id="${"mb-" + slug(key)}" aria-expanded="${open ? "true" : "false"}" aria-controls="${id}" aria-label="${(open ? "Less about " : "More about ") + name}" data-act="moreToggle" data-arg="${key}">${label || (open ? "Less" : "More")}${ic("chev", "sm")}</button>`,
     body: html`<div class="setfull" id="${id}" ${open ? "" : html`hidden`}>${full}</div>`,
   };
 }
 UI.acts.moreToggle = (key) => { if (typeof key !== "string" || !key) return false; S.moreOpen = { ...(S.moreOpen || {}), [key]: !moreOpen(key) }; };
-/** A line with its full explanation behind "More": for text outside a settings row (a note, a table cell). */
-export function moreLine(key, line, full) {
-  const m = more(key, key, full);
+/** A line with its full explanation behind "More": for text outside a settings row (a note, a table cell). `name`: what a screen reader calls it (else the key). */
+export function moreLine(key, line, full, name = "") {
+  const m = more(key, name || key, full);
   return html`<span class="setline">${line} ${m.btn}</span>${m.body}`;
+}
+// Progressive disclosure on the screens (owner, 20 Dec 2026): one short line in view, the rest behind
+// "More" with the same button and the same look as a settings row's. Keys are stable strings, unique
+// across the app (a screen's name first: "models.list-note").
+/** A paragraph: `line` in view in a <p class="cls">, `full` (the whole text, or what follows the line) behind More under it. */
+export function moreP(key, line, full, { name = "", cls = "" } = {}) {
+  const m = more(key, name || key, full);
+  return html`<p class="${cls ? cls + " setp" : "setp"}">${line} ${m.btn}</p>${m.body}`;
+}
+/** A note under a table or a list: only "About this list ⌄" in view; the note itself opens under it. */
+export function moreNote(key, full, { label = "About this list", name = "" } = {}) {
+  const m = more(key, name || label.replace(/^About /, ""), full, label);
+  return html`<div class="morenote">${m.btn}${m.body}</div>`;
 }
 /**
  * A settings row: a name, one short line, a control on the right. `full`: the whole explanation,
  * behind "More" on the row. `below`: what must stay in view under the line (a warning before a risk,
- * or what is so now).
+ * or what is so now). `key`: the More key when the label alone isn't unique in the app (else the label).
  */
-export function setrow(label, desc, ctl, full = "", below = "") {
+export function setrow(label, desc, ctl, full = "", below = "", key = "") {
+  if (isHidden(ctl)) return HIDDEN;   // a row whose only control is planned, in a build without them
   if (!full) return html`<div class="setrow"><div class="sl"><b>${label}</b>${desc ? html`<div>${desc}</div>` : ""}${below}</div>${ctl}</div>`;
-  const m = more(label, label, full);
+  const m = more(key || label, label, full);
   return html`<div class="setrow"><div class="sl"><b>${label}</b><div class="setline">${desc} ${m.btn}</div>${below}${m.body}</div>${ctl}</div>`;
 }
 export const copyBtn = (text, label = "Copy", cls = "btn sm out") => html`<button class="${cls}" data-act="copy" data-arg="${text}">${ic("copy")}${label}</button>`;
 export const copyIc = (text) => html`<button class="ib sm" data-act="copy" data-arg="${text}" title="Copy">${ic("copy", "sm")}</button>`;
 /** A code to copy. `capped`: a long one (a request or pass code) scrolls inside a box about five lines high, its Copy button in view. */
 export const code = (text, one = false, capped = false) => html`<div class="codew"><code class="${["code", one ? "one" : "", capped ? "cap" : ""].filter((c) => c !== "").join(" ").replace(/^code$/, "code ")}">${text}</code><button class="ib sm" data-act="copy" data-arg="${text}" title="Copy">${ic("copy", "sm")}</button></div>`;
-export const empty = (icon, title, body, cta = "") => html`<div class="empty"><span class="ei">${ic(icon, "lg")}</span><b>${title}</b><p>${body}</p>${cta}</div>`;
-/** A note: kind is "", "info", "warn", "bad" or "ok". */
-export const note = (kind, icon, body, cta = "") => html`<div class="note ${kind}">${ic(icon)}<div class="nb">${body}</div>${cta}</div>`;
+/** An empty state. `full` (with its `key`): the explanation, behind More under the line. */
+export const empty = (icon, title, body, cta = "", full = "", key = "") => {
+  if (!full) return html`<div class="empty"><span class="ei">${ic(icon, "lg")}</span><b>${title}</b><p>${body}</p>${cta}</div>`;
+  const m = more(key || "empty." + String(title), String(title), full);
+  return html`<div class="empty"><span class="ei">${ic(icon, "lg")}</span><b>${title}</b><p>${body} ${m.btn}</p>${m.body}${cta}</div>`;
+};
+/** A note: kind is "", "info", "warn", "bad" or "ok". `full`: the rest of it, behind More under the line; give it a unique `key`. */
+export const note = (kind, icon, body, cta = "", full = "", key = "") => {
+  if (!full) return html`<div class="note ${kind}">${ic(icon)}<div class="nb">${body}</div>${cta}</div>`;
+  const m = more(key || "note", "this note", full);
+  return html`<div class="note ${kind}">${ic(icon)}<div class="nb"><span class="setline">${body} ${m.btn}</span>${m.body}</div>${cta}</div>`;
+};
 
 // ── trust, people, models ──
 export const TRUST = [
@@ -133,7 +190,7 @@ export function trust(n, short = false) {
 /** A row of heads for "n computers". */
 export function heads(n, max = 6) {
   const shown = Math.min(max, Math.max(n, 1));
-  return html`<span class="heads" title="${n} computers">${Array.from({ length: shown }, (_, i) => html`<i class="${i < n ? "" : "o"}"></i>`)}${n > max ? html`<span class="xs dim">+${n - max}</span>` : ""}</span>`;
+  return html`<span class="heads" title="${n} peers">${Array.from({ length: shown }, (_, i) => html`<i class="${i < n ? "" : "o"}"></i>`)}${n > max ? html`<span class="xs dim">+${n - max}</span>` : ""}</span>`;
 }
 const FAM = { qwen: ["Qw", "c-qwen"], gemma: ["Ge", "c-gemma"], phi: ["Φ", "c-phi"], mistral: ["Mi", "c-mistral"], deepseek: ["Ds", "c-deepseek"], llama: ["Ll", "c-llama"], flux: ["Fx", "c-flux"], sd: ["Sd", "c-sd"], wan: ["Wn", "c-wan"], ace: ["Ac", "c-ace"], whisper: ["Wh", "c-whisper"], auto: ["∗", "c-auto"] };
 const FAM_RX = [[/qwen|qwq/i, "qwen"], [/gemma/i, "gemma"], [/phi/i, "phi"], [/mistral|mixtral|codestral|devstral|dolphin/i, "mistral"], [/deepseek/i, "deepseek"], [/llama/i, "llama"], [/flux/i, "flux"], [/sdxl|stable|(^|[^a-z])sd($|[^a-z])/i, "sd"], [/wan/i, "wan"], [/ace-?step/i, "ace"], [/whisper/i, "whisper"], [/^openhydra\/auto$/, "auto"]];

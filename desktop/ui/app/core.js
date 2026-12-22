@@ -19,8 +19,15 @@
 // Markup is built only with html`` (../html.js). render() repaints a region only when its markup
 // changed, so the node's periodic status reads don't disturb a menu, a selection or a field.
 import { html, setHTML, markupString } from "../html.js";
+import { hidePlanned } from "./flags.js";
 
 export const UI = { screens: {}, modals: {}, drawers: {}, pops: {}, acts: {}, cmd: [], parts: {}, after: [], keys: [], sideTabs: {}, flows: {}, facts: {} };
+// The screens, dialogs and popovers that are Planned as a whole. In a build without Planned parts
+// (flags.js) they can't be opened: going to such a screen goes Home, and such a dialog or popover
+// doesn't open. Each screen module adds its own names.
+UI.planned = { screens: new Set(), modals: new Set(), pops: new Set() };
+/** Is the screen, dialog or popover `name` (of kind "screens", "modals", "pops") left out of this build? */
+export const plannedOut = (kind, name) => hidePlanned() && !!name && UI.planned[kind].has(name);
 
 /** UI state. Screens add their own defaults with defaults(). */
 export const S = {
@@ -54,6 +61,7 @@ export function go(screen, patch) {
     return;
   }
   S.settingsOpen = false;
+  if (plannedOut("screens", screen)) { screen = "home"; patch = undefined; }
   S.screen = screen; S.pop = null; S.drawer = null; S.modal = null;
   if (patch) for (const k in patch) set(k, patch[k]);
   S._scrollTop = true;
@@ -124,6 +132,7 @@ const byApp = [];
 const screenFree = () => !S.confirm && (!S.modal || (UI.yields && UI.yields(S.modal)));
 /** Open dialog `m` when nothing the person has open would be replaced. True when opened now. */
 export function openByApp(m) {
+  if (plannedOut("modals", m?.name)) return false;
   if (screenFree()) { S.modal = m; S.pop = null; S._focus = true; return true; }
   byApp.push(m);
   return false;
@@ -146,12 +155,12 @@ Object.assign(UI.acts, {
   set: (a) => { a.split("|").forEach((kv) => { const i = kv.indexOf("="); set(kv.slice(0, i), parse(kv.slice(i + 1))); }); },
   toggle: (a) => { set(a, !get(a)); },
   inc: (a) => { const [p, d, mn, mx] = a.split(":"); set(p, Math.max(+mn, Math.min(+mx, (+get(p) || 0) + +d))); },
-  modal: (a) => { const [n, arg] = (a || "").split("|"); S.modal = n ? { name: n, arg } : null; S.pop = null; S._focus = true; },
+  modal: (a) => { const [n, arg] = (a || "").split("|"); if (plannedOut("modals", n)) return false; S.modal = n ? { name: n, arg } : null; S.pop = null; S._focus = true; },
   drawer: (a) => { const [n, arg] = (a || "").split("|"); S.drawer = n ? { name: n, arg } : null; S.pop = null; },
   close: () => { if (S.confirm) { if (confirmDone) confirmDone(false); } else if (S.modal) closeModal(); else if (S.settingsOpen) S.settingsOpen = false; else if (S.drawer) S.drawer = null; S.pop = null; },
   closeSettings: () => { S.settingsOpen = false; S.pop = null; },
   closeAll: () => { if (confirmDone) confirmDone(false); S.modal = S.drawer = S.pop = null; },
-  pop: (a, e, el) => { const [n, arg, w] = a.split("|"); if (S.pop && S.pop.name === n && S.pop.arg === arg) { S.pop = null; return; } openPop(n, el, arg, { w: +w || undefined }); S._focus = true; },
+  pop: (a, e, el) => { const [n, arg, w] = a.split("|"); if (plannedOut("pops", n)) return false; if (S.pop && S.pop.name === n && S.pop.arg === arg) { S.pop = null; return; } openPop(n, el, arg, { w: +w || undefined }); S._focus = true; },
   toast: (a) => { toast(a); },
   copy: (a) => { try { navigator.clipboard.writeText(a).catch(() => {}); } catch { /* no clipboard */ } toast("Copied"); },
   confirmYes: () => { if (confirmDone) confirmDone(true); },

@@ -10,9 +10,8 @@
 import { html } from "../html.js";
 import { localSharedModels, displayModelName } from "../models.js";
 import { S, UI, defaults } from "./core.js";
-import { mname, ic, note, hopMini, plannedInline, code, copyBtn } from "./kit.js";
+import { mname, ic, note, hopMini, plannedInline, code, copyBtn, moreP, moreLine } from "./kit.js";
 import { net, privateDeployment, cantReachWords } from "./live.js";
-import { currentModel, privateGroupOf } from "./chats.js";
 import { askBox } from "./s-chat.js";
 import { toolList, freshTools, toolMark, toolName, toolBusy, runCmd, toolModels, origin, keyPath } from "./s-connect.js";
 
@@ -79,18 +78,18 @@ function codeView() {
   freshTools();
   const t = toolList();
   const grid = !t.ready
-    ? html`<div class="row tight sm sub"><span class="spin"></span> Looking for coding tools on this computer…</div>`
+    ? html`<div class="row tight sm sub"><span class="spin"></span> Looking for coding tools on this device…</div>`
     : !t.list.length
     ? note("bad", "warn", html`<b>Couldn't look for your coding tools.</b> ${t.err ? html`<span class="mono xs">${t.err}</span>` : "No tools were reported."}`, html`<button class="btn sm out" data-act="toolsReload">Retry</button>`)
     : html`<div class="gauto" style="grid-template-columns:repeat(auto-fill,minmax(240px,1fr));width:min(820px,100%)">${t.list.map(codeCard)}</div>`;
   const addr = origin() + "/v1", kp = keyPath();
   return html`<div class="col tight" style="width:min(820px,100%);align-items:center;text-align:center"><h3>Use OpenHydra from your coding tool</h3>
-      <span class="sm sub">Connecting adds an OpenHydra entry to the tool's settings, so the tool asks models on the network through this app. Disconnect takes it out again.</span></div>
+      ${moreP("home.code.intro", "Connecting adds an OpenHydra entry to the tool's settings, so the tool asks models on the network through this app.", "Disconnect takes it out again.", { cls: "sm sub", name: "connecting a coding tool" })}</div>
     ${grid}
     <div class="col tight sm sub" style="width:min(820px,100%);align-items:center;text-align:center">
       <button class="lnk" data-act="go" data-arg="connect">More options in Connect tools</button>
       <span class="row tight" style="justify-content:center">Local address <code class="code one">${addr}</code>${copyBtn(addr)}</span>
-      <span>The key is kept in <span class="mono">${kp}</span>, readable only by your account. Tools you connect here are given it for you.</span></div>`;
+      <div>${moreLine("home.code.key", html`The key is kept in <span class="mono">${kp}</span>, readable only by your account.`, "Tools you connect here are given it for you.", "the key")}</div></div>`;
 }
 
 UI.screens.home = () => {
@@ -98,30 +97,23 @@ UI.screens.home = () => {
   const cancel = html`<button class="btn sm gh" data-act="set" data-arg="queued=null">Cancel</button>`;
   // Kept while the network comes up; sent by chats.js the moment a model is reachable.
   const wait = S.queued && n !== "offline"
-    ? note("warn", "clock", html`<b>Kept. We'll send it the moment a model is reachable.</b><br><i class="sub">${S.queued}</i>`, cancel) : "";
+    ? note("warn", "clock", html`<b>Kept. It is sent the moment a model is reachable.</b><br><i class="sub">${S.queued}</i>`, cancel) : "";
   const off = n === "offline"
-    ? note("bad", "warn", html`<b>Can't reach the network.</b><br>${cantReachWords()} ${S.queued ? html`Your question is kept: <i>${S.queued}</i> ` : ""}${localSharedModels().length ? "Models on this computer still work." : ""}`, html`${S.queued ? cancel : ""}${privateDeployment() ? html`<button class="btn sm out" data-act="go" data-arg="prefs|prefTab=network">Open settings</button>` : ""}<button class="btn sm out" data-act="netRetry">Retry</button>`) : "";
+    ? note("bad", "warn", html`<b>Can't reach the network.</b><br>${cantReachWords()} ${S.queued ? html`Your question is kept: <i>${S.queued}</i> ` : ""}${localSharedModels().length ? "Models on this device still work." : ""}`, html`${S.queued ? cancel : ""}${privateDeployment() ? html`<button class="btn sm out" data-act="go" data-arg="prefs|prefTab=network">Open settings</button>` : ""}<button class="btn sm out" data-act="netRetry">Retry</button>`) : "";
   const pressed = (k) => (k === "code" ? codeOn : !codeOn && S.mode === k);
   const mode = (k, i, l) => html`<button class="chip" aria-pressed="${pressed(k) ? "true" : "false"}" data-act="setMode" data-arg="${k}">${ic(i, "sm")}${l}</button>`;
-  const group = privateGroupOf(currentModel());
-  const who = group
-    ? "Your question goes only to computers in your private groups. Their owners can read it."
-    : priv
-    ? "Your question is answered by another computer in your private deployment, which can read it."
-    : "Your question is answered by another person’s computer, which can read it.";
   const ask = codeOn ? codeView() : html`${askBox("hp", "Ask anything…")}
-    ${(n === "connecting" || n === "starting") && !S.queued ? html`<div class="row sm sub">${hopMini()}Connecting to the network. Models appear as computers are found…</div>` : ""}
+    ${(n === "connecting" || n === "starting") && !S.queued ? html`<div class="row sm sub">${hopMini()}Connecting to the network. Models appear as peers are found…</div>` : ""}
     ${S.mode === "chat" ? html`<div class="row starts" style="justify-content:center;gap:8px;max-width:760px">${STARTS.map((s) => html`<button class="chip" data-act="starter" data-arg="${s}">${s}</button>`)}</div>` : ""}`;
   return html`<div class="home">
     <span class="logo-wrap ${n === "connecting" || n === "starting" ? "connecting" : ""}"><img src="/logo-mark.png" alt="" width="48" height="48"></span>
-    <h2>${priv ? "Chat with your organisation’s models." : "Chat with AI models people share."}</h2>
-    <p class="lede">${priv ? "Your questions stay inside your private deployment." : "No account. Free to use."}</p>
+    <h2>${priv ? "Chat with your organisation’s models." : "AI\u00a0by\u00a0the\u00a0people, for\u00a0the\u00a0people."}</h2>
+    <p class="lede">${priv ? "Your questions stay inside your private deployment." : "Peer-to-peer models. Free to use, no account."}</p>
     ${wait}${off}
     <div class="modes">${mode("chat", "chat", "Chat")}${mode("code", "code", "Code")}${mode("image", "image", "Image")}${mode("audio", "music", "Audio")}${mode("video", "video", "Video")}</div>
     ${ask}
-    <p class="privacy">${ic("lock")}<span>${who} <button class="lnk" data-act="modal" data-arg="howitworks">How this works</button></span></p>
     <div class="doors">
-      <button class="door" data-act="shareStart"><span class="dic">${ic("share")}</span><b>Share this computer</b><small>Let others use a model you run. You get a card to send.</small></button>
+      <button class="door" data-act="shareStart"><span class="dic">${ic("share")}</span><b>Share this device</b><small>Let others use a model you run. You get a card to send.</small></button>
       <button class="door" data-act="modal" data-arg="cardadd"><span class="dic">${ic("ticket")}</span><b>Add a card</b><small>Someone sent you a link or a file for their model.</small></button>
       <button class="door" data-act="go" data-arg="connect"><span class="dic">${ic("term")}</span><b>Use it from my tools</b><small>Claude Code, Codex, scripts. One address, one key.</small></button>
     </div></div>`;

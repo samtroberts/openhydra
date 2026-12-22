@@ -289,8 +289,8 @@ test("the asks' links: the app's own, and a post the person writes", () => {
   assert.ok(text.endsWith(" https://openhydra.co/downloads"));
   assert.doesNotMatch(text, /[#@]|\d+ (people|users|computers|models)/, "no hashtag, handle or count");
   // Its words are the app's own description of itself.
-  assert.match(readFileSync(new URL("../ui/app/s-prefs.js", import.meta.url), "utf8"), /A network of people's own computers running AI models for each other\./);
-  assert.ok(text.includes("a network of people's own computers running AI models for each other"));
+  assert.match(readFileSync(new URL("../ui/app/s-prefs.js", import.meta.url), "utf8"), /A network of people's own devices running AI models for each other\./);
+  assert.ok(text.includes("a network of people's own devices running AI models for each other"));
   assert.ok([...text].length + 1 <= 280);
 });
 

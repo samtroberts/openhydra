@@ -223,7 +223,7 @@ export const pngDeps = {
 const LOG = "[card picture]";
 function failed(stage, why) {
   try { console.warn(`${LOG} ${stage}: ${why && why.message ? why.message : String(why)}`); } catch { /* no console */ }
-  return Object.assign(new String("The picture couldn't be drawn on this computer."), { stage });
+  return Object.assign(new String("The picture couldn't be drawn on this device."), { stage });
 }
 const toB64 = (bytes) => { let s = ""; const a = new Uint8Array(bytes); for (let i = 0; i < a.length; i += 0x8000) s += String.fromCharCode(...a.subarray(i, i + 0x8000)); return btoa(s); };
 const assets = { fonts: null, watermark: null };

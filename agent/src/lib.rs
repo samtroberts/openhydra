@@ -185,6 +185,8 @@ pub use openhydra_network::card::{
 };
 /// The source-link grammar, for the desktop (network-crate-free).
 pub use openhydra_network::source_link;
+/// The log filter that keeps warnings and the hole-punch outcome lines (the desktop app's quiet helpers).
+pub use openhydra_network::punch::QUIET_FILTER as PUNCH_QUIET_LOG_FILTER;
 /// A card's signed preview summary (the website's link previews), for the desktop.
 pub use openhydra_network::card_summary;
 /// A node identity (the desktop's tests sign holder cards with one).

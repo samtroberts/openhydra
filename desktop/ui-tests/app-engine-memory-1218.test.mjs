@@ -61,16 +61,16 @@ const said = (c) => (/data-engmem="[^"]*">([^<]*)</.exec(c) || [])[1] || "";
 
 test("Exo across several devices: how many, their memory together, and that fits don't describe its models", async () => {
   const c = card(await engines(MAC8, { exo: mem({ devices: [MINI, STUDIO] }) }, { other: { exo: ["mlx-community/Llama-3.3-70B-4bit"] } }), "exo");
-  assert.equal(said(c), "Exo reports 2 devices with 256 GB of memory together. Its models run on more than this computer, so “fits this computer” doesn't describe them.");
+  assert.equal(said(c), "Exo reports 2 devices with 256 GB of memory together. Its models run on more than this device, so “fits this device” doesn't describe them.");
 });
 
 test("Exo on one device with more memory than this computer, or another Apple chip: that it isn't this computer", async () => {
   let c = card(await engines(MAC8, { exo: mem({ devices: [STUDIO] }) }), "exo");
-  assert.equal(said(c), "Exo reports a device with 192 GB of memory (Apple M3 Ultra). That isn't this computer, so “fits this computer” doesn't describe its models.");
+  assert.equal(said(c), "Exo reports a device with 192 GB of memory (Apple M3 Ultra). That isn't this device, so “fits this device” doesn't describe its models.");
   c = card(await engines(MAC8, { exo: mem({ devices: [{ ram_bytes: 8 * GIB, chip: "Apple M4" }] }) }), "exo");
-  assert.equal(said(c), "Exo reports a device with 8 GB of memory (Apple M4). That isn't this computer, so “fits this computer” doesn't describe its models.");
+  assert.equal(said(c), "Exo reports a device with 8 GB of memory (Apple M4). That isn't this device, so “fits this device” doesn't describe its models.");
   c = card(await engines(MAC8, { exo: mem({ devices: [{ ram_bytes: 0, chip: "Apple M2 Max" }] }) }), "exo");
-  assert.equal(said(c), "Exo reports a device with an Apple M2 Max chip. That isn't this computer, so “fits this computer” doesn't describe its models.");
+  assert.equal(said(c), "Exo reports a device with an Apple M2 Max chip. That isn't this device, so “fits this device” doesn't describe its models.");
 });
 
 test("Exo on this computer, or with less memory, or close enough: nothing", async () => {
@@ -87,7 +87,7 @@ test("Exo on this computer, or with less memory, or close enough: nothing", asyn
 
 test("Exo with a device whose memory isn't readable: the devices, no total", async () => {
   const c = card(await engines(MAC8, { exo: mem({ devices: [MINI, { ram_bytes: 0, chip: "" }, STUDIO] }) }), "exo");
-  assert.equal(said(c), "Exo reports 3 devices. Its models run on more than this computer, so “fits this computer” doesn't describe them.");
+  assert.equal(said(c), "Exo reports 3 devices. Its models run on more than this device, so “fits this device” doesn't describe them.");
 });
 
 test("when this computer's hardware isn't known: only several devices is said", async () => {
@@ -100,14 +100,14 @@ test("when this computer's hardware isn't known: only several devices is said", 
 
 test("ComfyUI with more memory than this computer: what it has, and that it runs on other hardware", async () => {
   let c = card(await engines(LINUX32, { comfyui: mem({ ram_bytes: 64 * GIB, cards: [{ kind: "cuda", vram_bytes: 24 * GIB }] }) }), "comfyui");
-  assert.equal(said(c), "ComfyUI reports 64 GB of memory and a graphics card with 24 GB. It runs on other hardware, so “fits this computer” doesn't describe its models.");
+  assert.equal(said(c), "ComfyUI reports 64 GB of memory and a graphics card with 24 GB. It runs on other hardware, so “fits this device” doesn't describe its models.");
   c = card(await engines(LINUX32, { comfyui: mem({ ram_bytes: 256 * GIB, cards: [{ kind: "cuda", vram_bytes: 80 * GIB }, { kind: "cuda", vram_bytes: 80 * GIB }] }) }), "comfyui");
-  assert.equal(said(c), "ComfyUI reports 256 GB of memory and 2 graphics cards with 160 GB together. It runs on other hardware, so “fits this computer” doesn't describe its models.");
+  assert.equal(said(c), "ComfyUI reports 256 GB of memory and 2 graphics cards with 160 GB together. It runs on other hardware, so “fits this device” doesn't describe its models.");
 });
 
 test("ComfyUI reporting a graphics card on a Mac: a Mac has none, so it is other hardware", async () => {
   const c = card(await engines(MAC8, { comfyui: mem({ ram_bytes: 8 * GIB, cards: [{ kind: "cuda", vram_bytes: 24 * GIB }] }) }), "comfyui");
-  assert.equal(said(c), "ComfyUI reports 8 GB of memory and a graphics card with 24 GB. It runs on other hardware, so “fits this computer” doesn't describe its models.");
+  assert.equal(said(c), "ComfyUI reports 8 GB of memory and a graphics card with 24 GB. It runs on other hardware, so “fits this device” doesn't describe its models.");
 });
 
 test("ComfyUI on this computer, in a container with less memory, or on Apple's GPU: nothing", async () => {
@@ -163,7 +163,7 @@ test("on the Engines screen: an engine on other hardware's models are judged by 
   const sizes = { comfyui: { "sdxl.safetensors": 6 * GIB } };
   // This 8 GB Mac: a 6 GB model is a tight fit here.
   let c = card(await engines(MAC8, { comfyui: mem({ ram_bytes: 8 * GIB }) }, { other: { comfyui: ["sdxl.safetensors"] }, sizes }), "comfyui");
-  assert.match(c, /title="An estimate from the model's size and this computer's memory\.">Tight fit</);
+  assert.match(c, /title="An estimate from the model's size and this device's memory\.">Tight fit</);
   // The same model on a ComfyUI with a 24 GB card elsewhere: by its card.
   c = card(await engines(MAC8, { comfyui: mem({ ram_bytes: 64 * GIB, cards: [{ kind: "cuda", vram_bytes: 24 * GIB }] }) }, { other: { comfyui: ["sdxl.safetensors"] }, sizes }), "comfyui");
   assert.match(c, /title="An estimate from the model's size and the memory ComfyUI reports\.">Runs well</);
@@ -179,7 +179,7 @@ test("Exo across devices: its models' fit isn't shown (it splits a model across 
   assert.doesNotMatch(c, /Runs well|Tight fit|Too large/);
   // On this computer (nothing said): this computer's fit, as before.
   const here = card(await engines(MAC8, { exo: mem({ devices: [{ ram_bytes: 8 * GIB, chip: "Apple M1" }] }) }, { other: { exo: ["m/big"] }, sizes: { exo: { "m/big": 40 * GIB } } }), "exo");
-  assert.match(here, /this computer's memory\.">Too large</);
+  assert.match(here, /this device's memory\.">Too large</);
 });
 
 test("fit.js: fitOfEngine is this computer's fit unless the engine is clearly elsewhere", async () => {
@@ -211,7 +211,7 @@ test("in Share models: the fit of an engine's model is judged the same way", asy
   assert.ok(row, "the model is on Share models");
   assert.match(row, /the memory ComfyUI reports\.">Runs well</);
   row = await shareRow(mem({ ram_bytes: 8 * GIB }));
-  assert.match(row, /this computer's memory\.">Tight fit</);
+  assert.match(row, /this device's memory\.">Tight fit</);
 });
 
 // ── the stand-in says what the backend says ──

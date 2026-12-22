@@ -221,16 +221,60 @@ pub fn build_tcp_transport(
     keypair: &identity::Keypair,
 ) -> std::io::Result<libp2p::core::transport::Boxed<(libp2p::PeerId, libp2p::core::muxing::StreamMuxerBox)>>
 {
+    build_tcp_transport_noting(keypair, None, None)
+}
+
+/// [`build_tcp_transport`], noting each outgoing connection's local and remote socket in `book`
+/// (hole-punch plan work item A): libp2p-tcp re-dials from a new port without saying so when the
+/// listening port's pair is busy (Linux), so the dial options don't tell which socket a
+/// connection really left from; the socket itself does. With `guard` (work item D), libp2p-tcp runs
+/// under the TCP guard ([`crate::tcp_guard`]): punch dials leave from the listening port only, and
+/// every address pair of the listening port is followed. Without it, as before.
+pub fn build_tcp_transport_noting(
+    keypair: &identity::Keypair,
+    book: Option<Arc<crate::own_addrs::OwnAddrs>>,
+    guard: Option<Arc<crate::tcp_guard::TcpGuard>>,
+) -> std::io::Result<libp2p::core::transport::Boxed<(libp2p::PeerId, libp2p::core::muxing::StreamMuxerBox)>>
+{
     use libp2p::core::transport::timeout::{TransportTimeout, TransportTimeoutError};
-    let tcp = TransportTimeout::with_outgoing_timeout(tcp::tokio::Transport::new(tcp::Config::default().nodelay(true)), TCP_CONNECT_TIMEOUT)
-        // The connect timing out is a plain `TimedOut`, like the OS's own: see `dial_means_unreachable`.
-        .map_err(|e| match e {
-            TransportTimeoutError::Timeout => std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP connect timed out"),
-            TransportTimeoutError::TimerError(e) | TransportTimeoutError::Other(e) => e,
-        });
+    // The connect timing out is a plain `TimedOut`, like the OS's own: see `dial_means_unreachable`.
+    let timeout_error = |e: TransportTimeoutError<std::io::Error>| match e {
+        TransportTimeoutError::Timeout => std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP connect timed out"),
+        TransportTimeoutError::TimerError(e) | TransportTimeoutError::Other(e) => e,
+    };
+    let tcp = tcp::tokio::Transport::new(tcp::Config::default().nodelay(true));
+    match guard {
+        None => finish_tcp_transport(TransportTimeout::with_outgoing_timeout(tcp, TCP_CONNECT_TIMEOUT).map_err(timeout_error).boxed(), keypair, book),
+        Some(g) => finish_tcp_transport(
+            TransportTimeout::with_outgoing_timeout(crate::tcp_guard::PairGuard::new(tcp, g), TCP_CONNECT_TIMEOUT).map_err(timeout_error).boxed(),
+            keypair,
+            book,
+        ),
+    }
+}
+
+/// The TCP transport's layers above the TCP connect: the socket note, the private-network key, Noise,
+/// Yamux.
+fn finish_tcp_transport<S>(
+    tcp: libp2p::core::transport::Boxed<S>,
+    keypair: &identity::Keypair,
+    book: Option<Arc<crate::own_addrs::OwnAddrs>>,
+) -> std::io::Result<libp2p::core::transport::Boxed<(libp2p::PeerId, libp2p::core::muxing::StreamMuxerBox)>>
+where
+    S: crate::tcp_guard::TcpSockets + futures::AsyncRead + futures::AsyncWrite + Unpin + Send + 'static,
+{
     let tcp_transport = tcp
         // On a private network, the key wraps the connection before anything else is said.
-        .and_then(|socket, _| private_network_stream(socket))
+        .and_then(move |socket: S, endpoint: libp2p::core::ConnectedPoint| {
+            if let Some(book) = &book {
+                if endpoint.is_dialer() {
+                    if let Ok((local, remote)) = socket.sockets() {
+                        book.note_tcp_socket(local, remote);
+                    }
+                }
+            }
+            private_network_stream(socket)
+        })
         .map_err(|e| e.into_inner())
         .upgrade(libp2p::core::upgrade::Version::V1Lazy)
         .authenticate(noise::Config::new(keypair).expect("noise config"))

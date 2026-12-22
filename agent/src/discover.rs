@@ -1595,10 +1595,16 @@ mod tests {
         assert!(r.d.model("unsloth/Qwen4-35B-A3B-GGUF", false, false).pipeline.is_none(), "not asked with Hugging Face off");
         assert_eq!(r.d.kind("unsloth/Qwen4-35B-A3B-GGUF").unwrap().pipeline.as_deref(), Some("image-text-to-text"));
         assert!(r.asked().is_empty());
-        // An hour later it is asked again.
-        r.d.popular.lock().unwrap().get_mut(&()).unwrap().0 -= POPULAR_KEEP;
-        r.d.popular();
-        assert_eq!(r.asked().len(), 1);
+        // An hour later it is asked again. (Windows counts `Instant` from start-up and panics on a
+        // time before that, so on a machine started under an hour ago this step cannot be staged.)
+        let an_hour_before = { let m = r.d.popular.lock().unwrap(); m.get(&()).unwrap().0.checked_sub(POPULAR_KEEP) };
+        if let Some(at) = an_hour_before {
+            r.d.popular.lock().unwrap().get_mut(&()).unwrap().0 = at;
+            r.d.popular();
+            assert_eq!(r.asked().len(), 1);
+        } else {
+            eprintln!("skipped the hour-later step: this machine's clock started under an hour ago");
+        }
         // Switched to a private deployment: nothing shown, nothing asked.
         r.public.store(false, Ordering::SeqCst);
         assert_eq!(r.d.popular(), HfFound { state: Answer::PrivateDeployment, rows: vec![] });

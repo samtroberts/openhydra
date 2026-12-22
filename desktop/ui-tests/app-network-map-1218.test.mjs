@@ -49,8 +49,8 @@ test("you: by the address a server sees when none is confirmed, said as about an
     await setup({ noConfirmedAddr: true });
     const health = await page("health"), map = mapPanel(health);
     assert.match(health, /External address<\/dt><dd class="mono"><span class="dim">None confirmed</, "the confirmed-address line is unchanged");
-    assert.match(map, /<g class="nm-you"><title>You: about [^<]+, by the address a server this computer is connected to sees it at\. That isn't a confirmed address<\/title>/);
-    assert.match(map, /You: about [^.]+, by the address a server this computer is connected to sees it at\. That isn't a confirmed address\./, "the same in the words under the map");
+    assert.match(map, /<g class="nm-you"><title>You: about [^<]+, by the address a server this device is connected to sees it at\. That isn't a confirmed address<\/title>/);
+    assert.match(map, /You: about [^.]+, by the address a server this device is connected to sees it at\. That isn't a confirmed address\./, "the same in the words under the map");
     assert.doesNotMatch(health, /49\.36\.1\.2/, "the observed address is never shown, anywhere on the screen");
     assert.equal(netMod.mapNow().me.from, "observed");
   } finally { await reset(); }
@@ -61,7 +61,7 @@ test("you: a confirmed public address still wins over what the servers see", asy
     // The confirmed one (49.…) and the observed one (16.…) are in different countries in the stand-in.
     await setup({ observed: { ip: "16.1.1.1", servers: 3, peers: 4 } });
     const map = mapPanel(await page("health"));
-    assert.match(map, /<title>You: about Austin, United States, by this computer's confirmed public address<\/title>/);
+    assert.match(map, /<title>You: about Austin, United States, by this device's confirmed public address<\/title>/);
     assert.doesNotMatch(map, /<title>You: about Bengaluru/, "the observed place isn't used");
     assert.equal(netMod.mapNow().me.from, "confirmed");
   } finally { await reset(); }
@@ -72,11 +72,11 @@ test("you: one computer's word alone isn't used; two agreeing are; none is nothi
     await setup({ noConfirmedAddr: true, observed: { ip: "16.1.1.1", servers: 0, peers: 1 } });
     let map = mapPanel(await page("health"));
     assert.doesNotMatch(map, /class="nm-you"/, "one peer's claim places nothing");
-    assert.match(map, /You aren't placed: this computer has no confirmed public address, and no server has said where it sees it\./);
+    assert.match(map, /You aren't placed: this device has no confirmed public address, and no server has said where it sees it\./);
     assert.equal(netMod.mapNow().me, null);
     await setup({ noConfirmedAddr: true, observed: { ip: "16.1.1.1", servers: 0, peers: 2 } });
     map = mapPanel(await page("health"));
-    assert.match(map, /<title>You: about Bengaluru, India, by the address 2 connected computers agree they see it at\. That isn't a confirmed address<\/title>/);
+    assert.match(map, /<title>You: about Bengaluru, India, by the address 2 connected peers agree they see it at\. That isn't a confirmed address<\/title>/);
     await setup({ noConfirmedAddr: true, observed: null });
     map = mapPanel(await page("health"));
     assert.doesNotMatch(map, /class="nm-you"/, "nothing to go by: no place, as before");
@@ -102,7 +102,7 @@ test("a built-in server is infrastructure: never a peer or counted as one, also 
       assert.match(row[0], /<span class="pill" title="One of OpenHydra's own servers, built into the app">OpenHydra<\/span>/);
       assert.match(row[0], /Connected/);
       const map = mapPanel(health);
-      assert.match(map, /<g class="nm-server"><title>[^<]*: an OpenHydra server(; \d+ computers? through this relay)?<\/title><rect /, "on the map as a server, a diamond");
+      assert.match(map, /<g class="nm-server"><title>[^<]*: an OpenHydra server(; \d+ peers? through this relay)?<\/title><rect /, "on the map as a server, a diamond");
       assert.match(map, /fill="var\(--c3\)"/, "in the servers' colour");
       assert.match(map, /servers? shown as (a diamond|diamonds): OpenHydra's own and your bootstrap servers\./);
       assert.match(map, /<span class="row nw tight"><svg[^>]*><rect[^>]*fill="var\(--c3\)"\/><\/svg>servers<\/span>/, "the legend says so");
@@ -132,7 +132,7 @@ test("a computer reached through a relay is shown at its relay, never at a place
     await setup();
     const peers = await page("peers");
     const row = new RegExp(`<tr><td class="mono" title="${RELAYED}">[\\s\\S]*?</tr>`).exec(peers)[0];
-    assert.match(row, /<span title="Reached through the relay 12D3KooWEL, which is about in Austin, United States\. This computer's own address isn't visible, so where it is isn't known\.">Through a relay in Austin, United States<\/span>/);
+    assert.match(row, /<span title="Reached through the relay 12D3KooWEL, which is about in Austin, United States\. This peer's own address isn't visible, so where it is isn't known\.">Through a relay in Austin, United States<\/span>/);
     assert.doesNotMatch(row, /About: /, "no place of its own");
     const m = netMod.mapNow();
     const relayMark = m.spots.find((s) => s.kind === "server" && s.labels.includes("Austin, United States"));
@@ -142,8 +142,8 @@ test("a computer reached through a relay is shown at its relay, never at a place
     assert.equal(viaTotal, relayed, "every relayed computer is at a relay");
     assert.equal(m.spots.filter((s) => s.kind === "peer").reduce((a, s) => a + s.peers, 0), m.placed, "and none at a computer's mark of its own");
     const map = mapPanel(await page("health"));
-    assert.match(map, /<title>Austin, United States: an OpenHydra server; \d+ computers? through this relay<\/title>/);
-    assert.match(map, /\d+ computers are reached through relays, and shown at them: \d+ in Austin, United States, \d+ in /);
+    assert.match(map, /<title>Austin, United States: an OpenHydra server; \d+ peers? through this relay<\/title>/);
+    assert.match(map, /\d+ peers are reached through relays, and shown at them: \d+ in Austin, United States, \d+ in /);
   } finally { await reset(); }
 });
 
@@ -153,12 +153,12 @@ test("a relayed computer whose relay isn't placed, or isn't named, has no place 
     st.snap.network.peers = st.snap.network.peers.map((p) => (p.peer_id === RELAYED ? { ...p, relayed_via: ["12D3KooWUnknownRelay"] } : p));
     let peers = await page("peers");
     let row = new RegExp(`<tr><td class="mono" title="${RELAYED}">[\\s\\S]*?</tr>`).exec(peers)[0];
-    assert.match(row, /<span class="dim" title="Reached through the relay 12D3…nRelay, whose place isn't known; this computer's own address isn't visible">Through a relay<\/span>/);
+    assert.match(row, /<span class="dim" title="Reached through the relay 12D3…nRelay, whose place isn't known; this peer's own address isn't visible">Through a relay<\/span>/);
     assert.match(mapPanel(await page("health")), /1 more is reached through a relay whose place isn't known, so it isn't shown/);
     await setup({ relayVia: false });
     peers = await page("peers");
     row = new RegExp(`<tr><td class="mono" title="${RELAYED}">[\\s\\S]*?</tr>`).exec(peers)[0];
-    assert.match(row, /title="Reached through a relay, so its address isn't visible to this computer">—</, "an older status: as before");
+    assert.match(row, /title="Reached through a relay, so its address isn't visible to this device">—</, "an older status: as before");
   } finally { await reset(); }
 });
 
@@ -171,7 +171,7 @@ test("lines go from you only: solid to direct connections, dotted to a relay; no
     assert.ok(solid >= 2 && dotted >= 1, `solid ${solid}, dotted ${dotted}`);
     assert.ok(map.indexOf('class="nm-lines"') < map.indexOf('class="nm-peer"') && map.indexOf('class="nm-lines"') < map.indexOf('class="nm-you"'), "under the marks");
     assert.match(map, /<g class="nm-lines" aria-hidden="true">/);
-    assert.match(map, /Lines from you: solid for a direct connection, dotted to the relay for computers reached through one\. Only this computer's own connections are known, so they make a star around you, not a map of the whole network\./);
+    assert.match(map, /Lines from you: solid for a direct connection, dotted to the relay for peers reached through one\. Only this device's own connections are known, so they make a star around you, not a map of the whole network\./);
     assert.match(map, /direct<\/span><span class="row nw tight">[\s\S]*?through a relay<\/span><span class="dim">your own connections only<\/span>/, "the legend says it is a star");
     const m = netMod.mapNow();
     for (const l of m.lines) assert.ok(l.kind === "direct" ? l.to.peers + l.to.servers > 0 : l.to.via > 0, "each line says what is there");
@@ -224,15 +224,15 @@ test("under the map: a few words; the full account only behind About this map", 
   await setup({ noConfirmedAddr: true });
   const short = mapPanel(await briefPage("health"));
   const line = (short.match(/<div class="row sm sub nm-brief"><span class="grow">([^<]*)<\/span>/) || [])[1] || "";
-  assert.match(line, /^(\d+ computers?( and \d+ servers?)?|\d+ servers?) on the map( · \d+ [a-z' ]+)* · You: about [^·]+\.$/, line);
+  assert.match(line, /^(\d+ peers?( and \d+ servers?)?|\d+ servers?) on the map( · \d+ [a-z' ]+)* · You: about [^·]+\.$/, line);
   assert.ok(line.length <= 140, `${line.length}: ${line}`);
   assert.match(short, /data-act="toggle" data-arg="mapAbout" aria-expanded="false">About this map/);
   const under = short.slice(short.indexOf("</svg>"));   // the words under the map (the "you" mark keeps its own tooltip)
-  for (const long of [/That isn't a confirmed address/, /star around you/, /Worked out on this computer/, /shown as diamonds/]) assert.doesNotMatch(under, long);
+  for (const long of [/That isn't a confirmed address/, /star around you/, /Worked out on this device/, /shown as diamonds/]) assert.doesNotMatch(under, long);
   assert.match(short, /IP geolocation by DB-IP/, "the list's credit stays in view");
   const open = mapPanel(await page("health"));
   assert.match(open, /aria-expanded="true">About this map/);
-  assert.match(open, /<p class="sm sub nm-about">[^<]*That isn't a confirmed address[^<]*star around you[^<]*Worked out on this computer; it is about right, not exact, and no address is sent anywhere\.<\/p>/);
+  assert.match(open, /<p class="sm sub nm-about">[^<]*That isn't a confirmed address[^<]*star around you[^<]*Worked out on this device; it is about right, not exact, and no address is sent anywhere\.<\/p>/);
   // Not on the network, and nobody to place: still one short line.
   await setup({ noConfirmedAddr: true, observed: null });
   assert.match(mapPanel(await briefPage("health")), /nm-brief"><span class="grow">[^<]*You aren't placed\.<\/span>/);
@@ -243,7 +243,7 @@ test("the map has the page's width: then the servers, then This computer; the ad
   await setup({ netcup: true });
   const h = await briefPage("health");
   const at = (s) => h.indexOf(s);
-  assert.ok(at("<h3>Where the network is</h3>") > 0 && at("<h3>Where the network is</h3>") < at("Bootstrap and relay servers") && at("Bootstrap and relay servers") < at("<h3>This computer</h3>"), "map, servers, this computer");
+  assert.ok(at("<h3>Where the network is</h3>") > 0 && at("<h3>Where the network is</h3>") < at("Bootstrap and relay servers") && at("Bootstrap and relay servers") < at("<h3>This device</h3>"), "map, servers, this computer");
   assert.ok(at('<div class="split aside-col">') > at("Bootstrap and relay servers"), "the map and the servers aren't in the two-column part");
   assert.match(h, /<dt>Listening on<\/dt><dd><button class="lnk nm-more" data-act="toggle" data-arg="netListen" aria-expanded="false">\d+ address(es)?/);
   assert.doesNotMatch(h, /nm-listen/, "no address until asked");

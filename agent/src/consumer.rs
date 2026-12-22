@@ -794,9 +794,9 @@ fn answer_receipt_outcome(
     }
     match outcome {
         Ok(receipt) => ("co_signed", None, credits(receipt.payload.credit_tier.unwrap_or(own_tier))),
-        Err(ReceiptFailure::Failed(e)) => ("not_co_signed", Some(format!("The computer that answered didn't sign it: {}", e.message())), None),
-        Err(ReceiptFailure::Behind(_)) => ("not_co_signed", Some("The computer that answered holds a later receipt, and this one couldn't be added to it.".into()), None),
-        Err(ReceiptFailure::PaidBehind(_)) => ("not_co_signed", Some("The computer that answered treated it as a paid receipt.".into()), None),
+        Err(ReceiptFailure::Failed(e)) => ("not_co_signed", Some(format!("The peer that answered didn't sign it: {}", e.message())), None),
+        Err(ReceiptFailure::Behind(_)) => ("not_co_signed", Some("The peer that answered holds a later receipt, and this one couldn't be added to it.".into()), None),
+        Err(ReceiptFailure::PaidBehind(_)) => ("not_co_signed", Some("The peer that answered treated it as a paid receipt.".into()), None),
     }
 }
 
@@ -851,7 +851,7 @@ fn drop_avoided(peers: &mut Vec<DiscoveredPeer>, avoid: &std::collections::HashS
 /// Every provider found for `model` is one the request asked not to use. Worded with "no provider"
 /// so the gateway reports it as `no_provider` (503).
 pub fn avoided_all_error(model: &str) -> AdapterError {
-    AdapterError::Route(format!("no provider of '{model}' other than the computer this request avoids is available right now"))
+    AdapterError::Route(format!("no provider of '{model}' other than the peer this request avoids is available right now"))
 }
 const REPLAY_TTL_MS: u64 = 60 * 60 * 1000;
 /// A replayable serve's prompt is at most this many bytes (larger ones are left alone).
@@ -1200,7 +1200,7 @@ fn card_unavailable(
             CardFallback::Never => format!("{model}: {what}. {others} the same version, but falling back is off for this model."),
             _ => format!(
                 "{model}: {what}. {others} the same version: send `x-openhydra-fallback: same-version` (or say yes in the app) \
-                 to use one. Another provider is another machine, which can read your prompt."
+                 to use one. Another provider is another peer, which can read your prompt."
             ),
         }
     };
@@ -1253,13 +1253,13 @@ fn holder_card_unavailable(model: &str, reason: &str, err: &AdapterError, provid
     let mut e = card_unavailable(model, true, reason, err, providers, 0, crate::cards::CardFallback::Never, false);
     if let AdapterError::CardUnavailable(c) = &mut e {
         let what = match reason {
-            "overloaded" => "the card's computer is busy (it turned the request away)",
-            "closed" | "not_sharing" => "the card's computer isn't taking requests with this card (it may have been cancelled, or the model is paused or not shared right now)",
-            "refused" => "the card's computer refused the request",
+            "overloaded" => "the card's peer is busy (it turned the request away)",
+            "closed" | "not_sharing" => "the card's peer isn't taking requests with this card (it may have been cancelled, or the model is paused or not shared right now)",
+            "refused" => "the card's peer refused the request",
             "expired" => "the card has expired; ask the person who sent it for a new one",
-            _ => "the card's computer is offline (it couldn't be reached)",
+            _ => "the card's peer is offline (it couldn't be reached)",
         };
-        c.message = format!("{model}: {what}. A card that works as a key is used only with its own computer, so nothing else was tried.");
+        c.message = format!("{model}: {what}. A card that works as a key is used only with its own peer, so nothing else was tried.");
     }
     e
 }
@@ -6487,14 +6487,14 @@ impl ConsumerNode {
             Ok(b) if b.len() == 32 => b,
             _ => {
                 // legacy / unkeyed provider — nothing to settle against
-                tell("not_co_signed", Some("The computer that answered has no key to sign receipts with."));
+                tell("not_co_signed", Some("The peer that answered has no key to sign receipts with."));
                 return;
             }
         };
         let consumer_pub = match self.net.public_key_bytes() {
             Ok(b) => b,
             Err(_) => {
-                tell("not_co_signed", Some("This computer couldn't sign the receipt."));
+                tell("not_co_signed", Some("This device couldn't sign the receipt."));
                 return;
             }
         };
@@ -6630,7 +6630,7 @@ impl ConsumerNode {
                 }
                 Err(e) => {
                     tracing::warn!(provider = %job.ledger_peer, tokens = job.tokens, error = %e, "receipt not signed");
-                    self.answer_receipt_failed(&job, "This computer couldn't sign the receipt.");
+                    self.answer_receipt_failed(&job, "This device couldn't sign the receipt.");
                 }
             }
         }
@@ -11204,7 +11204,7 @@ mod tests {
         let e = drop_avoided(&mut only, &avoid, "m").expect("nobody else");
         assert!(only.is_empty());
         assert_eq!(crate::gateway::error_class(&e).1, "no_provider");
-        assert!(e.to_string().contains("other than the computer this request avoids"));
+        assert!(e.to_string().contains("other than the peer this request avoids"));
         let mut none: Vec<DiscoveredPeer> = vec![];
         assert!(drop_avoided(&mut none, &avoid, "m").is_none(), "nobody found at all is the usual path");
     }
@@ -11550,14 +11550,14 @@ mod tests {
         let price = crate::prices::Price { in_micros: 100_000, out_micros: 400_000 };
         let serves: std::collections::BTreeSet<String> = ["m".to_string()].into();
         let answer = serde_json::json!({ "quotes": {
-            "m": crate::prices::payment_required("p", "m", price, None, None),
-            "not-served": crate::prices::payment_required("p", "not-served", price, None, None),
+            "m": crate::prices::payment_required("p", "m", price, None),
+            "not-served": crate::prices::payment_required("p", "not-served", price, None),
         } });
         let got = read_price_answer(answer.to_string().as_bytes(), &serves);
         assert_eq!(got.keys().collect::<Vec<_>>(), vec!["m"]);
         assert_eq!(got["m"].price, price);
         // A quote filed under another model's name isn't taken for it.
-        let swapped = serde_json::json!({ "quotes": { "m": crate::prices::payment_required("p", "other", price, None, None) } });
+        let swapped = serde_json::json!({ "quotes": { "m": crate::prices::payment_required("p", "other", price, None) } });
         assert!(read_price_answer(swapped.to_string().as_bytes(), &serves).is_empty());
         for junk in [&b""[..], b"\x03unknown method", b"[]", b"{\"quotes\": 5}", b"{\"quotes\": {\"m\": \"free\"}}"] {
             assert!(read_price_answer(junk, &serves).is_empty(), "{junk:?}");

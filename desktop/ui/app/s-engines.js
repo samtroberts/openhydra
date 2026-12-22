@@ -14,7 +14,7 @@ import { emit } from "../bus.js";
 import { fmtGB } from "../format.js";
 import { displayModelName } from "../models.js";
 import { S, UI, defaults, render, toast, errorToast, failToast, isCancelled } from "./core.js";
-import { mname, ic, pill, tech, fld, setrow, note, code, swAct, segAct, planned, plannedInline, plannedScreen, plannedTag, plural, mlogo } from "./kit.js";
+import { mname, ic, pill, tech, fld, setrow, note, moreLine, moreP, code, swAct, segAct, planned, plannedInline, plannedScreen, plannedTag, plural, mlogo, hidePlanned } from "./kit.js";
 import { boot, refreshState, refreshEngines } from "./live.js";
 import { budget, fitOf, fitPill, engineFitPill, elsewhere, engineMemory, sizeOfModel } from "./fit.js";
 import { sizeWords, ownRun, offeredNow } from "./s-discover.js";
@@ -104,7 +104,7 @@ function canRun() {
 function hardware() {
   const s = boot.system;
   const sys = s ? [s.os, s.arch].filter(Boolean).join(" · ") : "";
-  const line = !s ? (state ? "This computer's hardware couldn't be read" : "Detecting hardware…") : hwLine(s) || sys;
+  const line = !s ? (state ? "This device's hardware couldn't be read" : "Detecting hardware…") : hwLine(s) || sys;
   const can = canRun();
   return html`<div class="panel pad row wide">${ic("cpu", "lg")}<div class="grow"><b>${line}</b>${can ? html`<div class="sm sub">${can}</div>` : ""}</div>${sys ? tech(html`<span class="sm mono dim">${sys}</span>`) : ""}</div>`;
 }
@@ -147,13 +147,13 @@ export function memoryWords(e, ms) {
     const chip = devs.length === 1 && devs[0].chip ? String(devs[0].chip) : "";
     if (devs.length > 1) out.push(all ? `${n} reports ${devs.length} devices with ${fmtGB(total)} of memory together.` : `${n} reports ${devs.length} devices.`);
     else out.push(total ? `${n} reports a device with ${fmtGB(total)} of memory${chip ? ` (${chip})` : ""}.` : `${n} reports a device with an ${chip} chip.`);
-    out.push(devs.length > 1 ? `Its models run on more than this computer, so “fits this computer” doesn't describe them.` : `That isn't this computer, so “fits this computer” doesn't describe its models.`);
+    out.push(devs.length > 1 ? `Its models run on more than this device, so “fits this device” doesn't describe them.` : `That isn't this device, so “fits this device” doesn't describe its models.`);
   } else if (why) {
     const cards = Array.isArray(m.cards) ? m.cards : [], vram = cards.reduce((a, c) => a + (+c.vram_bytes || 0), 0);
     const cw = !cards.length ? "" : cards.length === 1 ? `a graphics card with ${fmtGB(vram)}` : `${cards.length} graphics cards with ${fmtGB(vram)} together`;
     const has = [+m.ram_bytes > 0 ? `${fmtGB(m.ram_bytes)} of memory` : "", cw].filter(Boolean).join(" and ");
     out.push(`${n} reports ${has}.`);
-    out.push(`It runs on other hardware, so “fits this computer” doesn't describe its models.`);
+    out.push(`It runs on other hardware, so “fits this device” doesn't describe its models.`);
   }
   // Ollama: only its listed models (the backend names no other).
   const ids = new Set(ms.map((x) => x.id));
@@ -190,7 +190,7 @@ function engineCard(e, d, c) {
   const hint = svc ? html`<span class="sm sub">${svc.text}</span>${svc.command ? html`<span class="sm sub">Start the service with this command. ${e.n} shows as running once it answers.</span>${code(svc.command, true)}` : ""}`
     : st === "installed" && !e.auto && e.how ? (plans[e.id]?.start_command ? html`<span class="sm sub">It is installed as a Docker image and needs a model to start. Download the model in Models › Discover, put its Hugging Face name in place of &lt;hf-model&gt;, and run this. It shows as running once it answers.</span>${code(plans[e.id].start_command, true)}`
       : html`<span class="sm sub">${e.why}</span>${code(e.how, true)}`) : "";
-  const comfy = e.id === "comfyui" && st !== "none" ? html`<span class="sm sub">The app finds its Stable Diffusion checkpoints as image models. Workflow files, for other images, audio and video, need the command line for now.</span>` : "";
+  const comfy = e.id === "comfyui" && st !== "none" ? html`<div class="sm sub">${moreLine("engines.comfy-note", "The app finds its Stable Diffusion checkpoints as image models.", "Workflow files, for other images, audio and video, need the command line for now.", "ComfyUI's models")}</div>` : "";
   // The one Discover started: it ends with the app, and is stopped here too.
   const mine = e.id === "llama.cpp" ? ownRun() : null;
   const started = mine ? html`<span class="sm sub">${mine.state === "starting" ? `Starting ${mine.model}…` : mine.state === "finishing" ? `Giving ${mine.answers} answer${mine.answers === 1 ? "" : "s"} to others; it stops after that.` : mine.state === "stopping" ? "Stopping…" : `Started from Discover. It runs until you stop it or quit OpenHydra.${offeredNow(mine.model) ? " Stopping it ends the sharing first." : ""}`}</span>` : "";
@@ -214,7 +214,7 @@ function engineCard(e, d, c) {
 // command line does, on Apple silicon: --engine-kind mlx-swift), so the whole card is the design.
 function builtinCard() {
   const mac = boot.system ? boot.system.os === "macos" : S.os === "mac";
-  const d = mac ? "OpenHydra’s own engine for Apple silicon Macs. Not in the app yet: today it is a separate build, started from the command line with a model folder."
+  const d = mac ? "OpenHydra’s own engine for Apple silicon Macs. Not in the app yet: it is currently a separate build, started from the command line with a model folder."
     : "OpenHydra’s own engine. Not in the app yet: on Apple silicon Macs it is a separate build, started from the command line; for Windows and Linux it is planned.";
   return planned(html`<div class="panel pad col"><div class="row nw"><span class="mlogo" style="background:var(--brand);color:var(--brand-ink)">OH</span><div class="col tight grow" style="gap:0"><b>Built-in engine</b></div></div><span class="sm sub">${d}</span>
     <div class="row tight sm">${pill(mac ? "Apple MLX" : "mistral.rs", mac ? "br" : "")}<span class="sub">one answer at a time</span></div>
@@ -233,15 +233,15 @@ UI.screens.engines = () => {
   const c = cfg(), kind = c.engine_kind || "auto", ep = (c.engine_endpoint || "").trim();
   const det = Object.fromEntries(engines.map((e) => [e.label, e]));
   // An engine the backend found that isn't in the list above still gets a card.
-  const others = engines.filter((e) => !known(e.label)).map((e) => ({ id: e.label, n: e.label, l: String(e.label).slice(0, 2).toUpperCase(), d: "An engine OpenHydra found answering on this computer." }));
+  const others = engines.filter((e) => !known(e.label)).map((e) => ({ id: e.label, n: e.label, l: String(e.label).slice(0, 2).toUpperCase(), d: "An engine OpenHydra found answering on this device." }));
   const cards = [...CATALOG, ...others].map((e) => engineCard(e, det[e.id], c));
   cards.splice(1, 0, builtinCard());
-  const only = kind === "auto" ? "" : note("info", "info", html`<b>Sharing uses ${KIND_NAME[kind] || kind} only</b>${ep ? html`, at <span class="mono">${ep}</span>` : ""}. Models of the other engines found here aren't shared while this is set.`, html`<button class="btn sm out" data-act="engineAuto">Use every engine found</button>`);
-  return html`<div class="pg"><div class="ph"><div><h2>Engines</h2><p>Apps on this computer that run models. OpenHydra shares what they run; it does not replace them.</p></div><span class="grow"></span><button class="btn sm out" data-act="engineRescan" ${S.engScan ? html`disabled` : ""}>${ic("redo")}Rescan</button></div>
+  const only = kind === "auto" ? "" : note("info", "info", html`<b>Sharing uses ${KIND_NAME[kind] || kind} only</b>${ep ? html`, at <span class="mono">${ep}</span>` : ""}.`, html`<button class="btn sm out" data-act="engineAuto">Use every engine found</button>`, "Models of the other engines found here aren't shared while this is set.", "engines.only-note");
+  return html`<div class="pg"><div class="ph"><div><h2>Engines</h2>${moreP("engines.intro", "Apps on this device that run models.", "OpenHydra shares what they run; it does not replace them.", { name: "the Engines screen" })}</div><span class="grow"></span><button class="btn sm out" data-act="engineRescan" ${S.engScan ? html`disabled` : ""}>${ic("redo")}Rescan</button></div>
     ${only}${hardware()}
     <div class="gauto engrid">${cards}${customCard(c)}</div>
-    <div class="g2"><div class="panel pad col"><h3>Adding models</h3><span class="sm sub">Download models with your engine: for example the command below, or LM Studio's model search. They appear in Share models, where you choose which to share.</span>${code("ollama pull qwen2.5:7b", true)}<button class="btn sm out" style="align-self:flex-start" data-act="modal" data-arg="enginemodels|ollama">Models that fit this computer${plannedTag()}</button></div>
-    <div class="panel pad col">${planned(html`<div class="col tight"><h3>Also looked for</h3><span class="sm sub">Other engines OpenHydra will detect: Unsloth, Lemonade, Jan, GPT4All, LocalAI. None found on this computer.</span></div>`, "Detecting these engines is planned")}${setrow("Start engines automatically when needed", "Ollama or LM Studio, when sharing starts and no engine is answering.", swAct(!!c.engine_autostart, "engineAutostart", "", "Start engines automatically when needed", !state?.settings))}</div></div></div>`;
+    <div class="g2"><div class="panel pad col"><h3>Adding models</h3>${moreP("engines.adding-models", "Download models with your engine: for example the command below, or LM Studio's model search.", "They appear in Share models, where you choose which to share.", { cls: "sm sub", name: "adding models" })}${code("ollama pull qwen2.5:7b", true)}${hidePlanned() ? "" : html`<button class="btn sm out" style="align-self:flex-start" data-act="modal" data-arg="enginemodels|ollama">Models that fit this device${plannedTag()}</button>`}</div>
+    <div class="panel pad col">${planned(html`<div class="col tight"><h3>Also looked for</h3><span class="sm sub">Other engines OpenHydra will detect: Unsloth, Lemonade, Jan, GPT4All, LocalAI. None found on this device.</span></div>`, "Detecting these engines is planned")}${setrow("Start the engine if it is not running", "Starts Ollama or LM Studio when sharing starts and no engine is answering.", swAct(!!c.engine_autostart, "engineAutostart", "", "Start the engine if it is not running", !state?.settings))}</div></div></div>`;
 };
 
 // ── installing an engine ──
@@ -332,7 +332,7 @@ UI.modals.engineinstall = (arg) => {
       ${p.cli_available ? fld("Kind", segAct("inst.cli", i.cli ? "cli" : "app", "engineInstallKind", [["app", "Desktop app"], ["cli", "Headless CLI"]])) : ""}
       ${p.verified ? "" : note("warn", "warn", "This installer has not been verified on your system yet. It may take a few minutes and could fail.")}
       ${p.first_model ? setrow("Also download a first model", html`${p.first_model.name}, ${sizeWords(p.first_model.bytes)}, from Ollama's library.${findable(e.id) ? " Or choose one later in Models › Discover." : ""} ${fitPill(fitOf(p.first_model.bytes))}`, swAct(!!i.model, "engineFirstModel", "", "Also download a first model")) : ""}
-      <p class="sm sub">You are asked once more before anything is downloaded. It is fetched from its official source and installed on this computer.</p>`;
+      <p class="sm sub">You are asked once more before anything is downloaded. It is fetched from its official source and installed on this device.</p>`;
     f = ready ? html`<button class="btn sm gh" data-act="close">Cancel</button><span class="grow"></span>${site}<button class="btn sm pri" data-act="engineInstallGo">Install ${e.n}${i.cli ? " · CLI" : ""}</button>`
       : html`<span class="grow"></span>${p && !p.already_installed ? site : ""}${closeBtn(p && p.already_installed ? "OK" : "Close")}`;
   } else if (i.stage === "run") {
@@ -353,10 +353,11 @@ UI.modals.engineinstall = (arg) => {
 
 // ── models that fit (planned: the design, with example values) ──
 const FIT_EXAMPLES = [["qwen3:8b", 5.2, "well", 6, "Apache-2.0", true], ["gemma3:4b", 3.3, "well", 9, "Gemma", true], ["phi-4:14b", 9.1, "tight", 3, "MIT", true], ["llama3.2:3b", 2.0, "well", 4, "Llama 3.2", false], ["mistral-small:24b", 14, "large", 2, "Apache-2.0", false], ["sd-1.5", 4.3, "well", 3, "OpenRAIL-M", false]];
+UI.planned.modals.add("enginemodels");
 UI.modals.enginemodels = (id) => ({
-  t: "Models that fit this computer", w: "wide",
-  b: plannedScreen(html`<p class="sub">Chosen for 16 GB of memory. Sizes and licences are read from the publisher's page.</p><div class="tw"><table><thead><tr><th>Model</th><th class="n">Download</th><th>Fit</th><th class="n">Computers serving it</th><th>Licence</th><th></th></tr></thead><tbody>${FIT_EXAMPLES.map((r) => html`<tr><td class="mname">${r[0]}</td><td class="n">${r[1]} GB</td><td>${fitPill(r[2])}</td><td class="n">${r[3]}</td><td class="sm">${r[4]}</td><td class="act">${r[5] ? pill("On this computer", "ok") : html`<button class="btn sm out" ${r[2] === "large" ? html`disabled` : ""}>Download</button>`}</td></tr>`)}</tbody></table></div>${id === "builtin" ? note("info", "shieldc", "Models for the built-in engine come from a short, checked list, so the app can prove which one ran.") : ""}`,
-    "Choosing models that fit this computer, and downloading one with a click, isn't built yet. What you see is the design, with example values."),
+  t: "Models that fit this device", w: "wide",
+  b: plannedScreen(html`<p class="sub">Chosen for 16 GB of memory. Sizes and licences are read from the publisher's page.</p><div class="tw"><table><thead><tr><th>Model</th><th class="n">Download</th><th>Fit</th><th class="n">Peers serving it</th><th>Licence</th><th></th></tr></thead><tbody>${FIT_EXAMPLES.map((r) => html`<tr><td class="mname">${r[0]}</td><td class="n">${r[1]} GB</td><td>${fitPill(r[2])}</td><td class="n">${r[3]}</td><td class="sm">${r[4]}</td><td class="act">${r[5] ? pill("On this device", "ok") : html`<button class="btn sm out" ${r[2] === "large" ? html`disabled` : ""}>Download</button>`}</td></tr>`)}</tbody></table></div>${id === "builtin" ? note("info", "shieldc", "Models for the built-in engine come from a short, checked list, so the app can prove which one ran.") : ""}`,
+    "Choosing models that fit this device, and downloading one with a click, isn't built yet. The values shown are examples."),
   f: html`<span class="grow"></span><button class="btn sm pri" data-act="close">Done</button>`,
 });
 
@@ -375,13 +376,13 @@ UI.modals.enginecustom = () => {
   const kinds = html`<select class="sel" id="i-custKind" data-bind="custKind" data-live aria-label="Kind">${KINDS.map(([v, l]) => (v === kind ? html`<option value="${v}" selected>${l}</option>` : html`<option value="${v}">${l}</option>`))}</select>`;
   return {
     t: "Add an OpenAI-compatible server",
-    b: html`${fld("Address", address, help)}${S.custErr ? note("warn", "warn", S.custErr) : ""}${fld("Kind", kinds)}<p class="sm sub">Sharing then uses this server only, in place of the engines found on this computer. You are asked to confirm, because the requests your computer serves are sent to it. It applies the next time sharing starts.</p>`,
+    b: html`${fld("Address", address, help)}${S.custErr ? note("warn", "warn", S.custErr) : ""}${fld("Kind", kinds)}<p class="sm sub">Sharing then uses this server only, in place of the engines found on this device. You are asked to confirm, because the requests your device serves are sent to it. It applies the next time sharing starts.</p>`,
     f: html`<button class="btn sm gh" data-act="close">Cancel</button>${saved ? html`<button class="btn sm gh" data-act="engineAuto">Use every engine found</button>` : ""}<span class="grow"></span><button class="btn sm pri" data-act="engineCustomSave">${saved ? "Save" : "Add"}</button>`,
   };
 };
 
 // What the backend accepts as an engine's address: http(s), with no user name or password in it.
-const BAD_ADDRESS = "That isn't an address this computer can use. Type one that starts with http:// or https://, such as http://127.0.0.1:8000, with no user name or password in it.";
+const BAD_ADDRESS = "That isn't an address this device can use. Type one that starts with http:// or https://, such as http://127.0.0.1:8000, with no user name or password in it.";
 function addressOk(v) {
   let u;
   try { u = new URL(v); } catch { return false; }

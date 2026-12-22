@@ -281,8 +281,8 @@ mod tests {
 
             match block_on(&mut copy_future) {
                 Ok(()) => {
-                    assert_eq!(copy_future.src.into_inner().write, b);
-                    assert_eq!(copy_future.dst.into_inner().write, a);
+                    assert_eq!(copy_future.src.get_ref().write, b);
+                    assert_eq!(copy_future.dst.get_ref().write, a);
                 }
                 Err(error) => {
                     assert_eq!(error.kind(), ErrorKind::Other);

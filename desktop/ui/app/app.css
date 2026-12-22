@@ -392,8 +392,6 @@ td.act{text-align:right;white-space:nowrap}
 .att{display:flex;gap:6px;flex-wrap:wrap;padding:2px 4px 6px}
 .att span{display:inline-flex;gap:6px;align-items:center;background:var(--sunk);border:1px solid var(--line);border-radius:8px;padding:3px 8px;font-size:12px}
 .modes{display:flex;gap:6px;flex-wrap:wrap;justify-content:center}
-.privacy{font-size:12.5px;color:var(--ink2);max-width:66ch;text-align:center;display:flex;gap:7px;align-items:flex-start;justify-content:center}
-.privacy svg{margin-top:2px;color:var(--ink3)}
 .doors{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;width:min(820px,100%);margin-top:auto}
 .door{border:1px solid var(--line);background:var(--surface);border-radius:12px;padding:11px 12px;text-align:left;display:grid;grid-template-columns:auto 1fr;gap:1px 10px;align-items:center}
 .door:hover{border-color:var(--line2);background:var(--hover)}
@@ -705,3 +703,11 @@ body{background:var(--win);overflow:hidden}
 /* A settings row's warning and state lines keep their colour against the row's grey line. */
 .setrow .sl>.said.warn{color:var(--warn)}
 .setrow .sl>.said.bad{color:var(--bad)}
+/* progressive disclosure on the screens (kit.js moreP / moreNote, 20 Dec 2026): the same button and panel as a settings row */
+.morenote{margin-top:6px;font-size:12.5px}
+.morenote .setfull{margin-top:4px}
+.empty .setfull{text-align:left;align-self:center}
+.note .nb .setfull{margin-top:4px}
+/* a note under a table inside a panel: the panel's own padding and a rule above it */
+.listnote{padding:4px 16px 10px;border-top:1px solid var(--line)}
+.listnote>.morenote{margin-top:4px}

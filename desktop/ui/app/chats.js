@@ -14,7 +14,7 @@ import { state, snap, engines, sessions, sessionOrder, curChat, deviceName, used
 import { netModels, displayModelName, remoteProviders, localSharedModels } from "../models.js";
 import { AUTO_MODEL, pickerSelection, looksLikeAuto } from "../picker.js";
 import { splitThink } from "../text.js";
-import { fallbackToSend, shouldOfferFallback, fellBackNote } from "../cardfallback.js";
+import { fallbackToSend, shouldOfferFallback, fellBackNote, REASON } from "../cardfallback.js";
 import { rttSamples, tpsSamples, pushSample } from "../telemetry.js";
 import { trustByPeerModel, repKey } from "../econ.js";
 import { S, UI, defaults, go, run, render, toast, failToast, confirmAsk, openByApp, dropByApp } from "./core.js";
@@ -334,7 +334,7 @@ async function completeChat(args, view, slow) {
 }
 
 // ── a card's computer couldn't answer: ask before another one gets the question ──
-export const CARD_REASON = { offline: "is offline", overloaded: "is busy", refused: "refused the request", not_sharing: "isn't sharing this model now" };
+export const CARD_REASON = REASON;
 function askFallback(model, details) {
   return new Promise((res) => {
     S.fbRemember = false;
@@ -366,9 +366,9 @@ export function explain(e, { secs, model, declined, elsewhere }) {
   const es = String(e), name = displayModelName(model), d = e?.details;
   const again = ["Try again", "retrySame"], best = ["Use Best available", "retryBest"];
   // "Ask another computer" found no computer but this one.
-  if (elsewhere && /other than the computer this request avoids/.test(es)) return { title: `No other computer offers ${name} right now.`, body: "The question wasn't sent anywhere.", raw: es, acts: [again] };
+  if (elsewhere && /other than the (computer|peer) this request avoids/.test(es)) return { title: `No other peer offers ${name} right now.`, body: "The question wasn't sent anywhere.", raw: es, acts: [again] };
   // "On another computer" found none other than the one that answered before.
-  if (/other than the computer this request avoids/.test(es)) return { title: `No other computer is sharing ${name} right now.`, body: "The computer that answered before is the only one. Try again on it, or choose another model.", raw: es, acts: [again] };
+  if (/other than the (computer|peer) this request avoids/.test(es)) return { title: `No other peer is sharing ${name} right now.`, body: "The peer that answered before is the only one. Try again on it, or choose another model.", raw: es, acts: [again] };
   // A card's provider that couldn't serve: the gateway's own sentence (written for people), never
   // reworded by the patterns below, which its text could otherwise steer. Sorted by its fields only.
   if (d) {
@@ -379,24 +379,24 @@ export function explain(e, { secs, model, declined, elsewhere }) {
     }
     const why = CARD_REASON[d.reason] || "couldn't serve it";
     const raw = `card_provider_unavailable · private: ${d.private === true} · reason: ${d.reason} · others of the same version: ${Number(d.alternatives) || 0} · fallback: ${d.fallback}`;
-    if (declined) return { title: `${name}: the computer from your card ${why}.`, body: "Not sent to another computer.", raw, acts: [again] };
+    if (declined) return { title: `${name}: the peer from your card ${why}.`, body: "Not sent to another peer.", raw, acts: [again] };
     if (d.private === true) {
       return d.reason === "offline"
-        ? { title: "Your private group's computer is offline.", body: `${es} It was not sent anywhere else.`, raw, acts: [again, ["Open Private groups", "goGroups"]] }
+        ? { title: "Your private group's peer is offline.", body: `${es} It was not sent anywhere else.`, raw, acts: [again, ["Open Private groups", "goGroups"]] }
         : { title: es, body: "This model stays inside its private group, so it was not sent anywhere else.", raw, acts: [again, ["Open Private groups", "goGroups"]] };
     }
     return { title: es, body: "", raw, acts: [again] };
   }
   // A gateway error reply arrives as "gateway <status> <type>: <message>"; anything else is ours.
   const gw = /^gateway (\d{3}) ([a-z_]*): ([\s\S]*)$/.exec(es);
-  if (/is verified at A\d/.test(es)) return { title: "No computer meets your “Only use trusted computers” setting yet.", body: "Lower it in Settings (it applies when the local API restarts), or keep using the network so computers build a track record with you. It can't be lowered for one chat.", raw: es, acts: [["Open the setting", "goTrust"], again] };
-  if (/upstream_overloaded|server_overloaded/.test(es)) return { title: "The computers sharing this model are all busy.", body: model === AUTO_MODEL ? "Try again in a moment." : "Try again in a moment, or let Best available pick another model.", raw: es, acts: model === AUTO_MODEL ? [again] : [again, best] };
-  if (/504|timeout|timed out/i.test(es)) return { title: "The computer answering didn't respond in time.", body: `It waited ${secs} s and no reply came. A model that was asleep can be slow the first time; a second try is usually quicker.`, raw: es, acts: [again], later: "Try another computer" };
+  if (/is verified at A\d/.test(es)) return { title: "No peer meets your “Only use trusted peers” setting yet.", body: "Lower it in Settings (it applies when the local API restarts), or keep using the network so peers build a track record with you. It can't be lowered for one chat.", raw: es, acts: [["Open the setting", "goTrust"], again] };
+  if (/upstream_overloaded|server_overloaded/.test(es)) return { title: "The peers sharing this model are all busy.", body: model === AUTO_MODEL ? "Try again in a moment." : "Try again in a moment, or let Best available pick another model.", raw: es, acts: model === AUTO_MODEL ? [again] : [again, best] };
+  if (/504|timeout|timed out/i.test(es)) return { title: "The peer answering didn't respond in time.", body: `It waited ${secs} s and no reply came. A model that was asleep can be slow the first time; a second try is usually quicker.`, raw: es, acts: [again], later: "Try another peer" };
   // Best available trusts no computer yet (none of this computer's, a card's, or one that answered
   // well before). Trying again fails the same way: the error offers the listed models instead
   // (s-chat.js draws one button per model), and keeps the gateway's words under "Show details".
-  if (gw && gw[2] === "no_provider" && model === AUTO_MODEL) return { title: "Best available has no computer to use yet.", body: "Best available only uses computers it has had a good answer from before, and it has none yet. Choose a model to ask the same question.", raw: es, acts: [again], pickModel: true };
-  if (gw && gw[2] === "no_provider" && model !== AUTO_MODEL) return { title: `No computer is sharing ${name} right now.`, body: "You can use the best model that is available, or try again in a minute.", raw: es, acts: [best, again] };
+  if (gw && gw[2] === "no_provider" && model === AUTO_MODEL) return { title: "Best available has no peer to use yet.", body: "Best available only uses peers it has had a good answer from before, and it has none yet. Choose a model to ask the same question.", raw: es, acts: [again], pickModel: true };
+  if (gw && gw[2] === "no_provider" && model !== AUTO_MODEL) return { title: `No peer is sharing ${name} right now.`, body: "You can use the best model that is available, or try again in a minute.", raw: es, acts: [best, again] };
   // Nobody could reach the computer, or the relays turned the dials away (live test 10 Dec): the
   // gateway's sentence, and its code under the details; a card that works as a key is never offered
   // another computer.
@@ -406,7 +406,7 @@ export function explain(e, { secs, model, declined, elsewhere }) {
   }
   // This conversation is held to this computer, which doesn't serve the model now (18 Dec 2026): the
   // gateway's sentence; another computer only when the person chooses it, told what that means.
-  if (gw && gw[2] === "not_here") return { title: gw[3], body: `“Ask another computer” sends this question, and the conversation before it, to a computer on the network that offers ${name}. Its owner can read them.`, raw: es, acts: [again, ["Ask another computer", "askElsewhere"]] };
+  if (gw && gw[2] === "not_here") return { title: gw[3], body: `“Ask another peer” sends this question, and the conversation before it, to a peer that offers ${name}. Its owner can read them.`, raw: es, acts: [again, ["Ask another peer", "askElsewhere"]] };
   if (gw && /length limit exceeded/i.test(gw[3])) return { title: "That message is too large to send.", body: "The limit is 2 MB including attachments. Remove a file or shorten the text.", raw: es, acts: [] };
   if (gw) return { title: gw[3], body: "", raw: es, acts: [again] };   // the gateway's own words (a refusal, a bad request)
   if (/control character|expected value|invalid|parse|json/i.test(es)) return { title: "The reply couldn't be read.", body: "Some reasoning models send raw formatting that breaks reading. Try again, or turn off thinking on the provider (for example, add /no_think to your question).", raw: es, acts: [again] };
@@ -542,7 +542,7 @@ async function sendOne(text, fresh, opts) {
           chat.live = null; render();
           if (await askFallback(model, e.details)) {
             fallback = "same-version";
-            Object.assign(view, { started: false, slow: false, text: "", reasoning: "", note: "Asking another computer of the same version…" });
+            Object.assign(view, { started: false, slow: false, text: "", reasoning: "", note: "Asking another peer of the same version…" });
             chat.live = view; S._toBottom = true; render();
             watchReconnect(view, model);
             continue;
@@ -783,7 +783,7 @@ Object.assign(UI.acts, {
     return run(n.act, n.arg);
   },
   // Settings › Help and about: what was put away comes back.
-  nudgesAgain: () => { nudgesAgain(); S.offer = true; toast("Suggestions will show again under answers from other computers."); },
+  nudgesAgain: () => { nudgesAgain(); S.offer = true; toast("Suggestions will show again under answers from other peers."); },
 });
 
 // The chat's model picker and its kinds (s-chat.js) are the person choosing a model: the chat isn't

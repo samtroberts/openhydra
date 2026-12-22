@@ -1272,6 +1272,8 @@ pub fn groups_with_peer(dir: &Path, libp2p_peer_id: &str) -> Result<Vec<GroupInC
 
 /// Create a new swarm: generate a group keypair, persist an OWNER record (0600), return its view.
 pub fn create_swarm(dir: &Path, label: &str, now_ms: u64) -> Result<SwarmView, String> {
+    // The same rule as a rename: a name of up to 64 characters on one line.
+    let label = checked_swarm_label(label)?;
     let (public, secret) = generate_group_keypair_hex().map_err(|e| e.to_string())?;
     let mut record = SwarmRecord::new(public, label.to_string(), SwarmRole::Owner, now_ms);
     record.group_secret_key = Some(secret);
@@ -1517,12 +1519,13 @@ fn rotate_root_in(rec: &mut SwarmRecord, now_ms: u64) -> Result<String, String> 
     Ok(new_pub)
 }
 
-/// The longest name a swarm may be given.
+/// The longest name a swarm may be given (made or renamed).
 pub const MAX_SWARM_LABEL_CHARS: usize = 64;
 
-/// Rename a swarm on this node. The name is this node's own label for it (an owner's is what its
-/// later invites carry); nothing signed changes, and other members keep the name they have.
-pub fn rename_swarm(dir: &Path, swarm_public_key: &str, label: &str) -> Result<(), String> {
+/// A swarm's name as given, trimmed, when it may be used: not empty, at most
+/// [`MAX_SWARM_LABEL_CHARS`] characters, and no line breaks or control characters. The one rule
+/// for making a swarm and renaming it.
+pub fn checked_swarm_label(label: &str) -> Result<&str, String> {
     let label = label.trim();
     if label.is_empty() {
         return Err("give the group a name".into());
@@ -1533,6 +1536,13 @@ pub fn rename_swarm(dir: &Path, swarm_public_key: &str, label: &str) -> Result<(
     if label.chars().any(char::is_control) {
         return Err("a group's name can't hold line breaks or control characters".into());
     }
+    Ok(label)
+}
+
+/// Rename a swarm on this node. The name is this node's own label for it (an owner's is what its
+/// later invites carry); nothing signed changes, and other members keep the name they have.
+pub fn rename_swarm(dir: &Path, swarm_public_key: &str, label: &str) -> Result<(), String> {
+    let label = checked_swarm_label(label)?;
     let _lock = SwarmsLock::acquire(dir)?;
     let mut rec = read_swarm(dir, swarm_public_key)?.ok_or_else(|| format!("no swarm {swarm_public_key} on this node"))?;
     if rec.label != label {
@@ -1971,7 +1981,7 @@ pub fn accept_pass_bundle(dir: &Path, bundle: &str, identity_for: impl Fn(&str) 
         let id = Identity::load_or_create(&path).map_err(|e| format!("load identity: {e}"))?;
         let ours = keypair_public_hex(&id.keypair).map_err(|e| e.to_string())?;
         if !c.member_public_key.eq_ignore_ascii_case(&ours) {
-            return Err(format!("the {} pass isn't for this computer's key", p.role));
+            return Err(format!("the {} pass isn't for this device's key", p.role));
         }
         ready.push((path, code.1));
     }
@@ -3157,7 +3167,7 @@ pub fn import_backup(dir: &Path, text: &str, passphrase: &str, lost_machine: boo
     }
     let _lock = SwarmsLock::acquire(dir)?;
     if read_swarm(dir, &rec.swarm_public_key)?.is_some() {
-        return Err("this swarm is already on this machine".into());
+        return Err("this swarm is already on this device".into());
     }
     rec.restore_revoke = if lost_machine {
         [&rec.credential, &rec.provide_credential, &rec.control_credential].into_iter().flatten().map(|c| c.member_public_key.to_ascii_lowercase()).collect()
@@ -4005,7 +4015,7 @@ pub fn note_publish_problem(dir: &Path, swarm_public_key: &str, problem: Option<
 pub const JOIN_INVITE_EXPIRED: &str = "this invite has expired; ask the owner for a new one";
 pub const JOIN_TOO_OLD: &str = "open the invite again to join: this request was made by an older OpenHydra";
 /// Third review (M3): a join refused for a reason that fixes itself (still asking, not ended).
-pub const JOIN_CLOCK_OFF: &str = "this computer's clock is more than 5 minutes off the owner's; check this computer's clock";
+pub const JOIN_CLOCK_OFF: &str = "this device's clock is more than 5 minutes off the owner's; check this device's clock";
 pub const JOIN_OWNER_FULL: &str = "the owner has too many requests waiting; asking again later";
 /// The prefix of the owner's refusal of a join.
 pub const JOIN_REFUSED_PREFIX: &str = "refused: ";
@@ -5899,6 +5909,11 @@ mod tests {
         }
         assert_eq!(read_swarm(owner.path(), &swarm).unwrap().unwrap().label, "Roberts family", "a refused name changes nothing");
         assert!(rename_swarm(owner.path(), "no-such-swarm", "x").is_err());
+        // Making a group follows the same rule as renaming one.
+        for bad in ["", "   ", "two\nlines", &"x".repeat(MAX_SWARM_LABEL_CHARS + 1)] {
+            assert!(create_swarm(owner.path(), bad, 1_000).is_err(), "{bad:?}");
+        }
+        assert_eq!(create_swarm(owner.path(), &format!("  {}  ", "y".repeat(MAX_SWARM_LABEL_CHARS)), 1_000).unwrap().label, "y".repeat(MAX_SWARM_LABEL_CHARS));
         let t = now_unix_ms();
         let user = an_identity();
         approve_member(owner.path(), &swarm, &build_enrollment_request(&user, &swarm, "laptop", t).unwrap().magnet, "laptop", 3600, t).unwrap();

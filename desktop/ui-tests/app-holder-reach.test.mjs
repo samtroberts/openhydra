@@ -16,7 +16,7 @@ const { emit } = await import("../ui/bus.js");
 const { call } = await import("../ui/bridge.js");
 const mk = globalThis.window.__ohMock;
 const OWN = "5a1f".repeat(16), NG = "0".repeat(64);
-mk.swarms = [{ swarm_public_key: OWN, fingerprint: "5A1F", label: "Roberts family", role: "owner", created_at: 0, members: [], member_count: 0, pending: [], catalogue: [], catalogue_version: 0, proposed_models: [], advertised: [] }];
+mk.swarms = [{ swarm_public_key: OWN, fingerprint: "5A1F", label: "Family", role: "owner", created_at: 0, members: [], member_count: 0, pending: [], catalogue: [], catalogue_version: 0, proposed_models: [], advertised: [] }];
 for (const f of UI.boot || []) await f();
 await call("start_gateway");
 const reread = async () => { await live.refreshState(); await live.refreshEngines(); await live.refreshPolicy(); await live.refreshStatus(); };
@@ -37,8 +37,8 @@ test("one wording for every reach: card holders is its own case, never a private
   assert.equal(h.row, "shared with card holders only");
   assert.equal(h.note, "You are sharing it with people who hold a card. It isn't listed on the network.");
   const hg = reach.reachText("holder", [OWN]);
-  assert.equal(hg.now, "Shared with people who hold a card and your group Roberts family now.");
-  assert.equal(hg.row, "shared with card holders and your group Roberts family");
+  assert.equal(hg.now, "Shared with people who hold a card and your group Family now.");
+  assert.equal(hg.row, "shared with card holders and your group Family");
   for (const t of [h, hg]) for (const v of Object.values(t)) assert.doesNotMatch(String(v), /private group|groups only|^Private$/, "never worded as a private group");
   assert.deepEqual(reach.groupsIn({ swarms: { [M]: [NG] } }, M), [], "the 'no group' mark is never a group");
   assert.equal(reach.reachText("private", []).now, "Shared with a private group now.");
@@ -57,7 +57,7 @@ test("card maker step 1: a card-holders-only model shows 'Card holders only' and
   await policy("holder", [NG, OWN]);
   S.modal = { name: "cardnew" }; UI.modals.cardnew(); await wait(20);   // opened again: reads the policy
   const b2 = plain(str(UI.modals.cardnew().b));
-  assert.match(b2, /Shared with people who hold a card and your group Roberts family now\./);
+  assert.match(b2, /Shared with people who hold a card and your group Family now\./);
   S.modal = null;
 });
 
@@ -66,7 +66,7 @@ test("Model details: this computer's row says card holders, not 'your groups onl
   S.screen = "models";
   UI.drawers.model(M); await wait(20);
   const d = plain(str(UI.drawers.model(M).b));
-  assert.match(d, /<b style="font-weight:500">This computer<\/b><div class="xs dim">shared with card holders only/);
+  assert.match(d, /<b style="font-weight:500">This device<\/b><div class="xs dim">shared with card holders only/);
   assert.match(d, /You are sharing it with people who hold a card\. It isn't listed on the network\./);
   assert.doesNotMatch(d, /groups only/);
 });
@@ -83,12 +83,12 @@ test("Share models: the row says Card holders, and 'and a group' when it is also
 });
 
 test("Model details' heading: 'has' and 'shares' for one, 'have' and 'share' for several", async () => {
-  await policy("holder", [NG]);   // on this computer, not announced: 1 computer has it, 0 share it now
+  await policy("holder", [NG]);   // on this computer, not announced: 1 peer has it, 0 share it now
   S.screen = "models";
   UI.drawers.model(M); await wait(20);
   const d = plain(str(UI.drawers.model(M).b));
   const h = (d.match(/<h4 class="grow">([^<]*)<\/h4>/) || [])[1] || "";
-  assert.match(h, /^\d+ computers? (has|have) it · \d+ shares? it now$|^\d+ computers? shares? it$/, h);
+  assert.match(h, /^\d+ peers? (has|have) it · \d+ shares? it now$|^\d+ peers? shares? it$/, h);
   for (const [n, verb] of [...h.matchAll(/(\d+) computers? (has|have)/g)].map((x) => [+x[1], x[2]])) assert.equal(verb, n === 1 ? "has" : "have", h);
   for (const [n, verb] of [...h.matchAll(/(\d+) (?:computers? )?(shares|share) it/g)].map((x) => [+x[1], x[2]])) assert.equal(verb, n === 1 ? "shares" : "share", h);
   const src = (await import("node:fs")).readFileSync(new URL("../ui/app/s-models.js", import.meta.url), "utf8");
@@ -122,7 +122,7 @@ test("private deployment: 'everyone' is worded as everyone on your private netwo
     let b = plain(str(UI.modals.cardnew().b));
     assert.match(b, /<span class="pill ">Private network<\/span><\/span><small>Shared with everyone on your private network now\.<\/small>/);
     S.cw.step = 2; b = plain(str(UI.modals.cardnew().b));
-    assert.match(b, /<b>Everyone on your private network<\/b><small>Listed on your private network only: every computer on it can find and use it, with or without your card\. It isn't OpenHydra's public network\.<\/small>/);
+    assert.match(b, /<b>Everyone on your private network<\/b><small>Listed on your private network only: every peer on it can find and use it, with or without your card\. It isn't OpenHydra's public network\.<\/small>/);
     assert.doesNotMatch(b, /Everyone on OpenHydra/);
     // Share models: the row, the menu and the Share flow.
     S.modal = null; S.screen = "share"; S.shareTab = "models";
@@ -131,7 +131,7 @@ test("private deployment: 'everyone' is worded as everyone on your private netwo
     const pop = plain(str(UI.pops.reach(M)));
     assert.match(pop, /<b style="font-weight:500">Everyone on your private network<\/b><span class="xs dim">Listed on your private network only, not on OpenHydra's public network<\/span>/);
     S.sf = { step: 3, only: [M], pick: { [M]: true }, reach: "" }; S.modal = { name: "shareflow" };
-    assert.match(plain(str(UI.modals.shareflow().b)), /<b>Everyone on your private network<\/b><small>Only computers on your private network see it: it isn't OpenHydra's public network\./);
+    assert.match(plain(str(UI.modals.shareflow().b)), /<b>Everyone on your private network<\/b><small>Only peers on your private network see it: it isn't OpenHydra's public network\./);
     S.sf = { step: 4, only: [M], pick: { [M]: true }, reach: "public", hostOk: true };
     assert.match(plain(str(UI.modals.shareflow().b)), /will be shared with <b>everyone on your private network<\/b>/);
     S.modal = null;

@@ -23,4 +23,8 @@ export default defineConfig({
   },
   // Tauri injects TAURI_ENV_* at build time; expose them (plus the usual VITE_*) to the client.
   envPrefix: ["VITE_", "TAURI_ENV_"],
+  // OH_HIDE_PLANNED=1 builds the app without any of its parts marked "Planned" (ui/app/flags.js).
+  define: {
+    __OH_HIDE_PLANNED__: JSON.stringify(process.env.OH_HIDE_PLANNED === "1"),
+  },
 });

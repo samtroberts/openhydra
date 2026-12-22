@@ -233,23 +233,36 @@ fn a_peers_snapshot_is_unconfirmed_until_the_provider_is_reached() {
 
 /// Review 1 Dec: lookups for one model while one runs join it: twenty callers asking at once for a
 /// model nobody serves cost the bootstrap one lookup, not twenty (each discover sent its own).
+///
+/// 20 Dec (Linux): counted from the bootstrap's log, for this model only. The metrics' `lookups`
+/// also counts the node's clock check (a lookup of nothing, soon after its home connects), which the
+/// once-a-second metrics could miss in "before"; and the callers start together (a barrier): spawned
+/// one by one they reached the node over a few milliseconds, longer than a lookup on loopback takes.
 #[test]
 fn simultaneous_lookups_for_a_model_share_one_registry_query() {
     let dir = tempfile::tempdir().unwrap();
     let mport = free_port();
-    let (_boots, ids, ports) = bootstraps(dir.path(), 1, |_| vec!["--metrics-bind".into(), format!("127.0.0.1:{mport}")]);
+    let (boots, ids, ports) = bootstraps(dir.path(), 1, |_| vec!["--metrics-bind".into(), format!("127.0.0.1:{mport}")]);
     let consumer = std::sync::Arc::new(node(dir.path(), "consumer", vec![addr(ports[0], ids[0])], false));
     wait_for(30, "connected", || held(&consumer, &ids).0, |on| !on.is_empty());
-    let before = wait_for(10, "metrics", || metrics(mport), |m| !m.is_null())["lookups"].as_u64().unwrap();
+    let asked = || boots[0].as_ref().unwrap().log().lines().filter(|l| l.contains("C7 registry: answering query") && l.contains("model=nobody-serves-this ")).count();
+    assert_eq!(asked(), 0);
+    let start = std::sync::Arc::new(std::sync::Barrier::new(20));
     let threads: Vec<_> = (0..20)
         .map(|_| {
-            let c = consumer.clone();
-            std::thread::spawn(move || c.discover("nobody-serves-this").unwrap())
+            let (c, start) = (consumer.clone(), start.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                c.discover("nobody-serves-this").unwrap()
+            })
         })
         .collect();
     for t in threads {
         assert!(t.join().unwrap().is_empty());
     }
-    let after = wait_for(10, "the metrics caught up", || metrics(mport)["lookups"].as_u64().unwrap(), |n| *n > before);
-    assert!(after - before <= 2, "{} lookups for 20 simultaneous discovers", after - before);
+    // Every discover has been answered, so each lookup was answered (and logged) before it.
+    let n = asked();
+    assert!((1..=2).contains(&n), "{n} lookups for 20 simultaneous discovers");
+    // The metrics count them too.
+    wait_for(10, "the metrics caught up", || metrics(mport)["lookups"].as_u64().unwrap_or(0), |m| *m >= n as u64);
 }

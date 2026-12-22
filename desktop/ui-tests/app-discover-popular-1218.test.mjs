@@ -39,7 +39,7 @@ const log = (c) => mk.dcLog.filter((x) => x[0] === c);
 async function quiet() { for (let i = 0; i < 400 && !dc.discoverQuiet(); i++) await wait(2); await wait(5); }
 /** The tab drawn, and drawn again once what it asked for has answered. */
 async function open() { page(); await quiet(); return page(); }
-const names = () => [...page().matchAll(/<tr><td><span class="mname">([^<]*)/g)].map((m) => m[1]);
+const names = () => [...page().matchAll(/<tr><td>(?:(?!<\/td>).)*?<span class="mname">([^<]*)/g)].map((m) => m[1]);
 const row = (name) => page().split("<tr>").find((r) => r.includes(`<span class="mname">${name}</span>`)) || "";
 
 test("opening the tab with nothing typed asks Hugging Face once for its popular models, and shows them under a heading", async () => {
@@ -47,7 +47,7 @@ test("opening the tab with nothing typed asks Hugging Face once for its popular 
   const p = await open();
   assert.deepEqual(mk.dcLog[0], ["discover_popular", {}], "the list first");
   assert.deepEqual([...new Set(mk.dcLog.map((x) => x[0]))].sort(), ["discover_files", "discover_popular"], "to Hugging Face only: the list, then its models' sizes; nothing to Pirate Face");
-  assert.match(p, /<div class="dcpop"><h3>Popular on Hugging Face<\/h3><p class="sm sub">Most downloaded first\. Opening this tab asks huggingface\.co for this list and these models' sizes: it sees your IP address, no search words\.<\/p><\/div>/);
+  assert.match(p, /<div class="dcpop"><h3>Popular on Hugging Face<\/h3><p class="sm sub">Most downloaded first\. Opening this tab asks huggingface\.co for this list, these models' sizes and, with Model logos on, their makers' logos: it sees your IP address, no search words\.<\/p><\/div>/);
   assert.deepEqual(names().slice(0, 3), ["Qwen2.5-1.5B-Instruct-GGUF", "Qwen2.5-0.5B-Instruct-GGUF", "Qwen2.5-Coder-7B-Instruct-GGUF"]);
   assert.doesNotMatch(p, /Nothing is sent until you type/, "no longer true with Hugging Face on");
   // Drawn again, opened again: nothing more is asked (kept for the run).
@@ -70,7 +70,7 @@ test("the rows are a search's: engine marks, kinds, filters and sort; Pirate Fac
   assert.match(row("T-Decision-1-4B-GGUF"), />Decision model</);
   // Pirate Face's search didn't list these: the existing rule, a Check button (asks about that model only).
   assert.match(row("Qwen2.5-1.5B-Instruct-GGUF"), /<button class="btn sm out" data-act="dcCheck" data-arg="Qwen\/Qwen2\.5-1\.5B-Instruct-GGUF"[^>]*>Check<\/button>/);
-  assert.match(row("Qwen2.5-1.5B-Instruct-GGUF"), /data-act="dcOpen" data-arg="Qwen\/Qwen2\.5-1\.5B-Instruct-GGUF"[^>]*>Open</);
+  assert.match(row("Qwen2.5-1.5B-Instruct-GGUF"), /data-act="dcOpen" data-arg="Qwen\/Qwen2\.5-1\.5B-Instruct-GGUF"[^>]*>Details</);
   // Its size is read as a search's is, so the row says it and whether the model fits.
   assert.match(row("Qwen2.5-1.5B-Instruct-GGUF"), /<td class="n">1\.1 GB<\/td>/);
   assert.match(row("Qwen2.5-1.5B-Instruct-GGUF"), />Runs well<\/span>/);
@@ -78,7 +78,7 @@ test("the rows are a search's: engine marks, kinds, filters and sort; Pirate Fac
   UI.acts.dcEng("lm-studio");
   assert.ok(names().length > 0 && !names().includes("FLUX.2-klein-4B-GGUF"), "an image model runs on no engine");
   UI.acts.dcClear(); S.dc.fits = true;
-  assert.ok(!names().includes("T-Decision-1-4B-GGUF"), "Fits this computer leaves out models of another kind");
+  assert.ok(!names().includes("T-Decision-1-4B-GGUF"), "Fits this device leaves out models of another kind");
   S.dc.fits = false; S.dc.sort = "downloads";
   const dl = names(); assert.equal(dl[0], "Qwen2.5-1.5B-Instruct-GGUF");
   assert.equal(log("discover_popular").length, 1);
@@ -130,7 +130,7 @@ test("Hugging Face switched off: nothing is asked; the old empty state, reworded
   let p = await open();
   assert.deepEqual(log("discover_popular"), []);
   assert.doesNotMatch(p, /Popular on Hugging Face/);
-  assert.match(p, /<b>Search for a model<\/b><p>Try a name such as llama, gemma or qwen\. Nothing is sent until you type\. Popular models show here when Hugging Face is on\.<\/p>/);
+  assert.match(p, /<b>Search for a model<\/b><p>Try a name such as llama, gemma or qwen\. <button class="lnk setmore" id="mb-discover-search-empty"[\s\S]*?<div class="setfull" id="more-discover-search-empty" hidden>Nothing is sent until you type\. Popular models show here when Hugging Face is on\.<\/div>/);
   await UI.acts.dcSource("hf"); p = await open();
   assert.equal(log("discover_popular").length, 1);
   assert.match(p, /Popular on Hugging Face/);

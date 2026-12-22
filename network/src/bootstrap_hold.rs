@@ -448,17 +448,25 @@ impl BootstrapHold {
         Some(target)
     }
 
-    /// The bootstraps a node holds: its home, and for a sharing node the nearest `reserve_on` in
-    /// ranking order (its relay reservations), passing over those passed over now (a dead one
-    /// mustn't keep its place: the next nearest takes it).
-    pub fn held(&self, reserve_on: usize, now: Instant) -> Vec<PeerId> {
+    /// The bootstraps a node holds: its home, and for a sharing node `reserve_on` in all: first those
+    /// it has a relay reservation on (`reserved`, held or requested), then the nearest in ranking
+    /// order, passing over those passed over now (a dead one mustn't keep its place: the next
+    /// nearest takes it).
+    ///
+    /// The reservations come first (20 Dec): they go on the first bootstraps to connect, and a
+    /// re-measure reorders the ranking by ping round trip. Before, a bootstrap without a reservation
+    /// that pinged a little faster took the second place, the reserved one was kept anyway (needed),
+    /// and a provider held three of three.
+    pub fn held(&self, reserve_on: usize, reserved: &[PeerId], now: Instant) -> Vec<PeerId> {
         let mut out: Vec<PeerId> = self.home.into_iter().collect();
-        for (b, _) in &self.rank {
-            if out.len() >= reserve_on {
-                break;
-            }
-            if !out.contains(b) && !self.avoided(b, now) {
-                out.push(*b);
+        for pass_reserved in [true, false] {
+            for (b, _) in &self.rank {
+                if out.len() >= reserve_on {
+                    return out;
+                }
+                if (!pass_reserved || reserved.contains(b)) && !out.contains(b) && !self.avoided(b, now) {
+                    out.push(*b);
+                }
             }
         }
         out
@@ -540,8 +548,8 @@ mod tests {
         assert!(!h.connected(b[1], t0 + Duration::from_millis(200)));
         assert_eq!(h.home(), Some(b[2]));
         assert_eq!(h.ranked(), vec![b[2], b[0], b[1]]);
-        assert_eq!(h.held(1, t0), vec![b[2]]);
-        assert_eq!(h.held(2, t0), vec![b[2], b[0]], "a sharing node keeps the two nearest");
+        assert_eq!(h.held(1, &[], t0), vec![b[2]]);
+        assert_eq!(h.held(2, &[], t0), vec![b[2], b[0]], "a sharing node keeps the two nearest");
     }
 
     #[test]
@@ -589,7 +597,7 @@ mod tests {
         }
         let now = t0 + EXTRA_HOLD + Duration::from_secs(1);
         let up: Vec<(PeerId, Instant)> = b.iter().map(|p| (*p, t0)).collect();
-        let held = h.held(1, t0);
+        let held = h.held(1, &[], t0);
         let mut want = vec![b[1], b[2]];
         want.sort();
         assert_eq!(h.extras_to_close(&up, &held, |p| *p == b[3], now), want, "not the home, not the needed one");
@@ -757,6 +765,34 @@ mod tests {
         assert_eq!(h.next_home(&b, now, |_| false), Some(b[1]));
     }
 
+    /// 20 Dec (Linux runs of `a_provider_holds_two_bootstraps_for_its_relays`): the re-measure ranks
+    /// by ping round trip, so the bootstrap without a reservation may come second; the held set is
+    /// still the home and the one reserved on, and the third is an extra.
+    #[test]
+    fn the_held_set_keeps_the_reserved_relays_after_a_re_measure() {
+        let b = ids(3);
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut h = BootstrapHold::new(true, None);
+        h.start_epoch(t0, &[]);
+        for (i, p) in b.iter().enumerate() {
+            h.connected(*p, t0 + Duration::from_millis(10 * i as u64));
+        }
+        // Reserved on the first two to connect; then the third pings fastest.
+        let reserved = [b[0], b[1]];
+        assert_eq!(h.remeasured(&[(b[0], ms(3)), (b[2], ms(1)), (b[1], ms(2))], t0 + REMEASURE_SETTLE), None, "about as near: stays");
+        assert_eq!(h.ranked(), vec![b[2], b[1], b[0]]);
+        assert_eq!(h.held(2, &[], t0), vec![b[0], b[2]], "without the reservations: ranking order");
+        assert_eq!(h.held(2, &reserved, t0), vec![b[0], b[1]]);
+        let now = t0 + EXTRA_HOLD + Duration::from_secs(1);
+        let up: Vec<(PeerId, Instant)> = b.iter().map(|p| (*p, t0)).collect();
+        assert_eq!(h.extras_to_close(&up, &h.held(2, &reserved, now), |p| reserved.contains(p), now), vec![b[2]]);
+        // A reservation lost (its relay went): the ranking fills the place.
+        assert_eq!(h.held(2, &[b[0]], t0), vec![b[0], b[2]]);
+        // A consumer holds its home alone, reservations or not.
+        assert_eq!(h.held(1, &reserved, t0), vec![b[0]]);
+    }
+
     /// Review 1 Dec, finding 1: a rebuild (a network change, and the one every node makes some 30 s
     /// after starting) keeps a home that is still connected; it moved to whichever other bootstrap
     /// answered first, or held none.
@@ -774,7 +810,7 @@ mod tests {
         assert_eq!(h.home(), Some(b[0]));
         assert!(!h.connected(b[2], now + Duration::from_millis(5)), "a redialled one doesn't take over");
         assert_eq!(h.ranked(), vec![b[0], b[1], b[2]]);
-        assert_eq!(h.held(2, now), vec![b[0], b[1]], "a provider keeps both");
+        assert_eq!(h.held(2, &[], now), vec![b[0], b[1]], "a provider keeps both");
         // Only the second still up: it is home at once (no race needed, no gap with no home).
         h.start_epoch(now + Duration::from_secs(60), &[b[1]]);
         assert_eq!(h.home(), Some(b[1]));
@@ -832,12 +868,12 @@ mod tests {
         for (i, p) in b.iter().enumerate() {
             h.connected(*p, t0 + Duration::from_millis(10 * i as u64));
         }
-        assert_eq!(h.held(2, t0), vec![b[0], b[1]]);
+        assert_eq!(h.held(2, &[], t0), vec![b[0], b[1]]);
         let now = t0 + Duration::from_secs(60);
         h.dialing(b[1]);
         h.dial_failed(b[1], now);
         assert!(h.avoided(&b[1], now));
-        assert_eq!(h.held(2, now), vec![b[0], b[2]]);
+        assert_eq!(h.held(2, &[], now), vec![b[0], b[2]]);
         // A dial not of the rule's (Kademlia's) failing passes nothing over.
         h.dial_failed(b[2], now);
         assert!(!h.avoided(&b[2], now));

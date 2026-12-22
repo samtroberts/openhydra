@@ -16,6 +16,8 @@
 //     act    "copy" (arg: the text) or "open" (arg: an https address, opened in the browser through
 //            the app's open_external; `done` is the line said after) for a message with nothing to show.
 //   ask    true for a message that asks a favour (stricter rules, below).
+//   whole  true to show the body whole under the title; otherwise the card shows the body's first
+//          sentence and the rest behind More (s-chat.js). For a body that says what the button does.
 // Every sentence must be true of the app as it is: add a message here only for something that works
 // today. No em dashes; simple words.
 //
@@ -36,7 +38,7 @@ import { REPO, DISCORD_URL } from "../feedback.js";
 /** Where the app is downloaded (the same link a card's share message carries). */
 export const GET_APP = "https://openhydra.co/downloads";
 /** The post the X message opens, for the person to change and post themselves: the app's own words, and where to get it. */
-export const POST_TEXT = `I'm trying OpenHydra, a network of people's own computers running AI models for each other. ${GET_APP}`;
+export const POST_TEXT = `I'm trying OpenHydra, a network of people's own devices running AI models for each other. ${GET_APP}`;
 /** X's own page for writing a post with the text filled in (as a card's X button opens it, s-cards.js). */
 export const POST_URL = `https://twitter.com/intent/tweet?text=${encodeURIComponent(POST_TEXT)}`;
 
@@ -49,22 +51,22 @@ export function strongComputer(sys) {
 
 // ── the guides ──
 const START_SHARING = { at: '.tbar [data-act="shareStart"]', align: "right", title: "Start when you're ready",
-  body: "Press Share this computer to start. Pause or stop from the same place at any time." };
+  body: "Press Share this device to start. Pause or stop from the same place at any time." };
 const SHARE_FLOW = [
   { go: "share|shareTab=models", at: '.main .tabs [data-arg="shareTab=models"]', title: "Pick what to share",
-    body: "The Models tab lists the models on this computer. You choose which to share and who can use each one." },
+    body: "The Models tab lists the models on this device. You choose which to share and who can use each one." },
   START_SHARING,
 ];
 const SCHEDULE_FLOW = [
   { go: "share|shareTab=schedule", at: '.main [data-act="schedToggle"]', align: "right", title: "Turn the scheduler on",
     body: "Switch on Use the scheduler and the hours below are put in force." },
-  { at: "#sched", title: "Paint your hours", body: "Click or drag across the hours to paint when this computer shares." },
+  { at: "#sched", title: "Paint your hours", body: "Click or drag across the hours to paint when this device shares." },
   { at: '.main [data-act="schedPreset"]', title: "Or start from a preset", body: "Pick one of these to fill the week, then change any hour you like." },
 ];
 const createFlow = (kind, what, models) => [
   { go: `create|createTab=${kind}`, at: "#cr-prompt", title: "Say what you want", body: `Describe the ${what} in a sentence or two.` },
   { at: '.main select[aria-label="Model"]', title: "Pick a model", body: `These are the ${models} models people share right now.` },
-  { at: '.main [data-act="generate"]', title: "Press Generate", body: "What you make is kept on this computer only, until you quit OpenHydra." },
+  { at: '.main [data-act="generate"]', title: "Press Generate", body: "What you make stays on this device. With “Keep what I make in Create” off in Settings, it goes when you quit." },
 ];
 
 /**
@@ -76,16 +78,16 @@ const createFlow = (kind, what, models) => [
  */
 export const NUDGES = [
   { id: "share", when: (c) => !c.sharing,
-    title: "That answer came from someone's computer. Yours can answer too.",
+    title: "That answer came from a peer. Your device can answer too.",
     body: "Share a model you run and get a card to send. Pause any time.",
-    cta: "Share this computer", flow: SHARE_FLOW },
+    cta: "Share this device", flow: SHARE_FLOW },
   { id: "schedule", when: (c) => c.strong,
     title: "Have a powerful gaming rig? Share it on a schedule.",
     body: "Pick the hours you aren't playing. OpenHydra shares only then.",
     cta: "Set a schedule", flow: SCHEDULE_FLOW },
   { id: "invite", when: (c) => c.pub,
     title: "Know someone with a powerful rig? Bring them into the herd.",
-    body: "Send them OpenHydra. The more computers share, the more models everyone can use.",
+    body: "Send them OpenHydra. The more peers share, the more models everyone can use.",
     cta: "Copy the link", act: "copy", arg: GET_APP },
   { id: "tinker", when: (c) => !c.sharing,
     title: "Do you tinker with open-weight models? Run them here and get discovered.",
@@ -96,13 +98,13 @@ export const NUDGES = [
       START_SHARING,
     ] },
   { id: "idle", when: (c) => !c.strong,
-    title: "Is this computer idle at night? Let it answer while you sleep.",
+    title: "Is this device idle at night? Let it answer while you sleep.",
     body: "The scheduler shares only in the hours you pick.",
     cta: "Set a schedule", flow: SCHEDULE_FLOW },
   { id: "priority", when: (c) => !c.sharing && c.pub,
     title: "Share a model and your own questions go first.",
-    body: "When the network is busy, computers that answer for others are served before those that don't.",
-    cta: "Share this computer", flow: SHARE_FLOW },
+    body: "When the network is busy, peers that answer for others are served before those that don't.",
+    cta: "Share this device", flow: SHARE_FLOW },
   { id: "card", when: (c) => c.sharing,
     title: "Sharing a model? Send a card so friends can use it.",
     body: "A card is a link. Whoever opens it finds your model.",
@@ -113,19 +115,19 @@ export const NUDGES = [
     ] },
   { id: "tools", when: () => true,
     title: "Use these models from your coding tools.",
-    body: "Claude Code, Codex and others, through one address on this computer.",
+    body: "Claude Code, Codex and others, through one address on this device.",
     cta: "Connect a tool", flow: [
       { go: "connect|connectTab=tools", at: '.main .ph [data-act="copyEndpoint"]', align: "right", title: "One address",
-        body: "Tools that speak the OpenAI or Anthropic API use this one address on this computer." },
+        body: "Tools that speak the OpenAI or Anthropic API use this one address on this device." },
       { at: '.main .tabs [data-arg="connectTab=tools"]', title: "Connect in one click",
         body: "On the Tools tab, Connect writes the setup into a tool's own config for you, and backs yours up first." },
     ] },
   { id: "discover", when: (c) => c.pub,
-    title: "Looking for a model to run? Find one that fits this computer.",
+    title: "Looking for a model to run? Find one that fits this device.",
     body: "Discover searches Hugging Face and shows what runs here.",
     cta: "Open Discover", flow: [
       { go: "models|modelTab=discover", at: "#dcq", title: "Search for a model", body: "Type a model's name and press Enter." },
-      { at: '.main [data-arg="dc.fits"]', title: "Only what fits", body: "Fits this computer shows only the models known to run here." },
+      { at: '.main [data-arg="dc.fits"]', title: "Only what fits", body: "Fits this device shows only the models known to run here." },
     ] },
   // ── what else the app does (18 Dec 2026) ──
   { id: "picture", when: (c) => !!c.media?.image,
@@ -161,14 +163,14 @@ export const NUDGES = [
     body: "A private group lets only the people and devices you approve use its models.",
     cta: "Show me", flow: [
       { go: "groups|groupId=null", at: '.main .ph [data-arg="groupcreate"]', align: "right", title: "Create a group",
-        body: "Make one for your team or your own machines. No password is passed around." },
+        body: "Make one for your team or your own devices. No password is passed around." },
       { at: '.main .ph [data-arg="groupjoin"]', align: "right", title: "Or join one", body: "Got an invitation from someone? Join their group with it." },
     ] },
   { id: "engine", when: (c) => c.engine === false,
-    title: "Want to run models on this computer? Start with an engine.",
+    title: "Want to run models on this device? Start with an engine.",
     body: "An engine is the app that runs a model, such as Ollama. OpenHydra can install some for you.",
     cta: "Show me", flow: [
-      { go: "engines", at: '.main [data-eng="ollama"]', side: "right", title: "Engines on this computer",
+      { go: "engines", at: '.main [data-eng="ollama"]', side: "right", title: "Engines on this device",
         body: "Each card says whether an engine is installed and running, with Install or Start where the app can do it." },
       { at: '.main .ph [data-act="engineRescan"]', align: "right", title: "Started one yourself?", body: "Press Rescan and OpenHydra looks for it again." },
     ] },
@@ -181,22 +183,22 @@ export const NUDGES = [
         body: "With this on, other people's apps can test that you run the model you say. It applies the next time sharing starts." },
     ] },
   { id: "limits", when: (c) => c.sharing,
-    title: "Sharing? You set how much this computer gives.",
+    title: "Sharing? You set how much this device gives.",
     body: "Cap the memory models may use, and hold sharing on battery.",
     cta: "Show me", flow: [
       { go: "share|shareTab=limits", at: "#memcap", align: "right", title: "Memory for models", body: "Models larger than this aren't offered to anyone." },
       { go: "share|shareTab=schedule", at: '.main [data-arg="not_on_battery"]', align: "right", title: "Not on battery",
-        body: "With this on, sharing waits while this computer runs on battery." },
+        body: "With this on, sharing waits while this device runs on battery." },
     ] },
   // ── asks: a favour, only once earned (the rules above) ──
   { id: "github", ask: true, when: (c) => c.pub,
-    title: "Have an idea, or found a bug? Tell us on GitHub.",
+    title: "Have an idea, or found a bug? Post it on GitHub.",
     body: "Ideas and questions go in Discussions. Bugs go through Feedback, at the bottom of the window.",
     cta: "Open GitHub", act: "open", arg: `${REPO}/discussions`, done: "Opened GitHub in your browser." },
   { id: "post", ask: true, when: (c) => c.pub,
     title: "Like OpenHydra? Tell people on X.",
     body: "This opens a post you can change before you send it. Nothing is posted for you.",
-    cta: "Write a post", act: "open", arg: POST_URL, done: "Opened X in your browser. Nothing is posted until you post it there." },
+    cta: "Write a post", act: "open", arg: POST_URL, whole: true, done: "Opened X in your browser. Nothing is posted until you post it there." },
   { id: "discord", ask: true, when: (c) => c.pub,
     title: "Want to talk with other people who use OpenHydra?",
     body: "Ask questions and share what you run on the OpenHydra Discord.",

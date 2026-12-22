@@ -256,7 +256,7 @@ fn gateway_key_cell() -> &'static std::sync::RwLock<Option<String>> {
 #[tauri::command(async)]
 fn gateway_key_show(app: tauri::AppHandle) -> Result<String, String> {
     let key = gateway_api_key().ok_or("there is no local API key (its file couldn't be written)")?;
-    if !native_confirm(&app, "Show the local API key?", "Any program that has this key can use OpenHydra's local API on this computer. Show it only when you need to paste it into a tool.", "Show the key") {
+    if !native_confirm(&app, "Show the local API key?", "Any program that has this key can use OpenHydra's local API on this device. Show it only when you need to paste it into a tool.", "Show the key") {
         return Err("Cancelled".into());
     }
     Ok(key)
@@ -380,6 +380,10 @@ struct Settings {
     pcp_gateway: String,
     /// Experimental connection reversal (`--connection-reversal`), both helpers. Off by default.
     connection_reversal: bool,
+    /// The hole-punch work items' switches (hole-punch plan, owner's decision 3, 20 Dec 2026): set in
+    /// this file only, never on a Settings screen, and passed to both helpers as `--punch-…` flags
+    /// when not the default. `save_settings` keeps the saved value (the page can't set it).
+    punch: PunchSettings,
     /// Use OpenHydra's relay servers (on the public network). On by default (today's behaviour); off
     /// passes `--no-openhydra-relays` to both helpers and the rig one-shot: no reservation on them, no
     /// connection through them; the public network, its bootstraps and discovery stay.
@@ -561,6 +565,60 @@ fn validate_channel_settings(c: &ChannelSettings) -> Result<(), String> {
     Ok(())
 }
 
+/// The hole-punch switches in `desktop.json` (`"punch": {...}`): one per work item of the hole-punch
+/// plan, on by default, and `legacy`, the kill switch that returns both helpers to 0.3.25's hole
+/// punch. Not shown in Settings (owner's decision 3, 20 Dec 2026). A key left out keeps its default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct PunchSettings {
+    legacy: bool,
+    address_book: bool,
+    fresh_quic: bool,
+    retry: bool,
+    tcp_repair: bool,
+    router_probe: bool,
+    ipv6: bool,
+}
+
+impl Default for PunchSettings {
+    fn default() -> Self {
+        PunchSettings { legacy: false, address_book: true, fresh_quic: true, retry: true, tcp_repair: true, router_probe: true, ipv6: true }
+    }
+}
+
+/// The helpers' `--punch-…` flags for `p`: only what differs from the agent's defaults, so a default
+/// file adds nothing to their command lines.
+fn punch_args(p: &PunchSettings) -> Vec<String> {
+    let mut out = Vec::new();
+    for (on, flag) in [
+        (p.address_book, "--punch-address-book"),
+        (p.fresh_quic, "--punch-fresh-quic"),
+        (p.retry, "--punch-retry"),
+        (p.tcp_repair, "--punch-tcp-repair"),
+        (p.router_probe, "--punch-router-probe"),
+        (p.ipv6, "--punch-ipv6"),
+    ] {
+        if !on {
+            out.extend([flag.to_string(), "off".to_string()]);
+        }
+    }
+    if p.legacy {
+        out.push("--punch-legacy".into());
+    }
+    out
+}
+
+/// The helpers' log filter (`RUST_LOG`): quiet keeps warnings and the one INFO line per hole-punch
+/// outcome (hole-punch plan, work item G, 20 Dec 2026), so it reaches the log ring and the export;
+/// Detailed is unchanged.
+fn helper_log_filter(verbose: bool) -> &'static str {
+    if verbose {
+        "openhydra_network=info,debug"
+    } else {
+        openhydra_agent::PUNCH_QUIET_LOG_FILTER
+    }
+}
+
 /// Current settings schema version. Bump when a field's meaning/shape changes and add a migration arm.
 const SCHEMA_VERSION: u32 = 2;
 fn default_schema_version() -> u32 {
@@ -595,6 +653,7 @@ impl Default for Settings {
             listen_extra: Vec::new(),
             pcp_gateway: String::new(),
             connection_reversal: false,
+            punch: PunchSettings::default(),
             openhydra_relays: true,
             reannounce_secs: DEFAULT_REANNOUNCE_SECS,
             engine_kind: "auto".into(),
@@ -988,7 +1047,7 @@ fn device_hostname() -> String {
     let name = hostname_cmd();
     name.filter(|s: &String| !s.is_empty())
         .or_else(hostname_cmd)
-        .unwrap_or_else(|| "This machine".into())
+        .unwrap_or_else(|| "This device".into())
 }
 
 /// The app's version: the one the bundle, the updater and the release use (`tauri.conf.json`'s, which
@@ -1732,7 +1791,7 @@ async fn discover_open_magnet(app: tauri::AppHandle, repo: String, version: Stri
     tauri::async_runtime::spawn_blocking(move || match discover_link(&app, &repo, &version) {
         Ok(m) => match torrent_app::open(&m) {
             torrent_app::Opened::Opened => MagnetReply::new("opened", ""),
-            torrent_app::Opened::NoApp => MagnetReply::new("no_app", "No app on this computer opens torrent links."),
+            torrent_app::Opened::NoApp => MagnetReply::new("no_app", "No app on this device opens torrent links."),
             torrent_app::Opened::Failed => MagnetReply::new("failed", "The torrent app couldn't be opened."),
         },
         Err(r) => r,
@@ -1832,7 +1891,7 @@ fn keep_new_model_here(path: &std::path::Path, model: &str) -> Result<(), String
     if saved.written_scope(model) == Scope::Device {
         Ok(())
     } else {
-        Err("It couldn't be kept on this computer only.".into())
+        Err("It couldn't be kept on this device only.".into())
     }
 }
 
@@ -1881,7 +1940,7 @@ fn discover_add_blocking(app: &tauri::AppHandle, repo: &str, version: &str) -> D
     }
     match done {
         Ok((i, named)) => {
-            let why = if named != name { format!("Ollama calls it {}, with the capitals of a model it has from the same place. It is kept on this computer only.", dialog_text(&named, 120)) } else { String::new() };
+            let why = if named != name { format!("Ollama calls it {}, with the capitals of a model it has from the same place. It is kept on this device only.", dialog_text(&named, 120)) } else { String::new() };
             DiscoverAdded { state: if i == Imported::Created { "done" } else { "already" }, model: Some(named), why }
         }
         Err(e) => discover_add_failure(&e, &name),
@@ -1893,7 +1952,7 @@ fn discover_add_failure(e: &openhydra_agent::ollama_import::ImportError, name: &
     use openhydra_agent::ollama_import::ImportError;
     let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
     match e {
-        ImportError::NotAnswering => DiscoverAdded::new("not_answering", "Ollama isn't answering on this computer. Start it, then try again."),
+        ImportError::NotAnswering => DiscoverAdded::new("not_answering", "Ollama isn't answering on this device. Start it, then try again."),
         ImportError::NameTaken => DiscoverAdded::new("name_taken", &format!("Ollama already has a model named {name} with a different file. Nothing was changed.")),
         ImportError::NoRoom { need, free } => DiscoverAdded::new("no_room", &format!("Ollama makes its own copy, which needs {} free. This disk has {}.", gb(*need), gb(*free))),
         ImportError::Cancelled => DiscoverAdded::new("cancelled", ""),
@@ -2306,7 +2365,7 @@ fn discover_add_lmstudio_blocking(state: &AppState, repo: &str, version: &str, c
             return DiscoverAdded {
                 state: "done",
                 model: Some(n),
-                why: "LM Studio has it, but didn't list its models afterwards. Until it does, no model new on this computer is shared with anyone.".into(),
+                why: "LM Studio has it, but didn't list its models afterwards. Until it does, no model new on this device is shared with anyone.".into(),
             };
         }
     };
@@ -2539,7 +2598,7 @@ fn discover_run_blocking(state: &AppState, repo: &str, version: &str, replace: b
     let Some(file) = DISCOVER.verified(repo, version) else { return failed("The file isn't checked, or it changed since. Choose it again.") };
     let Some(name) = v.llama_name(repo) else { return failed("llama.cpp can't run this version.") };
     let Some(path) = v.llama_file(&file) else { return failed("llama.cpp needs the parts of a split model in one folder, with the names Hugging Face gives them.") };
-    let Some(program) = installer::resolve_program("llama-server") else { return failed("llama.cpp isn't installed on this computer any more.") };
+    let Some(program) = installer::resolve_program("llama-server") else { return failed("llama.cpp isn't installed on this device any more.") };
     let Some(_turn) = LLAMA.turn() else { return failed("llama.cpp is being started already. Try again in a moment.") };
     let port = state.settings.lock().map(|s| llama_port(&s)).unwrap_or(8080);
     if let Some(now) = LLAMA.job() {
@@ -2856,7 +2915,7 @@ fn refresh_appimage_launcher() {
 /// then each helper's state and kept lines.
 fn log_export_text(state: &AppState, when: &clock::Local, version: &str) -> String {
     let mut buf = format!(
-        "OpenHydra desktop {} · {} {} · exported {}\n(the helpers' network and status lines only: no chat text, keys or tokens)\n\n",
+        "OpenHydra desktop {} · {} {} · exported {}\n(the latest lines from sharing and chat: peer ids, IP addresses and file paths, never keys or the text of chats)\n\n",
         version,
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -2916,7 +2975,14 @@ static EXPORTED_LOGS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 #[tauri::command(async)]
 fn export_logs(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
     let when = clock::local_now();
-    let text = log_export_text(&state, &when, &bundle_version(app.package_info()));
+    let mut text = log_export_text(&state, &when, &bundle_version(app.package_info()));
+    // Hole punches from each running helper's status: kept even when the log ring has rolled past.
+    let running = |r: &Arc<Mutex<Role>>| r.lock().map(|r| r.status.running).unwrap_or(false);
+    let sides = [
+        ("provider", running(&state.provider).then(|| fetch_status(PROVIDER_STATUS_PORT, "/status")).flatten()),
+        ("gateway", running(&state.gateway).then(|| fetch_status(GATEWAY_STATUS_PORT, "/status")).flatten()),
+    ];
+    text.push_str(&punch_section_text(&sides));
     let mut d = app
         .dialog()
         .file()
@@ -3262,7 +3328,7 @@ fn start_new_made_cards(app: tauri::AppHandle) -> Result<openhydra_agent::made_c
     if !native_choice(
         &app,
         "Start a new list of cards?",
-        "Your list of cards made on this computer can't be read. If you start a new one, cards that work as a key made before stop working, and you can't show or cancel them again. Public and group cards keep working. The old list is kept as a file beside the new one.",
+        "Your list of cards made on this device can't be read. If you start a new one, cards that work as a key made before stop working, and you can't show or cancel them again. Public and group cards keep working. The old list is kept as a file beside the new one.",
         "Start a new list",
         "Cancel",
     ) {
@@ -3494,7 +3560,7 @@ fn source_words(link: &str) -> String {
 fn kept_source_view(model: &str, link: &str) -> ModelSourceView {
     let mut v = model_source_view(Some(link), None);
     if kept_by_app(model, link) {
-        v.text = format!("From {}. Kept on this computer as this model's source; others see it as your statement.", source_words(link));
+        v.text = format!("From {}. Kept on this device as this model's source; others see it as your statement.", source_words(link));
     }
     v
 }
@@ -3516,14 +3582,14 @@ fn model_source_view(typed: Option<&str>, located: Option<(String, bool)>) -> Mo
         return ModelSourceView { link: Some(t.to_string()), found: "typed", text: format!("From {}. You added this source; others see it as your statement.", source_words(t)) };
     }
     match located {
-        Some((l, false)) => ModelSourceView { text: format!("From {}. Found on this computer.", source_words(&l)), link: Some(l), found: "local" },
+        Some((l, false)) => ModelSourceView { text: format!("From {}. Found on this device.", source_words(&l)), link: Some(l), found: "local" },
         Some((l, true)) => ModelSourceView {
             // An Ollama model's is read from its name (run 3, 11 Dec), an LM Studio model's from its folder.
             text: format!("Probably from {} ({}).", source_words(&l), if l.starts_with("ollama:") || l.starts_with("hf-ollama:") { "from the model's name: Ollama doesn't record where a model was downloaded from" } else { "from the folder it is in" }),
             link: Some(l),
             found: "guess",
         },
-        None => ModelSourceView { link: None, found: "none", text: "Not known. Where this file came from isn't recorded on this computer.".into() },
+        None => ModelSourceView { link: None, found: "none", text: "Not known. Where this file came from isn't recorded on this device.".into() },
     }
 }
 
@@ -3645,7 +3711,7 @@ fn check_source(
     let Some(t) = typed else {
         let link = found();
         let text = match &link {
-            Some(l) => format!("The source you typed was removed. From {}, found on this computer.", source_words(l)),
+            Some(l) => format!("The source you typed was removed. From {}, found on this device.", source_words(l)),
             None => "The source you typed was removed.".into(),
         };
         return Ok((None, SetSourceReply { link, exists: None, file_in_repo: None, text }));
@@ -3662,7 +3728,7 @@ fn check_source(
         return Err(format!("{} wasn't found, or isn't public. Check the name and try again.", source_words(&link.to_link())));
     }
     let text = match (public_network, check.exists, check.file_in_repo) {
-        (false, _, _) => "Saved. This computer isn't on the public network, so the source wasn't checked. Others see it as your statement.".to_string(),
+        (false, _, _) => "Saved. This device isn't on the public network, so the source wasn't checked. Others see it as your statement.".to_string(),
         (_, None, _) => "Saved, but the source couldn't be checked now. Others see it as your statement.".to_string(),
         (_, _, Some(true)) => "Your file is in this repository.".to_string(),
         (_, _, Some(false)) => "Your file isn't in this repository. It will be shown as your statement.".to_string(),
@@ -3743,7 +3809,7 @@ fn port_taken_view(running: bool, last_exit: Option<i32>, logs: &VecDeque<String
     Some(NotStartedView {
         reason: "port_taken",
         engine: String::new(),
-        text: format!("Another program on this computer is using {port}, which sharing needs. It may be an engine: quit LM Studio and Ollama, then press Try again. If that doesn't help, restart this computer."),
+        text: format!("Another program on this device is using {port}, which sharing needs. It may be an engine: quit LM Studio and Ollama, then press Try again. If that doesn't help, restart this device."),
         command: None,
     })
 }
@@ -4203,7 +4269,7 @@ fn confirm_global(app: &tauri::AppHandle, what: &GlobalExposure, starting: bool,
     let who = if public_network { "Anyone on the OpenHydra network" } else { "Anyone on your private deployment" };
     let msg = format!(
         "{who} will be able to discover and send requests to: {}.\n\n\
-         Your machine serves those requests. Your prompts, files and identity are not shared. You can \
+         Your device serves those requests. Your prompts, files and identity are not shared. You can \
          stop sharing, or make a model private, at any time.",
         what.describe()
     );
@@ -4352,10 +4418,22 @@ fn role_args(helper: Helper, identity: &std::path::Path, settings: &Settings) ->
         format!("/ip4/0.0.0.0/tcp/{listen_port}").into(),
         "--listen".into(),
         format!("/ip4/0.0.0.0/udp/{listen_port}/quic-v1").into(),
+    ];
+    // Hole-punch plan work item F: IPv6 too, TCP and QUIC on the same port (only temporary addresses
+    // are announced; an IPv6 listen that fails leaves the helper on IPv4). Off: IPv4 only, as before.
+    let v6 = v6_listen_addrs(helper, settings);
+    for a in &v6 {
+        out.extend(["--listen".into(), a.into()]);
+    }
+    // Decision 12 (amended 20 Dec): a personal device announces only its temporary IPv6 addresses
+    // (none where the system has them off), never its stable one. Always, for both helpers (it
+    // changes nothing with work item F off).
+    out.push("--ipv6-temporary-only".into());
+    out.extend([
         // P1: read-only introspection endpoint the app polls, loopback + bearer token.
         "--status-bind".into(),
         format!("127.0.0.1:{status_port}").into(),
-    ];
+    ]);
     for b in effective_bootstraps(settings) {
         out.extend(["--bootstrap".into(), b.into()]);
     }
@@ -4371,7 +4449,8 @@ fn role_args(helper: Helper, identity: &std::path::Path, settings: &Settings) ->
         out.push("--peer-relay".into());
     }
     if helper == Helper::Provider {
-        for a in settings.listen_extra.iter().map(|a| a.trim()).filter(|a| !a.is_empty()) {
+        // An extra address the helper already listens on (work item F's IPv6 ones) isn't given twice.
+        for a in settings.listen_extra.iter().map(|a| a.trim()).filter(|a| !a.is_empty() && !v6.iter().any(|v| v == a)) {
             out.extend(["--listen".into(), a.into()]);
         }
         let pcp = settings.pcp_gateway.trim();
@@ -4382,9 +4461,20 @@ fn role_args(helper: Helper, identity: &std::path::Path, settings: &Settings) ->
     if settings.connection_reversal {
         out.push("--connection-reversal".into());
     }
+    out.extend(punch_args(&settings.punch).into_iter().map(Into::into));
     out.extend(openhydra_relays_args(settings));
     out.extend(private_deployment_args(settings, true));
     out
+}
+
+/// Work item F (hole-punch plan, phase 4): the IPv6 listen addresses of a helper, the same port as
+/// its IPv4 ones, TCP and QUIC; none with `punch.ipv6` off or the kill switch on.
+fn v6_listen_addrs(helper: Helper, settings: &Settings) -> Vec<String> {
+    if !settings.punch.ipv6 || settings.punch.legacy {
+        return Vec::new();
+    }
+    let (port, _) = helper.ports();
+    vec![format!("/ip6/::/tcp/{port}"), format!("/ip6/::/udp/{port}/quic-v1")]
 }
 
 /// What a start of a helper did ([`start_role`]).
@@ -4419,11 +4509,9 @@ fn spawn_role(role: &Arc<Mutex<Role>>, helper: Helper, settings: &Settings, subc
         cmd.args(role_args(helper, &dir.join(helper.identity_file()), settings));
         cmd.args(subcommand)
             // #4: quiet by default (essential status lines are eprintln!, not RUST_LOG-gated, so
-            // this never breaks the status views); verbose opt-in raises to info/debug.
-            .env(
-                "RUST_LOG",
-                if settings.verbose_logs { "openhydra_network=info,debug" } else { "warn" },
-            )
+            // this never breaks the status views), the hole-punch outcome lines kept; verbose opt-in
+            // raises to info/debug.
+            .env("RUST_LOG", helper_log_filter(settings.verbose_logs))
             .env("OPENHYDRA_STATUS_TOKEN", status_token())
             // The helper exits by itself once this app is no longer its parent (it quit, crashed or
             // was killed): no helper lives on holding the ports (live run 11 Dec).
@@ -5115,7 +5203,7 @@ fn holder_question(models: &[String]) -> (String, String) {
     (
         format!("Let card holders use {names}?"),
         format!(
-            "People you send a card to will be able to send requests to {names}. They run on this computer and come from your internet address. \
+            "People you send a card to will be able to send requests to {names}. They run on this device and come from your internet address. \
              The model isn't listed on the network. You can cancel any card, or stop sharing, at any time."
         ),
     )
@@ -5140,7 +5228,7 @@ fn uncensored_question(models: &[String], also: Option<&GlobalExposure>, public_
     };
     let mut msg = format!(
         "{} {} named as uncensored or abliterated. Such a model has had its refusals removed, so it answers requests the original model declines.\n\n\
-         {who} will be able to send {} requests. They run on this computer and come from your internet address, and you are responsible for following the law where you live. You can make it private again at any time.",
+         {who} will be able to send {} requests. They run on this device and come from your internet address, and you are responsible for following the law where you live. You can make it private again at any time.",
         names.join(", "),
         if one { "is" } else { "are" },
         if one { "it" } else { "them" },
@@ -5212,7 +5300,7 @@ fn delete_engine_model_blocking(app: &tauri::AppHandle, model: &str) -> Result<(
     let Some((label, url, size)) = found else { return Err("not found".into()) };
     let size = if size > 0 { format!(" ({:.1} GB)", size as f64 / 1_073_741_824.0) } else { String::new() };
     let msg = format!(
-        "{}{size} will be deleted from Ollama on this computer. This can't be undone: to use it again, you download it again.",
+        "{}{size} will be deleted from Ollama on this device. This can't be undone: to use it again, you download it again.",
         dialog_text(model, 80)
     );
     if !native_confirm(app, "Delete this model?", &msg, "Delete") {
@@ -5922,7 +6010,7 @@ fn previewed_from(card: openhydra_agent::Card, key: openhydra_agent::HolderKeySt
     let (verdict, text) = match key {
         HolderKeyState::Present => (
             "holder",
-            format!("A card that works as a key. Anyone who has this link can use {model} on its owner's computer. The owner can see how often this card is used."),
+            format!("A card that works as a key. Anyone who has this link can use {model} on the peer that made it. The owner can see how often this card is used."),
         ),
         HolderKeyState::Missing | HolderKeyState::Mismatch => ("nokey", "This card is missing its key. Ask the person who sent it for the full link.".to_string()),
         HolderKeyState::NotHolder if card.is_private() => ("group", format!("A card for members of one private group. Only its members can use {model}.")),
@@ -6095,7 +6183,7 @@ fn widens_limits(teams: &[String], models: &[String], l: &openhydra_agent::swarm
 
 /// The owner's view of a group and one of its member rows (by any key of the device).
 fn member_row(swarm: &str, member: &str) -> Result<(openhydra_agent::SwarmView, openhydra_agent::swarms::MemberView), String> {
-    let view = openhydra_agent::swarms::list_swarms(&swarms_dir())?.into_iter().find(|s| s.swarm_public_key == swarm).ok_or("no such group on this computer")?;
+    let view = openhydra_agent::swarms::list_swarms(&swarms_dir())?.into_iter().find(|s| s.swarm_public_key == swarm).ok_or("no such group on this device")?;
     let m = view.members.iter().find(|m| m.keys.iter().any(|k| k.eq_ignore_ascii_case(member))).cloned().ok_or("no such member")?;
     Ok((view, m))
 }
@@ -6351,7 +6439,7 @@ fn swarm_set_auto_renew(app: tauri::AppHandle, swarm_public_key: String, on: boo
     // The agent's words as the app says them ("group", no command-line hints).
     let run = || -> Result<(), String> {
         // Third review (M4): turning it back on renews everyone again: confirmed.
-        let view = openhydra_agent::swarms::list_swarms(&swarms_dir())?.into_iter().find(|s| s.swarm_public_key == swarm_public_key.trim()).ok_or("no such group on this computer")?;
+        let view = openhydra_agent::swarms::list_swarms(&swarms_dir())?.into_iter().find(|s| s.swarm_public_key == swarm_public_key.trim()).ok_or("no such group on this device")?;
         if auto_renew_needs_confirm(view.auto_renew, on)
             && !native_confirm(
                 &app,
@@ -7179,9 +7267,9 @@ fn port_busy_sentence(addr: Option<&str>, gateway_port: u16) -> String {
     let fix = if addr.is_some_and(|a| a.ends_with(&format!(":{gateway_port}"))) {
         "Quit that program, or choose another Local API port in Settings › Network."
     } else {
-        "Quit that program, or restart this computer if you can't tell which it is."
+        "Quit that program, or restart this device if you can't tell which it is."
     };
-    format!("Another program on this computer is using {what}, so the local API can't start. OpenHydra tries again about once a minute. {fix}")
+    format!("Another program on this device is using {what}, so the local API can't start. OpenHydra tries again about once a minute. {fix}")
 }
 
 /// A gateway up this long counts as having lasted: the next exit starts the back-off over.
@@ -7761,7 +7849,7 @@ fn network_key_load(app: tauri::AppHandle, state: tauri::State<'_, AppState>) ->
 /// Let only the computers listed in a file the user picks connect.
 #[tauri::command(async)]
 fn allow_peers_load(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<Option<AllowPeersChosen>, String> {
-    let mut d = app.dialog().file().set_title("Choose the list of computers that may connect");
+    let mut d = app.dialog().file().set_title("Choose the list of peers that may connect");
     if let Some(w) = app.get_webview_window("main") {
         d = d.set_parent(&w);
     }
@@ -7781,13 +7869,13 @@ fn network_file_clear(app: tauri::AppHandle, state: tauri::State<'_, AppState>, 
         "network_key" => (
             NetworkFileKind::Key,
             "Stop using the network key?",
-            "Computers that don't hold the key can then connect to this one in your private deployment.",
+            "Peers that don't hold the key can then connect to this device in your private deployment.",
             "Stop using it",
         ),
         "allow_peers" => (
             NetworkFileKind::AllowPeers,
             "Stop limiting who can connect?",
-            "Computers that aren't on the list can then connect to this one in your private deployment.",
+            "Peers that aren't on the list can then connect to this device in your private deployment.",
             "Stop limiting",
         ),
         other => return Err(format!("unknown file: {}", dialog_text(other, 40))),
@@ -7944,6 +8032,8 @@ async fn status_snapshot(state: tauri::State<'_, AppState>) -> Result<Option<ser
             }
             // Contract 1: the computers connected to either helper, one row each.
             merge_peers(&mut base, "provider", gw_status.as_ref().and_then(|g| g.get("network")).map(|n| (n, "gateway")), &own_ids);
+            // Hole punches: both helpers', one view.
+            merge_punch(&mut base, "provider", gw_status.as_ref().and_then(|g| g.get("network")).map(|n| (n, "gateway")));
             if let Some(gw) = gw_status {
                 merge_economy(&mut base, gw.get("economy").cloned().unwrap_or_default());
                 merge_known_providers(&mut base, gw.get("network").cloned().unwrap_or_default());
@@ -7961,6 +8051,7 @@ async fn status_snapshot(state: tauri::State<'_, AppState>) -> Result<Option<ser
         } else {
             // Only the gateway runs: its peers, marked as its own, without the app's own ids.
             merge_peers(&mut base, "gateway", None, &own_ids);
+            merge_punch(&mut base, "gateway", None);
         }
         Some(base)
     })
@@ -8038,6 +8129,369 @@ fn drop_withdrawn_here(base: &mut serde_json::Value, own_ids: &[String]) {
     if let Some(p) = net.get_mut("known_providers").and_then(Value::as_array_mut) {
         p.retain(|p| !(drop.contains(&field(p, "model_id")) && own_ids.contains(&field(p, "libp2p_peer_id"))));
     }
+}
+
+/// Hole-punch plan, work item G (20 Dec 2026): both helpers' hole-punch data in one `network.punch`.
+/// With sharing on the snapshot is the sharing helper's, so the Health panel's "Hole punches" showed
+/// its punches only; the chat side's (the side that usually answers) were invisible. Now: the
+/// counters summed (and `network.counters.dcutr_*` too, which that row reads), the latest entry per
+/// peer kept (each says which helper's it is, `side`), the addresses each helper would offer listed
+/// with their `side`, and each helper's switches under `switches_by_side`. A helper from before this
+/// block (no `punch`) adds nothing. Peers' addresses stay in the data for the exported log only; no
+/// screen shows them (owner's decision 13).
+fn merge_punch(base: &mut serde_json::Value, base_side: &str, other: Option<(&serde_json::Value, &str)>) {
+    use serde_json::{json, Value};
+    fn add(into: &mut Value, from: &Value) {
+        match (into, from) {
+            (Value::Object(a), Value::Object(b)) => {
+                for (k, v) in b {
+                    match a.get_mut(k) {
+                        Some(have) => add(have, v),
+                        None => {
+                            a.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            (a, Value::Number(b)) if a.is_number() => {
+                let sum = a.as_u64().unwrap_or(0) + b.as_u64().unwrap_or(0);
+                *a = json!(sum);
+            }
+            _ => {}
+        }
+    }
+    let Some(net) = base.get_mut("network").and_then(Value::as_object_mut) else { return };
+    let sides: Vec<(Value, &str)> = [(net.get("punch").cloned(), base_side)]
+        .into_iter()
+        .chain(other.map(|(n, s)| (n.get("punch").cloned(), s)))
+        .filter_map(|(p, s)| p.filter(Value::is_object).map(|p| (p, s)))
+        .collect();
+    if let Some((other_net, _)) = other {
+        let theirs = other_net.get("counters").cloned().unwrap_or_default();
+        if let Some(counters) = net.get_mut("counters") {
+            for k in ["dcutr_successes", "dcutr_failures"] {
+                if let (Some(a), Some(b)) = (counters.get(k).and_then(Value::as_u64), theirs.get(k).and_then(Value::as_u64)) {
+                    counters[k] = json!(a + b);
+                }
+            }
+        }
+    }
+    if sides.is_empty() {
+        return;
+    }
+    let mut offers: Vec<Value> = Vec::new();
+    let mut peers: Vec<Value> = Vec::new();
+    let mut counters = json!({});
+    let mut switches = serde_json::Map::new();
+    let mut fresh = serde_json::Map::new();
+    let mut retry = serde_json::Map::new();
+    let mut tcp_repair = serde_json::Map::new();
+    let mut ipv6 = serde_json::Map::new();
+    let mut offers_total = 0u64;
+    for (p, side) in &sides {
+        for o in p.get("offers").and_then(Value::as_array).cloned().unwrap_or_default() {
+            let mut o = o;
+            o["side"] = json!(side);
+            offers.push(o);
+        }
+        offers_total += p.get("offers_total").and_then(Value::as_u64).unwrap_or(0);
+        add(&mut counters, p.get("counters").unwrap_or(&Value::Null));
+        switches.insert(side.to_string(), p.get("switches").cloned().unwrap_or_default());
+        // Work item B's observation dials, per side (each helper makes its own).
+        if let Some(f) = p.get("fresh_quic").filter(|f| f.is_object()) {
+            fresh.insert(side.to_string(), f.clone());
+        }
+        // Work item C's retried procedure, per side (each helper has its own).
+        if let Some(r) = p.get("retry").filter(|r| r.is_object()) {
+            retry.insert(side.to_string(), r.clone());
+        }
+        // Work item D's TCP repairs, per side (each helper has its own listening port and home).
+        if let Some(t) = p.get("tcp_repair").filter(|t| t.is_object()) {
+            tcp_repair.insert(side.to_string(), t.clone());
+        }
+        // Work item F's IPv6 block, per side (each helper listens and announces for itself).
+        if let Some(v) = p.get("ipv6").filter(|v| v.is_object()) {
+            ipv6.insert(side.to_string(), v.clone());
+        }
+        for e in p.get("peers").and_then(Value::as_array).cloned().unwrap_or_default() {
+            let mut e = e;
+            e["side"] = json!(side);
+            let at = |r: &Value| r.get("at_unix_ms").and_then(Value::as_u64).unwrap_or(0);
+            match peers.iter_mut().find(|r| r.get("peer_id") == e.get("peer_id")) {
+                Some(have) if at(have) >= at(&e) => {}
+                Some(have) => *have = e,
+                None => peers.push(e),
+            }
+        }
+    }
+    peers.sort_by_key(|r| std::cmp::Reverse(r.get("at_unix_ms").and_then(Value::as_u64).unwrap_or(0)));
+    let mut punch = sides[0].0.clone();
+    punch["offers"] = Value::Array(offers);
+    punch["offers_total"] = json!(offers_total);
+    punch["peers"] = Value::Array(peers);
+    punch["counters"] = counters;
+    punch["switches_by_side"] = Value::Object(switches);
+    if !fresh.is_empty() {
+        punch["fresh_quic_by_side"] = Value::Object(fresh);
+    }
+    if !retry.is_empty() {
+        punch["retry_by_side"] = Value::Object(retry);
+    }
+    if !tcp_repair.is_empty() {
+        punch["tcp_repair_by_side"] = Value::Object(tcp_repair);
+    }
+    if !ipv6.is_empty() {
+        punch["ipv6_by_side"] = Value::Object(ipv6);
+    }
+    net.insert("punch".into(), punch);
+}
+
+/// The exported log's "hole punches" section, from each helper's status (`(side, its /status)`), so
+/// the file still says why a pair stayed on the relay after the 500-line log has rolled past it. Peer
+/// ids and addresses, as the rest of the file (its header says so).
+fn punch_section_text(sides: &[(&str, Option<serde_json::Value>)]) -> String {
+    use serde_json::Value;
+    let strs = |v: Option<&Value>| -> Vec<String> { v.and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+    let n = |v: &Value, path: &[&str]| -> u64 { path.iter().try_fold(v, |v, k| v.get(*k)).and_then(Value::as_u64).unwrap_or(0) };
+    let s = |v: &Value, k: &str| -> String { v.get(k).and_then(Value::as_str).unwrap_or("-").to_string() };
+    let mut out = String::from("──── hole punches ────\n(each side's last punch per peer and the addresses it would offer, from its status when this file was made)\n");
+    for (side, status) in sides {
+        let Some(p) = status.as_ref().and_then(|st| st.get("network")).and_then(|net| net.get("punch")).filter(|p| p.is_object()) else {
+            out.push_str(&format!("{side}: no hole-punch data (not running, or a helper from before 20 Dec 2026)\n"));
+            continue;
+        };
+        let c = p.get("counters").cloned().unwrap_or_default();
+        let reasons: Vec<String> = c.get("by_reason").and_then(Value::as_object).map(|m| m.iter().map(|(k, v)| format!("{k} {}", v.as_u64().unwrap_or(0))).collect()).unwrap_or_default();
+        out.push_str(&format!(
+            "{side}: worked {} (QUIC v4 {}, QUIC v6 {}, TCP {}, other {}), failed {}{}; started {}, answered {}\n",
+            n(&c, &["ok", "quic_v4"]) + n(&c, &["ok", "quic_v6"]) + n(&c, &["ok", "tcp"]) + n(&c, &["ok", "other"]),
+            n(&c, &["ok", "quic_v4"]),
+            n(&c, &["ok", "quic_v6"]),
+            n(&c, &["ok", "tcp"]),
+            n(&c, &["ok", "other"]),
+            n(&c, &["failed"]),
+            if reasons.is_empty() { String::new() } else { format!(" ({})", reasons.join(", ")) },
+            n(&c, &["started"]),
+            n(&c, &["answered"]),
+        ));
+        // Work item G: the switches in force (the screens never show them; owner, 21 Dec 2026).
+        if let Some(w) = p.get("switches").filter(|w| w.is_object()) {
+            let on = |k: &str| if w.get(k).and_then(Value::as_bool) == Some(true) { "on" } else { "off" };
+            out.push_str(&format!(
+                "  switches: legacy {} · address_book {} · fresh_quic {} · retry {} · tcp_repair {} · router_probe {} · ipv6 {} · built {}\n",
+                on("legacy"),
+                on("address_book"),
+                on("fresh_quic"),
+                on("retry"),
+                on("tcp_repair"),
+                on("router_probe"),
+                on("ipv6"),
+                strs(w.get("built")).join(", "),
+            ));
+        }
+        // Work item E: the router kind, with what the verdicts rest on.
+        if let Some(r) = p.get("router").filter(|r| r.is_object()) {
+            let side = |name: &str, key: &str, mapping: &str| {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(st) = r.get(key).filter(|v| v.is_object()) {
+                    if r.get(mapping).and_then(Value::as_str).is_some_and(|m| m != "unknown") {
+                        parts.push(format!("{} agreeing", n(st, &["measurements"])));
+                    }
+                    if let Some(pending) = st.get("pending").and_then(Value::as_str) {
+                        parts.push(format!("1 pending {pending}"));
+                    }
+                    if let Some(last) = st.get("last").filter(|l| l.is_object()) {
+                        let kept = if last.get("port_kept").and_then(Value::as_bool) == Some(true) { "yes" } else { "no" };
+                        parts.push(format!("last {} from {} servers {} s ago, port kept {kept}", s(last, "result"), n(last, &["servers"]), n(last, &["age_s"])));
+                    }
+                }
+                let detail = if parts.is_empty() { String::new() } else { format!(" ({})", parts.join(", ")) };
+                format!("{name} {}{detail}", s(r, mapping))
+            };
+            let mut line = format!("  router (IPv4): {} · {}", side("UDP", "udp", "udp_mapping"), side("TCP", "tcp", "tcp_mapping"));
+            if let Some(v6) = r.get("ipv6").and_then(Value::as_str) {
+                line.push_str(&format!(" · IPv6 {v6}"));
+            }
+            if r.get("verdict_changes").is_some() {
+                line.push_str(&format!(" · verdict changes {}", n(r, &["verdict_changes"])));
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+        // Work item B: the fresh QUIC address before each punch, and the limits.
+        if let Some(f) = p.get("fresh_quic").filter(|f| f.is_object()) {
+            let latest = f.get("recent").and_then(Value::as_array).and_then(|r| r.first()).map(|e| format!("; latest {}:{}", s(e, "result"), s(e, "why"))).unwrap_or_default();
+            out.push_str(&format!(
+                "  fresh QUIC address: {} dials in the last minute, {} in the last hour (at most {} and {}){latest}\n",
+                n(f, &["last_minute"]),
+                n(f, &["last_hour"]),
+                n(f, &["limits", "per_minute"]),
+                n(f, &["limits", "per_hour"]),
+            ));
+            if let Some(fc) = f.get("counters").filter(|c| c.as_object().is_some_and(|m| !m.is_empty())) {
+                out.push_str(&format!(
+                    "  fresh QUIC counters: dialled {}, observed {}, refused {}, shed {}, failed {}, no answer {}, skipped {}, limited {}, companions {}\n",
+                    n(fc, &["dialled"]),
+                    n(fc, &["observed"]),
+                    n(fc, &["refused"]),
+                    n(fc, &["shed"]),
+                    n(fc, &["failed"]),
+                    n(fc, &["no_answer"]),
+                    n(fc, &["skipped"]),
+                    n(fc, &["limited"]),
+                    n(fc, &["companions"]),
+                ));
+            }
+        }
+        // Work item D: the home bootstrap's connection from the listening port.
+        if let Some(t) = p.get("tcp_repair").filter(|t| t.is_object()) {
+            let home = t.get("home").map(|h| {
+                let wait = h.get("restore_in_s").and_then(Value::as_u64).map(|w| format!(", again in {w} s")).unwrap_or_default();
+                let why = h.get("why").and_then(Value::as_str).map(|w| format!(" ({w})")).unwrap_or_default();
+                format!("home connection {} the listening port, {}{why}{wait}", if h.get("listening").and_then(Value::as_bool) == Some(true) { "from" } else { "not from" }, s(h, "state"))
+            });
+            out.push_str(&format!(
+                "  TCP repairs: {}; restored {}, duplicates closed {}, punch dials refused (pair busy or locked) {}\n",
+                home.unwrap_or_else(|| "no home".into()),
+                n(t, &["counters", "restores_ok"]),
+                n(t, &["counters", "duplicates_closed"]),
+                n(t, &["guard", "refused_already_connected"]) + n(t, &["guard", "refused_busy"]) + n(t, &["guard", "refused_locked"]) + n(t, &["guard", "refused_by_system"]),
+            ));
+            if t.get("guard").is_some_and(Value::is_object) {
+                // The TCP punch order (21 Dec 2026): punch dials sent at once / after the wait.
+                let order = t
+                    .get("guard")
+                    .and_then(|g| g.get("order_first"))
+                    .map(|_| format!(", punch order: at once {}, waited {}", n(t, &["guard", "order_first"]), n(t, &["guard", "order_waited"])))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "  TCP guard: already connected {}, busy {}, locked {}, refused by the system {}, own dials {}, ports moved {}{order}\n",
+                    n(t, &["guard", "refused_already_connected"]),
+                    n(t, &["guard", "refused_busy"]),
+                    n(t, &["guard", "refused_locked"]),
+                    n(t, &["guard", "refused_by_system"]),
+                    n(t, &["guard", "own_dials"]),
+                    n(t, &["guard", "ports_moved"]),
+                ));
+            }
+        }
+        // Work item F: which of this device's IPv6 addresses are announced.
+        if let Some(v) = p.get("ipv6").filter(|v| v.is_object()) {
+            let announced = strs(v.get("announced")).join(", ");
+            out.push_str(&format!("  IPv6 ({}): {}; announced {}; held back {}\n", s(v, "rule"), s(v, "state"), if announced.is_empty() { "none" } else { &announced }, n(v, &["withheld"])));
+        }
+        // Work item C: the retried procedure, node-wide and per peer.
+        if let Some(r) = p.get("retry").filter(|r| r.is_object()) {
+            let rc = r.get("counters").cloned().unwrap_or_default();
+            let not_started: Vec<String> = rc.get("not_started").and_then(Value::as_object).map(|m| m.iter().map(|(k, v)| format!("{k} {}", v.as_u64().unwrap_or(0))).collect()).unwrap_or_default();
+            out.push_str(&format!(
+                "  retries: rounds {} (direct {}, failed {}, abandoned {}), extra rounds {}, stopped {}, paused after empty rounds {} (released {}), router stops {} (released {}){}\n",
+                n(&rc, &["rounds_started"]),
+                n(&rc, &["rounds_direct"]),
+                n(&rc, &["rounds_failed"]),
+                n(&rc, &["rounds_abandoned"]),
+                n(&rc, &["extra_rounds"]),
+                n(&rc, &["stopped"]),
+                n(&rc, &["empty_paused"]),
+                n(&rc, &["empty_released"]),
+                n(&rc, &["router_stopped"]),
+                n(&rc, &["router_released"]),
+                if not_started.is_empty() { String::new() } else { format!(", not started: {}", not_started.join(", ")) },
+            ));
+            for e in r.get("peers").and_then(Value::as_array).cloned().unwrap_or_default() {
+                let next = match e.get("next_try_in_s").and_then(Value::as_u64) {
+                    Some(t) => format!(" · next in {t} s ({})", s(&e, "why")),
+                    None => format!(" · {}", s(&e, "why")),
+                };
+                let used = e.get("last_use_s_ago").and_then(Value::as_u64).map(|u| format!(" · last used {u} s ago")).unwrap_or_default();
+                out.push_str(&format!(
+                    "    peer {} · {} · {} · try {}{next} · last hour {} rounds, {} failed{used}\n",
+                    s(&e, "peer_id"),
+                    s(&e, "side"),
+                    s(&e, "state"),
+                    n(&e, &["try"]),
+                    n(&e, &["rounds_last_hour"]),
+                    n(&e, &["failed_last_hour"]),
+                ));
+            }
+        }
+        let offers = p.get("offers").and_then(Value::as_array).cloned().unwrap_or_default();
+        out.push_str(&format!("  would offer now ({} of {}):\n", offers.len(), n(p, &["offers_total"])));
+        for o in &offers {
+            let age = o.get("age_s").and_then(Value::as_u64).map(|a| format!("{a} s old")).unwrap_or_else(|| "age unknown".into());
+            out.push_str(&format!("    {} · {} {} · {} · {}\n", s(o, "addr"), s(o, "transport"), s(o, "family"), age, s(o, "live")));
+        }
+        // Work item A: this device's addresses held and not offered, and why.
+        let held: Vec<String> = p
+            .get("withheld")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(|w| {
+                        let age = w.get("age_s").and_then(Value::as_u64).map(|a| format!("{a} s old")).unwrap_or_else(|| "age unknown".into());
+                        format!("{} ({}, {age}, {})", s(w, "addr"), s(w, "why"), s(w, "socket"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !held.is_empty() {
+            out.push_str(&format!("  held back ({}): {}\n", held.len(), held.join(", ")));
+        }
+        for e in p.get("peers").and_then(Value::as_array).cloned().unwrap_or_default() {
+            let at = e.get("at_unix_ms").and_then(Value::as_u64).map(crate::clock::rfc3339_utc).unwrap_or_else(|| "-".into());
+            let how = match e.get("transport").and_then(Value::as_str) {
+                Some(t) => format!("direct over {t}"),
+                None => format!("relay, reason {}", s(&e, "reason")),
+            };
+            out.push_str(&format!("  {at} peer {} · {} · {how} · {} rounds", s(&e, "peer_id"), s(&e, "role"), n(&e, &["rounds"])));
+            if let Some(ms) = e.get("took_ms").and_then(Value::as_u64) {
+                out.push_str(&format!(" · {ms} ms"));
+            }
+            if let Some(r) = e.get("relay").and_then(Value::as_str) {
+                out.push_str(&format!(" · via relay {r}"));
+            }
+            if let Some(t) = e.get("try").and_then(Value::as_u64) {
+                out.push_str(&format!(" · try {t}"));
+            }
+            if let Some(t) = e.get("next_try_in_s").and_then(Value::as_u64) {
+                out.push_str(&format!(" · next try in {t} s"));
+                if let Some(w) = e.get("next_try_why").and_then(Value::as_str) {
+                    out.push_str(&format!(" ({w})"));
+                }
+            }
+            if let Some(f) = e.get("fresh_quic").and_then(Value::as_str) {
+                out.push_str(&format!(" · fresh QUIC address {f}"));
+            }
+            if let Some(t) = e.get("tcp_lock_s").and_then(Value::as_u64) {
+                out.push_str(&format!(" · port free in {t} s"));
+            }
+            if let Some(o) = e.get("tcp_order").and_then(Value::as_str) {
+                out.push_str(&format!(" · TCP order {o}"));
+            }
+            if let Some(r) = e.get("router").and_then(Value::as_str) {
+                out.push_str(&format!(" · router {r}"));
+            }
+            out.push('\n');
+            // What the address book knew of each address this side sent, when it sent it.
+            let notes = e.get("offered_here_notes").and_then(Value::as_array).cloned().unwrap_or_default();
+            let here: Vec<String> = strs(e.get("offered_here"))
+                .into_iter()
+                .enumerate()
+                .map(|(i, a)| match notes.get(i) {
+                    Some(nt) => {
+                        let age = nt.get("age_s").and_then(Value::as_u64).map(|a| format!("{a} s old")).unwrap_or_else(|| "age unknown".into());
+                        format!("{a} ({age}, {}, {})", s(nt, "live"), s(nt, "source"))
+                    }
+                    None => a,
+                })
+                .collect();
+            out.push_str(&format!("    this side offered: {}\n", here.join(", ")));
+            out.push_str(&format!("    the peer offered:  {}\n", strs(e.get("offered_by_peer")).join(", ")));
+            let tried: Vec<String> = e.get("tried").and_then(Value::as_array).map(|a| a.iter().map(|t| format!("{} {}", s(t, "addr"), s(t, "result"))).collect()).unwrap_or_default();
+            out.push_str(&format!("    tried: {}\n", tried.join(", ")));
+        }
+    }
+    out
 }
 
 /// Contract 1 (live test 7 Dec, finding C): the computers connected to either of the app's helpers.
@@ -8559,7 +9013,7 @@ async fn run_engine(engine: String) -> Result<(), String> {
 }
 
 /// What a chat command says when its `avoid` list isn't one.
-const BAD_AVOID: &str = "avoid: at most 8 computer ids, each a peer id";
+const BAD_AVOID: &str = "avoid: at most 8 peer ids";
 
 /// The computers (libp2p peer ids) a chat asks the gateway not to use for this one request ("try
 /// again on another computer"), checked here so a bad list fails before anything is sent.
@@ -9047,15 +9501,18 @@ fn open_gui(key: String) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;
-        Err(format!("opening {key}'s GUI is only wired for macOS so far; open {app} manually"))
+        Err(format!("the app can open {key}'s window only on macOS; open {app} yourself"))
     }
 }
 
 /// What the Test button reports from a gateway reply: the model that answered and where it ran
-/// ("qwen2.5-coder:1.5b on your machine"), or just the model from a gateway that doesn't say where.
+/// ("qwen2.5-coder:1.5b on this device"), or just the model from a gateway that doesn't say where.
 fn answered_by(reply: &serde_json::Value) -> String {
     let model = reply.get("model").and_then(|m| m.as_str()).unwrap_or("ok");
     match reply.pointer("/openhydra/served_on_text").and_then(|w| w.as_str()).filter(|w| !w.is_empty()) {
+        // The agent's words for its own machine are the app's "this device" (as on the chat page).
+        Some("on your machine") => format!("{model} on this device"),
+        Some("on the gateway's own machine") => format!("{model} on the gateway's own device"),
         Some(place) => format!("{model} {place}"),
         None => model.to_string(),
     }
@@ -9159,10 +9616,10 @@ fn settings_widening(prev: &Settings, next: &Settings) -> Vec<String> {
     }
     let endpoint = next.engine_endpoint.trim();
     if !endpoint.is_empty() && endpoint != prev.engine_endpoint.trim() {
-        out.push(format!("Send the requests your machine serves to this engine: {}", dialog_text(endpoint, 120)));
+        out.push(format!("Send the requests your device serves to this engine: {}", dialog_text(endpoint, 120)));
     }
     if next.peer_relay && !prev.peer_relay {
-        out.push("Relay other peers' traffic through your machine.".to_string());
+        out.push("Relay other peers' traffic through your device.".to_string());
     }
     if next.public_network && !prev.public_network {
         // Relays only when they will be used (Linux run 10 Dec: said with relays set to "Don't use").
@@ -9179,17 +9636,17 @@ fn settings_widening(prev: &Settings, next: &Settings) -> Vec<String> {
         out.push("Send some of your own requests to a second provider to check answers.".to_string());
     }
     if next.lan_discovery && !prev.lan_discovery {
-        out.push("Find and connect to OpenHydra computers on your local network (they learn this computer's peer id and addresses).".to_string());
+        out.push("Find and connect to OpenHydra peers on your local network (they learn this device's peer id and addresses).".to_string());
     }
     if next.public_network && next.openhydra_relays && !prev.openhydra_relays {
-        out.push("Use OpenHydra's relay servers again: they carry connections to this computer when a direct one can't be made.".to_string());
+        out.push("Use OpenHydra's relay servers again: they carry connections to this device when a direct one can't be made.".to_string());
     }
     if next.connection_reversal && !prev.connection_reversal {
-        out.push("Connect directly to the addresses other computers advertise (connection reversal).".to_string());
+        out.push("Connect directly to the addresses other peers advertise (connection reversal).".to_string());
     }
     let pcp = next.pcp_gateway.trim();
     if !pcp.is_empty() && pcp != prev.pcp_gateway.trim() {
-        out.push(format!("Ask your router ({}) to open this computer's sharing ports to incoming IPv6 connections.", dialog_text(pcp, 60)));
+        out.push(format!("Ask your router ({}) to open this device's sharing ports to incoming IPv6 connections.", dialog_text(pcp, 60)));
     }
     let listen: Vec<String> = next
         .listen_extra
@@ -9202,7 +9659,7 @@ fn settings_widening(prev: &Settings, next: &Settings) -> Vec<String> {
         out.push(format!("Accept connections on new addresses: {}.", listen.join(", ")));
     }
     if !next.public_network && !next.allow_swarm_peers && prev.allow_swarm_peers {
-        out.push("Accept connections from computers that aren't members of your groups.".to_string());
+        out.push("Accept connections from peers that aren't members of your groups.".to_string());
     }
     out
 }
@@ -9360,6 +9817,8 @@ fn save_settings(app: tauri::AppHandle, state: tauri::State<'_, AppState>, mut s
     settings.share_policy_initialized = cur.share_policy_initialized;
     settings.sharing_confirmed = cur.sharing_confirmed;
     settings.share_paused_until_ms = cur.share_paused_until_ms;
+    // The hole-punch switches are set in the file only (never on a screen).
+    settings.punch = cur.punch.clone();
     keep_files_and_retired(&mut settings, &cur);
     // `shared_models` is the policy MIRROR now, owned by the Share view (save_share_policy /
     // reset_share_policy), not the settings form. Preserve it so a stale echoed payload from the
@@ -10088,7 +10547,7 @@ fn checked_peer(state: &AppState, peer: &str) -> Result<String, String> {
         return Err("That isn't a peer id.".into());
     }
     if peer_is_own_or_infrastructure(state, &peer) {
-        return Err("That is this computer, or one of the servers it uses to reach the network.".into());
+        return Err("That is this device, or one of the servers it uses to reach the network.".into());
     }
     Ok(peer)
 }
@@ -10157,7 +10616,7 @@ fn disconnect_peer(state: tauri::State<'_, AppState>, peer: String) -> Result<bo
     let peer = checked_peer(&state, &peer)?;
     let ports = running_status_ports(&state);
     if ports.is_empty() {
-        return Err("This computer isn't on the network.".into());
+        return Err("This device isn't on the network.".into());
     }
     let mut closed = false;
     for port in ports {
@@ -10322,7 +10781,8 @@ static SCHEDULE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 // ── Prices (x402 quotes; nothing is charged in this version) ──
 // `~/.openhydra/prices.json`: what this computer asks for each model it shares, in USDC for a
-// million tokens, and the address on Base it would be paid at. The app writes it and passes it to
+// million tokens. (Its old `pay_to`, an address on Base, is ignored and dropped at the next save:
+// payment goes to Wallet › Payment channels' "Pay out to".) The app writes it and passes it to
 // its provider (`--prices-file`), which answers price questions from it (an x402 v2 quote) and
 // re-reads it when it changes. Stating a price charges nobody: settlement isn't built yet, and the
 // app says so wherever a price shows.
@@ -10354,7 +10814,6 @@ fn read_prices_at(path: &std::path::Path) -> openhydra_agent::prices::PriceFile 
 fn save_prices_at(path: &std::path::Path, mut prices: openhydra_agent::prices::PriceFile) -> Result<openhydra_agent::prices::PriceFile, String> {
     use openhydra_agent::prices::{format_usdc, parse_usdc, PriceBook, FILE_VERSION};
     prices.version = FILE_VERSION;
-    prices.pay_to = prices.pay_to.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
     PriceBook::from_file(&prices)?;
     prices.models.retain(|_, p| parse_usdc(&p.in_per_mtok).unwrap_or(0) > 0 || parse_usdc(&p.out_per_mtok).unwrap_or(0) > 0);
     for p in prices.models.values_mut() {
@@ -10719,9 +11178,9 @@ static QUIT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// What the quit question says, for `n` answers in flight.
 fn quit_question(n: u64) -> String {
     if n == 1 {
-        "This computer is giving 1 answer to someone on the network.\n\nQuit when it finishes, or quit now and cut it short?".to_string()
+        "This device is giving 1 answer to someone on the network.\n\nQuit when it finishes, or quit now and cut it short?".to_string()
     } else {
-        format!("This computer is giving {n} answers to people on the network.\n\nQuit when they finish, or quit now and cut them short?")
+        format!("This device is giving {n} answers to people on the network.\n\nQuit when they finish, or quit now and cut them short?")
     }
 }
 
@@ -11920,7 +12379,7 @@ mod tests {
     #[test]
     fn the_test_button_says_which_model_answered_and_where() {
         let reply = serde_json::json!({ "model": "qwen2.5-coder:1.5b", "openhydra": { "served_on": "this_machine", "served_on_text": "on your machine" } });
-        assert_eq!(super::answered_by(&reply), "qwen2.5-coder:1.5b on your machine");
+        assert_eq!(super::answered_by(&reply), "qwen2.5-coder:1.5b on this device");
         // An older gateway that doesn't say where: the model alone, as before.
         assert_eq!(super::answered_by(&serde_json::json!({ "model": "qwen3:8b" })), "qwen3:8b");
     }
@@ -12173,13 +12632,22 @@ mod tests {
         assert!(all.describe().starts_with("every model you share"));
     }
 
-    /// Today's command lines (pinned 9 Dec before the Network settings were added): with default
-    /// settings each helper gets exactly these global flags.
+    /// Today's command lines (pinned 9 Dec before the Network settings were added; IPv6 listening
+    /// added by the hole-punch plan's work item F, 20 Dec): with default settings each helper gets
+    /// exactly these global flags.
     fn todays_role_args(identity: &str, port: u16, status: u16) -> Vec<String> {
+        let mut v = todays_role_args_v4_only(identity, port, status);
+        v.splice(6..6, ["--listen".into(), format!("/ip6/::/tcp/{port}"), "--listen".into(), format!("/ip6/::/udp/{port}/quic-v1")]);
+        v
+    }
+
+    /// The same with work item F off (`punch.ipv6` false or the kill switch): IPv4 only, as before.
+    fn todays_role_args_v4_only(identity: &str, port: u16, status: u16) -> Vec<String> {
         let mut v: Vec<String> = vec![
             "--identity".into(), identity.into(),
             "--listen".into(), format!("/ip4/0.0.0.0/tcp/{port}"),
             "--listen".into(), format!("/ip4/0.0.0.0/udp/{port}/quic-v1"),
+            "--ipv6-temporary-only".into(),
             "--status-bind".into(), format!("127.0.0.1:{status}"),
         ];
         for b in builtin_bootstraps() {
@@ -12206,9 +12674,40 @@ mod tests {
         assert_eq!(strings(role_args(Helper::Gateway, id, &old)), todays_role_args("/x/desktop-consumer.key", 4112, 9465));
         assert!(reannounce_args(&old).is_empty(), "sharing's provide flags unchanged");
         // The rig one-shot: today's bootstraps, relays, nothing else.
-        let mut one = todays_role_args("x", 1, 1).split_off(8);
+        let mut one = todays_role_args("x", 1, 1).split_off(13);
         one.truncate(one.len() - 2); // no --block-peers-file there
         assert_eq!(strings(oneshot_network_args(&s)), one);
+    }
+
+    /// Work item F (hole-punch plan, phase 4): both helpers listen on IPv6 too, TCP and QUIC on the same
+    /// port as IPv4; with `punch.ipv6` off or the kill switch, IPv4 only (as before).
+    #[test]
+    fn both_helpers_listen_on_ipv6_unless_switched_off() {
+        let id = std::path::Path::new("/x/k");
+        let listens = |h: Helper, s: &Settings| -> Vec<String> {
+            let a = strings(role_args(h, id, s));
+            a.iter().enumerate().filter(|(_, x)| *x == "--listen").map(|(i, _)| a[i + 1].clone()).collect()
+        };
+        let s = Settings::default();
+        assert_eq!(listens(Helper::Provider, &s), ["/ip4/0.0.0.0/tcp/4111", "/ip4/0.0.0.0/udp/4111/quic-v1", "/ip6/::/tcp/4111", "/ip6/::/udp/4111/quic-v1"]);
+        assert_eq!(listens(Helper::Gateway, &s), ["/ip4/0.0.0.0/tcp/4112", "/ip4/0.0.0.0/udp/4112/quic-v1", "/ip6/::/tcp/4112", "/ip6/::/udp/4112/quic-v1"]);
+        for off in [PunchSettings { ipv6: false, ..PunchSettings::default() }, PunchSettings { legacy: true, ..PunchSettings::default() }] {
+            let s = Settings { punch: off, ..Settings::default() };
+            assert_eq!(listens(Helper::Provider, &s), ["/ip4/0.0.0.0/tcp/4111", "/ip4/0.0.0.0/udp/4111/quic-v1"]);
+            assert_eq!(listens(Helper::Gateway, &s), ["/ip4/0.0.0.0/tcp/4112", "/ip4/0.0.0.0/udp/4112/quic-v1"]);
+        }
+        // A running helper started without them waits for a restart once the switch changes.
+        let on = restart_args(Helper::Gateway, &Settings::default());
+        let off = restart_args(Helper::Gateway, &Settings { punch: PunchSettings { ipv6: false, ..PunchSettings::default() }, ..Settings::default() });
+        assert_ne!(on, off);
+        // The status endpoint stays on loopback IPv4.
+        assert!(strings(role_args(Helper::Gateway, id, &Settings::default())).contains(&"127.0.0.1:9465".to_string()));
+        // Decision 12 (amended 20 Dec): both helpers always get the desktop's IPv6 rule, F on or off.
+        for s in [Settings::default(), Settings { punch: PunchSettings { ipv6: false, ..PunchSettings::default() }, ..Settings::default() }] {
+            for h in [Helper::Provider, Helper::Gateway] {
+                assert_eq!(strings(role_args(h, id, &s)).iter().filter(|a| *a == "--ipv6-temporary-only").count(), 1, "{h:?}");
+            }
+        }
     }
 
     /// The flags `role_args` / `oneshot_network_args` add over today's lines.
@@ -12216,6 +12715,243 @@ mod tests {
         let now = strings(now);
         assert_eq!(now[..base.len()], base[..], "today's flags come first, unchanged");
         now[base.len()..].to_vec()
+    }
+
+    /// Hole-punch plan, phase 0 (20 Dec 2026): the switches live in `desktop.json` only and reach both
+    /// helpers as `--punch-…` flags, nothing when they are the defaults (A–F on, the kill switch off).
+    #[test]
+    fn punch_switches_pass_through_and_default_to_nothing() {
+        let id = std::path::Path::new("/x/k");
+        let pv = |s: &Settings| added(role_args(Helper::Provider, id, s), todays_role_args("/x/k", 4111, 9464));
+        let gw = |s: &Settings| added(role_args(Helper::Gateway, id, s), todays_role_args("/x/k", 4112, 9465));
+        let with = |f: &dyn Fn(&mut PunchSettings)| { let mut s = Settings::default(); f(&mut s.punch); s };
+        assert!(pv(&Settings::default()).is_empty() && gw(&Settings::default()).is_empty());
+        let s = with(&|p| p.retry = false);
+        assert_eq!(pv(&s), ["--punch-retry", "off"]);
+        assert_eq!(gw(&s), ["--punch-retry", "off"]);
+        let s = with(&|p| { p.address_book = false; p.fresh_quic = false; p.tcp_repair = false; p.router_probe = false; p.ipv6 = false; p.legacy = true; });
+        assert_eq!(
+            added(role_args(Helper::Provider, id, &s), todays_role_args_v4_only("/x/k", 4111, 9464)),
+            ["--punch-address-book", "off", "--punch-fresh-quic", "off", "--punch-tcp-repair", "off", "--punch-router-probe", "off", "--punch-ipv6", "off", "--punch-legacy"]
+        );
+        // The file's key: missing means the defaults; a key left out of it too.
+        let file: Settings = serde_json::from_str(r#"{"gateway_port":16527}"#).unwrap();
+        assert_eq!(file.punch, PunchSettings::default());
+        let file: Settings = serde_json::from_str(r#"{"punch":{"legacy":true}}"#).unwrap();
+        assert!(file.punch.legacy && file.punch.retry, "{:?}", file.punch);
+        // Saving from the page keeps the file's value (no screen sets it).
+        let src = include_str!("main.rs");
+        let save = &src[src.find("\nfn save_settings(").unwrap()..];
+        assert!(save[..save.find("\n}\n").unwrap()].contains("settings.punch = cur.punch.clone();"));
+    }
+
+    #[test]
+    fn quiet_filter_includes_punch_target() {
+        assert_eq!(helper_log_filter(false), "warn,openhydra_network::punch=info");
+        assert_eq!(helper_log_filter(true), "openhydra_network=info,debug", "Detailed is unchanged");
+        let src = include_str!("main.rs");
+        assert!(src.contains(".env(\"RUST_LOG\", helper_log_filter(settings.verbose_logs))"));
+    }
+
+    fn punch_side(peer: &str, at: u64, role: &str, ok: u64, failed: u64, offer: &str) -> serde_json::Value {
+        serde_json::json!({
+            "reasons_version": 1,
+            "offers": [{"addr": offer, "transport": "tcp", "family": "v4", "age_s": null, "live": "unknown", "source": "unknown"}],
+            "offers_total": 1,
+            "router": {"udp_mapping": "unknown", "tcp_mapping": "unknown"},
+            "peers": [{"peer_id": peer, "at_unix_ms": at, "role": role, "result": if failed > 0 { "relay" } else { "direct" }, "transport": if failed > 0 { serde_json::Value::Null } else { serde_json::json!("tcp") }, "reason": if failed > 0 { serde_json::json!("timed_out") } else { serde_json::Value::Null }, "rounds": 3, "offered_here": [offer], "offered_by_peer": ["/ip4/203.0.113.7/tcp/4111"], "tried": [{"addr": "/ip4/203.0.113.7/tcp/4111", "result": "timed_out"}]}],
+            "counters": {"ok": {"quic_v4": 0, "quic_v6": 0, "tcp": ok, "other": 0}, "failed": failed, "by_reason": if failed > 0 { serde_json::json!({"timed_out": failed}) } else { serde_json::json!({}) }, "started": if role == "started" { 1 } else { 0 }, "answered": if role == "answered" { 1 } else { 0 }},
+            "switches": {"legacy": false, "address_book": true, "fresh_quic": true, "retry": true, "tcp_repair": true, "router_probe": true, "ipv6": true, "built": []}
+        })
+    }
+
+    #[test]
+    fn merge_sums_dcutr_counters_of_both_helpers() {
+        let mut base = serde_json::json!({"network": {"counters": {"dcutr_successes": 2, "dcutr_failures": 1}, "punch": punch_side("P1", 10, "started", 2, 1, "/ip4/49.36.1.2/tcp/4111")}});
+        let gw = serde_json::json!({"counters": {"dcutr_successes": 3, "dcutr_failures": 4}, "punch": punch_side("P2", 20, "answered", 3, 4, "/ip4/49.36.1.2/tcp/4112")});
+        merge_punch(&mut base, "provider", Some((&gw, "gateway")));
+        let net = &base["network"];
+        assert_eq!(net["counters"]["dcutr_successes"], 5, "the Hole punches row counts both sides");
+        assert_eq!(net["counters"]["dcutr_failures"], 5);
+        let c = &net["punch"]["counters"];
+        assert_eq!((c["ok"]["tcp"].as_u64(), c["failed"].as_u64(), c["started"].as_u64(), c["answered"].as_u64()), (Some(5), Some(5), Some(1), Some(1)));
+        assert_eq!(c["by_reason"]["timed_out"], 5);
+        // An older gateway with no punch block: the provider's stays as it is, its counters still add.
+        let mut base2 = serde_json::json!({"network": {"counters": {"dcutr_successes": 2, "dcutr_failures": 1}, "punch": punch_side("P1", 10, "started", 2, 1, "/ip4/49.36.1.2/tcp/4111")}});
+        merge_punch(&mut base2, "provider", Some((&serde_json::json!({"counters": {"dcutr_successes": 1, "dcutr_failures": 0}}), "gateway")));
+        assert_eq!(base2["network"]["punch"]["counters"]["ok"]["tcp"], 2);
+        assert_eq!(base2["network"]["counters"]["dcutr_successes"], 3);
+    }
+
+    #[test]
+    fn merge_keeps_latest_punch_per_peer() {
+        let mut base = serde_json::json!({"network": {"counters": {}, "punch": punch_side("P1", 10, "started", 0, 1, "/ip4/49.36.1.2/tcp/4111")}});
+        let gw = serde_json::json!({"counters": {}, "punch": punch_side("P1", 20, "answered", 1, 0, "/ip4/49.36.1.2/tcp/4112")});
+        merge_punch(&mut base, "provider", Some((&gw, "gateway")));
+        let peers = base["network"]["punch"]["peers"].as_array().unwrap().clone();
+        assert_eq!(peers.len(), 1, "one entry per peer");
+        assert_eq!(peers[0]["at_unix_ms"], 20);
+        assert_eq!(peers[0]["side"], "gateway");
+        // Newest first across peers.
+        let mut base = serde_json::json!({"network": {"counters": {}, "punch": punch_side("P1", 10, "started", 0, 1, "/ip4/49.36.1.2/tcp/4111")}});
+        let gw = serde_json::json!({"counters": {}, "punch": punch_side("P2", 30, "answered", 1, 0, "/ip4/49.36.1.2/tcp/4112")});
+        merge_punch(&mut base, "provider", Some((&gw, "gateway")));
+        let ids: Vec<&str> = base["network"]["punch"]["peers"].as_array().unwrap().iter().map(|p| p["peer_id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["P2", "P1"]);
+    }
+
+    #[test]
+    fn merge_keeps_offers_per_side() {
+        let mut base = serde_json::json!({"network": {"counters": {}, "punch": punch_side("P1", 10, "started", 1, 0, "/ip4/49.36.1.2/tcp/4111")}});
+        let gw = serde_json::json!({"counters": {}, "punch": punch_side("P2", 20, "answered", 1, 0, "/ip4/49.36.1.2/tcp/4112")});
+        merge_punch(&mut base, "provider", Some((&gw, "gateway")));
+        let p = &base["network"]["punch"];
+        let offers: Vec<(String, String)> = p["offers"].as_array().unwrap().iter().map(|o| (o["side"].as_str().unwrap().into(), o["addr"].as_str().unwrap().into())).collect();
+        assert_eq!(offers, [("provider".to_string(), "/ip4/49.36.1.2/tcp/4111".to_string()), ("gateway".to_string(), "/ip4/49.36.1.2/tcp/4112".to_string())]);
+        assert_eq!(p["offers_total"], 2);
+        assert!(p["switches_by_side"]["provider"].is_object() && p["switches_by_side"]["gateway"].is_object());
+        assert!(p.get("fresh_quic_by_side").is_none(), "helpers without work item B: none");
+        // Work item B's block, kept per side (each helper makes its own observation dials).
+        let mut pv = punch_side("P1", 10, "started", 1, 0, "/ip4/49.36.1.2/tcp/4111");
+        pv["fresh_quic"] = serde_json::json!({"last_hour": 2});
+        let mut gw = punch_side("P2", 20, "answered", 1, 0, "/ip4/49.36.1.2/tcp/4112");
+        gw["fresh_quic"] = serde_json::json!({"last_hour": 5});
+        let mut both = serde_json::json!({"network": {"counters": {}, "punch": pv}});
+        merge_punch(&mut both, "provider", Some((&serde_json::json!({"counters": {}, "punch": gw}), "gateway")));
+        let f = &both["network"]["punch"]["fresh_quic_by_side"];
+        assert_eq!((f["provider"]["last_hour"].as_u64(), f["gateway"]["last_hour"].as_u64()), (Some(2), Some(5)));
+        assert!(both["network"]["punch"].get("retry_by_side").is_none(), "helpers without work item C: none");
+        // Work item C's block, kept per side too.
+        let mut pv = punch_side("P1", 10, "started", 1, 0, "/ip4/49.36.1.2/tcp/4111");
+        pv["retry"] = serde_json::json!({"counters": {"rounds_started": 3}});
+        let mut gw = punch_side("P2", 20, "answered", 1, 0, "/ip4/49.36.1.2/tcp/4112");
+        gw["retry"] = serde_json::json!({"counters": {"rounds_started": 0}});
+        let mut both = serde_json::json!({"network": {"counters": {}, "punch": pv}});
+        merge_punch(&mut both, "provider", Some((&serde_json::json!({"counters": {}, "punch": gw}), "gateway")));
+        let r = &both["network"]["punch"]["retry_by_side"];
+        assert_eq!((r["provider"]["counters"]["rounds_started"].as_u64(), r["gateway"]["counters"]["rounds_started"].as_u64()), (Some(3), Some(0)));
+        assert!(both["network"]["punch"].get("tcp_repair_by_side").is_none(), "helpers without work item D: none");
+        // Work item D's block, kept per side too.
+        let mut pv = punch_side("P1", 10, "started", 1, 0, "/ip4/49.36.1.2/tcp/4111");
+        pv["tcp_repair"] = serde_json::json!({"counters": {"restores_ok": 1}});
+        let mut gw = punch_side("P2", 20, "answered", 1, 0, "/ip4/49.36.1.2/tcp/4112");
+        gw["tcp_repair"] = serde_json::json!({"counters": {"restores_ok": 0}});
+        let mut both = serde_json::json!({"network": {"counters": {}, "punch": pv}});
+        merge_punch(&mut both, "provider", Some((&serde_json::json!({"counters": {}, "punch": gw}), "gateway")));
+        let t = &both["network"]["punch"]["tcp_repair_by_side"];
+        assert_eq!((t["provider"]["counters"]["restores_ok"].as_u64(), t["gateway"]["counters"]["restores_ok"].as_u64()), (Some(1), Some(0)));
+        assert!(both["network"]["punch"].get("ipv6_by_side").is_none(), "helpers without work item F: none");
+        // Work item F's block, kept per side too (each helper listens and announces for itself).
+        let mut pv = punch_side("P1", 10, "started", 1, 0, "/ip6/2001:4860:4860:9e97:3c1a:9d2e:7f40:1b8c/udp/4111/quic-v1");
+        pv["ipv6"] = serde_json::json!({"state": "announcing", "announced": ["2001:4860:4860:9e97:3c1a:9d2e:7f40:1b8c"], "withheld": 1});
+        let mut gw = punch_side("P2", 20, "answered", 1, 0, "/ip4/49.36.1.2/tcp/4112");
+        gw["ipv6"] = serde_json::json!({"state": "no_temporary_address", "announced": [], "withheld": 1});
+        let mut both = serde_json::json!({"network": {"counters": {}, "punch": pv}});
+        merge_punch(&mut both, "provider", Some((&serde_json::json!({"counters": {}, "punch": gw}), "gateway")));
+        let v = &both["network"]["punch"]["ipv6_by_side"];
+        assert_eq!((v["provider"]["state"].as_str(), v["gateway"]["state"].as_str()), (Some("announcing"), Some("no_temporary_address")));
+        assert_eq!(both["network"]["punch"]["offers"][0]["side"], "provider", "an IPv6 offer is merged like any other");
+        // Only the gateway runs: its block, its side.
+        let mut solo = serde_json::json!({"network": {"counters": {}, "punch": punch_side("P2", 20, "answered", 1, 0, "/ip4/49.36.1.2/tcp/4112")}});
+        merge_punch(&mut solo, "gateway", None);
+        assert_eq!(solo["network"]["punch"]["offers"][0]["side"], "gateway");
+        assert_eq!(solo["network"]["punch"]["peers"][0]["side"], "gateway");
+        // A helper from before the punch block: nothing changes.
+        let mut old = serde_json::json!({"network": {"counters": {"dcutr_successes": 1}}});
+        merge_punch(&mut old, "gateway", None);
+        assert!(old["network"].get("punch").is_none());
+    }
+
+    #[test]
+    fn export_includes_punch_section() {
+        let st = |side: &str, p: serde_json::Value| (side.to_string(), Some(serde_json::json!({"network": {"punch": p}})));
+        let (a, b) = (st("provider", punch_side("12D3KooWPeerA", 1_797_781_787_000, "started", 2, 0, "/ip4/49.36.1.2/tcp/4111")), st("gateway", punch_side("12D3KooWPeerB", 1_797_781_790_000, "answered", 0, 1, "/ip4/49.36.1.2/tcp/4112")));
+        let text = punch_section_text(&[(a.0.as_str(), a.1), (b.0.as_str(), b.1), ("other", None)]);
+        assert!(text.starts_with("──── hole punches ────\n"), "{text}");
+        assert!(text.contains("provider: worked 2 (QUIC v4 0, QUIC v6 0, TCP 2, other 0), failed 0; started 1, answered 0"), "{text}");
+        assert!(text.contains("gateway: worked 0 (QUIC v4 0, QUIC v6 0, TCP 0, other 0), failed 1 (timed_out 1); started 0, answered 1"), "{text}");
+        assert!(text.contains("    /ip4/49.36.1.2/tcp/4111 · tcp v4 · age unknown · unknown"), "{text}");
+        assert!(text.contains("2026-12-20T15:49:47.000Z peer 12D3KooWPeerA · started · direct over tcp · 3 rounds"), "{text}");
+        assert!(text.contains("peer 12D3KooWPeerB · answered · relay, reason timed_out · 3 rounds"), "{text}");
+        assert!(text.contains("    the peer offered:  /ip4/203.0.113.7/tcp/4111"), "the peer's addresses go to the file: {text}");
+        assert!(text.contains("    tried: /ip4/203.0.113.7/tcp/4111 timed_out"), "{text}");
+        assert!(text.contains("other: no hole-punch data"), "{text}");
+        assert!(!text.contains("fresh QUIC"), "nothing of work item B from helpers without it: {text}");
+        // Work item B's block and the punch's decision, from a helper that has them.
+        let mut p = punch_side("12D3KooWPeerC", 1_797_781_790_000, "started", 0, 1, "/ip4/49.36.1.2/tcp/4111");
+        p["peers"][0]["fresh_quic"] = serde_json::json!("limited:per_minute");
+        p["fresh_quic"] = serde_json::json!({"limits": {"per_minute": 4, "per_hour": 24}, "last_minute": 4, "last_hour": 9, "open": false, "held": false,
+            "recent": [{"age_s": 1, "trigger": "relayed_inbound", "result": "limited", "why": "per_minute", "next_allowed_in_s": 12}], "counters": {}});
+        let text = punch_section_text(&[("provider", Some(serde_json::json!({"network": {"punch": p}})))]);
+        assert!(text.contains("  fresh QUIC address: 4 dials in the last minute, 9 in the last hour (at most 4 and 24); latest limited:per_minute\n"), "{text}");
+        assert!(!text.contains("TCP repairs"), "nothing of work item D from a helper without it: {text}");
+        assert!(text.contains("· relay, reason timed_out · 3 rounds · fresh QUIC address limited:per_minute\n"), "{text}");
+        // Work item D's block.
+        let mut p = punch_side("12D3KooWPeerD", 1_797_781_790_000, "started", 0, 1, "/ip4/49.36.1.2/tcp/4111");
+        p["tcp_repair"] = serde_json::json!({"home": {"peer_id": "12D3KooWHome", "listening": false, "state": "waiting_lock", "why": "closed_here", "restore_in_s": 28},
+            "counters": {"restores_ok": 2, "duplicates_closed": 1}, "guard": {"refused_locked": 3, "refused_busy": 1}, "pairs": 4});
+        let text = punch_section_text(&[("gateway", Some(serde_json::json!({"network": {"punch": p}})))]);
+        assert!(text.contains("  TCP repairs: home connection not from the listening port, waiting_lock (closed_here), again in 28 s; restored 2, duplicates closed 1, punch dials refused (pair busy or locked) 4\n"), "{text}");
+        assert!(!text.contains("IPv6 ("), "nothing of work item F from a helper without it: {text}");
+        // Work item F's block: this device's own addresses only (the file's header says it holds addresses).
+        let mut p = punch_side("12D3KooWPeerE", 1_797_781_790_000, "started", 1, 0, "/ip4/49.36.1.2/tcp/4111");
+        p["ipv6"] = serde_json::json!({"rule": "temporary_only", "state": "announcing", "announced": ["2001:4860:4860:9e97:3c1a:9d2e:7f40:1b8c"], "withheld": 1});
+        let text = punch_section_text(&[("provider", Some(serde_json::json!({"network": {"punch": p}})))]);
+        assert!(text.contains("  IPv6 (temporary_only): announcing; announced 2001:4860:4860:9e97:3c1a:9d2e:7f40:1b8c; held back 1\n"), "{text}");
+        p["ipv6"] = serde_json::json!({"rule": "temporary_only", "state": "no_temporary_address", "announced": [], "withheld": 2});
+        let text = punch_section_text(&[("gateway", Some(serde_json::json!({"network": {"punch": p}})))]);
+        assert!(text.contains("  IPv6 (temporary_only): no_temporary_address; announced none; held back 2\n"), "{text}");
+        let src = include_str!("main.rs");
+        let export = &src[src.find("\nfn export_logs(").unwrap()..];
+        assert!(export[..export.find("\n}\n").unwrap()].contains("text.push_str(&punch_section_text(&sides));"));
+    }
+
+    /// Work item G (21 Dec 2026): the file also says which switches were in force, what the router
+    /// verdicts rest on, each peer's retried procedure, the addresses held back, the TCP guard's
+    /// counters and more of each punch, so a file made long after a failure still explains it.
+    #[test]
+    fn export_names_switches_router_retries_and_held_back() {
+        let mut p = punch_side("12D3KooWPeerG", 1_797_781_790_000, "started", 0, 1, "/ip4/49.36.1.2/tcp/4111");
+        p["switches"]["built"] = serde_json::json!(["address_book", "fresh_quic", "retry", "tcp_repair", "router_probe", "ipv6"]);
+        p["switches"]["legacy"] = serde_json::json!(false);
+        p["switches"]["retry"] = serde_json::json!(false);
+        p["router"] = serde_json::json!({"udp_mapping": "same_port", "tcp_mapping": "unknown", "servers": 2,
+            "udp": {"measurements": 2, "last": {"result": "same_port", "servers": 2, "port_kept": true, "age_s": 40}},
+            "tcp": {"measurements": 0, "pending": "per_destination"}, "ipv6": "no_nat", "verdict_changes": 1});
+        p["fresh_quic"] = serde_json::json!({"limits": {"per_minute": 4, "per_hour": 24}, "last_minute": 1, "last_hour": 3, "open": false, "held": false, "recent": [],
+            "counters": {"dialled": 5, "skipped": 7, "limited": 1, "observed": 4, "failed": 0, "refused": 0, "shed": 1, "no_answer": 0, "companions": 2}});
+        p["tcp_repair"] = serde_json::json!({"counters": {"restores_ok": 1}, "guard": {"refused_already_connected": 0, "refused_busy": 1, "refused_locked": 3, "refused_by_system": 0, "own_dials": 2, "ports_moved": 1, "order_first": 1, "order_waited": 4}, "pairs": 1});
+        p["retry"] = serde_json::json!({"counters": {"rounds_started": 14, "rounds_direct": 9, "rounds_failed": 4, "rounds_abandoned": 1, "extra_rounds": 2, "stopped": 0,
+            "empty_paused": 1, "empty_released": 1, "router_stopped": 0, "router_released": 0, "not_started": {"no_live_addr_here": 3}},
+            "peers": [{"peer_id": "12D3KooWPeerG", "side": "starts", "state": "waiting", "try": 3, "next_try_in_s": 45, "why": "backoff", "rounds_last_hour": 3, "failed_last_hour": 2, "last_use_s_ago": 12, "relayed": 1},
+                      {"peer_id": "12D3KooWPeerH", "side": "answers", "state": "waiting", "try": 1, "why": "peer_starts", "rounds_last_hour": 0, "failed_last_hour": 0, "relayed": 1}]});
+        p["withheld"] = serde_json::json!([{"addr": "/ip4/49.36.1.2/tcp/52311", "why": "new_port_socket", "age_s": 40, "socket": "new_port"}, {"addr": "/ip4/49.36.1.2/tcp/4111", "why": "stale", "age_s": null, "socket": "listening:4111"}]);
+        p["peers"][0]["try"] = serde_json::json!(3);
+        p["peers"][0]["next_try_in_s"] = serde_json::json!(45);
+        p["peers"][0]["next_try_why"] = serde_json::json!("backoff");
+        p["peers"][0]["tcp_lock_s"] = serde_json::json!(20);
+        p["peers"][0]["tcp_order"] = serde_json::json!("waited:no_unanswered_syn,first:unanswered_syn_3s");
+        p["peers"][0]["router"] = serde_json::json!("same_port/unknown");
+        p["peers"][0]["offered_here_notes"] = serde_json::json!([{"age_s": 12, "live": "live", "source": "bootstrap"}]);
+        let text = punch_section_text(&[("provider", Some(serde_json::json!({"network": {"punch": p}})))]);
+        for line in [
+            "  switches: legacy off · address_book on · fresh_quic on · retry off · tcp_repair on · router_probe on · ipv6 on · built address_book, fresh_quic, retry, tcp_repair, router_probe, ipv6\n",
+            "  router (IPv4): UDP same_port (2 agreeing, last same_port from 2 servers 40 s ago, port kept yes) · TCP unknown (1 pending per_destination) · IPv6 no_nat · verdict changes 1\n",
+            "  fresh QUIC counters: dialled 5, observed 4, refused 0, shed 1, failed 0, no answer 0, skipped 7, limited 1, companions 2\n",
+            "  TCP guard: already connected 0, busy 1, locked 3, refused by the system 0, own dials 2, ports moved 1, punch order: at once 1, waited 4\n",
+            "  retries: rounds 14 (direct 9, failed 4, abandoned 1), extra rounds 2, stopped 0, paused after empty rounds 1 (released 1), router stops 0 (released 0), not started: no_live_addr_here 3\n",
+            "    peer 12D3KooWPeerG · starts · waiting · try 3 · next in 45 s (backoff) · last hour 3 rounds, 2 failed · last used 12 s ago\n",
+            "    peer 12D3KooWPeerH · answers · waiting · try 1 · peer_starts · last hour 0 rounds, 0 failed\n",
+            "  held back (2): /ip4/49.36.1.2/tcp/52311 (new_port_socket, 40 s old, new_port), /ip4/49.36.1.2/tcp/4111 (stale, age unknown, listening:4111)\n",
+            "· relay, reason timed_out · 3 rounds · try 3 · next try in 45 s (backoff) · port free in 20 s · TCP order waited:no_unanswered_syn,first:unanswered_syn_3s · router same_port/unknown\n",
+            "    this side offered: /ip4/49.36.1.2/tcp/4111 (12 s old, live, bootstrap)\n",
+        ] {
+            assert!(text.contains(line), "missing {line:?} in:\n{text}");
+        }
+        // A helper whose router block is phase 0's (E off): the two mappings only.
+        let plain = punch_section_text(&[("gateway", Some(serde_json::json!({"network": {"punch": punch_side("P", 1, "answered", 1, 0, "/ip4/49.36.1.2/tcp/4112")}})))]);
+        assert!(plain.contains("  router (IPv4): UDP unknown · TCP unknown\n"), "{plain}");
+        assert!(!plain.contains("retries:") && !plain.contains("held back (") && !plain.contains("TCP guard"), "{plain}");
     }
 
     #[test]
@@ -12229,9 +12965,19 @@ mod tests {
         assert_eq!(pv(&s), ["--connection-reversal"]);
         assert_eq!(gw(&s), ["--connection-reversal"]);
 
-        let s = with(&|s| s.listen_extra = vec!["/ip6/::/tcp/4111".into(), " ".into()]);
-        assert_eq!(pv(&s), ["--listen", "/ip6/::/tcp/4111"]);
+        let s = with(&|s| s.listen_extra = vec!["/ip6/::/tcp/4200".into(), " ".into()]);
+        assert_eq!(pv(&s), ["--listen", "/ip6/::/tcp/4200"]);
         assert!(gw(&s).is_empty(), "sharing only");
+        // Work item F listens on /ip6/::/tcp/4111 itself: an extra saved before isn't given twice.
+        let s = with(&|s| s.listen_extra = vec!["/ip6/::/tcp/4111".into(), "/ip6/::/udp/4111/quic-v1".into()]);
+        assert!(pv(&s).is_empty(), "{:?}", pv(&s));
+        let mut off = s.clone();
+        off.punch.ipv6 = false;
+        assert_eq!(
+            added(role_args(Helper::Provider, id, &off), todays_role_args_v4_only("/x/k", 4111, 9464)),
+            ["--listen", "/ip6/::/tcp/4111", "--listen", "/ip6/::/udp/4111/quic-v1", "--punch-ipv6", "off"],
+            "with F off the extras are what listens on IPv6, as before"
+        );
 
         let s = with(&|s| s.pcp_gateway = "fe80::1".into());
         assert_eq!(pv(&s), ["--pcp-gateway", "fe80::1"]);
@@ -12508,7 +13254,7 @@ mod tests {
         let ok = Settings {
             bootstraps: vec!["/ip4/45.79.190.172/tcp/4001/p2p/12D3KooWJiDwh7X73f87VGyh9dHnyAMsXow93hKiw4K7m1g3uEWr".into(), "/dns4/bootstrap-us.openhydra.co/tcp/4001/p2p/12D3KooWNDk3cfXtqmCKn8vt8fz88xPQe78tqBBJ6rkfU3rn1pis".into()],
             engine_endpoint: "http://127.0.0.1:11434".into(),
-            device_name: "Sam's MacBook Air".into(),
+            device_name: "Work laptop".into(),
             ..Settings::default()
         };
         validate_settings(&ok).unwrap();
@@ -12879,11 +13625,10 @@ mod tests {
         // No file: no prices, and nothing is written by reading.
         assert!(read_prices_at(&path).models.is_empty());
         assert!(!path.exists());
-        let mut f = PriceFile { version: 1, pay_to: Some("  0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 ".into()), ..Default::default() };
+        let mut f = PriceFile { version: 1, ..Default::default() };
         f.models.insert("qwen3:4b".into(), ModelPrice { in_per_mtok: "0.1".into(), out_per_mtok: "0.300".into() });
         f.models.insert("free-one".into(), ModelPrice { in_per_mtok: "0".into(), out_per_mtok: "0.00".into() });
         let saved = save_prices_at(&path, f.clone()).unwrap();
-        assert_eq!(saved.pay_to.as_deref(), Some("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"));
         assert_eq!(saved.models.len(), 1, "a free model is left out");
         assert_eq!(saved.models["qwen3:4b"], ModelPrice { in_per_mtok: "0.10".into(), out_per_mtok: "0.30".into() });
         assert_eq!(read_prices_at(&path), saved, "what was saved is what is read");
@@ -12894,10 +13639,23 @@ mod tests {
         let mut bad = f.clone();
         bad.models.insert("x".into(), ModelPrice { in_per_mtok: "1e3".into(), out_per_mtok: "1".into() });
         assert!(save_prices_at(&path, bad).is_err());
-        let mut bad = f;
-        bad.pay_to = Some("0x1234".into());
-        assert!(save_prices_at(&path, bad).unwrap_err().contains("pay_to"));
         assert_eq!(read_prices_at(&path), saved);
+        // An address the page of an earlier build still sends is taken and dropped, never written.
+        let sent: PriceFile = serde_json::from_value(serde_json::json!({ "version": 1, "pay_to": "0x1234", "models": { "qwen3:4b": { "in_per_mtok": "0.1", "out_per_mtok": "0.3" } } })).unwrap();
+        assert_eq!(save_prices_at(&path, sent).unwrap(), saved);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("pay_to"));
+        // A file an earlier build wrote with an address on Base, well formed or not, is read (not set
+        // aside), the provider starts on it, and the next save drops the address.
+        for old in ["\"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913\"", "\"0x1234\""] {
+            std::fs::write(&path, format!(r#"{{ "version": 1, "pay_to": {old}, "models": {{ "qwen3:4b": {{ "in_per_mtok": "0.10", "out_per_mtok": "0.30" }} }} }}"#)).unwrap();
+            assert_eq!(usable_prices_at(&path), path);
+            assert!(path.exists() && !dir.path().join("prices.json.bad").exists(), "pay_to {old}: not set aside");
+            assert!(openhydra_agent::prices::Prices::start(path.clone()).is_ok(), "pay_to {old}: the provider starts");
+            let read = read_prices_at(&path);
+            assert_eq!(read, saved, "pay_to {old}: read as the same prices");
+            save_prices_at(&path, read).unwrap();
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("pay_to"), "pay_to {old}: dropped by the save");
+        }
         // A hand edit the provider couldn't start on is set aside, never passed to it.
         std::fs::write(&path, "{ not json").unwrap();
         assert_eq!(usable_prices_at(&path), path);
@@ -14331,7 +15089,10 @@ mod live1211_first_state {
         assert_eq!(super::SLOW_PROBES.with(|c| c.get()), before, "no slow probe");
         assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
         assert_eq!((st.settings.gateway_port, st.settings.public_network), (16600, false), "the saved settings at once");
-        // The counter sees a slow probe (the control).
+        // The counter sees a slow probe (the control). The cache is filled first, so the control counts
+        // without running engine detection (which would ask the engines on this computer's standard
+        // ports: ENGINE-CONTACT-AUDIT.md 1b, 21 Dec 2026).
+        super::remember_local_models(&[]);
         let _ = super::local_models();
         assert!(super::SLOW_PROBES.with(|c| c.get()) > before);
     }
@@ -14370,7 +15131,7 @@ mod live1211_private_writes {
 mod live1210_unreachable {
     #[test]
     fn the_chat_shows_the_plain_sentence_and_code() {
-        let plain = "The computer that shares m couldn't be reached. It may be off or asleep, or both computers are behind routers and no relay could connect them. Try again later.";
+        let plain = "The peer that shares m couldn't be reached. It may be off or asleep, or this device and the peer are both behind routers and no relay could connect them. Try again later.";
         for code in ["provider_unreachable", "relays_busy"] {
             let err = serde_json::json!({ "type": code, "message": plain });
             let v = super::error_event(503, &err);
@@ -14411,13 +15172,18 @@ mod item7_stale_cards {
     /// First start of the real app with the stale-card look (12 Dec): opening My cards panicked with
     /// "Cannot drop a runtime in a context where blocking is not allowed". The look at this computer's
     /// engines makes a blocking web client, and the commands that run it are on async runtime threads.
-    /// Run the same look on such a thread: it must come back, not take the thread down.
+    /// Run what the look does on such a thread (a blocking web client made, used and dropped): it must
+    /// come back, not take the thread down. The client asks a dead local port, not the engines on this
+    /// computer (the look itself would run engine detection on every standard port:
+    /// ENGINE-CONTACT-AUDIT.md 1a, 21 Dec 2026).
     #[test]
     fn the_stale_card_look_survives_an_async_runtime_thread() {
-        let policy = openhydra_agent::SharePolicy::default();
-        let models = vec!["no-such-model:1b".to_string()];
         let looked = tauri::async_runtime::block_on(tauri::async_runtime::spawn(async move {
-            crate::off_the_async_threads(|| openhydra_agent::card_drift::engines_and_statements_now(&models, &policy, None)).is_some()
+            crate::off_the_async_threads(|| {
+                let c = openhydra_agent::http::ReqwestClient::with_connect_timeout(std::time::Duration::from_secs(1)).expect("a blocking web client");
+                let _ = openhydra_agent::adapter::HttpClient::get(&c, "http://127.0.0.1:9/api/tags");
+            })
+            .is_some()
         }));
         assert!(matches!(looked, Ok(true)), "the look came back from an async thread: {looked:?}");
     }
@@ -14701,7 +15467,7 @@ mod holder_cards_l6 {
         assert!(export_source_args(false, true, false, &found).is_empty(), "a found source goes on by itself (card export finds it)");
         assert_eq!(export_source_args(true, true, true, &guess), ["--holder", "--no-source"], "leave it off: older apps can open the card");
         assert_eq!(model_source_view(None, found()).found, "local");
-        assert_eq!(model_source_view(None, found()).text, "From qwen2.5:0.5b in the Ollama library. Found on this computer.");
+        assert_eq!(model_source_view(None, found()).text, "From qwen2.5:0.5b in the Ollama library. Found on this device.");
         assert_eq!(model_source_view(None, guess()).text, "Probably from lmstudio-community/x on Hugging Face (from the folder it is in).");
         // Run 3 (11 Dec): an Ollama model's source comes from its name: a guess, said as one.
         let named = || Some(("ollama:library/stale@latest".to_string(), true));
@@ -14714,7 +15480,7 @@ mod holder_cards_l6 {
 
     #[test]
     fn a_holder_cards_failure_reaches_the_page_in_plain_words() {
-        let holder = serde_json::json!({ "type": "card_provider_unavailable", "message": "qwen2.5:0.5b: the card's computer isn't taking requests with this card (it may have been cancelled, or the model is paused or not shared right now). A card that works as a key is used only with its own computer, so nothing else was tried.",
+        let holder = serde_json::json!({ "type": "card_provider_unavailable", "message": "qwen2.5:0.5b: the card's peer isn't taking requests with this card (it may have been cancelled, or the model is paused or not shared right now). A card that works as a key is used only with its own peer, so nothing else was tried.",
             "openhydra": { "private": true, "reason": "closed", "alternatives": 0, "fallback": "never" } });
         let ev = error_event(503, &holder);
         assert_eq!(ev["message"], holder["message"], "already plain: unchanged");
@@ -14725,7 +15491,7 @@ mod holder_cards_l6 {
         assert!(!ev["message"].as_str().unwrap().contains("swarm"), "{}", ev["message"]);
         let body = serde_json::json!({ "error": holder }).to_string();
         let text = gateway_error(503, &body);
-        assert!(!text.starts_with("gateway 503") && text.starts_with("qwen2.5:0.5b: the card's computer"), "{text}");
+        assert!(!text.starts_with("gateway 503") && text.starts_with("qwen2.5:0.5b: the card's peer"), "{text}");
     }
 }
 
@@ -15524,7 +16290,7 @@ mod port_busy_tests {
         assert_eq!(why["reason"], "service_stopped", "{v}");
         assert_eq!(why["engine"], "Ollama");
         assert_eq!(why["command"], "sudo systemctl start ollama");
-        assert_eq!(why["text"], "Ollama is installed on this computer as a system service, and that service is stopped. OpenHydra doesn't start a second copy of Ollama beside it.");
+        assert_eq!(why["text"], "Ollama is installed on this device as a system service, and that service is stopped. OpenHydra doesn't start a second copy of Ollama beside it.");
         // The status alone, before its line arrived: nothing yet (it is looked at again on each read).
         assert!(ended(78, &[])["engine_not_started"].is_null());
         // Another exit with the marker in the log: not this case.
@@ -15533,7 +16299,7 @@ mod port_busy_tests {
         let v = ended(75, &["2026-12-17T14:02:11Z openhydra-agent: address in use: 0.0.0.0:4111"]);
         let why = &v["engine_not_started"];
         assert_eq!((why["reason"].as_str(), why["command"].is_null()), (Some("port_taken"), true), "{v}");
-        assert!(why["text"].as_str().unwrap().starts_with("Another program on this computer is using port 4111, which sharing needs."));
+        assert!(why["text"].as_str().unwrap().starts_with("Another program on this device is using port 4111, which sharing needs."));
         assert!(ended(75, &[])["engine_not_started"]["text"].as_str().unwrap().contains("is using a port, which sharing needs"));
         // Still running: nothing.
         let role = Arc::new(Mutex::new(Role::new(&SLOT)));
@@ -15546,7 +16312,7 @@ mod port_busy_tests {
     #[test]
     fn the_sentence_says_what_is_wrong_and_what_to_do_in_plain_words() {
         let s = port_busy_sentence(Some("127.0.0.1:16527"), 16527);
-        assert!(s.starts_with("Another program on this computer is using 127.0.0.1:16527"), "{s}");
+        assert!(s.starts_with("Another program on this device is using 127.0.0.1:16527"), "{s}");
         assert!(s.contains("choose another Local API port in Settings › Network"), "{s}");
         // A port Settings can't change: no advice to change it there.
         let s = port_busy_sentence(Some("127.0.0.1:9465"), 16527);
@@ -16069,7 +16835,7 @@ mod fixes_1217 {
         use openhydra_agent::discover::{ollama_name, source_link};
         let (name, link) = (ollama_name("Qwen/Qwen2.5-0.5B-Instruct-GGUF", "Q4_K_M").unwrap(), source_link("Qwen/Qwen2.5-0.5B-Instruct-GGUF", "Q4_K_M").unwrap());
         let v = kept_source_view(&name, &link);
-        assert_eq!(v.text, "From Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M on Hugging Face. Kept on this computer as this model's source; others see it as your statement.");
+        assert_eq!(v.text, "From Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M on Hugging Face. Kept on this device as this model's source; others see it as your statement.");
         assert_eq!((v.found, v.link.as_deref()), ("typed", Some(link.as_str())), "it can be changed and removed as before");
         // A different source for that name, or one for another model: the person's.
         for (m, l) in [(name.as_str(), "hf:unsloth/g@main"), ("my-model:latest", link.as_str())] {
@@ -16254,7 +17020,7 @@ mod engines_1217 {
             keep_found_source(&path, name, &file, REPO, None);
             let link = source(name).unwrap();
             assert_eq!(link, "hf:Qwen/Qwen2.5-0.5B-Instruct-GGUF@main");
-            assert_eq!(kept_source_view(name, &link).text, "From Qwen/Qwen2.5-0.5B-Instruct-GGUF on Hugging Face. Kept on this computer as this model's source; others see it as your statement.");
+            assert_eq!(kept_source_view(name, &link).text, "From Qwen/Qwen2.5-0.5B-Instruct-GGUF on Hugging Face. Kept on this device as this model's source; others see it as your statement.");
         }
         assert!(kept_source_view("my-model", "hf:Qwen/Qwen2.5-0.5B-Instruct-GGUF@main").text.contains("You added this source"));
         // One the person typed stays.

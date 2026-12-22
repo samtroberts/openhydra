@@ -595,7 +595,7 @@ fn failed(e: &openhydra_agent::CardError) -> (&'static str, String, Option<u64>)
         }
         E::Expired { expires_at, .. } => ("expired", "Genuine, but this card has expired. Ask the person who sent it for a new card.".into(), Some(*expires_at)),
         E::BadSignature => ("tampered", "Not a genuine card. Do not use it. The signature does not match the provider key inside it, so it was changed after it was made.".into(), None),
-        E::PeerIdMismatch { .. } => ("tampered", "Not a genuine card. Do not use it. The key inside it does not belong to the computer it names.".into(), None),
+        E::PeerIdMismatch { .. } => ("tampered", "Not a genuine card. Do not use it. The key inside it does not belong to the peer it names.".into(), None),
         E::MissingSignature => ("tampered", "Not a genuine card. Do not use it. It carries no signature.".into(), None),
         E::PathLeak(_) => ("path", "This card was refused. It names a file path or a username, which a card must never carry. Ask for one made again from the app.".into(), None),
         E::Malformed(_) | E::Crypto(_) => ("malformed", "Could not read this card. The link is damaged or cut short. Ask for it again, or use the file instead.".into(), None),
@@ -658,12 +658,12 @@ fn note(code: &'static str, text: String) -> Note {
 pub fn notes(c: &openhydra_agent::Card, key: openhydra_agent::HolderKeyState, now_ms: u64, ctx: &ArrivalContext) -> Vec<Note> {
     let model = &c.model_id;
     if ctx.own_peer.as_deref().is_some_and(|p| !p.is_empty() && p == c.libp2p_peer_id) {
-        return vec![note("own", "This is your own model's card. You don't need to add it: your computer already uses its own models first.".into())];
+        return vec![note("own", "This is your own model's card. You don't need to add it: your device already uses its own models first.".into())];
     }
     let mut out = Vec::new();
     let group = !c.swarm_public_key.is_empty();
     if !ctx.public_network && !group {
-        out.push(note("private_deployment", "This app is set to your organisation's private network, so it can't reach this card's computer.".into()));
+        out.push(note("private_deployment", "This app is set to your organisation's private network, so it can't reach this card's peer.".into()));
     }
     if group {
         match &ctx.groups {
@@ -684,7 +684,7 @@ pub fn notes(c: &openhydra_agent::Card, key: openhydra_agent::HolderKeyState, no
     if let Some(x) = same.iter().find(|x| !x.signature.is_empty() && x.signature == c.signature) {
         if c.is_holder() && with_key && !key_kept(x) {
             // Review C11: the key was lost here; the import puts it back.
-            out.push(note("repair_key", format!("You have this card, but its key isn't on this computer any more, so {model} can't be used with it. Add it again to put the key back.")));
+            out.push(note("repair_key", format!("You have this card, but its key isn't on this device any more, so {model} can't be used with it. Add it again to put the key back.")));
         } else {
             out.push(note("held", "You already have this card.".into()));
         }
@@ -694,13 +694,13 @@ pub fn notes(c: &openhydra_agent::Card, key: openhydra_agent::HolderKeyState, no
         // Review C10: neither is newer.
         out.push(Note {
             code: "same_time",
-            text: format!("You already have a different card from this computer for {model}, made at the same moment. Adding this one replaces it."),
+            text: format!("You already have a different card from this peer for {model}, made at the same moment. Adding this one replaces it."),
             at: Some(tie.signed_at),
         });
     } else if let Some(newer) = same.first() {
         out.push(Note {
             code: "older",
-            text: format!("You already have a newer card from this computer for {model}. Adding this one replaces it with this older one."),
+            text: format!("You already have a newer card from this peer for {model}. Adding this one replaces it with this older one."),
             at: Some(newer.signed_at),
         });
     }
@@ -708,9 +708,9 @@ pub fn notes(c: &openhydra_agent::Card, key: openhydra_agent::HolderKeyState, no
     if ctx.own_shared.contains(model) {
         // Review H2: this computer's own provider joins any card's pinned set and goes first
         // (agent consumer: `card_peer_ids`, own provider moved to the front).
-        out.push(note("serves", format!("This computer shares {model} itself, so it answers requests for {model} first. Other computers are used only when it can't.")));
+        out.push(note("serves", format!("This device shares {model} itself, so it answers requests for {model} first. Other peers are used only when it can't.")));
     } else if ctx.local_models.contains(model) {
-        out.push(note("runs_here", format!("This computer runs {model} but doesn't share it, so OpenHydra doesn't send requests for {model} to this computer.")));
+        out.push(note("runs_here", format!("This device runs {model} but doesn't share it, so OpenHydra doesn't send requests for {model} to this device.")));
     }
     out
 }
@@ -745,19 +745,19 @@ fn route_note(c: &openhydra_agent::Card, with_key: bool, now_ms: u64, ctx: &Arri
         ("group", false) => note(
             "route_unused",
             if after.iter().any(|x| x.model_id == *model && !x.swarm_public_key.is_empty()) {
-                format!("This card won't be used: requests for {model} go only to your group's computers while you have a group card for {model}.")
+                format!("This card won't be used: requests for {model} go only to your group's peers while you have a group card for {model}.")
             } else {
-                format!("This card won't be used: requests for {model} go only to your group's computers, because a group you're in lists {model}.")
+                format!("This card won't be used: requests for {model} go only to your group's peers, because a group you're in lists {model}.")
             },
         ),
-        ("key", false) => note("route_unused", format!("This card won't be used: requests for {model} go only to the computer of your card that works as a key for {model}, while you keep it.")),
+        ("key", false) => note("route_unused", format!("This card won't be used: requests for {model} go only to the peer of your card that works as a key for {model}, while you keep it.")),
         ("public", false) => note("route_unused", format!("This card won't be used for {model} now.")),
-        ("group", true) => note("route_group", format!("After adding, requests for {model} go only to the computers of your group cards for {model}, this one included.{stop}")),
+        ("group", true) => note("route_group", format!("After adding, requests for {model} go only to the peers of your group cards for {model}, this one included.{stop}")),
         ("key", true) if computers.len() > 1 => {
-            note("route_key", format!("After adding, requests for {model} go only to the computers of your cards that work as a key for {model}, this one included.{stop}"))
+            note("route_key", format!("After adding, requests for {model} go only to the peers of your cards that work as a key for {model}, this one included.{stop}"))
         }
-        ("key", true) => note("route_key", format!("After adding, requests for {model} go only to this card's computer.{stop}")),
-        _ if computers.len() > 1 => note("route_either", format!("After adding, requests for {model} can go to either this card's computer or your other card's computer.")),
+        ("key", true) => note("route_key", format!("After adding, requests for {model} go only to this card's peer.{stop}")),
+        _ if computers.len() > 1 => note("route_either", format!("After adding, requests for {model} can go to either this card's peer or your other card's peer.")),
         _ => return None,
     })
 }

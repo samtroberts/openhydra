@@ -41,9 +41,9 @@ let lastOnline = 0;
 
 /** What each rule that holds sharing is called: [title bar, "Sharing is paused …", when it starts again]. */
 export const HOLDS = {
-  battery: ["Paused on battery", "on battery", "It starts again when this computer is plugged in."],
-  in_use: ["Paused while in use", "while you use this computer", "It starts once the keyboard and mouse have been quiet for a while."],
-  hot: ["Paused: running hot", "while this computer runs hot", "It starts again once this computer has cooled down."],
+  battery: ["Paused on battery", "on battery", "It starts again when this device is plugged in."],
+  in_use: ["Paused while in use", "while you use this device", "It starts once the keyboard and mouse have been quiet for a while."],
+  hot: ["Paused: running hot", "while this device runs hot", "It starts again once this device has cooled down."],
   in_call: ["Paused during a call", "during a call", "It starts again when the camera and microphone are free."],
 };
 /** A pause made by hand that is still in force, from the app's own record of it: `{ until }` (unix ms; null: until resumed), or null. */
@@ -99,7 +99,7 @@ export function sharing() {
     : st === "warming" ? "Starting up…"
     : g?.state === "limited" ? `Light sharing · ${count} model${count === 1 ? "" : "s"}`
     : g?.state === "private_only" ? "Sharing with your groups only"
-    : count ? `Sharing ${count} model${count === 1 ? "" : "s"}` : here ? "On, for this computer" : "0 models shared";
+    : count ? `Sharing ${count} model${count === 1 ? "" : "s"}` : here ? "On, for this device" : "0 models shared";
   const closed = st === "paused" || st === "held" || st === "scheduled_off";
   const under = st === "paused" && hold ? ` · also paused ${HOLDS[hold]?.[1] || "by a rule"}` : "";
   const why = running ? null : notStartedWhy(p?.engine_not_started);
@@ -168,7 +168,7 @@ export function gateway() {
 }
 
 export function device() {
-  return { name: deviceName || "This computer", peer: state?.provider?.status?.peer_id || state?.gateway?.status?.peer_id || "" };
+  return { name: deviceName || "This device", peer: state?.provider?.status?.peer_id || state?.gateway?.status?.peer_id || "" };
 }
 
 /** Tokens and credits: served, used, the net of each, and whether this computer has ever shared. */
@@ -280,7 +280,7 @@ export async function startLive() {
   if (!deviceName) {
     side(() => call("device_hostname"), (v) => {
       if (deviceName) return;
-      setDeviceName(v || (S.os === "mac" ? "This Mac" : "This computer"));
+      setDeviceName(v || "This device");
       store.set("oh_device", deviceName);
     });
   }
@@ -301,7 +301,7 @@ export async function startLive() {
 
 // ── exporting the logs (Network › Logs and Settings › Help share it) ──
 /** What an exported log file holds, for the text beside each Export. */
-export const LOGS_HOLD = "The file holds peer ids, IP addresses (this computer's public one too) and file paths that include your user name. It never holds keys or the text of your chats.";
+export const LOGS_HOLD = "The file holds the latest lines from sharing and chat (up to 500 each): peer ids, IP addresses (this device's public one too) and file paths that include your user name. It never holds keys or the text of your chats.";
 /**
  * Ask where to save both logs, then say where they went, with a Show button. A cancelled Save
  * dialog says nothing. Finder is opened only when Show is pressed.

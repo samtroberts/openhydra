@@ -80,7 +80,7 @@ export function localOf(name) {
   return null;
 }
 /** The tooltip of "Check now": who is asked, and what they learn. */
-export const checkNowTip = (v) => (v?.host ? `Asks ${v.host} for the published fingerprint. ${v.host} learns that this computer has this model.` : "Ask where it was published");
+export const checkNowTip = (v) => (v?.host ? `Asks ${v.host} for the published fingerprint. ${v.host} learns that this device has this model.` : "Ask where it was published");
 
 /** For tests: forget everything read. */
 export function forgetWeights() { views.clear(); marks.clear(); marksAt = 0; marksWant = ""; marksBusy = false; }

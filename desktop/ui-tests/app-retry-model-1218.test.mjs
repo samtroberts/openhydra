@@ -57,7 +57,7 @@ test("Ask another computer names the held model even when the list doesn't show 
     assert.deepEqual(mk.lastChat.avoid, [OWN], "this computer's own provider is left out");
     // Nobody else has it: the plain refusal, naming it; nothing answered.
     const e = chats.chat.errors[state.curChat];
-    assert.equal(e.title, `No computer is sharing ${HELD} right now.`);
+    assert.equal(e.title, `No peer is sharing ${HELD} right now.`);
     assert.notEqual(lastMeta()?.where, "on your machine");
     assert.equal(chats.heldHere(), null, "the person chose another computer");
     // Try again asks the same again: that model, another computer.
@@ -76,7 +76,7 @@ test("Ask another computer when this computer has the name again: it says no oth
     UI.acts.askElsewhere(); await idle();
     assert.equal(mk.lastChat.model, HELD);
     const e = chats.chat.errors[state.curChat];
-    assert.equal(e.title, `No other computer offers ${HELD} right now.`);
+    assert.equal(e.title, `No other peer offers ${HELD} right now.`);
     assert.equal(e.body, "The question wasn't sent anywhere.");
     assert.deepEqual(e.acts.map(([, a]) => a), ["retrySame"]);
   } finally { mk.strictRoute = false; mk.hereServes = []; }
@@ -102,14 +102,14 @@ test("Try again after the picker changed, and Try on another computer after the 
     // An error for qwen2.5:7b (its only computer is avoided).
     await chats.doSend("first", true);
     chats.retryLast({ model: "qwen2.5:7b", avoid: ["12D3KooWEzegXr4qcjEW3WT"] }); await idle();
-    assert.match(chats.chat.errors[state.curChat].title, /No other computer is sharing qwen2\.5:7b/);
+    assert.match(chats.chat.errors[state.curChat].title, /No other peer is sharing qwen2\.5:7b/);
     S.model = "tinyllama:latest";
     UI.acts.retrySame(); await idle();
     assert.equal(mk.lastChat.model, "qwen2.5:7b", "Try again: the model the error was for");
     // A retry naming a model the list no longer shows still names it.
     chats.retryLast({ model: "gone:1b", avoid: ["12D3KooWEzegXr4qcjEW3WT"] }); await idle();
     assert.equal(mk.lastChat.model, "gone:1b");
-    assert.match(chats.chat.errors[state.curChat].title, /No computer is sharing gone:1b right now/);
+    assert.match(chats.chat.errors[state.curChat].title, /No peer is sharing gone:1b right now/);
   } finally { mk.strictRoute = false; }
 });
 

@@ -41,7 +41,7 @@ test("D1: Settings says which bootstrap servers are used, in every case", async 
     await withSettings({ bootstraps: [], public_network: true });
     st.state.builtin_bootstraps = 0;
     let s = settingsNet();
-    assert.match(s, /no bootstrap server built in and none is listed, so only computers on your local network are found: OpenHydra's public servers and relays aren't used/);
+    assert.match(s, /no bootstrap server built in and none is listed, so only peers on your local network are found: OpenHydra's public servers and relays aren't used/);
     assert.doesNotMatch(s, /add one here to join the public network/, "the old text, which the backend no longer matches");
     st.state.builtin_bootstraps = 8;
     s = settingsNet();
@@ -61,22 +61,22 @@ test("D1: Settings doesn't contradict Health when the running node still uses bo
     st.state.builtin_bootstraps = 0;
     st.snap.network.bootstrap_ids = ["12D3KooWEL"];   // as a node that fell back on OpenHydra's own says
     const s = settingsNet();
-    assert.match(s, /Right now this computer still uses \d+ bootstrap servers?/);
+    assert.match(s, /Right now this device still uses \d+ bootstrap servers?/);
     assert.match(s, /Restart the local API/);
     st.state.builtin_bootstraps = 4;
-    assert.doesNotMatch(settingsNet(), /Right now this computer still uses/, "no warning when the settings explain the servers");
+    assert.doesNotMatch(settingsNet(), /Right now this device still uses/, "no warning when the settings explain the servers");
   } finally { delete st.snap.network.bootstrap_ids; st.state.builtin_bootstraps = keep; await withSettings({ bootstraps: ["/dns4/bootstrap-us.openhydra.co/tcp/4001"] }); S.settingsOpen = false; }
 });
 
 test("D2: the device name can be cleared: it saves empty and the default name shows again", async () => {
-  await UI.acts.prefText("Sam’s MacBook Air TEST", null, field("device_name", ""));
-  assert.equal(mk.saved.device_name, "Sam’s MacBook Air TEST");
-  assert.equal(st.deviceName, "Sam’s MacBook Air TEST");
+  await UI.acts.prefText("Work laptop TEST", null, field("device_name", ""));
+  assert.equal(mk.saved.device_name, "Work laptop TEST");
+  assert.equal(st.deviceName, "Work laptop TEST");
   await UI.acts.prefText("   ", null, field("device_name", ""));
   assert.equal(mk.saved.device_name, "", "an empty name is saved, not the old one");
-  assert.equal(st.deviceName, "Sam’s MacBook Air", "the computer's own name is used again");
+  assert.equal(st.deviceName, "Work laptop", "the computer's own name is used again");
   S.settingsOpen = true; S.prefTab = "general";
-  assert.match(str(UI.settingsSheet()), /id="pf-device"[^>]*value="Sam’s MacBook Air"/);
+  assert.match(str(UI.settingsSheet()), /id="pf-device"[^>]*value="Work laptop"/);
   S.settingsOpen = false;
 });
 
@@ -135,11 +135,11 @@ test("D4: the map and the Peers table say why a direct computer has no place: th
     netMod.forgetPlaces();
     const health = await net("health");
     assert.doesNotMatch(health, /reached through a relay, so their addresses aren't visible/, "the old, wrong reason");
-    assert.match(health, /None of the connected computers can be placed: 1 is on your local network, which has no place on a map; 1 is this same computer/);
+    assert.match(health, /None of the connected peers can be placed: 1 is on your local network, which has no place on a map; 1 is this same device/);
     const peers = await net("peers");
     assert.match(peers, />Local network</);
-    assert.match(peers, />This computer</);
-    assert.match(peers, /One on your local network shows “Local network” and one at this computer's own address “This computer”/);
+    assert.match(peers, />This device</);
+    assert.match(peers, /One on your local network shows “Local network” and one at this device's own address “This device”/);
     // A relayed one still says why, and the sentence counts each reason.
     n.peers.push({ peer_id: "12D3KooWRelayed00000000000000abcdef", path: "relay", tcp_relay: 1 });
     // (18 Dec: a relayed computer is shown at its relay; one whose relay isn't known says so.)
@@ -193,7 +193,7 @@ test("D12: long addresses wrap between their parts, in Health, the server table 
   S.adv = true; S.screen = "network"; S.netTab = "health"; S.netListen = true;
   const health = str(UI.screens.network());
   assert.match(health, /<div class="mono nm-listen">\/ip4\/0\.0\.0\.0<wbr>\/udp\/4111/);
-  assert.match(health, /<th title="Whether this server holds a relay place for this computer">Relay place<\/th>/, "a shorter last-but-one header, so the table fits");
+  assert.match(health, /<th title="Whether this server holds a relay place for this device">Relay place<\/th>/, "a shorter last-but-one header, so the table fits");
   const adding = UI.acts.peerBootstrap("12D3KooWM2qsVg5WbR6Asusn2XN7");
   await settle();
   const body = str(S.confirm.body);

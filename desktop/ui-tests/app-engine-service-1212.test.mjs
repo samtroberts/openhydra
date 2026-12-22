@@ -28,8 +28,8 @@ await live.refreshState(); await live.refreshEngines(); await live.refreshPolicy
 const str = (m) => markupString(html`${m}`);
 const plain = (s) => s.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
 
-const STOPPED = "Ollama is installed on this computer as a system service, and that service is stopped. OpenHydra doesn't start a second copy of Ollama beside it.";
-const STARTING = "Ollama runs on this computer as a system service, which is starting. It shows as running once it answers.";
+const STOPPED = "Ollama is installed on this device as a system service, and that service is stopped. OpenHydra doesn't start a second copy of Ollama beside it.";
+const STARTING = "Ollama runs on this device as a system service, which is starting. It shows as running once it answers.";
 const CMD = "sudo systemctl start ollama";
 const LINUX = { os: "linux", arch: "x86_64", cpu: "AMD EPYC", ram_bytes: 34359738368, gpus: [] };
 const MAC = { os: "macos", arch: "aarch64", cpu: "Apple M1", ram_bytes: 8589934592, gpus: [{ name: "Apple M1 (7-core GPU)", vram_bytes: 8589934592, unified: true }] };
@@ -52,9 +52,9 @@ async function ollamaCard(system, svc, { running = false } = {}) {
 
 test("the stand-in backend says what the app's backend says (same words as the helper's log line)", () => {
   const rs = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "agent", "src", "engine_service.rs"), "utf8");
-  assert.ok(rs.includes("{label} is installed on this computer as a system service, and that service is stopped."));
+  assert.ok(rs.includes("{label} is installed on this device as a system service, and that service is stopped."));
   assert.ok(rs.includes("OpenHydra doesn't start a second copy of {label} beside it."));
-  assert.ok(rs.includes("{label} runs on this computer as a system service, which is starting. It shows as running once it answers."));
+  assert.ok(rs.includes("{label} runs on this device as a system service, which is starting. It shows as running once it answers."));
   assert.ok(rs.includes('format!("sudo systemctl start {unit}")'));
 });
 
@@ -125,9 +125,9 @@ test("Share: not sharing for no particular reason reads as before", async () => 
   mk.provider = false; mk.engineNotStarted = false;
   await live.refreshState(); await live.refreshStatus();
   const page = plain(str(UI.screens.share()));
-  assert.ok(page.includes("You're not sharing") && page.includes("Share this computer"), page.slice(0, 2000));
+  assert.ok(page.includes("You're not sharing") && page.includes("Share this device"), page.slice(0, 2000));
   assert.ok(!page.includes("Sharing couldn't start") && !page.includes(STOPPED));
   const bar = plain(str(UI.parts.tbar()));
-  assert.ok(bar.includes('data-act="shareStart"') && bar.includes("Share this computer"), bar);
+  assert.ok(bar.includes('data-act="shareStart"') && bar.includes("Share this device"), bar);
   assert.equal(live.sharing().label, "Not sharing");
 });

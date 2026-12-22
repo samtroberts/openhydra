@@ -1064,11 +1064,15 @@ where
                 if let Some(addrs) = self.listened_addrs.get_mut(&listener_id) {
                     addrs.retain(|a| a != &listen_addr);
                 }
-                self.behaviour
-                    .on_swarm_event(FromSwarm::ExpiredListenAddr(ExpiredListenAddr {
-                        listener_id,
-                        addr: &listen_addr,
-                    }));
+                // OpenHydra: an address another listener still has is still listened on (two relay
+                // reservations on one relay report the same circuit addresses).
+                if !self.listened_addrs.values().flatten().any(|a| a == &listen_addr) {
+                    self.behaviour
+                        .on_swarm_event(FromSwarm::ExpiredListenAddr(ExpiredListenAddr {
+                            listener_id,
+                            addr: &listen_addr,
+                        }));
+                }
                 self.pending_swarm_events
                     .push_back(SwarmEvent::ExpiredListenAddr {
                         listener_id,
@@ -1086,6 +1090,10 @@ where
                 );
                 let addrs = self.listened_addrs.remove(&listener_id).unwrap_or_default();
                 for addr in addrs.iter() {
+                    // OpenHydra: as above, not for an address another listener still has.
+                    if self.listened_addrs.values().flatten().any(|a| a == addr) {
+                        continue;
+                    }
                     self.behaviour.on_swarm_event(FromSwarm::ExpiredListenAddr(
                         ExpiredListenAddr { listener_id, addr },
                     ));

@@ -59,8 +59,8 @@ test("begun by Discover's Chat: held here, and not_here says so with a way to as
   mk.hereServes = [];
   await chats.doSend("still there?", false);
   const e = chats.chat.errors[state.curChat];
-  assert.match(e.title, /isn't available on this computer now/);
-  assert.match(e.body, /Ask another computer.*Its owner can read them/);
+  assert.match(e.title, /isn't available on this device now/);
+  assert.match(e.body, /Ask another peer.*Its owner can read them/);
   assert.deepEqual(e.acts.map(([, a]) => a), ["retrySame", "askElsewhere"]);
   assert.equal(chats.heldHere(), "m-Q4_K_M", "still held: the person hasn't said otherwise");
   UI.acts.retrySame(); await idle();

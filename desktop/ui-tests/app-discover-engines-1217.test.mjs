@@ -104,7 +104,7 @@ test("LM Studio: a failure is said and can be tried again; there but not answeri
     assert.match(sheet(), rx); assert.match(line("In LM Studio"), /data-act="dcLm" data-arg=""[^>]*>Try again</);
     assert.match(sheet(), /data-act="dcShare"[^>]* disabled/, st);
     mk.dcLm = "already"; await UI.acts.dcLm("");
-    assert.match(line("In LM Studio"), /To chat with it here, start sharing\. It stays on this computer unless you choose to share it\.[\s\S]*data-act="go" data-arg="share">Open sharing</);
+    assert.match(line("In LM Studio"), /To chat with it here, start sharing\. It stays on this device unless you choose to share it\.[\s\S]*data-act="go" data-arg="share">Open sharing</);
   }
 });
 
@@ -147,7 +147,7 @@ test("llama.cpp: one at a time; the app's own is replaced only after asking, som
   assert.match(line("Run it in llama.cpp"), /It is shared now: that ends first\./);
   // Not ours: named, and no button that would stop it.
   await reset(); await ready(); mk.dcLlama = "foreign"; await UI.acts.dcRun("");
-  assert.match(sheet(), /A llama\.cpp that OpenHydra didn't start is running llama-3\.1-8b-instruct-q4_k_m on this computer\. Stop it where you started it, then try again\./);
+  assert.match(sheet(), /A llama\.cpp that OpenHydra didn't start is running llama-3\.1-8b-instruct-q4_k_m on this device\. Stop it where you started it, then try again\./);
   assert.doesNotMatch(sheet(), /engineRunStop|replace/);
   mk.dcLlama = "port_taken"; await UI.acts.dcRun("");
   assert.match(sheet(), /Port 8080, where OpenHydra looks for llama\.cpp, is taken by another program\.[\s\S]*/); assert.match(line("Run it in llama.cpp"), />Try again<\/button>/);
@@ -173,9 +173,9 @@ test("llama.cpp: a model that doesn't fit is said before it is started; one that
   live.boot.system = { ...MAC, ram_bytes: 6 * 2 ** 30 };
   assert.match(line("Run it in llama.cpp"), /A tight fit: close other apps first\./);
   live.boot.system = { ...MAC, ram_bytes: 4 * 2 ** 30 };
-  assert.match(line("Run it in llama.cpp"), /This computer has 4 GB of memory, which isn't enough to run this version\.[\s\S]*btn sm out" data-act="dcRun"[^>]*>Run anyway</);
+  assert.match(line("Run it in llama.cpp"), /This device has 4 GB of memory, which isn't enough to run this version\.[\s\S]*btn sm out" data-act="dcRun"[^>]*>Run anyway</);
   mk.dcLlama = "failed"; await UI.acts.dcRun("");
-  assert.match(sheet(), /This computer doesn't have enough free memory for this model\. Close other apps, or use a smaller version\./);
+  assert.match(sheet(), /This device doesn't have enough free memory for this model\. Close other apps, or use a smaller version\./);
   // It ran, and stopped by itself.
   await reset(); await ready(); await UI.acts.dcRun(""); S.toasts = [];
   mk.runEmit({ ...mk.run, state: "ended", why: "llama.cpp was ended while it ran, and didn't say why. It may not have had enough memory." });
@@ -209,7 +209,7 @@ test("a version that is on this computer from before can be used again without a
   UI.acts.dcOpen(GGUF); await wait(10);
   let s = sheet();
   assert.match(s, /aria-checked="true" data-act="dcVer" data-arg="Q8_0"/);
-  assert.match(s, /<b>This version is on this computer already<\/b>/);
+  assert.match(s, /<b>This version is on this device already<\/b>/);
   assert.match(s, /btn brand" data-act="dcHere"[^>]*>Use it</); assert.doesNotMatch(s, /dcDownload|dcPick|dcShareFlip|from Hugging Face/, "nothing about a download that isn't needed");
   UI.acts.dcHere(); await wait(5); s = sheet();
   assert.match(s, /^Ready to use/); assert.ok(line("Run it in llama.cpp"));
@@ -244,7 +244,7 @@ test("an engine that has the model from before says so, and is used, not added a
 
 test("an MLX model on a computer that can't run it, and Safetensors on Windows, say so", async () => {
   await reset(); S.os = "win"; await ready(MLX);
-  assert.match(sheet(), /^Downloaded\|/); assert.match(sheet(), /It needs an Apple silicon Mac, so no engine on this computer runs it\./);
+  assert.match(sheet(), /^Downloaded\|/); assert.match(sheet(), /It needs an Apple silicon Mac, so no engine on this device runs it\./);
   await reset(); S.os = "win"; UI.acts.dcOpen(ST); await wait(10);
   assert.match(sheet(), /on Windows don't run Safetensors files\. A GGUF version of this model would work\./);
   S.os = "linux"; assert.doesNotMatch(sheet(), /don't run Safetensors/);
@@ -277,6 +277,6 @@ test("models kept to this computer aren't counted as shared", async () => {
   assert.deepEqual([live.sharing().count, live.sharing().here], [0, true]);
   S.screen = "share"; S.shareTab = "overview";
   const page = plain(str(UI.screens.share()));
-  assert.match(page, /Sharing is on, for this computer only/); assert.doesNotMatch(page, /sharing 0 models/);
+  assert.match(page, /Sharing is on, for this device only/); assert.doesNotMatch(page, /sharing 0 models/);
   await reset();
 });

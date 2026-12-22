@@ -24,7 +24,7 @@ import { displayModelName, publicName, isDecisionModel } from "../models.js";
 import { trustByPeerModel, repKey } from "../econ.js";
 import { cardVersionLine, selectedFallback } from "../cardfallback.js";
 import { S, UI, defaults, go, render, run, toast, errorToast, failToast, invalidate, closeModal, confirmAsk, closedByPerson, isCancelled } from "./core.js";
-import { mname, ic, tech, planned, plannedInline, plannedScreen, pill, sw, swAct, chkAct, chk, optAct, segAct, tabs, sel, inp, fld, note, empty, trust, tierNum, mlogo, barChart, sheet, tabItems } from "./kit.js";
+import { mname, ic, tech, planned, plannedInline, plannedScreen, pill, sw, swAct, chkAct, chk, optAct, segAct, tabs, sel, inp, fld, note, empty, moreP, moreLine, moreNote, trust, tierNum, mlogo, barChart, sheet, tabItems, hidePlanned, liveTab, unlessPlanned } from "./kit.js";
 import { hideLogoControl } from "./logos.js";
 import { reachText, scopeIn, groupsIn, everyoneText } from "./reach.js";
 import { useButton } from "./s-models.js";
@@ -42,7 +42,8 @@ const DAY = 86400000;
 const freshCa = () => ({ src: "paste", text: "", stage: "", file: "", err: "", more: "", busy: false });
 const freshCw = () => ({ step: 1, model: "", group: "", busy: false, reach: "", consent: false, label: "", ttl: "30", region: "", listed: false, pin: "", pout: "", perr: "", pricedFor: null });
 // The tabs, [id, label, planned?]: the tab row and the sidebar's sub-items both use this list.
-export const CARD_TABS = [["mine", "My cards"], ["received", "Added by me"], ["directory", "Directory"]];
+// Directory isn't badged, but all of it is planned (the fourth element): a build without Planned parts leaves it out.
+export const CARD_TABS = [["mine", "My cards"], ["received", "Added by me"], ["directory", "Directory", false, true]];
 UI.sideTabs.cards = { key: "cardTab", tabs: CARD_TABS };
 defaults({ cardTab: "mine", cw: freshCw(), ca: freshCa(), cardfb: {}, cardListed: {}, dirq: "", dirkind: "all", dirreg: "all", cardDrag: false });
 
@@ -175,8 +176,8 @@ const pricePill = (c, cls = "") => html`<span class="pill ${cls}" title="${cardR
 /** A card's price spelled out, for its details. */
 const priceLong = (c) => {
   const r = cardRate(c);
-  return r ? `${priceWords(r)}, in USDC for a million tokens. That is the provider's own statement, signed into the card; nothing is charged yet.`
-    : c.pricing_mode === "paid" ? "Says “paid”. That is the provider's own label; nothing is charged yet."
+  return r ? `${priceWords(r)}, in USDC for a million tokens. That is the provider's own statement, signed into the card. ${NOT_CHARGED}`
+    : c.pricing_mode === "paid" ? "Says “paid”. That is the provider's own label. "+NOT_CHARGED
     : c.pricing_mode === "ad_supported" ? "Says “ad-supported”. That is the provider's own label." : "Free: people give back by sharing.";
 };
 const copyText = (t) => { try { navigator.clipboard.writeText(t).catch(() => {}); } catch { /* no clipboard */ } };
@@ -202,7 +203,7 @@ function usableNow(c) {
 const privPill = (c) => pill(html`${ic("lock", "sm")}${groupLabel(c.swarm_public_key) || "Private"}`, "info");
 /** A card you added, by kind, in the words My cards uses (run 3, 11 Dec: a key card was called
  *  "Public card"): a key card, a group card, a public card. */
-export const heldKindPill = (c) => (c.holder_key ? html`<span class="pill br" title="Only people who hold a card for this model can use it, and only its own computer serves it. This card works as a key: keep it to yourself.">${ic("key", "sm")}Card holders only</span>`
+export const heldKindPill = (c) => (c.holder_key ? html`<span class="pill br" title="Only people who hold a card for this model can use it, and only its own peer serves it. This card works as a key: keep it to yourself.">${ic("key", "sm")}Card holders only</span>`
   : c.swarm_public_key ? privPill(c) : pill("Public card"));
 const reachTag = (c) => (c.holder_key ? pill(html`${ic("key", "sm")}Card holders only`, "br") : c.swarm_public_key ? pill(html`${ic("lock", "sm")}Private: ${groupLabel(c.swarm_public_key) || "a group"}`, "info") : pill(html`${ic(everyoneText().icon, "sm")}${everyoneText().pill}`));
 
@@ -233,7 +234,8 @@ async function cancelReplaced(w, model) {
   toast("New card made. The old card is cancelled: send the new link to the people who held it.");
 }
 // Replace, when the licence box must be ticked again (it is remembered only while the app runs).
-const REPLACE_HOLDER = "Replacing your card: tick the licence box and create the new card. Then the old card is cancelled (you're asked first), and you send the new link to the people who hold the old one.";
+const REPLACE_HOLDER = "Replacing your card: tick the licence box and create the new card.";
+const REPLACE_HOLDER_MORE = "Then the old card is cancelled (you're asked first), and you send the new link to the people who hold the old one.";
 const OUT_OF_DATE_TIP = "People who hold this card still reach the model, but the card describes it as it was. Make a new one to describe it as it is now.";
 /** A made card's out-of-date pill text, or "" (none of its statements contradicted now). */
 export function outOfDateWords(codes) {
@@ -266,21 +268,21 @@ export function fpPair(a, b) {
 }
 /** The gateway's warning for a held card: its computer described the model differently on its last answer. */
 const driftOf = (c) => (Array.isArray(snap?.card_drift) ? snap.card_drift.find((d) => d.libp2p_peer_id === c.libp2p_peer_id && d.model_id === c.model_id && Number(d.signed_at) === Number(c.signed_at) && Array.isArray(d.differs) && d.differs.length) : null) || null;
-const DRIFT_HEAD = "This computer now describes this model differently from the card you hold.";
+const DRIFT_HEAD = "The card's peer now describes this model differently from the card you hold.";
 
 // The rule for when a card's computer is offline or busy. "" is no saved choice (the default).
-const FB_LONG = [["", "Ask me here; other apps use another computer of the same version"], ["ask", "Ask me here; other apps get an error"], ["same-version", "Use another computer of the same version, everywhere"], ["never", "Never use another computer"]];
+const FB_LONG = [["", "Ask me here; other apps use another peer of the same version"], ["ask", "Ask me here; other apps get an error"], ["same-version", "Use another peer of the same version, everywhere"], ["never", "Never use another peer"]];
 const FB_SHORT = [["", "Ask me"], ["ask", "Ask me; other apps get an error"], ["same-version", "Use another of the same version"], ["never", "Never use another"]];
 function fbSelect(id, model, items, cls = "") {
   const cur = selectedFallback(model, prefs);
   const opts = items.map(([v, l]) => (v === cur ? html`<option value="${v}" selected>${l}</option>` : html`<option value="${v}">${l}</option>`));
-  return html`<select class="sel ${cls}" id="${id}" data-change="cardFallback" data-model="${model}" aria-label="If its computer is offline or busy">${opts}</select>`;
+  return html`<select class="sel ${cls}" id="${id}" data-change="cardFallback" data-model="${model}" aria-label="If its peer is offline or busy">${opts}</select>`;
 }
 
 // ── example values, shown only inside parts marked Planned ──
 const EX_DIR = [
   ["llama3.3:70b", "Asha’s workstation", "Europe", 1, "Paid", "A 70B model on two A6000s. Evenings, UK time."],
-  ["qwen3-coder:30b", "Code Easy Labs", "Asia", 1, "Free", "For coding tools. Tool calling works."],
+  ["qwen3-coder:30b", "Acme Labs", "Asia", 1, "Free", "For coding tools. Tool calling works."],
   ["flux.1-schnell", "kiln-rig", "Europe", 0, "Paid", "Images in about 6 seconds."],
   ["phi-4:14b", "cloph-dsp", "N. America", 1, "Free", "Homelab node, on most of the day."],
 ];
@@ -334,14 +336,14 @@ function notWorkingWhy(m) {
  * once it has lasted 30 s over two looks: a slow start or one busy look is never called "not working".
  */
 function servingWhy(m) {
-  if (m.notServing === "engine_off") return "Not working now: no engine is running on this computer";
-  if (m.notServing === "model_missing") return `Not working now: ${displayModelName(m.model)} isn't available on this computer`;
+  if (m.notServing === "engine_off") return "Not working now: no engine is running on this device";
+  if (m.notServing === "model_missing") return `Not working now: ${displayModelName(m.model)} isn't available on this device`;
   return "";
 }
 /** The "Not working now" pill's tooltip: how it works again. */
 function notWorkingTip(m) {
   return sharedWhy(m) ? "People who hold this card are told the model isn't available. It works again by itself when the model is shared that way again."
-    : "People who hold this card are told the model isn't available. Its engine isn't running, or no longer has this model. The card works again by itself once the model runs on this computer again.";
+    : "People who hold this card are told the model isn't available. Its engine isn't running, or no longer has this model. The card works again by itself once the model runs on this device again.";
 }
 /** Why a public or group card doesn't work now because of how its model is shared (the policy), or "". */
 function sharedWhy(m) {
@@ -371,7 +373,7 @@ function mineTab() {
   const p = policy(), sharesSomething = p.mode === "all" || (p.models || []).length > 0;
   const off = !(list.length || sharesSomething) ? ""
     : !sh.running ? note("warn", "warn", html`<b>Sharing is off.</b> People who hold your cards get “offline” until you turn it back on.`, html`<button class="btn sm out" data-act="shareStart">Turn on</button>`)
-    : sh.state === "paused" ? note("warn", "pause", html`<b>${sh.label}.</b> People who hold your cards are told this computer is closed until it resumes.`, html`<button class="btn sm out" data-act="shareResume">Resume</button>`)
+    : sh.state === "paused" ? note("warn", "pause", html`<b>${sh.label}.</b> People who hold your cards are told this device is closed until it resumes.`, html`<button class="btn sm out" data-act="shareResume">Resume</button>`)
     : sh.state === "stopping" ? note("warn", "warn", html`<b>Sharing is stopping.</b> People who hold your cards get “offline” until you share again.`)
     : "";
   // The list can't be read (damaged) or was written by a newer app: said in place of the list, which
@@ -379,33 +381,33 @@ function mineTab() {
   if (madeInfo.state === "damaged" || madeInfo.state === "newer") {
     const why = madeInfo.state === "newer"
       ? note("warn", "dl", html`<b>Your list of cards was written by a newer version of OpenHydra.</b> It was left as it is. Update the app to see it.`)
-      : note("bad", "warn", html`<b>Your list of cards can't be read.</b> Cards that work as a key made on this computer can't be accepted by this computer until it is fixed. The list was left as it is.`, html`<button class="btn sm out" data-act="cardsStartNew">Start a new list…</button>`);
+      : note("bad", "warn", html`<b>Your list of cards can't be read.</b> Cards that work as a key made on this device can't be accepted by this device until it is fixed. The list was left as it is.`, html`<button class="btn sm out" data-act="cardsStartNew">Start a new list…</button>`);
     return html`${off}${why}<div class="row"><button class="btn sm out" data-act="modal" data-arg="cardnew">${ic("plus")}New card</button></div>`;
   }
-  const kept = madeInfo.skipped ? note("", "info", madeInfo.note || `${madeInfo.skipped} kept card${madeInfo.skipped === 1 ? " was" : "s were"} left out: not signed by this computer, or the signature didn't check out.`) : "";
+  const kept = madeInfo.skipped ? note("", "info", madeInfo.note || `${madeInfo.skipped} kept card${madeInfo.skipped === 1 ? " was" : "s were"} left out: not signed by this device, or the signature didn't check out.`) : "";
   return html`${off}${kept}
     ${list.length ? html`<h4>Cards you made</h4>` : ""}
     <div class="gauto" style="grid-template-columns:repeat(auto-fill,minmax(280px,1fr))">${list.map(madeTile)}<button class="drop" style="min-height:150px;justify-content:center" data-act="modal" data-arg="cardnew">${ic("plus", "lg")}<b>New card</b><span class="sm">Pick a model you share</span></button></div>
-    <p class="sm sub">Public and group cards carry no secret: to cut access, stop sharing the model, or remove the person from the group. Cards for card holders can be cancelled one by one.</p>`;
+    ${moreNote("cards.mine.list-note", "Public and group cards carry no secret: to cut access, stop sharing the model, or remove the person from the group. Cards for card holders can be cancelled one by one.", { label: "About stopping these cards", name: "stopping the cards you made" })}`;
 }
 function recvRow(c) {
   const key = cardKey(c), seen = seenNow(c), usable = usableNow(c), days = daysLeft(c.expires_at);
   const expText = (days <= 0 ? "expired " : "expires ") + dayMonth(c.expires_at);
   const exp = days <= 10 ? html`<div class="xs" style="color:var(--warn)">${expText}</div>` : html`<div class="xs dim">${expText}</div>`;
   const now = seen ? "Online" : seen === false ? "Not seen now" : "Not known";
-  const rule = c.holder_key ? html`<span class="sm sub" title="A card that works as a key is used only with its own computer">Only its own computer serves it</span>`
+  const rule = c.holder_key ? html`<span class="sm sub" title="A card that works as a key is used only with its own peer">Only its own peer serves it</span>`
     : c.swarm_public_key ? html`<span class="sm sub" title="A private card's requests never leave its group">Stays in the group</span>`
     : html`<span data-act="noop">${fbSelect("cfb-" + key, c.model_id, FB_SHORT, "auto")}</span>`;
   return html`<tr class="clk" data-act="drawer" data-arg="${"cardin|" + key}"><td><div class="row nw tight">${mlogo(c.model_id, "sm", { src: c.source || "", origin: "card" })}${mname(c.model_id)}${c.swarm_public_key ? privPill(c) : ""}${driftOf(c) ? html`<span class="pill warn" data-ek="drift" title="${DRIFT_HEAD}">Described differently now</span>` : ""}</div></td>
     <td><span class="mono" title="${c.libp2p_peer_id}">${shortId(c.libp2p_peer_id)}</span></td><td>${trust(tierOfCard(c))}</td>
-    <td><div class="row tight" title="${seen ? "This app can see its computer now." : seen === false ? "This app doesn't see its computer right now. It is looked for when you ask it something." : c.holder_key ? "A card that works as a key isn't listed on the network, so whether its computer is up shows only when you use it." : "Not known yet."}"><span class="dot ${seen ? "" : "off"}"></span>${now}</div>${exp}${usable === false ? html`<div class="xs dim">You are not in its group</div>` : ""}</td>
+    <td><div class="row tight" title="${seen ? "This app can see its peer now." : seen === false ? "This app doesn't see its peer right now. It is looked for when you ask it something." : c.holder_key ? "A card that works as a key isn't listed on the network, so whether its peer is up shows only when you use it." : "Not known yet."}"><span class="dot ${seen ? "" : "off"}"></span>${now}</div>${exp}${usable === false ? html`<div class="xs dim">You are not in its group</div>` : ""}</td>
     <td>${rule}</td><td class="act">${useButton(c.model_id, "Chat")}</td></tr>`;
 }
 // The browser keeps a public or group card opened before installing (card-open-flow design §5).
-const firstRunPanel = () => html`<div class="panel pad col tight pffirst"><b>Did someone send you a card?</b><div class="row tight"><button class="btn sm out" data-act="cardOpenWaiting">${ic("ext", "sm")}Open it from your browser</button><button class="btn sm out" data-act="cardPasteLink">Paste a card link</button></div><span class="xs dim">Your browser keeps a card for 7 days if you opened it there before installing. Cards that work as keys aren't kept.</span></div>`;
+const firstRunPanel = () => html`<div class="panel pad col tight pffirst"><b>Did someone send you a card?</b><div class="row tight"><button class="btn sm out" data-act="cardOpenWaiting">${ic("ext", "sm")}Open it from your browser</button><button class="btn sm out" data-act="cardPasteLink">Paste a card link</button></div><div class="xs dim">${moreLine("cards.received.firstrun", "Your browser keeps a card for 7 days if you opened it there before installing.", "Cards that work as keys aren't kept.", "cards kept by your browser")}</div></div>`;
 function recvTab() {
   const list = cards.length
-    ? html`<div class="panel tw"><table><thead><tr><th>Model</th><th>From</th><th>Trust</th><th>Status</th><th>If its computer is offline</th><th></th></tr></thead><tbody>${cards.map(recvRow)}</tbody></table></div>`
+    ? html`<div class="panel tw"><table><thead><tr><th>Model</th><th>From</th><th>Trust</th><th>Status</th><th>If its peer is offline</th><th></th></tr></thead><tbody>${cards.map(recvRow)}</tbody></table></div>`
     : html`<div class="panel">${empty("ticket", "No cards added yet", "When someone shares a model with you, their card appears here and the model joins your model menu.")}</div>${firstRunPanel()}`;
   // Payment channels on and a key card added: said once above the list (owner, 12 Dec 2026).
   const keyPay = cards.some((c) => c.holder_key) ? keyPayNote("holder") : "";
@@ -420,12 +422,12 @@ function dirTab() {
   const regions = sel("dirreg", [["all", "Any region"], ["asia", "Asia"], ["eu", "Europe"], ["na", "N. America"]], { cls: "auto", label: "Region" });
   const body = html`<div class="col"><div class="row"><div class="srch grow">${ic("search", "sm")}${inp("dirq", "Search listed cards")}</div>${kinds}${regions}</div>
     <div class="gauto" style="grid-template-columns:repeat(auto-fill,minmax(280px,1fr))">${EX_DIR.map(tile)}</div></div>`;
-  return plannedScreen(body, "The public directory isn't built yet. It will list cards whose owners chose “List it in the public directory”, at openhydra.co/cards and here. What you see is the design, with example values.");
+  return plannedScreen(body, "The public directory isn't built yet. It will list cards whose owners chose “List it in the public directory”, at openhydra.co/cards and here. The values shown are examples.");
 }
 UI.screens.cards = () => {
   refreshOnOpen();
-  const t = S.cardTab, count = (n) => (n ? html` <span class="pill" style="height:18px">${n}</span>` : "");
-  return html`<div class="pg"><div class="ph"><div><h2>Cards</h2><p>A card points to one model on one computer. Send yours so people can find your model; add someone else's to use theirs.</p></div><span class="grow"></span><button class="btn out sm" data-act="modal" data-arg="cardadd">${ic("upl")}Add a card</button><button class="btn pri sm" data-act="modal" data-arg="cardnew">${ic("plus")}New card</button></div>
+  const t = liveTab(CARD_TABS, S.cardTab), count = (n) => (n ? html` <span class="pill" style="height:18px">${n}</span>` : "");
+  return html`<div class="pg"><div class="ph"><div><h2>Cards</h2>${moreP("cards.intro", "A card points to one model on one peer.", "Send yours so people can find your model; add someone else's to use theirs.", { name: "how cards work" })}</div><span class="grow"></span><button class="btn out sm" data-act="modal" data-arg="cardadd">${ic("upl")}Add a card</button><button class="btn pri sm" data-act="modal" data-arg="cardnew">${ic("plus")}New card</button></div>
     ${tabs("cardTab", tabItems(CARD_TABS, { mine: count(made.size), received: count(cards.length) }))}
     ${t === "received" ? recvTab() : t === "directory" ? dirTab() : mineTab()}</div>`;
 };
@@ -598,7 +600,7 @@ const arrivedWords = () => { const m = arr.cur?.card?.model_id; return `${m ? `A
   if (cardNote && (S.screen === "home" || S.screen === "chat")) {
     const name = displayModelName(cardNote.model);
     const line = cardNote.waiting ? "Starting OpenHydra… the chat opens when it's ready."
-      : `Using ${name} on the computer that shared the card. That computer can read what you send.${cardNote.unreachable ? " This app doesn't see that computer right now. If it doesn't answer, your card is kept: try again later." : ""}`;
+      : `Using ${name} on the peer that shared the card. That peer can read what you send.${cardNote.unreachable ? " This app doesn't see that peer right now. If it doesn't answer, your card is kept: try again later." : ""}`;
     out.push(html`<div class="banner">${ic("ticket")}<span class="grow">${line}</span><button class="ib sm" data-act="cardNoteClose" title="Dismiss">${ic("x", "sm")}</button></div>`);
   }
   if (S.cardFirstRun && !cards.length && S.screen === "home" && !arr.cur) out.push(html`<div class="banner">${ic("ticket")}<span class="grow"><b>Did someone send you a card?</b> Your browser keeps a card for 7 days if you opened it there before installing.</span><button class="btn sm out" data-act="cardOpenWaiting">Open it from your browser</button><button class="btn sm gh" data-act="cardPasteLink">Paste a card link</button><button class="ib sm" data-act="set" data-arg="cardFirstRun=false" title="Dismiss">${ic("x", "sm")}</button></div>`);
@@ -606,7 +608,7 @@ const arrivedWords = () => { const m = arr.cur?.card?.model_id; return `${m ? `A
   return out.length ? html`${out}` : "";
 });
 // True for a start-up link the app couldn't read too (it may have held a key): worded for both.
-const KEY_IN_ARGS = "OpenHydra was started with a card link, which may hold a card's key: it stays in OpenHydra's start-up details, which other programs on this computer can read while it runs, even if the link couldn't be read. Restart OpenHydra to clear it. Restarting clears it from OpenHydra, but your system's own logs or security tools may have kept a copy of how OpenHydra was started.";
+const KEY_IN_ARGS = "OpenHydra was started with a card link, which may hold a card's key: it stays in OpenHydra's start-up details, which other programs on this device can read while it runs, even if the link couldn't be read. Restart OpenHydra to clear it. Restarting clears it from OpenHydra, but your system's own logs or security tools may have kept a copy of how OpenHydra was started.";
 // Above an open dialog (its dimming hides the banners): a short line, never taking the focus.
 (UI.overLines ||= []).push(() => (arr.waiting && arr.cur && busyScreen()
   ? html`<div class="cardwait" role="status">${ic("ticket", "sm")}<span class="grow">${arrivedWords()}${arr.showWhenFree ? " It opens when you close this dialog." : ""}</span>${arr.showWhenFree ? "" : html`<button class="btn sm out" data-act="cardArrivalShow" tabindex="-1">Show</button>`}<button class="btn sm gh" data-act="cardArrivalDismiss" tabindex="-1">Dismiss</button></div>`
@@ -654,7 +656,7 @@ function arrivalBody(v) {
   const WARN = ["private_deployment", "not_member", "serves", "older", "route_unused", "repair_key", "runs_here"];
   const LOCK = ["private_deployment", "not_member", "group_unknown"];
   const notes = (v.notes || []).map((x) => note(WARN.includes(x.code) ? "warn" : "info", LOCK.includes(x.code) ? "lock" : x.code === "held" ? "check" : x.code.startsWith("route_") ? "share" : "info", x.text));
-  return html`${facts(c, own ? "own" : "ok")}${own ? "" : note("", "eye", "The provider runs the model on its own machine and can read your questions and the replies.")}${rule}${notes}${nav}`;
+  return html`${facts(c, own ? "own" : "ok")}${own ? "" : note("", "eye", "The provider runs the model itself and can read your questions and the replies.")}${rule}${notes}${nav}`;
 }
 /**
  * The arrival's buttons, by the backend's note codes (the first that applies):
@@ -719,13 +721,13 @@ function checkResult(a) {
   if (st === "nokey") return note("bad", "key", html`<b>This card is missing its key.</b> Ask the person who sent it for the full link.`);
   if (st === "ok" && c) {
     const rule = pv.holder
-      ? html`${note("info", "key", html`<b>A card that works as a key.</b> Anyone who has this link can use ${displayModelName(c.model_id)} on its owner's computer. The owner can see how often this card is used.`)}<span class="sm sub">If you add it, its key is kept on this computer in a file only your account can read. Removing the card deletes the key. Only its own computer serves it.</span>${keyPayNote("holder")}`
+      ? html`${note("info", "key", html`<b>A card that works as a key.</b> Anyone who has this link can use ${displayModelName(c.model_id)} on the peer that made it.`, "", "The owner can see how often this card is used. If you add it, its key is kept on this device in a file only your account can read. Removing the card deletes the key. Only its own peer serves it.", "cards.add.holder-note")}${keyPayNote("holder")}`
       : c.swarm_public_key
-      ? note("info", "lock", html`<b>Private to the group “${groupLabel(c.swarm_public_key) || "a group you are in"}”.</b> Requests stay inside the group. If its computer is offline, requests fail rather than going anywhere else.`)
-      : html`${fld("If its computer is offline or busy", fbSelect("ca-fb", c.model_id, FB_LONG), cardVersionLine(c.canonical_id) ? "" : "With no version stated, no other computer can stand in for it.")}`;
-    return html`${facts(c, st)}${note("", "eye", "The provider runs the model on its own machine and can read your questions and the replies.")}${rule}`;
+      ? note("info", "lock", html`<b>Private to the group “${groupLabel(c.swarm_public_key) || "a group you are in"}”.</b> Requests stay inside the group.`, "", "If its peer is offline, requests fail rather than going anywhere else.", "cards.add.group-note")
+      : html`${fld("If its peer is offline or busy", fbSelect("ca-fb", c.model_id, FB_LONG), cardVersionLine(c.canonical_id) ? "" : "With no version stated, no other peer can stand in for it.")}`;
+    return html`${facts(c, st)}${note("", "eye", "The provider runs the model itself and can read your questions and the replies.")}${rule}`;
   }
-  if (st === "own" && c) return html`${facts(c, st)}${note("info", "info", html`<b>This is your own model's card.</b> You don't need to add it: your computer already uses its own models first.`)}`;
+  if (st === "own" && c) return html`${facts(c, st)}${note("info", "info", html`<b>This is your own model's card.</b> You don't need to add it: your device already uses its own models first.`)}`;
   if (st === "private" && c) {
     const body = pv.member === false ? html`<b>Private to a group you are not in.</b> You are not a member, so this card gives you nothing yet. Ask its owner to invite you.`
       : html`<b>Private to a group.</b> Only its members can use it. Your groups couldn't be read just now, so the app can't tell whether you are one.`;
@@ -733,7 +735,7 @@ function checkResult(a) {
   }
   if (st === "expired") return html`${note("warn", "clock", html`<b>Genuine, but expired on ${dayMonth(a.more)}.</b> Ask the person who sent it for a new card.`)}${raw}`;
   if (st === "bad") {
-    const why = a.more === "key" ? "The key inside it does not belong to the computer it names." : a.more === "none" ? "It carries no signature."
+    const why = a.more === "key" ? "The key inside it does not belong to the peer it names." : a.more === "none" ? "It carries no signature."
       : "The signature does not match the provider key inside it, so it was changed after it was made.";
     return html`${note("bad", "warn", html`<b>Not a genuine card. Do not use it.</b> ${why}`)}${raw}`;
   }
@@ -749,7 +751,7 @@ function addedStep() {
   const body = added.usable
     ? html`${note("ok", "check", html`<b>${name} was added.</b> It is in your model menu.`)}
       <div class="col tight"><h4>Start chatting in…</h4><div class="row tight"><button class="btn sm out" data-act="cardChat" data-arg="${c.model_id}">${ic("chat")}OpenHydra chat</button></div>
-      ${planned(tools, "Starting a coding tool with this model from here is planned. Today, set tools up in Connect tools.")}</div>`
+      ${planned(tools, "Starting a coding tool with this model from here is planned. Set tools up in Connect tools.")}</div>`
     : html`${note("warn", "lock", html`<b>${name} was added, but you can't use it yet.</b> It is private to a group you are not in. It starts working when its owner lets you in.`, html`<button class="btn sm out" data-act="go" data-arg="groups">Private groups</button>`)}`;
   const foot = added.usable
     ? html`<button class="btn sm gh" data-act="cardAddLater">Not now</button><span class="grow"></span><button class="btn sm brand" data-act="cardChat" data-arg="${c.model_id}">${ic("chat")}Chat with it</button>`
@@ -780,7 +782,7 @@ UI.modals.cardadd = (arg) => {
     : html`<button class="btn sm out" data-act="cardAddDone" ${a.busy ? html`disabled` : ""}>Add anyway</button>`;
   return sheet({
     t: "Add a card",
-    b: html`<p class="sub">Someone shared an AI model with you. Paste their link or open their file to see what it is and check it really came from them.</p>
+    b: html`${moreP("cards.add.intro", "Someone shared an AI model with you.", "Paste their link or open their file to see what it is and check it really came from them.", { cls: "sub", name: "adding a card" })}
       ${segAct("ca.src", a.src, "caSrc", [["paste", "Paste a link"], ["file", "Open a file"]])}
       ${src}
       ${checkResult(a)}`,
@@ -790,12 +792,12 @@ UI.modals.cardadd = (arg) => {
 UI.drawers.cardin = (arg) => {
   const c = arg ? findCard(arg) : null; if (!c) return null;
   const seen = seenNow(c), usable = usableNow(c), days = daysLeft(c.expires_at), version = cardVersionLine(c.canonical_id), cap = c.capability || {};
-  const checks = ["The file is a well-formed card", "It was signed, and the signature matches", "The key inside belongs to the computer it names", "It has not expired", "It reveals no file paths or usernames"];
+  const checks = ["The file is a well-formed card", "It was signed, and the signature matches", "The key inside belongs to the peer it names", "It has not expired", "It reveals no file paths or usernames"];
   const rule = c.holder_key
-    ? html`<span class="sm sub">A card that works as a key is used only with its own computer. If it is offline, requests fail rather than going anywhere else.</span>`
+    ? html`<span class="sm sub">A card that works as a key is used only with its own peer. If it is offline, requests fail rather than going anywhere else.</span>`
     : c.swarm_public_key
-    ? html`<span class="sm sub">Stays in the group. If its computer is offline, requests fail rather than going anywhere else.</span>`
-    : html`${fbSelect("cfd-" + cardKey(c), c.model_id, FB_LONG)}<span class="xs dim">${version ? "The rule is kept for this model's name, so it covers every card you add for it." : "With no version stated, no other computer can stand in for it."}</span>`;
+    ? html`<span class="sm sub">Stays in the group. If its peer is offline, requests fail rather than going anywhere else.</span>`
+    : html`${fbSelect("cfd-" + cardKey(c), c.model_id, FB_LONG)}<span class="xs dim">${version ? "The rule is kept for this model's name, so it covers every card you add for it." : "With no version stated, no other peer can stand in for it."}</span>`;
   const more = tech(html`<dt>Network id</dt><dd class="mono">${c.openhydra_peer_id}</dd><dt>Canonical id</dt><dd class="mono">${c.canonical_id || "not stated"}</dd><dt>Signed</dt><dd>${dayMonth(c.signed_at)}</dd><dt>Context</dt><dd>${cap.context_length ? cap.context_length + " tokens" : "not stated"}</dd><dt>Weights fingerprint</dt><dd>${c.weight_hash ? html`<span class="mono">${c.weight_hash}</span> — stated by whoever signed the card. This app hasn't checked it.` : "not stated"}</dd><dt>Card format</dt><dd>${c.schema_version}</dd>${c.swarm_public_key ? html`<dt>Group key</dt><dd class="mono">${c.swarm_public_key}</dd>` : ""}`);
   return {
     t: "A card you added",
@@ -804,10 +806,10 @@ UI.drawers.cardin = (arg) => {
       ${(() => { const d = driftOf(c); return d ? note("warn", "warn", html`<b>${DRIFT_HEAD}</b><div class="col tight" style="margin-top:4px">${d.differs.map((code) => factLine(code, c, d.now, "now"))}</div><div class="xs dim">Both are the sharer's own statements. Requests still go to it.</div>`) : ""; })()}
       ${c.holder_key ? keyPayNote("holder") : ""}
       ${usable === false ? note("warn", "lock", html`<b>You are not in its group.</b> This card is private, so it gives you nothing until its owner lets you in.`, html`<button class="btn sm out" data-act="go" data-arg="groups">Private groups</button>`) : ""}
-      <div class="col tight"><h4>What was checked</h4><div class="panel pad col tight sm">${checks.map((x) => html`<div class="row nw tight">${ic("check", "sm")}<span>${x}</span></div>`)}<div class="row nw tight dim">${ic("info", "sm")}<span>The weights fingerprint is the sharer's own statement. This app can't see which file their computer runs.</span></div>${sourceWords(c.source) ? html`<div class="row nw tight dim">${ic("info", "sm")}<span>The source is the sharer's own statement.</span></div>` : ""}</div></div>
-      <div class="col tight"><h4>What a card does not tell you</h4><p class="sm sub">That the computer is honest, fast or online. Trust builds as your app uses it. The provider can read what you send.</p></div>
-      <div class="col tight"><h4>If its computer is offline or busy</h4>${rule}</div>
-      <dl class="kv"><dt>Computer</dt><dd class="mono">${c.libp2p_peer_id}</dd>${sourceRow(c.source)}${c.holder_key ? html`<dt>Its key</dt><dd>Kept on this computer in a file only your account can read. Removing the card deletes it.</dd>` : ""}<dt>Version</dt><dd class="mono">${version || "not stated"}</dd><dt>Price</dt><dd>${priceLong(c)}</dd>${toolRow(c)}<dt>Region</dt><dd>${c.region || "not stated"}</dd><dt>Expires</dt><dd>${dayMonth(c.expires_at)} (${daysWord(Math.max(days, 0))})</dd><dt>Now</dt><dd>${seen ? "Online" : seen === false ? "Not seen now" : "Not known"}</dd>${more}</dl>
+      <div class="col tight"><h4>What was checked</h4><div class="panel pad col tight sm">${checks.map((x) => html`<div class="row nw tight">${ic("check", "sm")}<span>${x}</span></div>`)}<div class="row nw tight dim">${ic("info", "sm")}<span>The weights fingerprint is the sharer's own statement. This app can't see which file their peer runs.</span></div>${sourceWords(c.source) ? html`<div class="row nw tight dim">${ic("info", "sm")}<span>The source is the sharer's own statement.</span></div>` : ""}</div></div>
+      <div class="col tight"><h4>What a card does not tell you</h4><p class="sm sub">That the peer is honest, fast or online. Trust builds as your app uses it. The provider can read what you send.</p></div>
+      <div class="col tight"><h4>If its peer is offline or busy</h4>${rule}</div>
+      <dl class="kv"><dt>Peer</dt><dd class="mono">${c.libp2p_peer_id}</dd>${sourceRow(c.source)}${c.holder_key ? html`<dt>Its key</dt><dd>Kept on this device in a file only your account can read. Removing the card deletes it.</dd>` : ""}<dt>Version</dt><dd class="mono">${version || "not stated"}</dd><dt>Price</dt><dd>${priceLong(c)}</dd>${toolRow(c)}<dt>Region</dt><dd>${c.region || "not stated"}</dd><dt>Expires</dt><dd>${dayMonth(c.expires_at)} (${daysWord(Math.max(days, 0))})</dd><dt>Now</dt><dd>${seen ? "Online" : seen === false ? "Not seen now" : "Not known"}</dd>${more}</dl>
       ${runSection(c.source, c.weight_hash, "card", "cardin|" + cardKey(c))}`,
     f: html`<button class="btn sm pri" data-act="useModel" data-arg="${c.model_id}">${ic("chat")}Chat</button><span class="grow"></span><button class="btn sm gh bad" data-act="cardRemove" data-arg="${cardKey(c)}">Remove</button>`,
   };
@@ -932,7 +934,7 @@ function previewRow(m) {
   const s = summaryOf(m), on = previewsOn();
   const why = s?.because === "off" ? "This version of OpenHydra sends plain links, with a general OpenHydra picture."
     : s?.because === "cant_make" ? "This card can't have its own preview, so its link shows a general OpenHydra picture."
-    : s?.because === "not_made_here" ? "This card wasn't made with this computer's key, so it can't have its own preview." : "";
+    : s?.because === "not_made_here" ? "This card wasn't made with this device's key, so it can't have its own preview." : "";
   return html`<div class="setrow" style="padding:6px 0"><div class="sl"><b>Show this card's details in link previews</b><div>${on ? PREVIEW_ON_WORDS : PREVIEW_OFF_WORDS}</div>${why ? html`<div class="xs dim">${why}</div>` : ""}</div>${swAct(on, "cardPreviews", "", "Show this card's details in link previews", s?.because === "off")}</div>`;
 }
 UI.acts.cardPreviews = () => { store.set(PREVIEW_KEY, !previewsOn()); };
@@ -987,7 +989,7 @@ function pictureOf(m) {
     const { svg, width, height } = cardSvg(f, { img: a.img, fonts: a.fonts });
     p.blob = await renderPng(svg, width, height);
     p.url = typeof URL !== "undefined" && URL.createObjectURL ? URL.createObjectURL(p.blob) : "";
-  })().catch((e) => { p.err = "The picture couldn't be drawn on this computer."; p.stage = e?.stage || "other"; if (!e?.stage) { try { console.warn(`[card picture] other: ${e && e.message ? e.message : String(e)}`); } catch { /* no console */ } } })
+  })().catch((e) => { p.err = "The picture couldn't be drawn on this device."; p.stage = e?.stage || "other"; if (!e?.stage) { try { console.warn(`[card picture] other: ${e && e.message ? e.message : String(e)}`); } catch { /* no console */ } } })
     .finally(() => { p.busy = false; render(); });
   return p;
 }
@@ -1000,7 +1002,7 @@ function pictureBlock(m) {
     : html`<img class="cardpic" data-cardpic="${m.key}" alt="${"The card's picture: " + displayModelName(m.card.model_id)}">`;
   return html`<div class="col tight cardpicw"><span class="sm"><b>Picture of the card</b></span>${view}
     ${!p.err && !p.busy && p.blob ? html`<div class="row tight">${canCopyImage() ? html`<button class="btn sm out" data-act="cardPicCopy" data-arg="${m.key}">${ic("copy")}Copy image</button>` : ""}<button class="btn sm out" data-act="cardPicSave" data-arg="${m.key}">${ic("dl")}Save image…</button></div>` : ""}
-    <span class="xs dim">The picture is made on this computer. Nothing is sent anywhere.</span></div>`;
+    <span class="xs dim">The picture is made on this device. Nothing is sent anywhere.</span></div>`;
 }
 // The preview's picture is put in after each paint (markup never carries an address).
 UI.after.push((win) => {
@@ -1030,7 +1032,7 @@ UI.acts.cardPicCopy = async (key) => {
   try { await navigator.clipboard.write([new ClipboardItem({ "image/png": p.blob })]); toast("Picture copied. Paste it next to the link."); }
   catch (e) {
     const blocked = /NotAllowed|denied|permission/i.test(`${e?.name || ""} ${e?.message || e || ""}`);
-    toast(blocked ? "Copying the picture wasn't allowed on this computer. Use Save image… to keep it as a file." : "Couldn't copy the picture on this computer. Use Save image… to keep it as a file.", { err: true });
+    toast(blocked ? "Copying the picture wasn't allowed on this device. Use Save image… to keep it as a file." : "Couldn't copy the picture. Use Save image… to keep it as a file.", { err: true });
   }
 };
 
@@ -1078,7 +1080,7 @@ function shareSheet(m) {
   const who = holder
     ? html`<span class="sm sub">Cards that need no group can't be listed: the card itself is the key.</span>`
     : priv
-    ? note("info", "lock", html`Only members of <b>${groupLabel(c.swarm_public_key) || "the group"}</b> can use this card. Passing it to anyone else gives them nothing. Invite new people from Private groups first.`, html`<button class="btn sm out" data-act="go" data-arg="groups">Invite</button>`)
+    ? note("info", "lock", html`Only members of <b>${groupLabel(c.swarm_public_key) || "the group"}</b> can use this card.`, html`<button class="btn sm out" data-act="go" data-arg="groups">Invite</button>`, "Passing it to anyone else gives them nothing. Invite new people from Private groups first.", "cards.share.group-note")
     : planned(html`<div class="setrow" style="padding:8px 0"><div class="sl"><b>List it in the public directory</b><div>Show this card on openhydra.co/cards so people can find it without your link.</div></div>${sw("cardListed.x", "List publicly")}</div>`, "The public directory is planned");
   const linkBox = !holder ? html`<code class="code one grow">${m.magnet}</code>`
     : kl?.err ? html`<div class="grow">${note("bad", "warn", kl.err)}</div>`
@@ -1087,19 +1089,18 @@ function shareSheet(m) {
   const canLink = !holder || !!kl?.link;
   const canWeb = canLink && sumReady;
   const notNow = notWorkingWhy(m);
-  return html`${holder ? html`${note("warn", "key", HOLDER_WARN(name))}${keyPayNote("maker")}` : ""}${notNow ? note("warn", "warn", html`<b>This card doesn't work now.</b> ${notNow.replace(/^Not working now: /, "")}, so people who get it are told the model isn't available. ${sharedWhy(m) ? "It works again when the model is shared that way again." : "It works again by itself once the model runs on this computer again."}`) : ""}<div class="row top wide" style="flex-wrap:nowrap"><div class="col grow" style="min-width:0"><div class="row tight">${mlogo(c.model_id, "sm")}<span class="mname">${name}</span>${reachTag(c)}${pricePill(c, "ok")}</div><div class="sm sub">Signed by this computer · expires in ${daysWord(Math.max(days, 0))}</div>
+  return html`${holder ? html`${note("warn", "key", HOLDER_WARN(name))}${keyPayNote("maker")}` : ""}${notNow ? note("warn", "warn", html`<b>This card doesn't work now.</b> ${notNow.replace(/^Not working now: /, "")}, so people who get it are told the model isn't available. ${sharedWhy(m) ? "It works again when the model is shared that way again." : "It works again by itself once the model runs on this device again."}`) : ""}<div class="row top wide" style="flex-wrap:nowrap"><div class="col grow" style="min-width:0"><div class="row tight">${mlogo(c.model_id, "sm")}<span class="mname">${name}</span>${reachTag(c)}${pricePill(c, "ok")}</div><div class="sm sub">Signed by this device · expires in ${daysWord(Math.max(days, 0))}</div>
     <dl class="kv"><dt>Works for</dt><dd>${worksFor(c)}${notNow ? html` <span class="dim sm">(not now)</span>` : ""}</dd><dt>Until</dt><dd>${dayMonth(c.expires_at)} (${daysWord(lifeDays(c))} from when it was made)</dd>${sourceRow(c.source, "Source on the card")}</dl>
     <div class="row nw">${linkBox}<button class="btn pri sm" data-act="cardCopy" data-arg="${"link|" + m.key}" ${canLink ? "" : html`disabled`}>${ic("copy")}Copy link</button></div>
     <div class="row tight">${socials}<button class="btn sm out" data-act="cardCopy" data-arg="${"web|" + m.key}" title="${webLinkOf("openhydra:card:…")}" ${canWeb ? "" : html`disabled`}>${ic("link")}Copy web link</button><button class="btn sm out" data-act="cardSave" data-arg="${m.key}" ${canLink ? "" : html`disabled`}>${ic("dl")}Save file</button></div>
-    ${holder ? html`<span class="xs dim">For a card that works as a key, each of these copies the message for you to paste, so the key never goes into a web address. X and Reddit ask first: a post there would give the model to everyone who reads it.</span>`
-      : html`<span class="xs dim">Discord and Slack have no share page, so the message is copied for you to paste.</span>`}
-    <span class="xs dim">Each sends the card as a web address on openhydra.co. That page isn't online yet, so the message tells people to paste the link into Add a card in OpenHydra.</span>
+    <div class="xs dim">${holder
+      ? moreLine("cards.share.links-note", `The key is the part of the link after "#", so anyone who has the link has the key.`, html`For a card that works as a key, each of these copies the message for you to paste, then opens the service's page, or your email app, without the link. X and Reddit ask first: a post there would give the model to everyone who reads it. The link in each message is a web address on openhydra.co with the card after "#". That page isn't online yet, so the message tells people to paste the link into Add a card in OpenHydra.`, "sharing this link")
+      : moreLine("cards.share.links-note", "Discord and Slack have no share page, so the message is copied for you to paste.", html`The link in each message is a web address on openhydra.co with the card after "#". That page isn't online yet, so the message tells people to paste the link into Add a card in OpenHydra.${priv ? " The message sent with the link says it only works for members of the group." : ""}`, "sharing this link")}</div>
     ${cardLinks.previews ? previewRow(m) : ""}
     ${pictureBlock(m)}
-    ${priv ? html`<span class="xs dim">The message sent with the link says it only works for members of the group.</span>` : ""}
     ${raw}</div></div>
     ${who}
-    <div class="row"><span class="sm sub grow">It works until ${dayMonth(c.expires_at)}. ${plannedInline(reminder, "A reminder before a card expires is planned")}</span><button class="btn sm gh" data-act="cardPage">${ic("eye")}Preview the page they'll see</button></div>`;
+    <div class="row"><span class="sm sub grow">It works until ${dayMonth(c.expires_at)}. ${plannedInline(reminder, "A reminder before a card expires is planned")}</span>${hidePlanned() ? "" : html`<button class="btn sm gh" data-act="cardPage">${ic("eye")}Preview the page they'll see</button>`}</div>`;
 }
 // ── this computer's "published file" label for the model (contract weights-match 3.2) ──
 // Shown above Create; a file that differs from the published one, or is damaged, asks first. The card
@@ -1129,7 +1130,7 @@ function modelSourceOf(model) {
   if (!e || (!e.busy && Date.now() - e.at > 30000)) {
     e = e || { res: null, busy: false, at: 0 };
     e.busy = true; srcs.set(model, e);
-    call("model_source", { model }).then((r) => { e.res = r || null; }, () => { e.res = { found: "none", text: "Not known. Where this file came from isn't recorded on this computer.", link: "" }; })
+    call("model_source", { model }).then((r) => { e.res = r || null; }, () => { e.res = { found: "none", text: "Not known. Where this file came from isn't recorded on this device.", link: "" }; })
       .finally(() => { e.busy = false; e.at = Date.now(); render(); });
   }
   return e.res;
@@ -1153,7 +1154,7 @@ function sourcePanel(model) {
   if (!r) return html`<div class="panel pad col tight"><h4>Where it came from</h4><span class="sm sub">Reading…</span></div>`;
   const found = r.found === "typed" || r.found === "local";
   const edit = w.srcOpen ? html`<div class="row nw tight">${inp("cw.srcText", "org/repo or name:tag", { enter: "cwSrcSave", cls: "grow mono" })}<button class="btn sm out" data-act="cwSrcSave" ${w.srcBusy ? html`disabled` : ""}>${w.srcBusy ? html`<span class="spin"></span>` : ""}Save (checks huggingface.co)</button></div>
-      <span class="xs dim">A Hugging Face repository (org/repo) or an Ollama model name (name:tag). Others see it as your statement.</span>` : "";
+      <div class="xs dim">${moreLine("cards.new.source-help", "A Hugging Face repository (org/repo) or an Ollama model name (name:tag).", "Others see it as your statement.", "the source")}</div>` : "";
   const msg = w.srcErr ? note("warn", "warn", w.srcErr) : w.srcMsg ? html`<span class="sm">${w.srcMsg}</span>` : "";
   const add = r.found === "none" && !w.srcOpen ? html`<button class="btn sm out" data-act="cwSrcOpen">Add a source…</button>`
     : found && !w.srcOpen ? html`<button class="lnk sm" data-act="cwSrcOpen">${r.found === "typed" ? "Change it…" : "Use another source…"}</button>${r.found === "typed" ? html` <button class="lnk sm" data-act="cwSrcRemove">Remove my source</button>` : ""}` : "";
@@ -1241,8 +1242,8 @@ UI.modals.cardnew = () => {
       const sub = !known ? "Reading how it is shared…" : !on ? "Not shared yet. You'll choose who can use it next." : r.now;
       return html`<button class="opt" role="radio" aria-checked="${model === m.id ? "true" : "false"}" data-act="cwModel" data-arg="${m.id}"><span class="rb"></span><span class="ob"><span class="row tight">${mname(m.id)}<span class="dim sm">${m.engine}</span>${on ? pill(r.pill[0], r.pill[1]) : ""}</span><small>${sub}</small></span></button>`;
     });
-    const none = !all.length ? note("", "info", html`<b>No model found on this computer.</b> Start an engine that has one, then come back.`) : "";
-    body = html`<p class="sub">Models found on this computer. You can make more cards later.</p>${rows}${none}
+    const none = !all.length ? note("", "info", html`<b>No model found on this device.</b> Start an engine that has one, then come back.`) : "";
+    body = html`<p class="sub">Models found on this device. You can make more cards later.</p>${rows}${none}
       <button class="lnk sm" style="align-self:flex-start" data-act="go" data-arg="engines">Don't see your model? Check Engines</button>`;
   } else if (step === 2) {
     const reach = w.reach, owned = ownedGroups();
@@ -1252,7 +1253,7 @@ UI.modals.cardnew = () => {
       : html`<p class="sm sub">It is for your group <b>${owned[0].label || "Unnamed group"}</b>.</p>`;
     const holder = optAct(reach === "holder", "cwReach", "holder", "Only people who hold the card", "Not listed. Anyone you send the card to can use it, and so can anyone they pass it on to. You can cancel the card at any time.");
     // Strangers can use the model for Everyone and for card holders: the licence box for both.
-    const consent = reach !== "public" && reach !== "holder" ? "" : html`<div class="panel pad sunk col tight">${chk("cw.consent", "I'm allowed to share this model under its licence, and people using it must follow the acceptable use policy.")}<span class="sm sub">It runs only while OpenHydra is open, and uses this computer's memory while someone is using it. People who use it send it their questions, and this computer processes them to answer. Nobody can see your files.</span>${w.consent ? "" : html`<span class="sm sub">Tick the box to continue.</span>`}</div>`;
+    const consent = reach !== "public" && reach !== "holder" ? "" : html`<div class="panel pad sunk col tight">${chk("cw.consent", "I'm allowed to share this model under its licence, and people using it must follow the acceptable use policy.")}<span class="sm sub">It runs only while OpenHydra is open, and uses this device's memory while someone is using it. People who use it send it their questions, and this device processes them to answer. Nobody can see your files.</span>${w.consent ? "" : html`<span class="sm sub">Tick the box to continue.</span>`}</div>`;
     const warn = cwWarning(model, reach, w.group);
     body = html`<p class="sub">This also changes how the model is shared.</p>
       <div role="radiogroup" aria-label="${"Who can use " + name}" class="col">${optAct(reach === "public", "cwReach", "public", everyoneText().label, everyoneText().line)}${optAct(reach === "group", "cwReach", "group", "Only a private group", "Not listed. Only members of the group you choose. Everyone else is refused.")}${holder}</div>
@@ -1260,16 +1261,16 @@ UI.modals.cardnew = () => {
   } else {
     const life = fld("Works for", sel("cw.ttl", [["7", "7 days"], ["30", "30 days (standard)"], ["90", "90 days"]], { label: "Works for" }), "The card stops working after this. Make a new one to carry on.");
     const form = html`<div class="col"><div class="g2">${fld("A note to yourself", inp("cw.label", "For example: for the pottery studio"), "Only you see this.")}</div>
-      <div class="g2">${fld("Region shown on the card", sel("cw.region", [["", "Not set"], "Asia", "Europe", "N. America"]), "Helps people pick a nearby computer. The card has a place for it; the app leaves it empty today.")}</div>
+      <div class="g2">${fld("Region shown on the card", sel("cw.region", [["", "Not set"], "Asia", "Europe", "N. America"], { label: "Region shown on the card" }), "Helps people pick a nearby peer. The app currently leaves it empty.")}</div>
       ${w.reach === "group" ? "" : w.reach === "holder" ? html`<span class="sm sub">Cards that need no group can't be listed: the card itself is the key.</span>` : html`<div class="setrow" style="padding:8px 0"><div class="sl"><b>List it in the public directory</b><div>Show this card on openhydra.co/cards.</div></div>${sw("cw.listed", "List")}</div>`}</div>`;
-    const carry = tech(html`<div class="panel pad sunk"><h4>What the card will carry</h4><dl class="kv" style="margin-top:6px"><dt>model_id</dt><dd class="mono">${publicName(model)}</dd>${carryReach(w)}${carrySource(model)}<dt>expires_at</dt><dd class="mono">+${cwDays()} days</dd><dt>rate_card</dt><dd class="mono">${parseUsdc(w.pin) || parseUsdc(w.pout) ? `${parseUsdc(w.pin) || 0} / ${parseUsdc(w.pout) || 0} usdc_micros_per_mtok` : "(none: free)"}</dd><dt>signature</dt><dd class="mono">Ed25519, this computer's sharing key</dd></dl></div>`);
+    const carry = tech(html`<div class="panel pad sunk"><h4>What the card will carry</h4><dl class="kv" style="margin-top:6px"><dt>model_id</dt><dd class="mono">${publicName(model)}</dd>${carryReach(w)}${carrySource(model)}<dt>expires_at</dt><dd class="mono">+${cwDays()} days</dd><dt>rate_card</dt><dd class="mono">${parseUsdc(w.pin) || parseUsdc(w.pout) ? `${parseUsdc(w.pin) || 0} / ${parseUsdc(w.pout) || 0} usdc_micros_per_mtok` : "(none: free)"}</dd><dt>signature</dt><dd class="mono">Ed25519, this device's sharing key</dd></dl></div>`);
     // The price fields start as what this computer asks for the model now.
     if (w.pricedFor !== model) { const ask = ownPriceOf(model); Object.assign(w, { pricedFor: model, pin: ask ? fmtUsdc(ask.in) : "", pout: ask ? fmtUsdc(ask.out) : "", perr: "" }); }
     const priceForm = html`<div class="panel pad col tight"><h4>Price on the card</h4>
       <div class="g2">${fld("For the question (input)", inp("cw.pin", "Free"), "USDC for a million tokens")}${fld("For the answer (output)", inp("cw.pout", "Free"), "USDC for a million tokens")}</div>
       ${w.perr ? note("warn", "warn", w.perr) : ""}
-      <span class="sm sub">Leave both empty for a free card. A price is signed into the card and its link, and becomes what this computer asks for ${name}, so the two always agree. ${NOT_CHARGED}</span></div>`;
-    body = html`<p class="sub">A card names the model and this computer, and is signed by this computer. You can state a price on it and choose how long it works; the other choices below are planned.</p>
+      <div class="sm sub">${moreLine("cards.new.price-note", `Leave both empty for a free card. ${NOT_CHARGED}`, html`A price is signed into the card and its link, and becomes what this device asks for ${name}, so the two always agree.`, "the price on the card")}</div></div>`;
+    body = html`${moreP("cards.new.details-intro", "A card names the model and this device, and is signed by this device.", unlessPlanned("You can state a price on it and choose how long it works; the other choices below are planned.", "You can state a price on it and choose how long it works."), { cls: "sub", name: "these details" })}
       ${priceForm}${life}${sourcePanel(model)}${planned(form, "A note, a region and public listing are planned.")}${carry}${fileNote(model)}`;
   }
   // Step 2: a choice; a group for a group card; the licence box for everyone. Creating checks again.
@@ -1278,7 +1279,7 @@ UI.modals.cardnew = () => {
   const next = step === 3
     ? html`<button class="btn sm brand" data-act="cardCreate" ${can ? "" : html`disabled`}>${w.busy ? html`<span class="spin"></span>` : ""}Create my card</button>`
     : html`<button class="btn sm brand" data-act="cwNext" ${can ? "" : html`disabled`}>Continue</button>`;
-  if (w.replaces && w.replaces.model === model && w.reach === "holder") body = html`${note("", "info", REPLACE_HOLDER)}${body}`;
+  if (w.replaces && w.replaces.model === model && w.reach === "holder") body = html`${note("", "info", REPLACE_HOLDER, "", REPLACE_HOLDER_MORE, "cards.new.replace-note")}${body}`;
   else if (w.renewHolder && w.reach === "holder") body = html`${note("", "info", RENEW_HOLDER)}${body}`;
   return sheet({ t: step === 1 ? "Which model is this card for?" : step === 2 ? html`Who can use ${name}?` : "A few details", label: "Make a card", steps: [step, 4], b: body,
     f: html`<button class="btn sm gh" data-act="close">Cancel</button><span class="grow"></span>${step > 1 ? html`<button class="btn sm out" data-act="inc" data-arg="cw.step:-1:1:4">Back</button>` : ""}${next}` });
@@ -1312,16 +1313,16 @@ UI.drawers.card = (arg) => {
   return {
     t: "Your card",
     b: html`<div class="ohcard"><div class="top">${mlogo(c.model_id)}<div class="col tight grow" style="gap:1px">${mname(c.model_id)}<span class="sm sub">${madeWords(m.at)}</span></div>${ic("ticket")}</div><div class="bd"><div class="row tight">${reachTag(c)}${madeState(m)}${pricePill(c)}</div></div></div>
-      ${outOfDateWords(m.outOfDate) ? note("warn", "warn", html`<b>${outOfDateWords(m.outOfDate)}.</b> ${OUT_OF_DATE_TIP}<div class="col tight" style="margin-top:4px">${m.outOfDate.map((code) => factLine(code, c, m.now, "this computer now says"))}</div>`, html`<button class="btn sm out" data-act="cardRenew" data-arg="${m.key}">${ic("plus")}Make a new one</button>`) : ""}
+      ${outOfDateWords(m.outOfDate) ? note("warn", "warn", html`<b>${outOfDateWords(m.outOfDate)}.</b> ${OUT_OF_DATE_TIP}<div class="col tight" style="margin-top:4px">${m.outOfDate.map((code) => factLine(code, c, m.now, "this device now says"))}</div>`, html`<button class="btn sm out" data-act="cardRenew" data-arg="${m.key}">${ic("plus")}Make a new one</button>`) : ""}
       <div class="col tight"><h4>Use, last 7 days</h4>${useChart(m)}</div>
-      <div class="col tight"><h4>Details</h4><dl class="kv"><dt>Model</dt><dd class="mname">${c.model_id}</dd><dt>Who can use it</dt><dd>${isHolder(m) ? "Anyone who holds this card" : priv ? "Members of " + (groupLabel(c.swarm_public_key) || "one of your groups") : everyoneText().worksFor}</dd>${isHolder(m) ? html`<dt>Card id</dt><dd class="mono">${m.access?.card_id || ""}</dd><dt>Devices</dt><dd>${(() => { const u = uses[m.access?.holder_key]; return !u ? "None yet" : u.devices_over ? "1,000+" : String(u.devices); })()}</dd>` : ""}<dt>Made</dt><dd>${dayMonth(c.signed_at)}</dd><dt>Expires</dt><dd>${dayMonth(c.expires_at)}</dd><dt>Price</dt><dd>${priceLong(c)}</dd>${toolRow(c)}<dt>Region</dt><dd>${c.region || "Not shown"}</dd><dt>Signed by</dt><dd class="mono">${c.libp2p_peer_id} (this computer)</dd>${more}</dl></div>
-      ${isHolder(m) ? note("", "info", html`<b>Stopping a card.</b> Cancel this card to refuse anyone using it from now on. Other cards for this model keep working.`) : note("", "info", html`<b>Stopping a card.</b> A card can't be cancelled on its own. Stop sharing the model and every card for it stops working at once${priv ? "; or remove a person from the group to cut only them off." : "."}`)}`,
-    f: html`<button class="btn sm pri" data-act="modal" data-arg="${"cardshare|" + arg}">${ic("share")}Share</button>${plannedInline(html`<button class="btn sm out">Renew</button>`, "Renewing a card is planned. Today, make a new card.")}<span class="grow"></span><button class="btn sm gh" data-act="go" data-arg="share">Manage sharing</button>`,
+      <div class="col tight"><h4>Details</h4><dl class="kv"><dt>Model</dt><dd class="mname">${c.model_id}</dd><dt>Who can use it</dt><dd>${isHolder(m) ? "Anyone who holds this card" : priv ? "Members of " + (groupLabel(c.swarm_public_key) || "one of your groups") : everyoneText().worksFor}</dd>${isHolder(m) ? html`<dt>Card id</dt><dd class="mono">${m.access?.card_id || ""}</dd><dt>Devices</dt><dd>${(() => { const u = uses[m.access?.holder_key]; return !u ? "None yet" : u.devices_over ? "1,000+" : String(u.devices); })()}</dd>` : ""}<dt>Made</dt><dd>${dayMonth(c.signed_at)}</dd><dt>Expires</dt><dd>${dayMonth(c.expires_at)}</dd><dt>Price</dt><dd>${priceLong(c)}</dd>${toolRow(c)}<dt>Region</dt><dd>${c.region || "Not shown"}</dd><dt>Signed by</dt><dd class="mono">${c.libp2p_peer_id} (this device)</dd>${more}</dl></div>
+      ${isHolder(m) ? note("", "info", html`<b>Stopping a card.</b> Cancel this card to refuse anyone using it from now on.`, "", "Other cards for this model keep working.", "cards.made.stop-holder") : note("", "info", html`<b>Stopping a card.</b> A card can't be cancelled on its own.`, "", `Stop sharing the model and every card for it stops working at once${priv ? "; or remove a person from the group to cut only them off." : "."}`, "cards.made.stop")}`,
+    f: html`<button class="btn sm pri" data-act="modal" data-arg="${"cardshare|" + arg}">${ic("share")}Share</button>${plannedInline(html`<button class="btn sm out">Renew</button>`, "Renewing a card is planned. Make a new card instead.")}<span class="grow"></span><button class="btn sm gh" data-act="go" data-arg="share">Manage sharing</button>`,
   };
 };
 /** The last 7 days of a holder card's use, as a chart; "Not counted" for public and group cards. */
 function useChart(m) {
-  if (!isHolder(m)) return html`<span class="sm sub">Not counted. ${NOT_COUNTED}</span>`;
+  if (!isHolder(m)) return html`<div class="sm sub">${moreLine("cards.made.not-counted", "Not counted.", NOT_COUNTED, "why use isn't counted")}</div>`;
   const u = uses[m.access?.holder_key];
   const today = Math.floor(Date.now() / 86400000), by = new Map((u?.days || []).map(([d, n]) => [Number(d), Number(n) || 0]));
   const days = Array.from({ length: 7 }, (_, i) => today - 6 + i);
@@ -1336,15 +1337,16 @@ UI.pops.cardmenu = (arg) => {
       ${live ? html`<button class="mi" data-act="cardReplace" data-arg="${arg}">${ic("redo")}Replace with a new card</button>` : ""}
       <hr>${live ? html`<button class="mi bad" data-act="cardCancel" data-arg="${arg}">${ic("x")}Cancel this card…</button><button class="mi" disabled title="${HOLDER_ACTIVE}">${ic("trash")}<span class="col tight" style="gap:0"><span>Remove from this list</span><span class="xs dim">${HOLDER_ACTIVE}</span></span></button>` : html`<button class="mi bad" data-act="cardDelete" data-arg="${arg}">${ic("trash")}Remove from this list</button>`}`;
   }
-  return html`<button class="mi" data-act="cardCopy" data-arg="${"link|" + arg}">${ic("link")}Copy link</button><button class="mi" data-act="cardSave" data-arg="${arg}">${ic("dl")}Save file</button><button class="mi" data-act="cardPage">${ic("eye")}Preview the web page</button>
-    ${plannedInline(html`<button class="mi">${ic("redo")}Renew for 30 days</button>`, "Renewing a card is planned. Today, make a new card.")}
+  return html`<button class="mi" data-act="cardCopy" data-arg="${"link|" + arg}">${ic("link")}Copy link</button><button class="mi" data-act="cardSave" data-arg="${arg}">${ic("dl")}Save file</button>${hidePlanned() ? "" : html`<button class="mi" data-act="cardPage">${ic("eye")}Preview the web page</button>`}
+    ${plannedInline(html`<button class="mi">${ic("redo")}Renew for 30 days</button>`, "Renewing a card is planned. Make a new card instead.")}
     <hr><button class="mi" data-act="go" data-arg="share">${ic("share")}Stop sharing it in Share models</button><button class="mi bad" data-act="cardDelete" data-arg="${arg}">${ic("trash")}Remove from this list</button>`;
 };
+UI.planned.modals.add("cardpage");
 UI.modals.cardpage = () => {
   const page = html`<div class="panel" style="overflow:hidden"><div class="row nw" style="padding:7px 10px;background:var(--sunk);border-bottom:1px solid var(--line)"><span class="dots" style="display:flex;gap:5px"><span style="width:9px;height:9px;border-radius:50%;background:var(--line2)"></span><span style="width:9px;height:9px;border-radius:50%;background:var(--line2)"></span></span><span class="code one grow" style="padding:3px 9px;font-size:11px">openhydra.co/card#openhydra:card:pGJtb2RlbF9pZG…</span></div>
     <div class="col" style="padding:18px 22px;gap:12px"><div class="row"><img src="/logo-mark.png" width="26" height="26" alt=""><b style="font-family:var(--display);font-size:17px">Open a model card</b><span class="grow"></span><span class="seg"><button aria-selected="true">Simple</button><button aria-selected="false">Technical</button></span></div>
     ${note("ok", "shieldc", html`<b>Genuine card.</b> Signed by provider <span class="mono">12D3…7c1e4b</span>. Valid until 12 Dec (15 days left).`)}
-    <div class="row top wide"><div class="col grow"><div class="row tight">${mlogo("llama")}<b class="mname" style="font-size:15px">llama3.3:70b</b>${pill("Free to use", "ok")}</div><p class="sub">Someone shared an AI model with you. Open it in the OpenHydra app to chat with it. The model runs on their computer, which can read what you send.</p>
+    <div class="row top wide"><div class="col grow"><div class="row tight">${mlogo("llama")}<b class="mname" style="font-size:15px">llama3.3:70b</b>${pill("Free to use", "ok")}</div><p class="sub">Someone shared an AI model with you. Open it in the OpenHydra app to chat with it. The model runs on their peer, which can read what you send.</p>
       <div class="row tight"><button class="btn sm brand">Open in OpenHydra</button><button class="btn sm out">Get OpenHydra</button><button class="btn sm gh">Download .openhydra file</button></div>
       <div class="sm sub">Use it from the command line</div><code class="code one">openhydra card import --magnet "openhydra:card:pGJtb2RlbF9pZG…"</code></div></div>
     <div class="xs dim">The part of the link after # never leaves the visitor's browser.</div></div></div>`;
@@ -1400,7 +1402,7 @@ Object.assign(UI.acts, {
       added = { card: c, usable: !c.swarm_public_key || !(noteOf(v, "not_member") || noteOf(v, "group_unknown")) };
       S.ca = { ...freshCa(), stage: "added" };
       S.modal = { name: "cardadd" }; addRef = S.modal;
-      toast(noteOf(v, "repair_key") ? `The key for ${displayModelName(c.model_id)} is back on this computer` : "Added " + displayModelName(c.model_id) + " via card");
+      toast(noteOf(v, "repair_key") ? `The key for ${displayModelName(c.model_id)} is back on this device` : "Added " + displayModelName(c.model_id) + " via card");
       await loadCards(); afterChange();
     } catch (e) { failToast("Couldn't add the card", e); }
     arr.busy = false;
@@ -1439,7 +1441,7 @@ Object.assign(UI.acts, {
   // The restart skips the quit question about answers in flight: asked here first when there are some.
   cardRestart: async () => {
     const n = sharing().active || 0;
-    if (n > 0 && !(await confirmAsk({ title: "Restart OpenHydra now?", body: `This computer is answering ${n === 1 ? "someone" : `${n} people`} right now. Restarting cuts ${n === 1 ? "that answer" : "those answers"} off.`, yes: "Restart now", danger: true }))) return;
+    if (n > 0 && !(await confirmAsk({ title: "Restart OpenHydra now?", body: `This device is answering ${n === 1 ? "someone" : `${n} people`} right now. Restarting cuts ${n === 1 ? "that answer" : "those answers"} off.`, yes: "Restart now", danger: true }))) return;
     if (restarting) return false;
     restarting = true; render();
     try { await call("restart_app"); }
@@ -1460,7 +1462,7 @@ Object.assign(UI.acts, {
     try {
       await call("remove_imported_card", { libp2pPeerId: c.libp2p_peer_id, modelId: c.model_id });
       if (S.drawer?.name === "cardin") S.drawer = null;
-      toast(c.holder_key ? "Removed. The key was deleted from this computer." : "Removed the card for " + displayModelName(c.model_id));
+      toast(c.holder_key ? "Removed. The key was deleted from this device." : "Removed the card for " + displayModelName(c.model_id));
       await loadCards();
       afterChange();
     } catch (e) { failToast("Couldn't remove the card", e); }
@@ -1593,7 +1595,7 @@ Object.assign(UI.acts, {
     if (a.stage && a.stage !== "checking") { a.stage = ""; a.err = ""; a.more = ""; pv = null; }
   },
   // The preview remembers the dialog it was opened from: Back, Escape and a click outside return there.
-  cardPage: () => { const back = S.modal && S.modal.name !== "cardpage" ? S.modal : S.modal?.back || null; S.modal = { name: "cardpage", back }; S.pop = null; },
+  cardPage: () => { if (hidePlanned()) return false; const back = S.modal && S.modal.name !== "cardpage" ? S.modal : S.modal?.back || null; S.modal = { name: "cardpage", back }; S.pop = null; },
   cardPageClose: () => { closeModal(); },
   // A share target: its own share page in the browser (or the email app), only on this click.
   cardShareTo: async (a) => {
@@ -1690,7 +1692,7 @@ const HOLDER_HOME = { whatsapp: "https://web.whatsapp.com/", telegram: "https://
 async function shareHolder(m, target, label) {
   const name = displayModelName(m.model);
   if (target === "x" || target === "reddit") {
-    const ok = await confirmAsk({ title: "Post a key publicly?", body: `Everyone who sees the post will be able to use ${name} on this computer. You can cancel the card later.`, yes: "Post anyway", no: "Cancel", danger: true });
+    const ok = await confirmAsk({ title: "Post a key publicly?", body: `Everyone who sees the post will be able to use ${name} on this device. You can cancel the card later.`, yes: "Post anyway", no: "Cancel", danger: true });
     if (!ok) return;
   }
   let link;

@@ -212,9 +212,9 @@ impl Store {
     }
 
     fn store(&self, items: &[Item]) -> Result<(), String> {
-        self.make_folder().map_err(|e| format!("It couldn't be saved on this computer: {e}."))?;
+        self.make_folder().map_err(|e| format!("It couldn't be saved on this device: {e}."))?;
         let json = serde_json::to_vec_pretty(&serde_json::json!({ "version": 1, "items": items })).map_err(|e| e.to_string())?;
-        crate::file_access::write_private(&self.dir.join(INDEX), &json).map_err(|e| format!("It couldn't be saved on this computer: {e}."))
+        crate::file_access::write_private(&self.dir.join(INDEX), &json).map_err(|e| format!("It couldn't be saved on this device: {e}."))
     }
 
     fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -261,9 +261,9 @@ impl Store {
             model: crate::web_search::clean(model, MAX_MODEL_CHARS),
             mime: m.mime.into(),
         };
-        self.make_folder().map_err(|e| format!("It couldn't be saved on this computer: {e}."))?;
+        self.make_folder().map_err(|e| format!("It couldn't be saved on this device: {e}."))?;
         let file = self.dir.join(format!("{}.{ext}", it.id));
-        crate::file_access::write_private(&file, &m.bytes).map_err(|e| format!("It couldn't be saved on this computer: {e}."))?;
+        crate::file_access::write_private(&file, &m.bytes).map_err(|e| format!("It couldn't be saved on this device: {e}."))?;
         items.insert(0, it.clone());
         if let Err(e) = self.store(&items) {
             let _ = std::fs::remove_file(&file);

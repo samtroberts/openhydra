@@ -56,10 +56,10 @@ test("two cards for one name with different sources keep different logos", async
   const a = mark("gemma-3-4b", "hf:unsloth/gemma-3-4b-it-GGUF@main", "card"), b = mark("gemma-3-4b", "hf-ollama:bartowski/gemma-3-4b-GGUF@Q4_K_M", "card");
   await paint([a, b]);
   assert.match(a.style.backgroundImage, /^url\("data:image\/png;base64,/);
-  assert.equal(a.title, "unsloth on Hugging Face, as its computer states");
+  assert.equal(a.title, "unsloth on Hugging Face, as its peer states");
   assert.equal(b.style.backgroundImage, undefined);
   assert.equal(b.textContent, "Ba", "a personal account: its own two letters");
-  assert.equal(b.title, "bartowski on Hugging Face (stated by its computer)");
+  assert.equal(b.title, "bartowski on Hugging Face (stated by its peer)");
   assert.equal(logos.logoFor("gemma-3-4b", "hf:unsloth/gemma-3-4b-it-GGUF@main", "card").org, "unsloth");
   assert.equal(logos.logoFor("gemma-3-4b", "hf-ollama:bartowski/gemma-3-4b-GGUF@Q4_K_M", "card").basis, "initials");
 });
@@ -75,12 +75,12 @@ test("the contract's six fixtures, painted with plain-word tooltips", async () =
     own: mark("unsloth/gemma-3-4b-GGUF"),
   };
   await paint(Object.values(m));
-  assert.equal(m.unsloth.title, "unsloth on Hugging Face, as its computer states");
-  assert.equal(m.bart.title, "bartowski on Hugging Face (stated by its computer)");
-  assert.equal(m.tiny.textContent, "Ti"); assert.equal(m.tiny.title, "tinylab on Hugging Face (stated by its computer)");
+  assert.equal(m.unsloth.title, "unsloth on Hugging Face, as its peer states");
+  assert.equal(m.bart.title, "bartowski on Hugging Face (stated by its peer)");
+  assert.equal(m.tiny.textContent, "Ti"); assert.equal(m.tiny.title, "tinylab on Hugging Face (stated by its peer)");
   assert.equal(m.evil.title, "Qwen (from the model's name)", "a link that doesn't fit the name is ignored");
   assert.equal(m.disagree.title, "google (from the model's name)", "computers disagree: the family");
-  assert.equal(m.own.title, "unsloth on Hugging Face, from this computer's files");
+  assert.equal(m.own.title, "unsloth on Hugging Face, from this device's files");
   for (const el of Object.values(m)) assert.doesNotMatch(el.title, /verified|trusted|checked/i, "never worded as trust");
   // Back to the family letters when the answers are forgotten.
   const keepQsa = document.querySelectorAll;
@@ -107,10 +107,10 @@ test("Hide this logo: offered for another computer's link in the card viewer and
   await UI.boot.find((f) => f.name === "loadCards")();
   await logos.loadLogosNow(null, [{ name: "gemma-3-4b-it", source: card.source, origin: "card" }]);
   const d = plain(str(UI.drawers.cardin(card.model_id).b));
-  assert.match(d, /<div class="xs dim row tight nw">Logo: unsloth on Hugging Face, as its computer states\.<button class="lnk xs" data-act="hideLogo" data-arg="unsloth"/);
+  assert.match(d, /<div class="xs dim row tight nw">Logo: unsloth on Hugging Face, as its peer states\.<button class="lnk xs" data-act="hideLogo" data-arg="unsloth"/);
   // Model details of a network model whose stated link chose its logo.
   await logos.loadLogosNow(null, ["qwen2.5:7b"]);
-  assert.match(plain(str(UI.drawers.model("qwen2.5:7b").b)), /Logo: Qwen on Hugging Face, as its computer states\.<button class="lnk xs" data-act="hideLogo" data-arg="Qwen" title="Never show Qwen's logo on this computer">Hide this logo/);
+  assert.match(plain(str(UI.drawers.model("qwen2.5:7b").b)), /Logo: Qwen on Hugging Face, as its peer states\.<button class="lnk xs" data-act="hideLogo" data-arg="Qwen" title="Never show Qwen's logo on this device">Hide this logo/);
   // Not offered for this computer's own model, nor a family logo.
   await logos.loadLogosNow(null, ["tinyllama:latest"]);
   assert.doesNotMatch(str(UI.drawers.model("tinyllama:latest").b), /hideLogo/);

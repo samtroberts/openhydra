@@ -33,31 +33,32 @@ export function shouldOfferFallback(details) {
   return !!details && details.private !== true && Number(details.alternatives) > 0 && details.fallback === "ask";
 }
 
-const REASON = { offline: "is offline", overloaded: "is busy", refused: "refused the request", not_sharing: "isn't sharing this model now" };
+// What happened to the card's computer, in words (the chat's "Use another computer?" uses the same).
+export const REASON = { offline: "is offline", overloaded: "is busy", refused: "refused the request", not_sharing: "isn't sharing this model now" };
 
 // The question for the user: title, body, button.
 export function offerText(model, details) {
   const why = REASON[details?.reason] || "couldn't serve it";
   const n = Number(details?.alternatives) || 0;
   return {
-    title: "Use another provider?",
-    body: `${model}: the provider from your card ${why}.\n\n${n === 1 ? "1 other provider announces" : `${n} other providers announce`} the same model and version ` +
-      "(their own claim). It is a different machine, which can read your prompt and the reply.",
-    ok: "Use another provider",
+    title: "Use another peer?",
+    body: `${model}: the peer from your card ${why}.\n\n${n === 1 ? "1 other peer announces" : `${n} other peers announce`} the same model and version. ` +
+      "That is their own claim. Each is a different peer, which can read what you send and the reply.",
+    ok: "Use another peer",
   };
 }
 
 // What the chat says when the user said no: nothing was sent anywhere else.
 export function declinedText(model, details) {
   const why = REASON[details?.reason] || "couldn't serve it";
-  return `${model}: the provider from your card ${why}. Not sent to another provider.`;
+  return `${model}: the peer from your card ${why}. Not sent to another peer.`;
 }
 
 // The note under a reply another provider served, from its `openhydra.card` block; "" if none.
 export function fellBackNote(card) {
   if (!card || !card.fell_back) return "";
   const why = REASON[card.reason] || "couldn't serve it";
-  return `Served by another provider of the same version (the card's provider ${why}).`;
+  return `Answered by another peer of the same version (the card's peer ${why}).`;
 }
 
 // A card's version line from its canonical id (`family/params/quant/template_hash`), e.g.

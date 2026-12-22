@@ -25,7 +25,7 @@ import { mediaKind, splitThink, parseFences } from "../text.js";
 import { fallbackToSend, shouldOfferFallback, offerText, declinedText, fellBackNote } from "../cardfallback.js";
 import { rttSamples, tpsSamples, pushSample } from "../telemetry.js";
 import { S, UI, defaults, render, toast, errorToast, failToast, confirmAsk } from "./core.js";
-import { ic, seg, sel, fld, note, tech, planned, plannedInline, trust, tierNum } from "./kit.js";
+import { ic, seg, sel, fld, note, tech, planned, plannedInline, trust, tierNum, moreLine } from "./kit.js";
 import { ensureGateway } from "./live.js";
 
 defaults({ createTab: "image", createPrompt: "", createModel: "", createN: 2, genBusy: false, genPct: 0, genErr: null, createItems: [] });
@@ -126,7 +126,7 @@ async function keep(it) {
     if (kept.state === "ok" && !kept.items.some((x) => x.id === r.id)) kept = { ...kept, items: [r, ...kept.items], bytes: kept.bytes + (+r.bytes || 0) };
   } catch (e) {
     it.keepWhy = String(e?.message || e) || "It wasn't kept.";
-    errorToast(`Not kept on this computer: ${it.keepWhy}`);
+    errorToast(`Not kept on this device: ${it.keepWhy}`);
   }
 }
 /** The results shown for `kind`, newest first: what is kept, with what this run knows of each, and this run's results that weren't kept. */
@@ -271,9 +271,9 @@ async function ask(args, g) {
 /** A failed request in plain words, with the gateway's own text kept for the advanced details. */
 function plainError(e, secs) {
   const raw = String(e), gw = /^gateway (\d{3}) ([a-z_]*): ([\s\S]*)$/.exec(raw);
-  const msg = /is verified at A\d/.test(raw) ? "No computer meets your “Only use trusted computers” setting yet. Lower it in Settings (it applies when the local API restarts), or keep using the network so computers build a track record with you."
-    : /upstream_overloaded|server_overloaded/.test(raw) ? "The computers sharing this model are all busy. Try again in a moment."
-    : /504|timeout|timed out/i.test(raw) ? `The computer answering didn't respond in time (${secs}s). A model that was asleep can be slow the first time. Try again.`
+  const msg = /is verified at A\d/.test(raw) ? "No peer meets your “Only use trusted peers” setting yet. Lower it in Settings (it applies when the local API restarts), or keep using the network so peers build a track record with you."
+    : /upstream_overloaded|server_overloaded/.test(raw) ? "The peers sharing this model are all busy. Try again in a moment."
+    : /504|timeout|timed out/i.test(raw) ? `The peer answering didn't respond in time (${secs}s). A model that was asleep can be slow the first time. Try again.`
     : gw ? gw[3]   // the gateway's own words (a refusal, a bad request): shown as they are
     : /control character|expected value|invalid|parse|json/i.test(raw) ? "The provider's response couldn't be read. Try again."
     : raw;
@@ -407,7 +407,7 @@ Object.assign(UI.acts, {
   createLoad: (id) => { const it = item(id); if (!it?.kept || srcs.get(it.kept)?.busy) return false; if (srcs.get(it.kept)?.why) release(it.kept); playNow.add(it.kept); wantSrc(it.kept); },
   createRemove: async (id) => {
     const it = item(id); if (!it) return false;
-    const ok = await confirmAsk({ title: "Delete this result?", body: it.kept ? "It is deleted from this computer. This can't be undone." : "It wasn't kept on this computer, so it is gone once you delete it.", yes: "Delete", danger: true });
+    const ok = await confirmAsk({ title: "Delete this result?", body: it.kept ? "It is deleted from this device. This can't be undone." : "It wasn't kept on this device, so it is gone once you delete it.", yes: "Delete", danger: true });
     if (!ok) return;
     if (it.kept) {
       try { await call("created_delete", { id: it.kept }); } catch (e) { failToast("Couldn't delete it", e); return; }
@@ -426,7 +426,7 @@ Object.assign(UI.acts, {
     if (kept.state !== "ok") await loadKept();
     const n = kept.items.length;
     if (!n) { toast("Nothing is kept"); return; }
-    const ok = await confirmAsk({ title: "Delete everything you made?", body: `${n === 1 ? "The 1 result" : `All ${n} results`} kept from Create ${n === 1 ? "is" : "are"} deleted from this computer. This can't be undone.`, yes: "Delete all", danger: true });
+    const ok = await confirmAsk({ title: "Delete everything you made?", body: `${n === 1 ? "The 1 result" : `All ${n} results`} kept from Create ${n === 1 ? "is" : "are"} deleted from this device. This can't be undone.`, yes: "Delete all", danger: true });
     if (!ok) return;
     let gone;
     try { gone = await call("created_clear"); } catch (e) { failToast("Couldn't delete them", e); await loadKept(); return; }
@@ -438,25 +438,29 @@ Object.assign(UI.acts, {
 });
 
 // ── the screen ──
-const NO_MANY = "Asking for several images at once is planned: today a provider makes the same image for the same words";
+const NO_MANY = "Asking for several images at once is planned: currently a provider makes the same image for the same words";
 const NO_PCT = "A provider doesn't report how far along it is yet";
 const NO_PACK = "The ComfyUI node pack is planned";
 
+const WAITING = "Waiting for the provider. Nothing arrives until it has finished, and a model's first request takes longer while it loads.";
 function busyLine() {
   const g = gen || {};
   const now = g.stopping ? "Stopping…"
     : g.note && !g.bytes ? g.note
     : g.media ? `Receiving media… ${mb(g.bytes)} MB.`
     : g.bytes ? "Receiving the reply…"
-    : "Waiting for the provider. Nothing arrives until it has finished, and a model's first request takes longer while it loads.";
-  return html`<div class="col tight cr-busy">${plannedInline(html`<div class="prog"><i style="width:54%"></i></div>`, NO_PCT)}<span class="sm sub">${now} If the connection drops, it tries for up to a minute to pick up where it left off.</span></div>`;
+    : WAITING;
+  // The state in view; how a request goes behind More.
+  const line = now === WAITING ? "Waiting for the provider." : now;
+  const full = `${now === WAITING ? "Nothing arrives until it has finished, and a model's first request takes longer while it loads. " : ""}If the connection drops, it tries for up to a minute to pick up where it left off.`;
+  return html`<div class="col tight cr-busy">${plannedInline(html`<div class="prog"><i style="width:54%"></i></div>`, NO_PCT)}<div class="sm sub">${moreLine("create.busy", line, full, "the request in progress")}</div></div>`;
 }
 
 // Each result: Copy, Save as…, Copy prompt, Delete (asks first).
 const itemActs = (it) => html`<button class="ib sm" data-act="createCopy" data-arg="${it.id}" title="Copy" aria-label="Copy">${ic("copy", "sm")}</button><button class="ib sm" data-act="createSaveAs" data-arg="${it.id}" title="Save as…" aria-label="Save as…">${ic("dl", "sm")}</button><button class="ib sm" data-act="createPrompt" data-arg="${it.id}" title="Copy prompt" aria-label="Copy prompt">${ic("chat", "sm")}</button><button class="ib sm" data-act="createRemove" data-arg="${it.id}" title="Delete" aria-label="Delete">${ic("trash", "sm")}</button>`;
 const itemLine = (it) => html`<div class="row tight xs dim cr-line"><span class="cr-cap">${displayModelName(it.model)}</span>${it.where ? html`<span>· ${it.where}</span>` : ""}${it.tier ? trust(tierNum(it.tier), true) : ""}<span>· ${madeWords(it)}</span>${it.note ? html`<span title="Why another provider answered this time">· ${it.note}</span>` : ""}</div>`;
 /** Under a result that wasn't kept: why, in the backend's words. */
-const notKept = (it) => (it.keepWhy ? html`<div class="xs cr-notkept" role="status">Not kept on this computer: ${it.keepWhy}</div>` : "");
+const notKept = (it) => (it.keepWhy ? html`<div class="xs cr-notkept" role="status">Not kept on this device: ${it.keepWhy}</div>` : "");
 /** Where a result's media goes: the element once its bytes are here; before that, for a picture a slot read as it comes into view, for a sound or clip a Play button. */
 function slot(it, style) {
   if (it.src) return html`<span class="cr-m" data-crm="${it.id + ":" + style}"></span>`;
@@ -473,7 +477,7 @@ function results(k, mine) {
 /** The results' heading: kept on this computer, and where; or why not. */
 function keptHead(kl) {
   const on = keepOn();
-  const where = on ? html`<span class="sm sub">Kept only on this computer, in OpenHydra's own folder.</span><button class="btn sm gh" data-act="createOpenFolder" title="${kept.folder || "Open the folder"}">${ic("folder", "sm")}Open folder</button>`
+  const where = on ? html`<span class="sm sub">Kept only on this device, in OpenHydra's own folder.</span><button class="btn sm gh" data-act="createOpenFolder" title="${kept.folder || "Open the folder"}">${ic("folder", "sm")}Open folder</button>`
     : html`<span class="sm sub">Not kept after you quit: “Keep what I make in Create” is off.</span><button class="btn sm gh" data-act="go" data-arg="prefs|prefTab=privacy">Settings</button>`;
   return html`<div class="row cr-head"><h3>Your ${kl} results</h3>${where}</div>`;
 }
@@ -512,7 +516,7 @@ UI.modals.createview = (id) => {
   return {
     t: KIND[it.kind], w: "wide",
     b: html`${it.src ? html`<span class="cr-m cr-view" data-crm="${it.id + ":v"}"></span>` : it.why ? html`<p class="sub" role="status">Couldn't be read: ${it.why}</p>` : html`<div class="cr-view"><span class="spin"></span></div>`}<p>${it.prompt}</p>${notKept(it)}
-      <dl class="kv"><dt>Model</dt><dd class="mname">${displayModelName(it.model)}</dd>${it.where ? html`<dt>Where</dt><dd>${it.where}</dd>` : ""}${it.tier ? html`<dt>Trust</dt><dd>${trust(tierNum(it.tier))}</dd>` : ""}<dt>Made</dt><dd>${madeWords(it)}</dd>${it.kept ? html`<dt>Kept</dt><dd>On this computer</dd>` : ""}
+      <dl class="kv"><dt>Model</dt><dd class="mname">${displayModelName(it.model)}</dd>${it.where ? html`<dt>Where</dt><dd>${it.where}</dd>` : ""}${it.tier ? html`<dt>Trust</dt><dd>${trust(tierNum(it.tier))}</dd>` : ""}<dt>Made</dt><dd>${madeWords(it)}</dd>${it.kept ? html`<dt>Kept</dt><dd>On this device</dd>` : ""}
       ${it.note ? html`<dt>Note</dt><dd>${it.note}</dd>` : ""}${tech(it.billed != null ? html`<dt>Billed</dt><dd class="num" title="Media models are counted in steps, not words.">${it.billed}${it.claimed != null ? ` (the provider asked for ${it.claimed}; corrected)` : ""}</dd>` : "")}</dl>`,
     f: html`<button class="btn out sm" data-act="createCopy" data-arg="${it.id}">${ic("copy")}Copy</button><button class="btn out sm" data-act="createSaveAs" data-arg="${it.id}">${ic("dl")}Save as…</button><button class="btn gh sm" data-act="createPrompt" data-arg="${it.id}">Copy prompt</button><span class="grow"></span><button class="btn gh sm" data-act="createRemove" data-arg="${it.id}">${ic("trash")}Delete</button>`,
   };

@@ -533,6 +533,12 @@ pub struct StatusSnapshot {
     /// when no server reports one and too few peers agree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_addr: Option<ObservedAddr>,
+    /// Hole punches (hole-punch plan, work item G, 20 Dec 2026): the addresses this node would offer
+    /// in one now, each peer's last punch as this side saw it, counters by transport and reason, and
+    /// the work items' switches. Bounded; peer ids and addresses only. Local status only (never sent
+    /// to a peer): the app keeps peers' addresses out of its screens (exported log file only).
+    #[serde(default)]
+    pub punch: crate::punch::PunchStatus,
 }
 
 /// Phase 2b's part of the status snapshot (`on_demand`).

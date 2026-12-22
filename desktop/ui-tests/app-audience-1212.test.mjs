@@ -23,7 +23,7 @@ const { call } = await import("../ui/bridge.js");
 const mk = globalThis.__ohMock;
 const OWN = "5a1f".repeat(16), NG = "0".repeat(64);
 const H = "tinyllama:latest", B = "llama3.2:1b";
-mk.swarms = [{ swarm_public_key: OWN, fingerprint: "5A1F", label: "Roberts family", role: "owner", created_at: 0, members: [], member_count: 0, pending: [], catalogue: [], catalogue_version: 0, proposed_models: [], advertised: [] }];
+mk.swarms = [{ swarm_public_key: OWN, fingerprint: "5A1F", label: "Family", role: "owner", created_at: 0, members: [], member_count: 0, pending: [], catalogue: [], catalogue_version: 0, proposed_models: [], advertised: [] }];
 for (const f of UI.boot || []) await f();
 await call("start_gateway");
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));

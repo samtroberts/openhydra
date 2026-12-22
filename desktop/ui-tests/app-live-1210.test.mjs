@@ -42,19 +42,19 @@ test("B4: a card that works as a key is 'Not known' until used, never 'isn't on 
   await UI.boot.find((f) => f.name === "loadCards")();
   S.screen = "cards"; S.cardTab = "received";
   let page = plain(str(UI.screens.cards()));
-  assert.match(page, /title="A card that works as a key isn't listed on the network, so whether its computer is up shows only when you use it\."><span class="dot off"><\/span>Not known/);
+  assert.match(page, /title="A card that works as a key isn't listed on the network, so whether its peer is up shows only when you use it\."><span class="dot off"><\/span>Not known/);
   assert.doesNotMatch(page, /Not seen now/);
   // Added from a link and chatted with: nothing said about reachability.
   mk.cardQueue = []; cards.forgetArrivals();
   mk.arriveCard("holder"); await settle();
   await UI.acts.cardOpenChat(); await settle();
-  assert.match(banners(), /Using granite4\.1:3b on the computer that shared the card\. That computer can read what you send\./);
+  assert.match(banners(), /Using granite4\.1:3b on the peer that shared the card\. That peer can read what you send\./);
   assert.doesNotMatch(banners(), /doesn't see|isn't on the network/);
   // A public card that isn't seen: said as what the app sees, not as a fact about the computer.
   cards.forgetArrivals(); mk.importedCards = [];
   mk.arriveCard("public"); await settle();
   await UI.acts.cardOpenChat(); await settle();
-  assert.match(banners(), /This app doesn't see that computer right now\. If it doesn't answer, your card is kept: try again later\./);
+  assert.match(banners(), /This app doesn't see that peer right now\. If it doesn't answer, your card is kept: try again later\./);
   assert.doesNotMatch(banners(), /isn't on the network/);
   await UI.boot.find((f) => f.name === "loadCards")();
   page = plain(str(UI.screens.cards()));
@@ -208,7 +208,7 @@ test("B: a card made here gets the logo its mark shows; with none, the letters. 
     navigator.clipboard.write = async () => { const e = new Error("Write permission denied."); e.name = "NotAllowedError"; throw e; };
     S.toasts = [];
     await UI.acts.cardPicCopy("tinyllama:latest");
-    assert.equal(S.toasts.at(-1).msg, "Copying the picture wasn't allowed on this computer. Use Save image… to keep it as a file.");
+    assert.equal(S.toasts.at(-1).msg, "Copying the picture wasn't allowed on this device. Use Save image… to keep it as a file.");
     // Nothing on the page reads the clipboard.
     for (const f of ["s-cards.js", "s-create.js", "s-chat.js"]) assert.doesNotMatch(readFileSync(new URL(`../ui/app/${f}`, import.meta.url), "utf8"), /clipboard\.read|readText\(|clipboard-read/, f);
   } finally {
@@ -280,7 +280,7 @@ test("live test 10 Dec: in a private deployment, can't reach the network says th
 // ── an unreachable provider in a chat ──
 test("live test 10 Dec: provider_unreachable and relays_busy show the gateway's sentence and code, no prefix; a key card offers no other computer", async () => {
   const { explain } = await import("../ui/app/chats.js");
-  const said = "The computer that shares granite4.1:3b couldn't be reached. It may be off or asleep, or both computers are behind routers and no relay could connect them. Try again later.";
+  const said = "The peer that shares granite4.1:3b couldn't be reached. It may be off or asleep, or this device and the peer are both behind routers and no relay could connect them. Try again later.";
   let r = explain(`gateway 503 provider_unreachable: ${said}`, { secs: 30, model: "granite4.1:3b" });
   assert.equal(r.title, said); assert.equal(r.raw, "provider_unreachable");
   assert.deepEqual(r.acts.map((a) => a[1]), ["retrySame", "retryBest"]);

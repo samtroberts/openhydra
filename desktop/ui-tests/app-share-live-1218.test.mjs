@@ -37,14 +37,14 @@ test("a version LM Studio renamed: its real reach as soon as the row shows, with
   mk.otherModels = { "lm-studio": [K] };
   await fresh({ version: 3, mode: "all", models: [], default_scope: "global", default_global_consent: 1, scopes: { [K]: "device" } });
   page(); await wait(20);
-  assert.match(rowOf(page(), K), /This computer/);
+  assert.match(rowOf(page(), K), /This device/);
   const saves = mk.policySaves || 0;
   // LM Studio fetched another version and renamed both (`lms get …@q2_k`): the app's regular engine read.
   mk.otherModels = { "lm-studio": [V2, V4] };
   await live.refreshEngines(); page(); await wait(20);
   for (const v of [V2, V4]) {
     const row = rowOf(page(), v);
-    assert.match(row, /This computer/, v);
+    assert.match(row, /This device/, v);
     assert.doesNotMatch(row, /Everyone|Announcing/, v);
     assert.match(row, /A version of qwen2\.5-0\.5b-instruct, which LM Studio renamed/);
   }
@@ -85,7 +85,7 @@ test("until the choices are read again, nothing is claimed for a model that just
     assert.ok(mine.includes("tinyllama:latest") && !mine.includes(V2), String(mine));
   } finally { mk.policyReadsLeft = null; }
   await live.refreshEngines(); await live.refreshPolicy(); page(); await wait(20);
-  assert.match(rowOf(page(), V2), /This computer/);
+  assert.match(rowOf(page(), V2), /This device/);
 });
 
 test("switching one model off under Share everything: asks about nobody new, names no decision model, gives nobody more (item 6)", async () => {
@@ -119,7 +119,7 @@ test("the title bar and Overview count the same models: no decision model, no mo
     assert.equal(sh.label, "Sharing 1 model");
     const o = page("overview");
     assert.match(o, /You're sharing 1 model/);
-    assert.match(o, /1 more is for this computer only/);
+    assert.match(o, /1 more is for this device only/);
     assert.match(page(), />2 of 2</, "the tab: the two models that can be shared");
   } finally { mk.extraOllama = []; mk.decisionModels = {}; }
 });
@@ -132,7 +132,7 @@ test("while “Let card holders use …?” is open, the row keeps what it had (
     const done = SH.setModelScope("tinyllama:latest", "holder");
     await wait(20);
     const row = rowOf(page(), "tinyllama:latest");
-    assert.match(row, /This computer/);
+    assert.match(row, /This device/);
     assert.doesNotMatch(row, /Card holders/);
     release(); await done; await wait(20);
     assert.match(rowOf(page(), "tinyllama:latest"), /Card holders/);

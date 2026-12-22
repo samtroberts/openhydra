@@ -145,7 +145,8 @@ test("8: the commands an install ends with can be copied whole", async () => {
 
 // ── 3. Windows' question ──
 test("3: before the first swarm download on Windows, one line says what Python is", async () => {
-  const LINE = /Windows may ask whether Python can use your network\. That is Pirate Face's download tool\. The download works whichever you choose\./;
+  // The first sentence in view, the other two behind its More (20 Dec 2026).
+  const LINE = /Windows may ask whether Python can use your network\. <button class="lnk setmore" id="mb-discover-python-note"[\s\S]*?<div class="setfull" id="more-discover-python-note" hidden>That is Pirate Face's download tool\. The download works whichever you choose\./;
   await reset({ os: "win", system: { ...LINUX, os: "windows" } }); mk.discoverTool = "needs_setup"; mk.discoverAsks = true;
   // 18 Dec 2026: a version the tool gets from Hugging Face all the same doesn't join the swarm.
   assert.doesNotMatch(await openModel(GGUF), LINE);
@@ -171,20 +172,20 @@ test("7: an MLX model needs an Apple silicon Mac, in the list, the filter and th
     const r = row("Qwen2.5-0.5B-Instruct-4bit");
     assert.match(r, /<span class="pill "[^>]*>Needs an Apple silicon Mac<\/span>/, os);
     assert.doesNotMatch(r, /Runs well/);
-    assert.equal([...page().matchAll(/<tr><td><span class="mname">([^<]*)/g)].at(-1)[1], "Qwen2.5-0.5B-Instruct-4bit", "last in Best for this computer");
+    assert.equal([...page().matchAll(/<tr><td>(?:(?!<\/td>).)*?<span class="mname">([^<]*)/g)].at(-1)[1], "Qwen2.5-0.5B-Instruct-4bit", "last in Best for this device");
     S.dc.fits = true;
     assert.equal(row("Qwen2.5-0.5B-Instruct-4bit"), "", "not among those that fit");
     // Safetensors as before, but on Windows, where no engine runs it (18 Dec 2026).
     if (system) assert.equal(row("Qwen2.5-0.5B-Instruct") !== "", os !== "win", os);
     const s = await openModel(MLX);
-    assert.match(s, /<b>No<\/b><span>on this computer<\/span>/);
-    assert.match(s, /This is an MLX model\. It needs an Apple silicon Mac, so it won't run on this computer\./);
+    assert.match(s, /<b>No<\/b><span>on this device<\/span>/);
+    assert.match(s, /This is an MLX model\. It needs an Apple silicon Mac, so it won't run on this device\./);
     assert.doesNotMatch(s, /Runs well/);
     assert.match(s, /<button class="btn out" data-act="dcTorrent"/, "not offered as the thing to do");
   }
   await reset(); await search();
   assert.match(row("Qwen2.5-0.5B-Instruct-4bit"), /Runs well/);
-  assert.match(await openModel(MLX), /<b>Runs well<\/b><span>on this computer<\/span>/);
+  assert.match(await openModel(MLX), /<b>Runs well<\/b><span>on this device<\/span>/);
   // The kind of Mac isn't known yet: nothing is claimed either way.
   await reset({ system: null }); await search();
   assert.match(row("Qwen2.5-0.5B-Instruct-4bit"), /<td><span class="dim">—<\/span><\/td><td>MLX/);
@@ -192,7 +193,7 @@ test("7: an MLX model needs an Apple silicon Mac, in the list, the filter and th
 
 // ── 10. words ──
 test("10: the set-up's sizes are each system's own", async () => {
-  for (const [os, want] of [["mac", "It downloads about 50 MB and keeps about 120 MB on this Mac, in OpenHydra's own folder."], ["linux", "It downloads about 65 MB and keeps about 155 MB on this computer, in OpenHydra's own folder."], ["win", "It downloads about 50 MB and keeps about 140 MB on this computer, in OpenHydra's own folder."]]) {
+  for (const [os, want] of [["mac", "It downloads about 50 MB and keeps about 120 MB on this device, in OpenHydra's own folder."], ["linux", "It downloads about 65 MB and keeps about 155 MB on this device, in OpenHydra's own folder."], ["win", "It downloads about 50 MB and keeps about 140 MB on this device, in OpenHydra's own folder."]]) {
     await reset({ os }); mk.discoverTool = "needs_setup";
     await openModel(GGUF); await UI.acts.dcDownload();
     assert.ok(sheet().includes(want), `${os}: ${sheet()}`);

@@ -318,14 +318,14 @@ fn uv_ok(path: &Path) -> bool {
 
 /// The pinned `uv`, fetched, compared with its SHA-256, and only then unpacked.
 fn fetch_uv(place: &Place, s: &SetUp) -> Result<PathBuf, String> {
-    let f = s.uv_file.ok_or("The download tool isn't available for this computer.")?;
+    let f = s.uv_file.ok_or("The download tool isn't available for this device.")?;
     let dir = place.at("uv");
     let bin = dir.join(f.inside);
     if uv_ok(&bin) {
         return Ok(bin);
     }
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't write to this computer's disk: {e}."))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't write to this device's disk: {e}."))?;
     let file = dir.join(f.name);
     let url = format!("https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/{}", f.name);
     (s.fetch)(&url, &file, UV_MAX, &|| (s.stop)().is_some())?;
@@ -343,7 +343,7 @@ fn fetch_uv(place: &Place, s: &SetUp) -> Result<PathBuf, String> {
     let _ = std::fs::remove_file(&file);
     match out {
         Ok(o) if o.status.success() && uv_ok(&bin) => Ok(bin),
-        _ => Err("uv arrived, but it couldn't be unpacked or doesn't run on this computer.".into()),
+        _ => Err("uv arrived, but it couldn't be unpacked or doesn't run on this device.".into()),
     }
 }
 
@@ -365,7 +365,7 @@ fn setup_failure(said: &[String]) -> String {
     let all = said.join("\n").to_lowercase();
     let has = |w: &[&str]| w.iter().any(|w| all.contains(w));
     if has(&["no space left", "not enough space", "disk quota"]) {
-        "This computer's disk is full.".into()
+        "This device's disk is full.".into()
     } else if has(&["hash mismatch"]) {
         "A file that arrived isn't the one OpenHydra expects, so it wasn't used. Try again later.".into()
     } else if has(&["dns error", "error sending request", "failed to download", "failed to fetch", "timed out", "connection", "client error"]) {
@@ -393,13 +393,13 @@ pub fn set_up(place: &Place, s: &SetUp) -> Result<(), String> {
             SETTING_UP.store(false, Ordering::SeqCst);
         }
     }
-    let disk = |e: std::io::Error| format!("Couldn't write to this computer's disk: {e}.");
+    let disk = |e: std::io::Error| format!("Couldn't write to this device's disk: {e}.");
     if place.ready() {
         (s.step)(2);
         return Ok(());
     }
     if s.uv_file.is_none() {
-        return Err("The download tool isn't available for this computer.".into());
+        return Err("The download tool isn't available for this device.".into());
     }
     SETTING_UP.store(true, Ordering::SeqCst);
     let _busy = Busy;
@@ -435,7 +435,7 @@ const STOPPED_PRIVATE: &str = "Stopped: this app is in a private deployment now.
 
 /// The environment and the tool, with `uv`.
 fn install(place: &Place, s: &SetUp, uv: &Path) -> Result<(), String> {
-    let disk = |e: std::io::Error| format!("Couldn't write to this computer's disk: {e}.");
+    let disk = |e: std::io::Error| format!("Couldn't write to this device's disk: {e}.");
     (s.step)(1);
     if place.env().exists() {
         std::fs::remove_dir_all(place.env()).map_err(disk)?;
@@ -465,7 +465,7 @@ fn install(place: &Place, s: &SetUp, uv: &Path) -> Result<(), String> {
     c.arg("--version");
     let said = go(c)?;
     if !said.iter().any(|l| *l == format!("pf {PF_TOOL}")) {
-        return Err("The download tool was installed, but it doesn't run on this computer.".into());
+        return Err("The download tool was installed, but it doesn't run on this device.".into());
     }
     std::fs::write(place.installed(), LOCK).map_err(disk)?;
     place.tidy();
@@ -481,7 +481,7 @@ pub fn https_fetch(url: &str, to: &Path, most: u64, stop: &dyn Fn() -> bool) -> 
     if !resp.status().is_success() {
         return Err(format!("github.com answered {}. Try again later.", resp.status().as_u16()));
     }
-    let mut out = std::fs::File::create(to).map_err(|e| format!("Couldn't write to this computer's disk: {e}."))?;
+    let mut out = std::fs::File::create(to).map_err(|e| format!("Couldn't write to this device's disk: {e}."))?;
     let mut buf = vec![0u8; 256 * 1024];
     let mut total = 0u64;
     loop {
@@ -496,7 +496,7 @@ pub fn https_fetch(url: &str, to: &Path, most: u64, stop: &dyn Fn() -> bool) -> 
         if total > most {
             return Err("The uv that arrived is far larger than expected, so it wasn't used.".into());
         }
-        out.write_all(&buf[..n]).map_err(|e| format!("Couldn't write to this computer's disk: {e}."))?;
+        out.write_all(&buf[..n]).map_err(|e| format!("Couldn't write to this device's disk: {e}."))?;
     }
 }
 
@@ -722,7 +722,7 @@ fn cannot_write_as(line: &str, model: &Path, hub: &Path, me: u32) -> Option<Stri
     } else if command {
         format!("{start}: it belongs to another account. To make it yours again, run this in a terminal, then try again: sudo chown -R \"$USER\" '{named}'")
     } else if !folder.starts_with(hub) {
-        format!("{start}, where this computer's Hugging Face cache ({}) is to be made. Check who may change it, then try again.", hub.display())
+        format!("{start}, where this device's Hugging Face cache ({}) is to be made. Check who may change it, then try again.", hub.display())
     } else if cfg!(windows) {
         format!("{start}. Check in its properties who may change it, then try again.")
     } else {
@@ -737,7 +737,7 @@ fn tool_failure(said: &[String], model: &Path, hub: &Path) -> String {
     let all = said[at.unwrap_or(0)..].join("\n").to_lowercase();
     let has = |w: &[&str]| w.iter().any(|w| all.contains(w));
     if has(&["no space left", "not enough free disk", "disk quota"]) {
-        "This computer's disk is full.".into()
+        "This device's disk is full.".into()
     } else if let Some(why) = at.and_then(|i| cannot_write(&said[i], model, hub)) {
         why
     } else if has(&["gated repo", "awaiting a review", "access to model"]) {
@@ -1506,7 +1506,7 @@ impl Downloads {
         if !plan.checkable {
             return job.failed("Hugging Face doesn't publish a fingerprint for every file of this version, so OpenHydra doesn't download it: what arrived couldn't be checked.");
         }
-        let Some(tool) = (h.tool)() else { return job.failed("The download tool isn't set up on this computer any more. Press Download to set it up again.") };
+        let Some(tool) = (h.tool)() else { return job.failed("The download tool isn't set up on this device any more. Press Download to set it up again.") };
         let dir = repo_dir(&h.hub, &plan.repo);
         let blobs = dir.join("blobs");
         let snap_now = snapshot(&h.hub, &plan.repo);
@@ -1630,7 +1630,7 @@ impl Downloads {
         let commit = std::fs::read_to_string(dir.join("refs").join("main")).ok().map(|c| c.trim().to_string()).filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()));
         let Some(commit) = commit else {
             left.undo();
-            return job.failed("The download tool finished, but the model isn't in this computer's Hugging Face cache.");
+            return job.failed("The download tool finished, but the model isn't in this device's Hugging Face cache.");
         };
         let t = told(&lines);
         let fetched = plan.files.len() - had.len();
@@ -1655,7 +1655,7 @@ impl Downloads {
             Verdict::Removed(state, why) => {
                 let why = why.trim();
                 match state {
-                    _ if fetched == 0 => job.failed(format!("This version is in this computer's Hugging Face cache already, but it isn't the published one. {why}")),
+                    _ if fetched == 0 => job.failed(format!("This version is in this device's Hugging Face cache already, but it isn't the published one. {why}")),
                     FileState::Failed => job.failed(format!("What arrived couldn't be checked, so it was removed. {why} Try again.")),
                     _ => job.failed(format!("What arrived isn't what Hugging Face publishes, so it was removed. {why} Try again.")),
                 }
@@ -1742,7 +1742,7 @@ impl Downloads {
             return tool_failure(said, model, &self.host.hub);
         }
         let _ = std::fs::remove_file(self.host.place.installed());
-        "The download tool on this computer is damaged. Press Download to set it up again.".into()
+        "The download tool on this device is damaged. Press Download to set it up again.".into()
     }
 }
 
@@ -1838,7 +1838,7 @@ mod tests {
     #[test]
     fn why_it_failed_in_plain_words() {
         let why = |s: &str| tool_failure(&lines(s), Path::new("/nowhere/hub/models--a--b"), Path::new("/nowhere/hub"));
-        assert_eq!(why("swarm   a/b  1 files\nerror: [Errno 28] No space left on device"), "This computer's disk is full.");
+        assert_eq!(why("swarm   a/b  1 files\nerror: [Errno 28] No space left on device"), "This device's disk is full.");
         assert!(why("error: 401 Client Error. (Request ID: x)\n\nCannot access gated repo for url https://huggingface.co/x.\nAccess to model x is restricted.").starts_with("Its licence must be accepted on Hugging Face first."));
         assert_eq!(why("error: a/b has no file x.gguf"), "Hugging Face doesn't have this file now.");
         assert!(why("error: [Errno 8] nodename nor servname provided, or not known").starts_with("Hugging Face couldn't be reached."));
@@ -2148,7 +2148,7 @@ say() {{ echo "$1" >&2; }}
         std::fs::write(&theirs, "x").unwrap();
         r.d.add(r.job("Q4_K_M"));
         let e = r.end("Q4_K_M");
-        assert_eq!((e.state, e.why.as_str()), ("failed", "This computer's disk is full."));
+        assert_eq!((e.state, e.why.as_str()), ("failed", "This device's disk is full."));
         assert_eq!(unfinished(&r.blobs()), [theirs.file_name().unwrap().to_str().unwrap()]);
         assert!(!r.path("own/swarm").exists());
         assert!(r.finder.verified(REPO, "Q4_K_M").is_none());
@@ -2160,7 +2160,7 @@ say() {{ echo "$1" >&2; }}
         Arc::get_mut(&mut d.d).unwrap().host.tool = Box::new(|| None);
         d.events.lock().unwrap().clear();
         d.d.add(d.job("Q4_K_M"));
-        assert!(d.end("Q4_K_M").why.contains("isn't set up on this computer any more"));
+        assert!(d.end("Q4_K_M").why.contains("isn't set up on this device any more"));
     }
 
     /// 17 Dec 2026 (Linux run L11, finding 5): a cancel and a switch to a private deployment took the
@@ -2443,7 +2443,7 @@ say() {{ echo "$1" >&2; }}
             std::fs::write(place.installed(), LOCK).unwrap();
             r.d.add(r.job("Q4_K_M"));
             let e = r.end("Q4_K_M");
-            assert_eq!(e.why == "The download tool on this computer is damaged. Press Download to set it up again.", damaged, "{e:?}");
+            assert_eq!(e.why == "The download tool on this device is damaged. Press Download to set it up again.", damaged, "{e:?}");
             assert_eq!(place.installed().exists(), !damaged);
         }
     }
@@ -2725,7 +2725,7 @@ say() {{ echo "$1" >&2; }}
         for (p, near) in [("/hf/hub", "/"), ("/usr/local/hf/hub", "/usr/local"), ("/var/hfcache/hub", "/var")] {
             let hub = Path::new(p);
             let w = why_at(&format!("{}", hub.parent().unwrap().display()), &hub.join("models--Org--Repo"), hub);
-            assert_eq!(w, format!("This account can't write to {near}, where this computer's Hugging Face cache ({p}) is to be made. Check who may change it, then try again."));
+            assert_eq!(w, format!("This account can't write to {near}, where this device's Hugging Face cache ({p}) is to be made. Check who may change it, then try again."));
             assert!(!w.contains("sudo"));
         }
         // A shared cache another account owns, and a system folder that exists: no command either.
@@ -2869,7 +2869,7 @@ say() {{ echo "$1" >&2; }}
         std::fs::write(repo_dir(&r.path("hub"), REPO).join("refs/main"), COMMIT).unwrap();
         std::fs::write(snap.join(FILE), vec![b'x'; BYTES.len()]).unwrap();
         r.d.add(r.job("Q4_K_M"));
-        assert!(r.end("Q4_K_M").why.contains("in this computer's Hugging Face cache already, but it isn't the published one"));
+        assert!(r.end("Q4_K_M").why.contains("in this device's Hugging Face cache already, but it isn't the published one"));
         assert!(snap.join(FILE).exists());
     }
 
@@ -3074,7 +3074,7 @@ if [ -e "{me}/hang-$1" ]; then while :; do sleep 1; done; fi
         let place = Place::new(dir.path().join("own"));
         let uv = fake_uv(dir.path(), "pf 0.0.1");
         let (r, steps) = try_set_up(&place, &uv, &|| None);
-        assert!(r.unwrap_err().contains("doesn't run on this computer") && steps == [1] && !place.ready());
+        assert!(r.unwrap_err().contains("doesn't run on this device") && steps == [1] && !place.ready());
         // Ready once; then cut short while it is set up again for a new list: not ready, also when
         // the app is gone at that moment (the mark goes first).
         let uv = fake_uv(dir.path(), &format!("pf {PF_TOOL}"));
@@ -3201,7 +3201,7 @@ if [ -e "{me}/hang-$1" ]; then while :; do sleep 1; done; fi
         let s = SetUp { fetch: &|_, _, _, _| Err(NO_CONNECTION.into()), ..s };
         assert_eq!(set_up(&place, &s), Err(NO_CONNECTION.into()));
         let s = SetUp { uv_file: None, ..s };
-        assert!(set_up(&place, &s).unwrap_err().contains("isn't available for this computer"));
+        assert!(set_up(&place, &s).unwrap_err().contains("isn't available for this device"));
     }
 
     /// Nothing of a download is written to a log, and no shell is used.

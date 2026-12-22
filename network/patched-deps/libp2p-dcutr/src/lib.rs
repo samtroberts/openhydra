@@ -34,6 +34,12 @@ mod proto {
 }
 
 pub use behaviour::{Behaviour, Error, Event};
+// OpenHydra patch (20 Dec 2026): what each side saw of a punch (see CHANGELOG.md).
+pub use behaviour::{Detail, Ended, FailedAttempt, Role, OH_MAX_FAILED};
+// OpenHydra patch (20 Dec 2026, work item A): where each message's addresses come from.
+pub use behaviour::CandidateSource;
+// OpenHydra patch (21 Dec 2026, TCP punch order): the answering side's punch dials, told to the node.
+pub use behaviour::AnswerDialHook;
 pub use protocol::PROTOCOL_NAME;
 pub mod inbound {
     pub use crate::protocol::inbound::ProtocolViolation;
