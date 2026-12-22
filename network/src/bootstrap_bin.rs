@@ -205,7 +205,7 @@ const CATALOGUE_QUERY_EVERY: Duration = Duration::from_secs(3);
 const CATALOGUE_WARM_UP: Duration = Duration::from_secs(150);
 /// When the relay ends a circuit as idle (30 Nov 2026): fewer than `min_bytes` through it, both ways,
 /// in `window`. An open relayed connection always carries a little (pings every 15 s, identify every
-/// 5 min on agents before 0.3.26); agents from the 30 Nov fixes close an idle relayed connection
+/// 5 min on agents before 0.4.0); agents from the 30 Nov fixes close an idle relayed connection
 /// themselves after 300 s, but older ones never did, and their circuits held this relay's slots for
 /// up to an hour. Set from a measurement of an idle relayed connection (see the value's comment).
 /// `--circuit-idle-secs` / `--circuit-idle-min-bytes` change it (0 s turns it off).
@@ -217,7 +217,7 @@ const CIRCUIT_IDLE: libp2p::relay::CircuitIdle = libp2p::relay::CircuitIdle {
 /// 60-minute circuit limit already cuts longer ones.
 const CIRCUIT_IDLE_WINDOW_SECS: u64 = 15 * 60;
 /// 64 KiB per window, about twice what an idle relayed connection carries: 15,359 bytes in 390 s
-/// (pings, identify every 5 min as before 0.3.26, re-announcements; connection setup and one
+/// (pings, identify every 5 min as before 0.4.0, re-announcements; connection setup and one
 /// request included), so ~2.4 KB a minute, ~35 KB in 15 min (local measurement, 30 Nov). A
 /// connection with more traffic stays: one in its peers' gossip mesh may carry far more than this in
 /// a large network, and is not freed this way.
