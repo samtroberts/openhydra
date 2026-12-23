@@ -206,6 +206,12 @@ fn a_peers_snapshot_is_unconfirmed_until_the_provider_is_reached() {
             .expect("announce");
         peer.models_of(provider.libp2p_peer_id().to_string()).unwrap()
     }, |m| m.iter().any(|x| x == MODEL));
+    // The loop above announced every 500 ms, and the peer keeps each gossip message for its peers'
+    // IWANT requests for GOSSIP_HISTORY heartbeats: a node meshing with it within that window is
+    // sent the provider's own announcement and knows it outright, never as unconfirmed. On GitHub's
+    // Linux runner the loop ran ~30 s longer and the lonely node below received 5 of them (22 Dec
+    // 2026, twice). Let the last ones age out first.
+    std::thread::sleep(Duration::from_secs(openhydra_network::swarm::GOSSIP_HISTORY as u64 + 5));
 
     // A node with no bootstrap asks the peer for its snapshot.
     let lonely = node(dir.path(), "lonely", Vec::new(), false);
@@ -219,6 +225,10 @@ fn a_peers_snapshot_is_unconfirmed_until_the_provider_is_reached() {
     assert!(lonely.status().unwrap().unconfirmed_models.is_empty(), "answered over a fresh connection");
     std::thread::sleep(openhydra_network::peer_snapshot::MIN_CONNECTED.saturating_sub(connected_at.elapsed()) + Duration::from_secs(2));
     lonely.snapshot_from_for_tests(peer.libp2p_peer_id(), &peer_addr).unwrap();
+    // Known some other way already (gossip, or a connection to the provider), the snapshot can't
+    // make it unconfirmed: say so, rather than wait 30 s for something that can't happen.
+    let before = lonely.status().unwrap();
+    assert!(!before.known_providers.iter().any(|p| p.model_id == MODEL), "known before the snapshot (gossip copies {}, peers {:?})", before.counters.gossip_unique, before.peers.iter().map(|p| &p.peer_id).collect::<Vec<_>>());
     let s = wait_for(30, "the model is unconfirmed", || lonely.status().unwrap(), |s| s.unconfirmed_models.iter().any(|m| m == MODEL));
     assert!(!s.known_providers.iter().any(|p| p.model_id == MODEL), "not among the known providers");
     // A lookup with nothing else to go on offers it.

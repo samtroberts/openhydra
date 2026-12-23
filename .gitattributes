@@ -5,3 +5,14 @@
 *.rs text eol=lf
 # Data files bundled into the app (data/ip-country.bin) are never touched as text.
 *.bin binary
+# Text that the code embeds with include_str! (22 Dec 2026): data files, fixtures, the Linux and
+# Windows installer sources, manifests. Tests compare some of them byte for byte or look for "\n"
+# in them, and the Windows CI leg's CRLF checkout broke those (pf-lock.txt, openhydra-mime.xml).
+*.json text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.xml text eol=lf
+*.hbs text eol=lf
+*.wxs text eol=lf
+*.js text eol=lf

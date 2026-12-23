@@ -1796,9 +1796,9 @@ mod tests {
     #[test]
     fn the_lock_names_the_tool_at_its_version_and_hashes_everything() {
         assert!(LOCK.contains(&format!("\npirateface=={PF_TOOL} ")), "data/pf-lock.txt and discover.rs PF_TOOL differ");
-        let reqs: Vec<&str> = LOCK.split("\n").filter(|l| l.starts_with(|c: char| c.is_ascii_lowercase())).collect();
+        let reqs: Vec<&str> = LOCK.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_lowercase())).collect();
         assert!(reqs.len() > 15 && reqs.iter().all(|r| r.contains("==") && r.ends_with('\\')), "each at one version, with hashes after it");
-        for r in LOCK.split("\n").collect::<Vec<_>>().windows(2).filter(|w| w[0].starts_with(|c: char| c.is_ascii_lowercase())) {
+        for r in LOCK.lines().collect::<Vec<_>>().windows(2).filter(|w| w[0].starts_with(|c: char| c.is_ascii_lowercase())) {
             assert!(r[1].trim_start().starts_with("--hash=sha256:"), "{}", r[0]);
         }
         assert!(!LOCK.lines().any(|l| !l.starts_with('#') && (l.contains("://") || l.contains("--index"))), "no other place to fetch from");
