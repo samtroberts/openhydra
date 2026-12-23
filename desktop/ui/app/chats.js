@@ -146,6 +146,20 @@ const KIND_RX = [
 /** What a model is for, read from its name: chat, code, image, audio, video or embed. */
 export const kindOf = (id) => (KIND_RX.find(([, rx]) => rx.test(id || "")) || ["chat"])[0];
 export const isMedia = (kind) => kind === "image" || kind === "audio" || kind === "video";
+/**
+ * A paid answer's charge as the gateway (`openhydra.payment`) or its receipt (`charge`) states it, as
+ * kept with the answer: `{ usdc, tin, tout, pin, pout }` in micro-USDC and tokens; `{ pending: true }`
+ * while the bill is still being checked; null for an answer that wasn't paid from a channel.
+ */
+export function payOf(p) {
+  if (!p || typeof p !== "object") return null;
+  if (p.state === "pending") return { pending: true };
+  const n = (v) => (Number.isFinite(v) && v >= 0 ? v : null);
+  const usdc = n(p.charge_micros);
+  if (usdc == null || (p.state != null && p.state !== "charged")) return null;
+  const price = p.price || {};
+  return { usdc, tin: n(p.input_tokens), tout: n(p.output_tokens), pin: n(price.input ?? p.in_per_mtok_micros), pout: n(price.output ?? p.out_per_mtok_micros) };
+}
 const modeOf = (id) => { const k = kindOf(id); return isMedia(k) ? k : "chat"; };
 
 /** The model a question goes to now: "" when none is reachable, the chosen one while it is live,
@@ -520,6 +534,10 @@ async function sendOne(text, fresh, opts) {
         if (typeof oh.receipt?.nonce === "string" && /^[0-9a-f]{32}$/.test(oh.receipt.nonce)) meta.receipt = oh.receipt.nonce;
         if (typeof oh.audit_copy === "boolean") meta.audit = oh.audit_copy;
         if (Number.isFinite(oh.measured_tps)) meta.mtps = oh.measured_tps;
+        // Paid from a payment channel: what it cost and the tokens it was for, each way (U1). The input
+        // is the chat so far, not only the question, which the output count alone hid.
+        const pay = payOf(oh.payment);
+        if (pay) meta.pay = pay;
         if (opts.avoid?.length) meta.avoided = opts.avoid[0];
         // Where the conversation is from now on: here when this computer answered (a concrete model:
         // Best available picks anew each time), not here when another one did (a card's included).

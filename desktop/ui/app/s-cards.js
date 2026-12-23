@@ -172,11 +172,11 @@ const cardRate = (c) => {
 };
 const priceWord = (c) => { const r = cardRate(c); return r ? priceWords(r) : c.pricing_mode === "paid" ? "Paid" : c.pricing_mode === "ad_supported" ? "Ad-supported" : "Free"; };
 /** A card's price as a pill, with what it means on hover. */
-const pricePill = (c, cls = "") => html`<span class="pill ${cls}" title="${cardRate(c) ? "In USDC for a million tokens. The provider's own statement, signed into the card. " + NOT_CHARGED : "The provider's own label."}">${priceWord(c)}</span>`;
+const pricePill = (c, cls = "") => html`<span class="pill ${cls}" title="${cardRate(c) ? "The provider's own statement, signed into the card. " + NOT_CHARGED : "The provider's own label."}">${priceWord(c)}</span>`;
 /** A card's price spelled out, for its details. */
 const priceLong = (c) => {
   const r = cardRate(c);
-  return r ? `${priceWords(r)}, in USDC for a million tokens. That is the provider's own statement, signed into the card. ${NOT_CHARGED}`
+  return r ? `${priceWords(r)}. That is the provider's own statement, signed into the card. ${NOT_CHARGED}`
     : c.pricing_mode === "paid" ? "Says “paid”. That is the provider's own label. "+NOT_CHARGED
     : c.pricing_mode === "ad_supported" ? "Says “ad-supported”. That is the provider's own label." : "Free: people give back by sharing.";
 };

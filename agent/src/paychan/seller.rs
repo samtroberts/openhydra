@@ -47,8 +47,10 @@ pub struct Offer {
     /// How long a buyer that leaves on its own waits for its refund, which is how long this seller
     /// has to claim (seconds; x402 allows 900 to 30 days).
     pub withdraw_delay: u64,
-    /// The smallest deposit a channel is opened with. Each open locks about 0.0047 SOL of this
-    /// seller's rent until the channel closes, so tiny channels cost the seller more than they bring.
+    /// The smallest deposit a channel is opened with. Each open locks this seller's rent for the
+    /// accounts it creates ([`svm::OPEN_ACCOUNT_LENS`]: about 0.0017 SOL on devnet and mainnet in Dec
+    /// 2026, [`svm::OPEN_RENT_FALLBACK_LAMPORTS`]; [`super::rpc::Rpc::open_rent`] reads it) until the
+    /// channel closes, when it comes back, so tiny channels cost the seller more than they bring.
     pub min_deposit: u64,
     /// Claim on chain once this much is owed on a channel (claims cost fees; a closing channel is
     /// claimed whatever it holds).
@@ -254,6 +256,15 @@ impl<P: Post> Seller<P> {
 
     pub fn wallet(&self) -> Address {
         self.wallet.address()
+    }
+
+    /// The rent each open locks of this seller's wallet until the channel closes, in lamports: read
+    /// from its chain, or [`svm::OPEN_RENT_FALLBACK_LAMPORTS`] when the chain can't be asked (`false`).
+    pub fn open_rent(&self) -> (u64, bool) {
+        match self.rpc.open_rent() {
+            Ok(r) => (r, true),
+            Err(_) => (svm::OPEN_RENT_FALLBACK_LAMPORTS, false),
+        }
     }
 
     /// The program's treasury owner on this offer's network.

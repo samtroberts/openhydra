@@ -21,7 +21,19 @@ test("a price is read and written as the agent does", () => {
     assert.equal(P.fmtUsdc(micros), text);
     assert.equal(P.parseUsdc(text), micros, "and back");
   }
-  assert.equal(P.priceWords({ in: 100000, out: 300000 }), "$0.10 in · $0.30 out");
+  // U3 (devnet test A5): USDC, per million tokens, input and output, never a dollar sign.
+  assert.equal(P.priceWords({ in: 100000, out: 300000 }), "0.10 in / 0.30 out USDC per 1M tokens");
+  assert.equal(P.priceWords({ in: 20000000, out: 20000000 }), "20.00 in / 20.00 out USDC per 1M tokens");
+  assert.equal(P.priceShort({ in: 100000, out: 300000 }), "0.10 in / 0.30 out", "a table cell, under a heading that gives the unit");
+  assert.equal(P.PRICE_UNIT, "USDC per 1M tokens");
+  assert.equal(P.usd(840), "0.00084 USDC");
+  // What a deposit buys, about: every token at the dearer side.
+  assert.equal(P.tokensFor(1000000, { in: 20000000, out: 20000000 }), 50000);
+  assert.equal(P.tokensFor(1000000, { in: 100000, out: 300000 }), 3333333);
+  assert.equal(P.tokensFor(1000000, { in: 0, out: 0 }), null);
+  assert.equal(P.aboutTokens(3333333), "about 3.3 million");
+  assert.equal(P.aboutTokens(50000), "about 50,000");
+  assert.equal(P.aboutTokens(1234), "about 1,234");
   assert.equal(P.dearest({ in: 100000, out: 300000 }), 300000);
   assert.ok(P.isFree(null) && P.isFree({ in: 0, out: 0 }) && !P.isFree({ in: 0, out: 1 }));
   // The page's rule is the agent's rule: the same pattern of digits, one point, six places.
@@ -50,7 +62,7 @@ const MODEL = "tinyllama:latest";
 test("Share › Models: a model's price is set, shown, and made free again", async () => {
   S.screen = "share"; S.shareTab = "models";
   let page = draw(UI.screens.share);
-  assert.match(page, /<th title="[^"]*Nothing is charged unless payment channels are on[^"]*">Price<\/th>/);
+  assert.match(page, /<th title="[^"]*Nothing is charged unless payment channels are on[^"]*">Price<div class="xs dim"[^>]*>USDC per 1M tokens<\/div><\/th>/);
   assert.match(page, new RegExp(`data-act="modal" data-arg="price\\|${MODEL}"[^>]*>Free<`), "free until a price is set");
   assert.match(page, /Charged only with payment channels/);
   assert.match(page, /How you are paid/);
@@ -70,7 +82,8 @@ test("Share › Models: a model's price is set, shown, and made free again", asy
   assert.equal(S.modal, null, "the dialog closes");
   assert.deepEqual(P.ownPriceOf(MODEL), { in: 100000, out: 300000 });
   page = draw(UI.screens.share);
-  assert.match(page, /\$0\.10 in · \$0\.30 out/);
+  assert.match(page, />0\.10 in \/ 0\.30 out</, "in the row, under the heading's unit");
+  assert.match(page, /title="0\.10 in \/ 0\.30 out USDC per 1M tokens\./, "spelled out on hover");
   // The dialog opens on the saved price, and can clear it.
   dlg = modal("price", MODEL);
   assert.equal(S.priceForm.in, "0.10");
@@ -122,11 +135,12 @@ test("Models: each model shows what its computers ask, and the cap marks the dea
   draw(UI.screens.models);            // the first draw asks the gateway for prices
   await settle(); await settle();
   let page = draw(UI.screens.models);
-  assert.match(page, />Price<\/th>/);
-  assert.match(page, />\$0\.15 \/ \$0\.60</, "qwen2.5:7b: its one computer's price");
-  assert.match(page, /\$0\.15 in · \$0\.60 out/, "spelled out on hover");
+  assert.match(page, />Price<div class="xs dim"[^>]*>USDC per 1M tokens<\/div><\/th>/);
+  assert.match(page, />0\.15 in \/ 0\.60 out</, "qwen2.5:7b: its one computer's price");
+  assert.match(page, /0\.15 in \/ 0\.60 out USDC per 1M tokens/, "spelled out on hover");
+  assert.doesNotMatch(page, /\$0\./, "no dollar sign");
   // tinyllama has two computers and one states a price: free, or the price from that one.
-  assert.match(page, />Free<\/span><div class="xs dim"[^>]*>or <span[^>]*>\$0\.02 \/ \$0\.04<\/span> from 1 of 2</);
+  assert.match(page, />Free<\/span><div class="xs dim"[^>]*>or <span[^>]*>0\.02 in \/ 0\.04 out<\/span> from 1 of 2</);
   assert.match(page, /Nothing is charged unless payment channels are on/);
   // (9 Dec: the notes under the Models list were removed at the owner's request; app-partly-1-10.test.mjs R5.)
   assert.doesNotMatch(page, /over your cap/);
@@ -147,9 +161,9 @@ test("Models: each model shows what its computers ask, and the cap marks the dea
   // The model's details: the price as a fact, and per computer.
   const d = UI.drawers.model("qwen2.5:7b");
   const details = markupString(html`${d.h}${d.b}`);
-  assert.match(details, /<dt>Price<\/dt><dd><span class="num">\$0\.15 in · \$0\.60 out<\/span>/);
+  assert.match(details, /<dt>Price<\/dt><dd><span class="num">0\.15 in \/ 0\.60 out USDC per 1M tokens<\/span>/);
   assert.match(details, /charged only with payment channels on/);
-  assert.match(details, /<th class="n" title="[^"]*">Price<\/th>/);
+  assert.match(details, /<th class="n" title="[^"]*">Price<div class="xs dim"[^>]*>USDC per 1M tokens<\/div><\/th>/);
   assert.match(details, /over your cap/);
   // No ceiling again.
   modal("pricecap");
@@ -160,7 +174,7 @@ test("Models: each model shows what its computers ask, and the cap marks the dea
   mk.noPrices = true; P.resetPrices(); await P.loadOwnPrices();
   draw(UI.screens.models); await settle(); await settle();
   page = draw(UI.screens.models);
-  assert.doesNotMatch(page, /\$0\.15/);
+  assert.doesNotMatch(page, /0\.15 in/);
   assert.match(page, />Free</);
   mk.noPrices = false; P.resetPrices(); await P.loadOwnPrices();
 });
@@ -188,7 +202,7 @@ test("a card carries the price typed while making it, and shows a stated price",
   assert.deepEqual(mk.prices.models[MODEL], { in_per_mtok: "0.20", out_per_mtok: "0.80" }, "the card's price is what this computer asks");
   const sheet = UI.modals.cardnew();   // drawn again as it stands (opening it afresh starts a new card)
   const shown = markupString(html`${sheet.t}${sheet.b}${sheet.f}`);
-  assert.match(shown, /\$0\.20 in · \$0\.80 out/, "the made card shows its price");
+  assert.match(shown, /0\.20 in \/ 0\.80 out USDC per 1M tokens/, "the made card shows its price");
   // Cleared again: the next card for the model is free.
   await P.setOwnPrice(MODEL, null);
   assert.ok(cards);

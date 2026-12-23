@@ -6,13 +6,13 @@ import { call } from "../bridge.js";
 import { snap, sessions, curChat } from "../state.js";
 import { netModels, displayModelName, modelIdle, remoteProviders } from "../models.js";
 import { nameParams } from "../format.js";
-import { ensureMarket, marketOf, marketPending, priceShort, priceWords, NOT_CHARGED } from "./prices.js";
+import { ensureMarket, marketOf, marketPending, priceWords, fmtUsdc, NOT_CHARGED } from "./prices.js";
 import { renderMarkdownMarkup } from "../markdown.js";
 import { hl, parseFences, mediaKind } from "../text.js";
 import { S, UI, go, render, toast, errorToast } from "./core.js";
 import { mname, ic, tech, planned, plannedInline, pill, sw, chk, seg, segAct, sel, fld, note, empty, code, trust, heads, mlogo, hopDiagram, tierNum, TRUST, more, moreLine, moreNote } from "./kit.js";
 import { sharing, gateway, ownPeerIds } from "./live.js";
-import { chat, AUTO_MODEL, CARD_REASON, currentModel, kindOf, isMedia, bestOfKind, modelFacts, privateGroupOf, keepChatTemp, retryLast, nudgeOf } from "./chats.js";
+import { chat, AUTO_MODEL, CARD_REASON, currentModel, kindOf, isMedia, bestOfKind, modelFacts, privateGroupOf, keepChatTemp, retryLast, nudgeOf, payOf } from "./chats.js";
 import { peerRegion, blockedPeers } from "./s-network.js";
 import { peerShort } from "../dom.js";
 
@@ -105,8 +105,26 @@ function aiBody(x, i, id) {
   bodies.set(x, { k: id + "|" + i, m });
   return m;
 }
-// Under an answer: the model, where it ran, how far that computer is trusted, the time; then what
-// can be done with the answer.
+const nf = (n) => Number(n || 0).toLocaleString("en-US");
+/** A paid answer's cost, for the line under it: "0.00084 USDC · 39 tokens in, 3 out". */
+export function payWords(p) {
+  if (!p) return "";
+  if (p.pending) return "Paid from your payment channel";
+  return `${fmtUsdc(p.usdc)} USDC · ${nf(p.tin)} tokens in, ${nf(p.tout)} out`;
+}
+/** What the cost line says on hover: where it was paid from, at what rate, and why the input is large. */
+export function payTip(p) {
+  if (p.pending) return "The exact cost is worked out in a moment. Wallet › History shows it.";
+  const rate = p.pin != null && p.pout != null ? `, at ${priceWords({ in: p.pin, out: p.pout })}` : "";
+  return `Paid from your payment channel with this peer${rate}. Tokens in are your question and the chat before it, which is sent again with each question.`;
+}
+/** A paid answer's charge: as the answer said, or, while it was still being worked out, from its receipt. */
+function payOfAnswer(m) {
+  if (!m.pay?.pending || !m.receipt) return m.pay || null;
+  return payOf(receiptOf(m.receipt)?.res?.charge) || m.pay;
+}
+// Under an answer: the model, where it ran, how far that computer is trusted, the time, what it cost
+// when it was paid from a channel; then what can be done with the answer.
 function metaRow(x, i, last) {
   const m = x[2]; if (!m || typeof m !== "object") return "";
   const parts = [html`<span class="mname" style="font-size:12px">${displayModelName(m.model)}</span>`];
@@ -114,7 +132,10 @@ function metaRow(x, i, last) {
   if (where) parts.push(html`<span>${where}</span>`);
   if (m.tier) parts.push(trust(tierNum(m.tier)));
   if (known(m.at)) parts.push(html`<span>${m.at}</span>`);
-  const nums = [known(m.tok) && `${m.tok} tokens`, known(m.tps) && `${m.tps} tok/s`, known(m.rtt) && `${m.rtt} ms network`].filter(Boolean).join(" · ");
+  const pay = payOfAnswer(m);
+  if (pay) parts.push(html`<span class="num" title="${payTip(pay)}">${payWords(pay)}</span>`);
+  // A paid answer's tokens are on its cost line, each way.
+  const nums = [known(m.tok) && !(pay && !pay.pending) && `${m.tok} tokens`, known(m.tps) && `${m.tps} tok/s`, known(m.rtt) && `${m.rtt} ms network`].filter(Boolean).join(" · ");
   const hasText = typeof x[1] === "string" && x[1].trim();
   return html`<div class="meta">${parts.map((p, k) => (k ? html`·${p}` : p))}
     ${nums ? tech(html`·<span class="num">${nums}</span>`) : ""}
@@ -221,9 +242,9 @@ UI.screens.chat = () => {
 export function pickPrice(m) {
   const a = marketOf(m);
   if (!a) return marketPending() ? html`<span title="Asking the peers that share it what they ask">price…</span>` : html`<span title="No peer sharing it states a price. Use counts credits.">Free</span>`;
-  const tip = `The lowest price a peer sharing it states: ${priceWords(a.from)}, in USDC for a million tokens. ${NOT_CHARGED}`;
+  const tip = `The lowest price a peer sharing it states. ${NOT_CHARGED}`;
   const n = remoteProviders().filter((p) => p.model_id === m).length;
-  return html`<span class="num" title="${tip}">${n > a.priced ? "Free or " : ""}${priceShort(a.from)}</span>`;
+  return html`<span class="num" title="${tip}">${n > a.priced ? "Free or " : ""}${priceWords(a.from)}</span>`;
 }
 UI.pops.picker = () => {
   const q = (S.pickq || "").toLowerCase();
@@ -291,6 +312,12 @@ function receiptOf(nonce) {
 }
 /** For tests: forget the receipts read. */
 export function forgetReceipts() { receipts.clear(); }
+/** "Paid" in an answer's numbers: the charge and the rate. */
+function paidRows(p) {
+  if (!p) return "";
+  if (p.pending) return html`<dt>Paid</dt><dd class="dim">Being worked out</dd>`;
+  return html`<dt>Paid</dt><dd class="num">${fmtUsdc(p.usdc)} USDC${p.pin != null && p.pout != null ? html` <span class="dim sm">at ${priceWords({ in: p.pin, out: p.pout })}</span>` : ""}</dd>`;
+}
 function receiptMarkup(m, here) {
   if (here) return html`<div class="sm sub">None: a model on this device answered, so there was nothing to sign for.</div>`;
   if (!m.receipt) return html`<div class="sm sub">${m.provider ? "No receipt was asked for this answer." : "This answer doesn't carry a receipt number."}</div>`;
@@ -300,7 +327,8 @@ function receiptMarkup(m, here) {
   if (r.err) return html`<div class="sm sub">The receipt couldn't be read: ${r.err}</div>`;
   if (res === null) return html`<div class="sm sub">${moreLine("chat.answer.receipt-gone", "The local API no longer has this receipt.", "It keeps the receipts of the latest 256 answers, and forgets them when it restarts.", "receipts the local API keeps")}</div>${S.adv ? html`<dl class="kv">${nonce}</dl>` : ""}`;
   const state = { pending: "Being settled. This device and the peer that answered both sign it just after the answer.", co_signed: "Both signatures check out: this device's and the answering peer's.", not_co_signed: `Not co-signed${res.reason ? `: ${res.reason}` : ""}. Nothing was counted for it.`, paid: "Settled through a payment channel at the peer's price." }[res.state] || res.state;
-  return html`<div class="sm">${state}</div><dl class="kv"><dt>Tokens</dt><dd class="num">${res.tokens}</dd>${res.credits != null ? html`<dt>Credits counted</dt><dd class="num">${res.credits.toLocaleString("en-US")}</dd>` : ""}<dt>With</dt><dd class="mono" title="${res.provider}">${peerShort(res.provider)}</dd>${nonce}</dl>${moreNote("chat.answer.receipt-note", "Both sides sign each receipt. It is what credits and reputation are built from.", { label: "About receipts", name: "receipts" })}`;
+  const charge = payOf(res.charge);
+  return html`<div class="sm">${state}</div><dl class="kv">${charge ? html`<dt>Paid</dt><dd class="num">${fmtUsdc(charge.usdc)} USDC</dd><dt>Tokens</dt><dd class="num">${nf(charge.tin)} in, ${nf(charge.tout)} out</dd>` : html`<dt>Tokens</dt><dd class="num">${res.tokens}</dd>`}${res.credits != null ? html`<dt>Credits counted</dt><dd class="num">${res.credits.toLocaleString("en-US")}</dd>` : ""}<dt>With</dt><dd class="mono" title="${res.provider}">${peerShort(res.provider)}</dd>${nonce}</dl>${moreNote("chat.answer.receipt-note", "Both sides sign each receipt. It is what credits and reputation are built from.", { label: "About receipts", name: "receipts" })}`;
 }
 // "Don't use this computer again": blocks the computer that answered, as Network › Peers does
 // (block_peer, after the same question). Not offered for an answer from this computer or one that
@@ -317,6 +345,7 @@ UI.drawers.answer = (i) => {
   if (!Array.isArray(x) || x[0] !== "ai") return null;
   const m = x[2] && typeof x[2] === "object" ? x[2] : {};
   const n = m.tier ? tierNum(m.tier) : null, where = whereText(m.where), name = displayModelName(m.model || "");
+  const paid = payOfAnswer(m);
   const steps = [["Says it runs " + name, "The provider's own claim."], ["Agrees with other peers", "Your gateway re-asked some questions elsewhere and the answers matched."], ["Passed a model check", "A fingerprint test only this model answers correctly. The app does not run it yet."], ["Hardware attested", "The chip signs a statement of what it ran. Not reachable yet."]];
   const claim = n != null
     ? html`<div class="row">${trust(n)}<span class="sub sm grow">${TRUST[n][1]}</span></div>
@@ -349,7 +378,7 @@ UI.drawers.answer = (i) => {
     <div class="col tight"><h4>Who could read it</h4>${readers}</div>
     <div class="col tight"><h4>Is it the model it claims?</h4><div class="panel pad col">${claim}</div></div>
     <div class="col tight"><h4>How it got here</h4>${route}${m.avoided ? html`<div class="sm sub">Asked on a different peer than the answer before (<span class="mono" title="${m.avoided}">${peerShort(m.avoided)}</span>).</div>` : ""}</div>
-    <div class="col tight"><h4>Numbers</h4><dl class="kv"><dt>Model</dt><dd class="mname">${name}</dd>${where ? html`<dt>Answered</dt><dd>${where}</dd>` : ""}${m.provider ? html`<dt>Peer</dt><dd>${who}</dd>` : ""}${known(m.at) ? html`<dt>Time</dt><dd>${m.at}</dd>` : ""}<dt>Tokens</dt><dd class="num">${known(m.tok) ? m.tok : "—"}${m.claimed != null && known(m.tok) ? ` (provider claimed ${m.claimed})` : ""}</dd><dt>Speed</dt><dd class="num">${known(m.tps) ? `${m.tps} tokens a second` : "—"}</dd>${Number.isFinite(m.mtps) ? html`<dt>Received at</dt><dd class="num">${m.mtps} tokens a second</dd>` : ""}<dt>Network round trip</dt><dd class="num">${known(m.rtt) ? `${m.rtt} ms` : "—"}</dd></dl>
+    <div class="col tight"><h4>Numbers</h4><dl class="kv"><dt>Model</dt><dd class="mname">${name}</dd>${where ? html`<dt>Answered</dt><dd>${where}</dd>` : ""}${m.provider ? html`<dt>Peer</dt><dd>${who}</dd>` : ""}${known(m.at) ? html`<dt>Time</dt><dd>${m.at}</dd>` : ""}${paidRows(paid)}<dt>Tokens</dt><dd class="num">${paid?.tin != null ? `${nf(paid.tin)} in, ${nf(paid.tout)} out` : known(m.tok) ? m.tok : "—"}${m.claimed != null && known(m.tok) ? ` (provider claimed ${m.claimed})` : ""}</dd><dt>Speed</dt><dd class="num">${known(m.tps) ? `${m.tps} tokens a second` : "—"}</dd>${Number.isFinite(m.mtps) ? html`<dt>Received at</dt><dd class="num">${m.mtps} tokens a second</dd>` : ""}<dt>Network round trip</dt><dd class="num">${known(m.rtt) ? `${m.rtt} ms` : "—"}</dd></dl>
       ${planned(html`<dl class="kv"><dt>First word</dt><dd class="num">0.6 s</dd></dl>`, "How long the first word took isn't kept with an answer yet. Example shown.")}</div>
     <div class="col tight"><h4>Receipt</h4>${receiptMarkup(m, here)}</div>`,
     f: html`${blockButton(m, here)}<span class="grow"></span><button class="btn sm gh" data-act="openLink" data-arg="report">Report a problem</button>` };

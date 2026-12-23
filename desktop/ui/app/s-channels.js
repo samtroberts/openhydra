@@ -16,8 +16,8 @@ import { state } from "../state.js";
 import { privateDeployment } from "./live.js";
 import { peerShort } from "../dom.js";
 import { S, UI, defaults, render, toast, failToast, confirmAsk, isCancelled } from "./core.js";
-import { ic, pill, fld, inp, sel, note, empty, copyIc, segAct, swAct, setrow, plural } from "./kit.js";
-import { fmtUsdc, parseUsdc } from "./prices.js";
+import { ic, pill, fld, inp, sel, note, empty, copyIc, segAct, swAct, setrow, plural, moreLine } from "./kit.js";
+import { fmtUsdc, parseUsdc, priceWords, tokensFor, aboutTokens } from "./prices.js";
 
 defaults({ chForm: {}, chOpenForm: { provider: "", amount: "" } });
 
@@ -26,10 +26,23 @@ let settings = null, wallet = null, mine = null, theirs = [], offers = [], loade
 // Reads run one after another, each after the ones asked for before it: a read asked for after a
 // change (an open, a save) never answers with what an earlier read found.
 let chain = Promise.resolve(), queued = 0;
+// Which parts are being read now (each panel says it is updating while its own part is).
+const reading = { wallet: false, paying: false, paid: false, prices: false };
 const running = (role) => !!state?.[role]?.status?.running;
+// The gateway's price check (model_prices): it answers `refreshing` while it asks providers, and
+// for a while after it starts with channels on, until it has heard from one. Until then the tab says
+// it is looking, not that no provider takes channels (devnet test 23 Dec, A2), and asks again.
+let pricesRead = false, pricesRefreshing = false, priceTimer = null, priceTries = 0;
+const PRICE_AGAIN_MS = 3000, MAX_PRICE_TRIES = 60;
+// Channels being closed (seller → "checking" while the chain is read for the question's words,
+// then "closing"): the row's buttons are off meanwhile.
+const closing = {};
+/** The rent an open locks, in lamports, when the wallet read didn't say: today's figure on devnet and
+ * mainnet for the 256-byte channel account (988,800) and its 165-byte token account (754,475). */
+export const OPEN_RENT_LAMPORTS = 1_743_275;
 
-/** Read everything the tab shows (each part on its own: one failing doesn't hide the rest), after
- * any read already asked for. */
+/** Read everything the tab shows (each part on its own, shown as it lands: one failing or slow part
+ * doesn't hide or hold up the rest), after any read already asked for. */
 export function load() {
   queued++;
   const done = chain.then(read).finally(() => { queued--; loadedAt = Date.now(); render(); });
@@ -41,18 +54,36 @@ async function read() {
     settings = await call("channel_settings");
     loadErr = "";
     const on = settings?.enabled;
-    const [w, m, t, p] = await Promise.allSettled([
-      on ? call("channel_wallet") : null,
-      on ? call("payment_channels") : null,
-      call("seller_channels"),
-      on ? call("model_prices") : null,
+    const part = (name, ask, take) => {
+      reading[name] = true;
+      return Promise.resolve(ask).then((v) => take(v, null), (e) => take(null, e)).finally(() => { reading[name] = false; render(); });
+    };
+    await Promise.all([
+      part("wallet", on ? call("channel_wallet") : null, (v, e) => { wallet = e ? { error: String(e) } : v; }),
+      part("paying", on ? call("payment_channels") : null, (v, e) => { mine = e ? null : v?.channels ?? null; }),
+      part("paid", call("seller_channels"), (v, e) => { theirs = e ? [] : v || []; }),
+      part("prices", on ? call("model_prices") : null, (v, e) => notePrices(e ? null : v, !on)),
     ]);
-    wallet = w.status === "fulfilled" ? w.value : { error: String(w.reason) };
-    mine = m.status === "fulfilled" ? m.value?.channels ?? null : null;
-    theirs = t.status === "fulfilled" ? t.value || [] : [];
-    offers = channelOffers(p.status === "fulfilled" ? p.value : null);
   } catch (e) { loadErr = String(e); }
 }
+/** Take a price list; while the gateway says it is still asking, ask again in a few seconds (a
+ * bounded number of times). `off`: channels are off, so there is nothing to wait for. */
+function notePrices(v, off = false) {
+  offers = channelOffers(v);
+  pricesRead = true;
+  pricesRefreshing = !off && !!v?.refreshing && priceTries < MAX_PRICE_TRIES;
+  if (!pricesRefreshing || priceTimer) return;
+  priceTries++;
+  priceTimer = setTimeout(() => {
+    priceTimer = null;
+    if (!settings?.enabled) { pricesRefreshing = false; render(); return; }
+    call("model_prices").then((p) => notePrices(p), () => { pricesRefreshing = false; }).finally(render);
+  }, PRICE_AGAIN_MS);
+}
+/** Whether the tab is still waiting for the first word on which providers take channels. */
+export const lookingForProviders = () => !!settings?.enabled && running("gateway") && (!pricesRead || pricesRefreshing) && !offers.length;
+/** Test hook: forget the price check's state. */
+export function resetChannelPrices() { pricesRead = false; pricesRefreshing = false; priceTries = 0; if (priceTimer) { clearTimeout(priceTimer); priceTimer = null; } }
 /** The channel settings as last read (read once here if the tab never was), for Settings' privacy
  * table and the question before leaving the public network; the state's copy until then. */
 let lightBusy = false;
@@ -103,18 +134,37 @@ function keyCardsLine() {
 /** Refresh when the tab is drawn and what it shows is over 20 seconds old. */
 function freshen() { if (!queued && Date.now() - loadedAt > 20000) load(); }
 
-/** The providers whose quotes offer channels: provider → { models, min, network }. */
+/** The providers whose quotes offer channels: provider → { models, min, network, prices }, with
+ * `prices` the model → { in, out } each asks (micro-USDC for a million tokens). */
 export function channelOffers(prices) {
   const out = {};
   for (const [model, entry] of Object.entries(prices?.models || {})) {
     for (const o of entry.offers || []) {
       if (!o.channels) continue;
-      const k = (out[o.provider] ||= { provider: o.provider, models: [], min: Number(o.channels.min_deposit || 0), network: o.channels.network });
+      const k = (out[o.provider] ||= { provider: o.provider, models: [], min: Number(o.channels.min_deposit || 0), network: o.channels.network, prices: {} });
       k.models.push(model);
+      k.prices[model] = { in: Number(o.input_micros) || 0, out: Number(o.output_micros) || 0 };
     }
   }
   return Object.values(out);
 }
+/** "about 0.0017 SOL": what an open locks in rent, from the wallet read (the chain's own figure) or today's. */
+export const rentWords = () => "about " + sol(Number(wallet?.open_rent_lamports) || OPEN_RENT_LAMPORTS);
+/**
+ * The close question's first sentence, from what the chain says the provider has claimed (`claimed`,
+ * null when it couldn't be read) against what is spent: it has claimed, or will claim as it closes.
+ */
+export function closeWords(c) {
+  const spent = Number(c?.spent) || 0, claimed = c?.claimed == null ? null : Number(c.claimed) || 0;
+  let first;
+  if (!spent) first = "Nothing has been spent from it.";
+  else if (claimed == null) first = `The provider claims what you've spent (${usdc(spent)}), if it hasn't already.`;
+  else if (claimed >= spent) first = `The provider has already claimed what you've spent (${usdc(spent)}).`;
+  else if (claimed > 0) first = `The provider has claimed ${usdc(claimed)} of what you've spent (${usdc(spent)}), and will claim the rest as the channel closes.`;
+  else first = `The provider will claim what you've spent (${usdc(spent)}) as the channel closes.`;
+  return `${first} ${usdc(c?.remaining)} comes back to your wallet. You can open a new channel any time.`;
+}
+const updating = (part) => (reading[part] ? html`<span class="row tight sm sub nw" role="status"><span class="spin"></span>Updating…</span>` : "");
 
 const usdc = (micros) => (micros == null ? "—" : fmtUsdc(micros) + " USDC");
 const sol = (lamports) => (lamports == null ? "—" : (lamports / 1e9).toFixed(4) + " SOL");
@@ -142,7 +192,7 @@ function setUp() {
 function walletPanel() {
   const w = wallet;
   const restart = (!running("gateway") ? note("warn", "warn", "The local API isn't running: start it to see and use your channels.") : "");
-  return html`<div class="panel pad col"><div class="row"><h3>Wallet</h3>${netPill(settings.network)}<span class="grow"></span>
+  return html`<div class="panel pad col"><div class="row"><h3>Wallet</h3>${netPill(settings.network)}<span class="grow"></span>${updating("wallet")}
     <button class="btn sm out" data-act="chRefresh" ${queued ? html`disabled` : ""}>${ic("refresh")}Refresh</button><button class="btn sm out" data-act="modal" data-arg="chset">${ic("gear")}Settings</button></div>
     ${w?.address ? html`<dl class="kv"><dt>Address</dt><dd><span class="mono">${w.address}</span> ${copyIc(w.address)}</dd><dt>USDC</dt><dd class="num">${usdc(w.usdc_micros)}</dd><dt>SOL</dt><dd class="num">${sol(w.lamports)} <span class="sm dim">for network fees</span></dd></dl>` : ""}
     ${w?.error ? note("warn", "warn", `The wallet couldn't be read from the network: ${w.error}`) : ""}${restart}</div>`;
@@ -151,11 +201,17 @@ function walletPanel() {
 function paying() {
   const rows = mine || [];
   const offer = offers.length ? html`<button class="btn sm pri" data-act="modal" data-arg="chopen" ${running("gateway") ? "" : html`disabled`}>${ic("plus")}Open a channel</button>` : "";
-  return html`<div class="panel"><div class="phd"><h3>Paying</h3><span class="sm sub">Channels this device pays from</span><span class="grow"></span>${offer}</div>
-    ${rows.length ? html`<div class="tw"><table><thead><tr><th>Provider</th><th class="n">Put in</th><th class="n">Spent</th><th class="n">Left</th><th class="n" title="Signed for, but not yet confirmed by the provider">Not yet confirmed</th><th></th></tr></thead><tbody>${rows.map((c) => html`<tr>
+  const none = lookingForProviders()
+    ? html`<div class="empty" aria-busy="true"><span class="ei"><span class="spin"></span></span><b>Looking for providers</b><p>Asking the peers this device knows of whether they take payment through channels. It can take a minute after the local API starts.</p></div>`
+    : empty("wallet", "No channels yet", offers.length ? `${plural(offers.length, "provider")} you know of take${offers.length === 1 ? "s" : ""} payment through channels. Open one to use their priced models.` : "No provider you know of takes payment through channels yet. Their priced models aren't offered to you until you have a channel with them.");
+  return html`<div class="panel"><div class="phd"><h3>Paying</h3><span class="sm sub">Channels this device pays from</span><span class="grow"></span>${rows.length ? updating("paying") : ""}${offer}</div>
+    ${rows.length ? html`<div class="tw"><table><thead><tr><th>Provider</th><th class="n">Put in</th><th class="n">Spent</th><th class="n">Left</th><th class="n" title="Signed for, but not yet confirmed by the provider">Not yet confirmed</th><th></th></tr></thead><tbody>${rows.map((c) => {
+      const busy = closing[c.seller], off = busy ? html`disabled` : "";
+      return html`<tr ${busy ? html`aria-busy="true"` : ""}>
       <td><span class="mono" title="${c.seller}">${peerShort(c.seller)}</span> ${copyIc(c.seller)}</td><td class="n">${usdc(c.deposit)}</td><td class="n">${usdc(c.spent)}</td><td class="n">${usdc(c.remaining)}</td><td class="n">${c.atRisk ? usdc(c.atRisk) : "—"}</td>
-      <td class="n"><button class="btn sm out" data-act="modal" data-arg="${"chopen|" + c.seller}">Top up</button> <button class="btn sm gh" data-act="chClose" data-arg="${c.seller}">Close</button></td></tr>`)}</tbody></table></div>`
-    : empty("wallet", "No channels yet", offers.length ? `${plural(offers.length, "provider")} you know of take${offers.length === 1 ? "s" : ""} payment through channels. Open one to use their priced models.` : "No provider you know of takes payment through channels yet. Their priced models aren't offered to you until you have a channel with them.")}</div>`;
+      <td class="n nw"><button class="btn sm out" data-act="modal" data-arg="${"chopen|" + c.seller}" ${off}>Top up</button> <button class="btn sm gh" data-act="chClose" data-arg="${c.seller}" ${off}>${busy === "closing" ? html`<span class="spin"></span>Closing…` : busy ? "Checking…" : "Close"}</button></td></tr>`;
+    })}</tbody></table></div>`
+    : none}</div>`;
 }
 
 function beingPaid() {
@@ -189,7 +245,7 @@ UI.modals.chset = () => {
       ${fld("Wallet keypair file", inp("chForm.wallet", "/Users/you/.config/solana/id.json", { filter: true }), html`The file <span class="mono">solana-keygen new</span> writes. It stays on this device.`)}
       <details><summary class="sm">Being paid</summary><div class="col" style="margin-top:8px">
         ${fld("Pay out to", inp("chForm.pay_to", "This wallet", { filter: true }), "Another Solana address of yours, or leave it empty.")}
-        <div class="g3">${fld("Smallest deposit (USDC)", inp("chForm.min_deposit", "1.00", { filter: true }), "Each channel holds about 0.0047 SOL of yours until it closes.")}${fld("Claim at (USDC)", inp("chForm.claim_at", "0.10", { filter: true }), "Claims cost network fees.")}${fld("Grace period (hours)", inp("chForm.grace_h", "24", { filter: true }), "Your time to claim when someone leaves without you.")}</div></div></details>
+        <div class="g3">${fld("Smallest deposit (USDC)", inp("chForm.min_deposit", "1.00", { filter: true }), `You pay each channel's rent, ${rentWords()}. It comes back when the channel closes.`)}${fld("Claim at (USDC)", inp("chForm.claim_at", "0.10", { filter: true }), "Claims cost network fees.")}${fld("Grace period (hours)", inp("chForm.grace_h", "24", { filter: true }), "Your time to claim when someone leaves without you.")}</div></div></details>
       ${f.err ? note("warn", "warn", f.err) : ""}</div>`,
     f: html`<button class="btn sm gh" data-act="close">Cancel</button>${was ? html`<button class="btn sm out" data-act="chSave" data-arg="off" ${setBusy ? html`disabled` : ""}>Switch off</button>` : ""}<span class="grow"></span><button class="btn sm pri" data-act="chSave" ${setBusy ? html`disabled` : ""}>Save and restart</button>`,
   };
@@ -213,6 +269,21 @@ async function restartRoles() {
 }
 
 // ── opening, topping up ──
+/** A provider's rate for each of its priced models, one line each (a few at most). */
+function rateLines(o) {
+  const ms = o.models.slice(0, 4);
+  return html`${ms.map((m, k) => html`${k ? html`<br>` : ""}<span class="mname">${m}</span>: ${o.prices?.[m] ? priceWords(o.prices[m]) : "priced"}`)}${o.models.length > ms.length ? html`<br>and ${plural(o.models.length - ms.length, "more model")}` : ""}`;
+}
+/** "5.00 USDC buys about 250,000 tokens at this rate (an estimate)": at the dearest rate among the
+ * provider's models; "" when there is no rate to go by. */
+export function openEstimate(o, micros) {
+  const rates = Object.values(o?.prices || {});
+  if (!rates.length || !(micros > 0)) return "";
+  const dearestRate = rates.reduce((a, b) => (Math.max(b.in, b.out) > Math.max(a.in, a.out) ? b : a));
+  const n = tokensFor(micros, dearestRate);
+  if (n == null) return "";
+  return `${usdc(micros)} buys ${aboutTokens(n)} tokens${rates.length > 1 ? " at its dearest rate" : " at this rate"}. An estimate.`;
+}
 let openRef = null, openBusy = false;
 UI.modals.chopen = (seller) => {
   if (S.modal && S.modal !== openRef) {
@@ -222,19 +293,21 @@ UI.modals.chopen = (seller) => {
   const f = S.chOpenForm, topUp = (mine || []).some((c) => c.seller === f.provider);
   const o = offers.find((x) => x.provider === f.provider), min = topUp ? 0 : o?.min || 0;
   const choices = offers.map((x) => [x.provider, `${peerShort(x.provider)} · ${x.models.slice(0, 3).join(", ")}${x.models.length > 3 ? "…" : ""}`]);
+  const est = openEstimate(o, parseUsdc(f.amount) || min || 5_000_000);
   return {
     t: topUp ? "Top up a channel" : "Open a payment channel", label: "Open a payment channel",
     b: html`<div class="col">
-      ${fld("Provider", seller ? html`<span class="mono">${seller}</span>` : sel("chOpenForm.provider", choices, { label: "Provider" }), o ? `Its priced models: ${o.models.join(", ")}` : "")}
+      ${fld("Provider", seller ? html`<span class="mono">${seller}</span>` : sel("chOpenForm.provider", choices, { label: "Provider" }), o ? rateLines(o) : "")}
       ${fld("Amount (USDC)", inp("chOpenForm.amount", min ? fmtUsdc(min) : "5.00", { filter: true, autofocus: true, enter: "chOpen" }), min ? `It opens channels with at least ${usdc(min)}.` : "Added to what the channel holds.")}
-      <span class="sm sub">From your wallet${wallet?.usdc_micros != null ? html` (${usdc(wallet.usdc_micros)})` : ""}. It is spent only on this provider's answers; what's left comes back when the channel closes. The provider pays the network fee.</span>
+      ${est ? html`<span class="sm">${moreLine("channels.open.estimate", est, "An estimate, counting every token at the dearer of the two rates. Each question also sends the chat before it, which counts as input again, so a long chat uses tokens faster.", "the estimate")}</span>` : ""}
+      <span class="sm sub">From your wallet${wallet?.usdc_micros != null ? html` (${usdc(wallet.usdc_micros)})` : ""}. It is spent only on this provider's answers; what's left comes back when the channel closes. The provider pays the network fee and the channel's rent (${rentWords()}), which it gets back when the channel closes.</span>
       ${f.err ? note("warn", "warn", f.err) : ""}</div>`,
     f: html`<button class="btn sm gh" data-act="close">Cancel</button><span class="grow"></span><button class="btn sm pri" data-act="chOpen" ${openBusy ? html`disabled` : ""}>${openBusy ? "Waiting for the network…" : topUp ? "Top up" : "Open the channel"}</button>`,
   };
 };
 
 Object.assign(UI.acts, {
-  chRefresh: () => { loadedAt = 0; load(); return false; },
+  chRefresh: () => { loadedAt = 0; priceTries = 0; load(); return false; },
   chFormToggle: () => { S.chForm.enabled = !S.chForm.enabled; },
   chFormNet: (v) => { S.chForm.network = v === "mainnet" ? "mainnet" : "devnet"; if (v === "mainnet" && /devnet/.test(S.chForm.rpc)) S.chForm.rpc = "https://api.mainnet-beta.solana.com"; if (v === "devnet" && /mainnet/.test(S.chForm.rpc)) S.chForm.rpc = "https://api.devnet.solana.com"; },
   chSave: async (arg) => {
@@ -254,7 +327,8 @@ Object.assign(UI.acts, {
       await restartRoles();
       toast(next.enabled ? "Payment channels are on" : "Payment channels are off");
     } catch (e) { if (!isCancelled(e)) f.err = String(e); }
-    finally { setBusy = false; loadedAt = 0; load(); }
+    // The price check starts over: the gateway restarted, and asks the providers it knows of at once.
+    finally { setBusy = false; loadedAt = 0; resetChannelPrices(); load(); }
   },
   chOpen: async () => {
     if (openBusy) return false;
@@ -270,12 +344,18 @@ Object.assign(UI.acts, {
     finally { openBusy = false; loadedAt = 0; load(); }
   },
   chClose: async (seller) => {
-    const c = (mine || []).find((x) => x.seller === seller);
-    if (!c) return false;
-    const yes = await confirmAsk({ title: "Close this channel?", body: `The provider claims what you've spent (${usdc(c.spent)}) and ${usdc(c.remaining)} comes back to your wallet. You can open a new channel any time.`, yes: "Close the channel" });
+    let c = (mine || []).find((x) => x.seller === seller);
+    if (!c || closing[seller]) return false;
+    // What the provider has claimed is read from the chain now, so the question says what is so.
+    closing[seller] = "checking"; render();
+    try { c = (await call("payment_channels", { claimed: true }))?.channels?.find((x) => x.seller === seller) || c; } catch { /* the row as last read */ }
+    delete closing[seller]; render();
+    const yes = await confirmAsk({ title: "Close this channel?", body: closeWords(c), yes: "Close the channel" });
     if (!yes) return false;
+    closing[seller] = "closing"; render();
     try { await call("close_payment_channel", { provider: seller }); toast("Closed: the rest is back in your wallet"); }
     catch (e) { failToast("Couldn't close the channel", e); }
-    finally { loadedAt = 0; load(); }
+    // The row stays marked until the list is read again, so it doesn't come back for a moment.
+    finally { loadedAt = 0; await load(); delete closing[seller]; render(); }
   },
 });

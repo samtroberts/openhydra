@@ -136,8 +136,9 @@ test("1: the model picker shows each model's size and price, on one line that ca
   str(UI.pops.picker()); await wait(50);
   const out = plain(str(UI.pops.picker()));
   const row = (m) => out.slice(out.indexOf(`data-arg="${m}"`), out.indexOf("</button>", out.indexOf(`data-arg="${m}"`)));
-  assert.match(row("qwen2.5:7b"), /class="xs dim pksub">[\s\S]*<span title="The size the model's name states">7B<\/span>[\s\S]*\$0\.15 \/ \$0\.60/);
-  assert.match(row("tinyllama:latest"), /Free or \$0\.02 \/ \$0\.04/, "one of its two computers asks nothing");
+  assert.match(row("qwen2.5:7b"), /class="xs dim pksub">[\s\S]*<span title="The size the model's name states">7B<\/span>[\s\S]*0\.15 in \/ 0\.60 out USDC per 1M tokens/);
+  assert.match(row("tinyllama:latest"), /Free or 0\.02 in \/ 0\.04 out USDC per 1M tokens/, "one of its two computers asks nothing");
+  assert.doesNotMatch(row("qwen2.5:7b"), /\$/, "USDC, not dollars (devnet test A5)");
   assert.match(row("llama3:latest"), />Free</);
   assert.match(out, /style="gap:0;min-width:0"/);
 });

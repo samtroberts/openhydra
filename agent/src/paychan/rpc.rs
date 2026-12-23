@@ -190,6 +190,12 @@ impl<P: Post> Rpc<P> {
     pub fn rent_for(&self, len: usize) -> Result<u64, String> {
         self.call("getMinimumBalanceForRentExemption", json!([len]))?.as_u64().ok_or_else(|| "getMinimumBalanceForRentExemption: no value".into())
     }
+
+    /// The rent a channel's open locks on this node's chain: that of the accounts it creates
+    /// ([`super::svm::OPEN_ACCOUNT_LENS`]), read now.
+    pub fn open_rent(&self) -> Result<u64, String> {
+        super::svm::OPEN_ACCOUNT_LENS.iter().try_fold(0u64, |sum, len| Ok(sum.saturating_add(self.rent_for(*len)?)))
+    }
 }
 
 #[cfg(test)]
@@ -274,6 +280,25 @@ mod tests {
         let rpc = Rpc::new("http://node", &n);
         assert_eq!(rpc.clock().unwrap(), (5_000, 1_796_593_341));
         assert_eq!(n.asked.lock().unwrap()[0]["params"][0], CLOCK_SYSVAR);
+    }
+
+    /// U5: an open's rent is that of the two accounts it creates, read from the chain; the figure to
+    /// fall back on is what devnet and mainnet charged for them on 23 Dec (the 7 Dec test chain's
+    /// 0.0047 SOL was an older rate).
+    #[test]
+    fn an_opens_rent_is_read_for_the_accounts_it_creates() {
+        use super::super::svm::{OPEN_ACCOUNT_LENS, OPEN_RENT_FALLBACK_LAMPORTS};
+        let n = node(vec![json!({ "result": 988_800u64 }), json!({ "result": 754_475u64 })]);
+        let rpc = Rpc::new("http://node", &n);
+        assert_eq!(rpc.open_rent().unwrap(), 1_743_275);
+        let asked = n.asked.lock().unwrap();
+        assert_eq!((asked[0]["method"].as_str(), asked[0]["params"][0].as_u64(), asked[1]["params"][0].as_u64()), (Some("getMinimumBalanceForRentExemption"), Some(256), Some(165)));
+        drop(asked);
+        // The node gone: an error (the caller falls back), never a made-up figure.
+        assert!(rpc.open_rent().is_err());
+        // The fallback is today's rate: 2,575 lamports a byte, with 128 bytes of account overhead.
+        assert_eq!(OPEN_ACCOUNT_LENS.iter().map(|l| (*l as u64 + 128) * 2_575).sum::<u64>(), OPEN_RENT_FALLBACK_LAMPORTS);
+        assert!((OPEN_RENT_FALLBACK_LAMPORTS as f64 / 1e9 - 0.0017).abs() < 0.0001, "about 0.0017 SOL");
     }
 
     #[test]

@@ -7176,6 +7176,9 @@ fn gateway_floor(setting: &str) -> Option<&'static str> {
 fn error_event(status: u16, err: &serde_json::Value) -> serde_json::Value {
     let kind = err["type"].as_str().unwrap_or("");
     let msg = err["message"].as_str().unwrap_or("the provider stopped with an error");
+    if kind == "payment_required" {
+        return serde_json::json!({ "kind": "error", "message": payment_words(msg), "code": kind });
+    }
     match err.get("openhydra").filter(|d| d.is_object()) {
         // The gateway's own sentence, in the app's words ("group", never "swarm"; no command hints).
         Some(details) => serde_json::json!({ "kind": "error", "message": app_text::for_app(msg), "code": kind, "details": details }),
@@ -7188,10 +7191,21 @@ fn error_event(status: u16, err: &serde_json::Value) -> serde_json::Value {
 /// Gateway error types whose message is already a sentence for people.
 const PLAIN_GATEWAY_CODES: &[&str] = &["card_provider_unavailable", "provider_unreachable", "relays_busy"];
 
+/// What the app says when a peer refused to answer for want of payment (the gateway's 402,
+/// `payment_required`): where to fix it, then the peer's own reason.
+fn payment_words(msg: &str) -> String {
+    let reason = msg.split_once("payment required: ").map_or(msg, |(_, r)| r).trim();
+    let lead = "The peer that shares this model asks a price for it. Open a payment channel with it, or top up yours, in Wallet › Payment channels.";
+    if reason.is_empty() { lead.to_string() } else { format!("{lead} The peer said: {}", app_text::for_app_remote(reason)) }
+}
+
 fn gateway_error(status: u16, body: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
     let kind = v["error"]["type"].as_str().unwrap_or("");
     let msg = v["error"]["message"].as_str().unwrap_or(body);
+    if kind == "payment_required" {
+        return payment_words(msg);
+    }
     // A card's computer that couldn't serve: the gateway's own sentence, in the app's words.
     if PLAIN_GATEWAY_CODES.contains(&kind) {
         return app_text::for_app(msg);
@@ -10920,11 +10934,16 @@ async fn channel_wallet(state: tauri::State<'_, AppState>) -> Result<Option<serd
         let token = svm::Address::parse(svm::TOKEN_PROGRAM).expect("a constant address");
         let sol = rpc.balance(&me);
         let tokens = rpc.token_account(&svm::associated_token_account(&me, &usdc, &token)).map(|t| t.map_or(0, |t| t.2));
+        // The rent an open locks (paid by the provider; it comes back when the channel closes), as
+        // this network charges it now, or today's figure when it can't be asked (U5).
+        let rent = rpc.open_rent();
         Ok(Some(serde_json::json!({
             "address": me.to_string(),
             "network": c.network,
             "lamports": sol.as_ref().ok(),
             "usdc_micros": tokens.as_ref().ok(),
+            "open_rent_lamports": rent.as_ref().copied().unwrap_or(svm::OPEN_RENT_FALLBACK_LAMPORTS),
+            "open_rent_live": rent.is_ok(),
             "error": sol.err().or(tokens.err()),
         })))
     })
@@ -10959,11 +10978,24 @@ fn gateway_json(port: u16, call: Option<(String, serde_json::Value)>) -> Result<
     }
 }
 
-/// This computer's channels as a buyer (through its gateway): deposit, spent, remaining, at risk.
+/// This computer's channels as a buyer (through its gateway): deposit, spent, remaining, at risk;
+/// with `claimed`, also what each provider has claimed on chain so far (for the close question).
 #[tauri::command]
-async fn payment_channels(state: tauri::State<'_, AppState>) -> Result<Option<serde_json::Value>, String> {
+async fn payment_channels(state: tauri::State<'_, AppState>, claimed: Option<bool>) -> Result<Option<serde_json::Value>, String> {
     let Some((port, _)) = gateway_channels_call(&state, None)? else { return Ok(None) };
-    tauri::async_runtime::spawn_blocking(move || gateway_json(port, None).map(Some)).await.map_err(|e| e.to_string())?
+    let claimed = claimed.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || if claimed { gateway_channels_claimed(port) } else { gateway_json(port, None) }.map(Some)).await.map_err(|e| e.to_string())?
+}
+
+/// The gateway's channel list with what each provider has claimed (`?claimed=1`: a chain read each).
+fn gateway_channels_claimed(port: u16) -> Result<serde_json::Value, String> {
+    use openhydra_agent::HttpClient;
+    let text = gateway_client()?.get(&format!("http://127.0.0.1:{port}/v1/openhydra/channels?claimed=1")).map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    match v.get("error").and_then(|e| e.as_str()) {
+        Some(e) => Err(e.to_string()),
+        None => Ok(v),
+    }
 }
 
 /// Open a channel with `provider` holding `amount` USDC from the wallet, or top up the one there
@@ -13474,6 +13506,24 @@ mod tests {
         let partial: Settings = serde_json::from_str(r#"{"gateway_port": 9999}"#).unwrap();
         assert_eq!(partial.gateway_port, 9999);
         assert!(partial.bootstraps.is_empty());
+    }
+
+    /// A peer that asks a price (the gateway's 402 `payment_required`, U6, devnet test 23 Dec: it was
+    /// a 502 the app showed as "gateway 502 upstream_error: provider: payment required: …"): still an
+    /// error, said as where to fix it, then the peer's own reason.
+    #[test]
+    fn a_payment_refusal_says_where_to_open_a_channel() {
+        // A peer that asks a price (the gateway's 402, U6): where to fix it, then the peer's reason.
+        let refused = r#"{"error":{"message":"provider: payment required: the payment channel with this provider has 40 left; this request may cost up to 4000: top it up","type":"payment_required","code":null}}"#;
+        assert_eq!(
+            gateway_error(402, refused),
+            "The peer that shares this model asks a price for it. Open a payment channel with it, or top up yours, in Wallet › Payment channels. The peer said: the payment channel with this provider has 40 left; this request may cost up to 4000: top it up"
+        );
+        let streamed = serde_json::json!({ "type": "payment_required", "message": "provider: payment required: open a payment channel with this provider to be served its priced models" });
+        let ev = error_event(502, &streamed);
+        assert_eq!((ev["kind"].as_str(), ev["code"].as_str()), (Some("error"), Some("payment_required")), "still an error, with its code");
+        assert!(ev["message"].as_str().unwrap().starts_with("The peer that shares this model asks a price for it."), "{ev}");
+        assert_eq!(payment_words(""), "The peer that shares this model asks a price for it. Open a payment channel with it, or top up yours, in Wallet › Payment channels.");
     }
 
     /// The actual "an update stopped my sharing" guard: a settings.json written by an OLD version

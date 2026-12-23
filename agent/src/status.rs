@@ -54,12 +54,14 @@ pub struct ModelStats {
 
 /// One recent transaction for the desktop's Ledger view (#5). A `served` row is minted
 /// when the provider co-signs a settlement receipt; a `used` row when the consumer finishes
-/// a completion. Bounded ring (newest-first) — not the durable archive.
+/// a completion; a `paid` row when an answer it paid from a payment channel is confirmed.
+/// Bounded ring (newest-first) — not the durable archive.
 #[derive(Debug, Clone, Serialize)]
 pub struct LedgerRow {
     /// Unix ms when the row was recorded.
     pub ts_ms: u64,
-    /// `"served"` (this node served a peer) or `"used"` (this node consumed from a peer).
+    /// `"served"` (this node served a peer), `"used"` (this node consumed from a peer), `"check"`
+    /// (a background check) or `"paid"` (an answer this node paid in USDC from a payment channel).
     pub kind: &'static str,
     pub model: String,
     /// The counterparty's short peer id (the consumer we served / the provider we used).
@@ -68,6 +70,13 @@ pub struct LedgerRow {
     /// Cost-weighted credits earned (`served`) or spent (`used`) on this row, on the same scale as
     /// `credits_earned` / `credits_spent`. `None` when not known (rows from older builds).
     pub credits: Option<u64>,
+    /// A `paid` row's input tokens (`tokens` is its output, as on a `used` row); else `None`.
+    pub input_tokens: Option<u64>,
+    /// A `paid` row's charge, in micro-USDC; else `None`.
+    pub usdc_micros: Option<u64>,
+    /// The chain a `paid` row was paid on (CAIP-2, e.g. Solana devnet's
+    /// `solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1`); `None` on other rows and on older paid rows.
+    pub network: Option<String>,
 }
 
 /// Agent-side transfer counters, shared between the serving role (writer) and the
@@ -167,6 +176,8 @@ pub struct AnswerReceipt {
     /// The credits counted for it (`co_signed` only).
     pub credits: Option<u64>,
     pub at_ms: u64,
+    /// What it cost, for a `paid` one (from the payment channel with the provider).
+    pub charge: Option<crate::serve::PaidCharge>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -382,6 +393,31 @@ impl TransferStats {
                 counterparty: counterparty.to_string(),
                 tokens,
                 credits,
+                input_tokens: None,
+                usdc_micros: None,
+                network: None,
+            });
+            while ring.len() > LEDGER_RING_CAP {
+                ring.pop_back();
+            }
+        }
+    }
+
+    /// Push a `paid` row: an answer of `input` and `output` tokens, paid `usdc_micros` from a payment
+    /// channel with `counterparty` on `network` (no credits are counted for it).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_paid_ledger(&self, now_ms: u64, model: &str, counterparty: &str, input: u64, output: u64, usdc_micros: u64, network: Option<&str>) {
+        if let Ok(mut ring) = self.recent.lock() {
+            ring.push_front(LedgerRow {
+                ts_ms: now_ms,
+                kind: "paid",
+                model: model.to_string(),
+                counterparty: counterparty.to_string(),
+                tokens: output,
+                credits: Some(0),
+                input_tokens: Some(input),
+                usdc_micros: Some(usdc_micros),
+                network: network.map(str::to_string),
             });
             while ring.len() > LEDGER_RING_CAP {
                 ring.pop_back();
@@ -464,12 +500,16 @@ impl TransferStats {
                     kind: match e.kind.as_str() {
                         "served" => "served",
                         "check" => "check",
+                        "paid" => "paid",
                         _ => "used",
                     },
                     model: e.model.clone(),
                     counterparty: e.counterparty.clone(),
                     tokens: e.tokens,
                     credits: e.credits,
+                    input_tokens: e.paid.as_ref().map(|p| p.input_tokens),
+                    usdc_micros: e.paid.as_ref().map(|p| p.usdc_micros),
+                    network: e.paid.as_ref().and_then(|p| p.network.clone()),
                 });
             }
         }
@@ -492,8 +532,18 @@ impl TransferStats {
             tokens,
             credits: None,
             at_ms,
+            charge: None,
         });
         ring.truncate(ANSWER_RECEIPTS_CAP);
+    }
+
+    /// What the answer under `nonce` cost, when it was paid from a payment channel.
+    pub fn charge_answer_receipt(&self, nonce: &[u8; 16], charge: &crate::serve::PaidCharge) {
+        let nonce = hex::encode(nonce);
+        let mut ring = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = ring.iter_mut().find(|a| a.nonce == nonce) {
+            a.charge = Some(charge.clone());
+        }
     }
 
     /// What became of the receipt asked for under `nonce`: only an answer noted with
@@ -1321,6 +1371,42 @@ mod tests {
         assert_eq!(s.snapshot().recent.len(), LEDGER_RING_CAP);
     }
 
+    /// U2: a paid answer is a `paid` row in the History with its USDC and both token counts, kept
+    /// across a restart; its receipt (the app's "About this answer") carries the charge.
+    #[test]
+    fn a_paid_answer_is_a_paid_row_with_its_usdc_and_its_receipt_carries_the_charge() {
+        use openhydra_protocol::store::{LedgerEntry, LedgerPaid};
+        let s = TransferStats::default();
+        s.record_paid_ledger(50, "qwen2.5:0.5b", "peer", 39, 3, 840, Some("solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"));
+        let row = serde_json::to_value(&s.snapshot().recent[0]).unwrap();
+        assert_eq!(row["kind"], "paid");
+        assert_eq!(row["network"], "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", "D7: the network it was paid on");
+        assert_eq!((row["tokens"].as_u64(), row["input_tokens"].as_u64(), row["usdc_micros"].as_u64(), row["credits"].as_u64()), (Some(3), Some(39), Some(840), Some(0)));
+        // A credit row says nothing of USDC.
+        s.record_ledger(60, "used", "m", "p", 5, Some(12));
+        let row = serde_json::to_value(&s.snapshot().recent[0]).unwrap();
+        assert!(row["usdc_micros"].is_null() && row["input_tokens"].is_null() && row["network"].is_null());
+        // From the store after a restart.
+        let r = TransferStats::default();
+        r.rehydrate_ledger(&[LedgerEntry { ts_ms: 50, kind: "paid".into(), model: "m".into(), counterparty: "p".into(), tokens: 3, credits: Some(0), paid: Some(LedgerPaid { input_tokens: 39, usdc_micros: 840, network: Some("solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1".into()) }) }], 0, 3, 0);
+        let row = &r.snapshot().recent[0];
+        assert_eq!((row.kind, row.input_tokens, row.usdc_micros), ("paid", Some(39), Some(840)));
+        assert_eq!(row.network.as_deref(), Some("solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"));
+        // An older paid row, written before the network was recorded: none, the rest as before.
+        r.rehydrate_ledger(&[LedgerEntry { ts_ms: 50, kind: "paid".into(), model: "m".into(), counterparty: "p".into(), tokens: 3, credits: Some(0), paid: Some(LedgerPaid { input_tokens: 39, usdc_micros: 840, network: None }) }], 0, 3, 0);
+        let row = &r.snapshot().recent[0];
+        assert_eq!((row.usdc_micros, row.network.as_deref()), (Some(840), None));
+        // The receipt.
+        let nonce = [7u8; 16];
+        s.note_answer_receipt(&nonce, "P", "m", 3, 1);
+        assert_eq!(s.answer_receipt(&hex::encode(nonce)).unwrap().charge, None);
+        let charge = crate::serve::PaidCharge { input_tokens: 39, output_tokens: 3, charge_micros: 840, in_per_mtok_micros: 20_000_000, out_per_mtok_micros: 20_000_000, provider: "P".into(), channel: "C".into() };
+        s.charge_answer_receipt(&nonce, &charge);
+        s.settle_answer_receipt(&nonce, "paid", None, 3, None);
+        let got = serde_json::to_value(s.answer_receipt(&hex::encode(nonce)).unwrap()).unwrap();
+        assert_eq!((got["state"].as_str(), got["charge"]["charge_micros"].as_u64(), got["charge"]["input_tokens"].as_u64()), (Some("paid"), Some(840), Some(39)));
+    }
+
     #[test]
     fn rehydrate_ledger_restores_ring_newest_first_and_totals() {
         use openhydra_protocol::store::LedgerEntry;
@@ -1328,9 +1414,9 @@ mod tests {
         // Store returns rows NEWEST-FIRST; rehydrate must preserve that in the ring and set the
         // lifetime totals — the whole point of surviving a restart.
         let rows = vec![
-            LedgerEntry { ts_ms: 30, kind: "served".into(), model: "m2".into(), counterparty: "peerC".into(), tokens: 7, credits: None },
-            LedgerEntry { ts_ms: 20, kind: "served".into(), model: "m2".into(), counterparty: "peerB".into(), tokens: 30, credits: None },
-            LedgerEntry { ts_ms: 10, kind: "used".into(), model: "m1".into(), counterparty: "peerA".into(), tokens: 5, credits: None },
+            LedgerEntry { ts_ms: 30, kind: "served".into(), model: "m2".into(), counterparty: "peerC".into(), tokens: 7, credits: None, paid: None },
+            LedgerEntry { ts_ms: 20, kind: "served".into(), model: "m2".into(), counterparty: "peerB".into(), tokens: 30, credits: None, paid: None },
+            LedgerEntry { ts_ms: 10, kind: "used".into(), model: "m1".into(), counterparty: "peerA".into(), tokens: 5, credits: None, paid: None },
         ];
         s.rehydrate_ledger(&rows, 37, 5, 2);
         let v = s.snapshot();

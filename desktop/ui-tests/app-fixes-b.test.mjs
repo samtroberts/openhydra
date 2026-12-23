@@ -137,19 +137,19 @@ test("B4: a priced row shows the price short, spelled out on hover, in a table t
   S.priceForm.in = "0.20"; S.priceForm.out = "0.60";
   await UI.acts.priceSave(MODEL);
   const page = share("models");
-  assert.match(page, /\$0\.20 \/ \$0\.60/);
-  assert.doesNotMatch(page, />\$0\.20 in · \$0\.60 out</, "the long form isn't in the row");
-  assert.match(page, /title="\$0\.20 in · \$0\.60 out\./);
+  assert.match(page, />0\.20 in \/ 0\.60 out</);
+  assert.doesNotMatch(page, />0\.20 in \/ 0\.60 out USDC per 1M tokens</, "the long form isn't in the row: its heading gives the unit");
+  assert.match(page, /title="0\.20 in \/ 0\.60 out USDC per 1M tokens\./);
   assert.match(page, /class="tw shtab"/);
   assert.match(page, />Everyone</);
 });
 
 test("B8: the price example follows the two boxes", () => {
   let dlg = modal("price", MODEL);
-  assert.match(dlg, /At \$0\.20 and \$0\.60, a 1,000-token question with a 500-token answer comes to \$0\.0005\./);
+  assert.match(dlg, /At 0\.20 in \/ 0\.60 out USDC per 1M tokens, a 1,000-token question with a 500-token answer comes to 0\.0005 USDC\./);
   S.priceForm.in = ""; S.priceForm.out = "";
   dlg = markupString(html`${UI.modals.price(MODEL).b}`);
-  assert.match(dlg, /At \$0\.10 and \$0\.30, .* comes to \$0\.00025\./, "the placeholders when empty");
+  assert.match(dlg, /At 0\.10 in \/ 0\.30 out USDC per 1M tokens, .* comes to 0\.00025 USDC\./, "the placeholders when empty");
   S.priceForm.in = "abc";
   assert.match(markupString(html`${UI.modals.price(MODEL).b}`), /Type a price in each box/);
   assert.match(dlg, /data-filter/, "the boxes repaint as they are typed in (focus is kept by id)");

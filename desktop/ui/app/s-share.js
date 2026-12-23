@@ -25,7 +25,7 @@ import { DAYS, DAY_NAMES, MODES, PRESETS, presetOf, paint as paintWeek, paintRec
 import { engineFitPill, sizeOfModel } from "./fit.js";
 import { warnCardsStop } from "./cardwarn.js";
 import { weightsMarks, weightsMark } from "./weights.js";
-import { NOT_CHARGED, parseUsdc, fmtUsdc, usd, priceWords, priceShort, isFree, ownPrices, ownPriceOf, setOwnPrice, loadOwnPrices } from "./prices.js";
+import { NOT_CHARGED, parseUsdc, fmtUsdc, priceWords, priceShort, PRICE_UNIT, isFree, ownPrices, ownPriceOf, setOwnPrice, loadOwnPrices } from "./prices.js";
 import { channelsOn } from "./s-channels.js";
 
 const flowStart = () => ({ step: 0, only: null, pick: null, reach: "", hostOk: false });
@@ -688,8 +688,8 @@ let rescanning = false, announcing = false;
 function priceCell(m) {
   if (!ownPrices()) return html`<span class="sm dim">…</span>`;
   const p = ownPriceOf(m);
-  // Short in the row ("$0.20 / $0.60"), spelled out on hover, so the row fits its panel.
-  return html`<button class="mpick" data-act="modal" data-arg="${"price|" + m}" title="${(p ? priceWords(p) + ". " : "") + "What this device asks for it, in USDC for a million tokens. " + NOT_CHARGED}">${p ? priceShort(p) : "Free"}${ic("chev", "sm")}</button>`;
+  // Short in the row ("0.20 in / 0.60 out", the heading gives the unit), spelled out on hover, so the row fits its panel.
+  return html`<button class="mpick" data-act="modal" data-arg="${"price|" + m}" title="${(p ? priceWords(p) + ". " : "") + "What this device asks for it. " + NOT_CHARGED}">${p ? priceShort(p) : "Free"}${ic("chev", "sm")}</button>`;
 }
 function pricesPanel() {
   const priced = Object.keys(ownPrices()?.models || {}).length;
@@ -724,8 +724,8 @@ function priceExample(f) {
   if (pin == null || pout == null) return "Type a price in each box to see what a question would cost.";
   const micro = pin / 1000 + pout / 2000;   // millionths of a dollar: 1,000 tokens in, 500 out
   const dollars = (micro / 1e6).toFixed(9).replace(/0+$/, "").replace(/\.$/, "");
-  const cost = micro ? "$" + (/\.\d\d/.test(dollars) ? dollars : (+dollars).toFixed(2)) : "nothing";
-  return `At ${usd(pin)} and ${usd(pout)}, a 1,000-token question with a 500-token answer comes to ${cost}.`;
+  const cost = micro ? (/\.\d\d/.test(dollars) ? dollars : (+dollars).toFixed(2)) + " USDC" : "nothing";
+  return `At ${priceWords({ in: pin, out: pout })}, a 1,000-token question with a 500-token answer comes to ${cost}.`;
 }
 async function savePrices(work, done) {
   if (priceBusy) return;
@@ -785,7 +785,7 @@ function shareModels() {
      <button class="btn sm out" data-act="pop" data-arg="addmodel||280">${ic("plus")}Add model</button><button class="btn sm gh" data-act="shareRescan" ${rescanning ? html`disabled` : ""}>${ic("redo")}Rescan</button>
      <button class="btn sm gh" data-act="shareAnnounce" ${announcing || !live || closed ? html`disabled` : ""} title="${!live ? "Start sharing first" : closed ? `${closed[1]}, so nothing would be announced` : "Announce your models on the network now, instead of at the next re-announce (up to 2 minutes away)"}">Announce now</button></div>
     ${renamedNote}
-    <div class="tw shtab"><table><thead><tr><th>Model</th><th title="An estimate from the model's size and this device's memory">Fit</th><th>Who can use it</th><th title="${"What this device asks for it, in USDC for a million tokens. " + NOT_CHARGED}">Price</th><th class="n">Requests</th>${tech(html`<th class="n">Tokens</th><th class="n">Speed</th>`)}<th>Status</th><th>Shared</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="tw shtab"><table><thead><tr><th>Model</th><th title="An estimate from the model's size and this device's memory">Fit</th><th>Who can use it</th><th title="${"What this device asks for it, for the question (in) and the answer (out). " + NOT_CHARGED}">Price<div class="xs dim" style="font-weight:400">${PRICE_UNIT}</div></th><th class="n">Requests</th>${tech(html`<th class="n">Tokens</th><th class="n">Speed</th>`)}<th>Status</th><th>Shared</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
     <div class="listnote">${moreNote("share.models.list-note", `${all ? "New models are shared as soon as they appear, because “Share everything” is on." : "New models appear here switched off."} Turning one off stops new requests at once and tells the network within seconds; an app that misses the notice may still try for up to 5 minutes. Nothing restarts.`, { name: "the Models list" })}</div></div>
     ${list.length ? pricesPanel() : ""}
     ${list.length ? "" : html`<div class="panel">${nothingHere()}</div>`}

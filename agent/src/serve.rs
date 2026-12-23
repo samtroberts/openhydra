@@ -716,6 +716,33 @@ pub struct AnswerFacts {
     /// Tokens a second as this consumer received the answer, first delta to last, in tenths; `None`
     /// when it came at once or had fewer than 2 tokens.
     pub measured_tps_tenths: Option<u32>,
+    /// A paid answer's charge, from the consumer's payment channel with the provider (U1, devnet test
+    /// 23 Dec): `None` for an answer settled in credit, and while [`Self::payment_pending`].
+    pub payment: Option<PaidCharge>,
+    /// The answer is paid from a channel, but its charge is worked out after the answer (its token
+    /// count is still being checked): it is on the answer's receipt once known.
+    pub payment_pending: bool,
+}
+
+/// What one paid answer cost, as the consumer charged it from its payment channel with the provider:
+/// `charge_micros` is exactly `input_tokens × in + output_tokens × out` at the provider's price per
+/// million tokens (rounded up, as [`crate::prices::Price::charge`] does).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PaidCharge {
+    /// The input tokens charged for: the engine's count of the prompt, which in a conversation is
+    /// the whole chat so far, not only the last question.
+    pub input_tokens: u64,
+    /// The output tokens charged for (after the consumer's checks of the provider's count).
+    pub output_tokens: u64,
+    /// The charge, in micro-USDC (the token's smallest unit).
+    pub charge_micros: u64,
+    /// The price, in micro-USDC per million tokens, input and output.
+    pub in_per_mtok_micros: u64,
+    pub out_per_mtok_micros: u64,
+    /// The provider's libp2p id.
+    pub provider: String,
+    /// The channel it is paid from (its address, base58); "" when not known.
+    pub channel: String,
 }
 
 /// The rate, in tenths of a token a second, of `tokens` received over `span`: `None` under 2 tokens or

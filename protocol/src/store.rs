@@ -112,14 +112,30 @@ pub struct LedgerEntry {
     /// Cost-weighted credits this row earned (`served`) or spent (`used`), as the status totals
     /// count them. `None` for rows written before it was recorded.
     pub credits: Option<u64>,
+    /// A `paid` row's payment (an answer paid in USDC from a payment channel): its input tokens
+    /// (`tokens` is the output, as on a `used` row) and the charge. `None` on every other row.
+    pub paid: Option<LedgerPaid>,
+}
+
+/// What a `paid` ledger row records beyond a `used` one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerPaid {
+    /// The input tokens charged for.
+    pub input_tokens: u64,
+    /// The charge, in micro-USDC.
+    pub usdc_micros: u64,
+    /// The chain the channel it was paid from is on (CAIP-2, e.g. Solana devnet's
+    /// `solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1`). `None` on rows written before it was recorded.
+    pub network: Option<String>,
 }
 
 impl LedgerEntry {
     /// Compact little-endian wire form: `ts_ms(8) ‖ tokens(8) ‖ kind_len(1) ‖ kind ‖
-    /// model_len(2) ‖ model ‖ cp_len(2) ‖ counterparty [‖ credits(8)]`. The trailing credits are
-    /// optional: older rows lack them, and older builds stop reading before them. Strings are clamped to their
-    /// length-prefix's max (a 255-byte kind / 64 KiB model or peer id is never reached in
-    /// practice).
+    /// model_len(2) ‖ model ‖ cp_len(2) ‖ counterparty [‖ credits(8) [‖ input_tokens(8) ‖
+    /// usdc_micros(8) [‖ network_len(1) ‖ network]]]`. The trailing parts are optional: older rows
+    /// lack them, and older builds stop reading before them (a row with a payment always carries its credits, 0, first). Strings
+    /// are clamped to their length-prefix's max (a 255-byte kind / 64 KiB model or peer id is never
+    /// reached in practice).
     pub fn to_bytes(&self) -> Vec<u8> {
         fn push_str(b: &mut Vec<u8>, s: &str, max: usize, len_bytes: usize) {
             let bytes = s.as_bytes();
@@ -136,8 +152,15 @@ impl LedgerEntry {
         push_str(&mut b, &self.kind, u8::MAX as usize, 1);
         push_str(&mut b, &self.model, u16::MAX as usize, 2);
         push_str(&mut b, &self.counterparty, u16::MAX as usize, 2);
-        if let Some(c) = self.credits {
-            b.extend_from_slice(&c.to_le_bytes());
+        if self.credits.is_some() || self.paid.is_some() {
+            b.extend_from_slice(&self.credits.unwrap_or(0).to_le_bytes());
+        }
+        if let Some(p) = &self.paid {
+            b.extend_from_slice(&p.input_tokens.to_le_bytes());
+            b.extend_from_slice(&p.usdc_micros.to_le_bytes());
+            if let Some(n) = &p.network {
+                push_str(&mut b, n, u8::MAX as usize, 1);
+            }
         }
         b
     }
@@ -160,7 +183,20 @@ impl LedgerEntry {
         let cl = u16::from_le_bytes(take(data, &mut p, 2)?.try_into().ok()?) as usize;
         let counterparty = std::str::from_utf8(take(data, &mut p, cl)?).ok()?.to_string();
         let credits = take(data, &mut p, 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
-        Some(Self { ts_ms, kind, model, counterparty, tokens, credits })
+        let mut next = || take(data, &mut p, 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
+        let paid = match (next(), next()) {
+            (Some(input_tokens), Some(usdc_micros)) => {
+                // The network, when the row has one (rows from before it was recorded end here).
+                let network = take(data, &mut p, 1)
+                    .and_then(|l| l.first().copied())
+                    .and_then(|l| take(data, &mut p, l as usize))
+                    .and_then(|n| std::str::from_utf8(n).ok())
+                    .map(str::to_string);
+                Some(LedgerPaid { input_tokens, usdc_micros, network })
+            }
+            _ => None,
+        };
+        Some(Self { ts_ms, kind, model, counterparty, tokens, credits, paid })
     }
 }
 
@@ -858,7 +894,7 @@ mod tests {
     }
 
     fn entry(ts: u64, kind: &str, model: &str, cp: &str, tokens: u64) -> LedgerEntry {
-        LedgerEntry { ts_ms: ts, kind: kind.into(), model: model.into(), counterparty: cp.into(), tokens, credits: None }
+        LedgerEntry { ts_ms: ts, kind: kind.into(), model: model.into(), counterparty: cp.into(), tokens, credits: None, paid: None }
     }
 
     #[test]
@@ -922,6 +958,50 @@ mod tests {
         newer.credits = Some(99);
         assert_eq!(v0_3_20_from_bytes(&newer.to_bytes()), Some((7, "check".to_string(), "m".to_string(), "peer".to_string(), 12)));
         assert_eq!(v0_3_20_from_bytes(&e.to_bytes()).map(|r| r.4), Some(40));
+    }
+
+    #[test]
+    fn a_paid_row_keeps_its_input_tokens_and_usdc_and_older_builds_still_read_it() {
+        let mut e = entry(8, "paid", "qwen2.5:0.5b", "peer", 3);
+        e.credits = Some(0);
+        e.paid = Some(LedgerPaid { input_tokens: 39, usdc_micros: 840, network: None });
+        assert_eq!(LedgerEntry::from_bytes(&e.to_bytes()), Some(e.clone()));
+        // v0.4.0 reads it as a row with 0 credits; v0.3.20 as a plain row.
+        let mut as_040 = e.to_bytes();
+        as_040.truncate(as_040.len() - 16);
+        assert_eq!(LedgerEntry::from_bytes(&as_040).map(|r| (r.credits, r.paid)), Some((Some(0), None)));
+        assert_eq!(v0_3_20_from_bytes(&e.to_bytes()).map(|r| r.4), Some(3));
+        // A payment without credits still writes the credits (0) first, so the payment is read back.
+        let mut bare = entry(9, "paid", "m", "p", 1);
+        bare.paid = Some(LedgerPaid { input_tokens: 2, usdc_micros: 60, network: None });
+        assert_eq!(LedgerEntry::from_bytes(&bare.to_bytes()).map(|r| (r.credits, r.paid)), Some((Some(0), bare.paid.clone())));
+        // Its output tokens count as used, as a `used` row's do.
+        let store = Store::open_in_memory().unwrap();
+        store.append_ledger_row(&e).unwrap();
+        assert_eq!(store.ledger_totals().unwrap(), (0, 3, 0));
+        assert_eq!(store.recent_ledger_rows(5).unwrap(), vec![e]);
+    }
+
+    /// D7: a paid row keeps the network it was paid on; a row written before the network was
+    /// recorded reads as before (no network), and so does this build's row to the build before it.
+    #[test]
+    fn a_paid_row_keeps_its_network_and_a_row_without_one_reads_as_before() {
+        let mut e = entry(10, "paid", "m", "peer", 3);
+        e.credits = Some(0);
+        e.paid = Some(LedgerPaid { input_tokens: 39, usdc_micros: 840, network: Some("solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1".into()) });
+        let bytes = e.to_bytes();
+        assert_eq!(LedgerEntry::from_bytes(&bytes), Some(e.clone()));
+        // The same row without its network (as the build before wrote it): no network, the rest kept.
+        let n = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1".len() + 1;
+        let older = LedgerEntry::from_bytes(&bytes[..bytes.len() - n]).unwrap();
+        assert_eq!(older.paid, Some(LedgerPaid { input_tokens: 39, usdc_micros: 840, network: None }));
+        // A cut-off network is dropped, not misread.
+        assert_eq!(LedgerEntry::from_bytes(&bytes[..bytes.len() - 3]).unwrap().paid.unwrap().network, None);
+        // v0.3.20 still reads it as a plain row.
+        assert_eq!(v0_3_20_from_bytes(&bytes).map(|r| r.4), Some(3));
+        let store = Store::open_in_memory().unwrap();
+        store.append_ledger_row(&e).unwrap();
+        assert_eq!(store.recent_ledger_rows(5).unwrap(), vec![e]);
     }
 
     /// `LedgerEntry::from_bytes` as shipped in v0.3.20 (fields: ts, kind, model, counterparty, tokens).

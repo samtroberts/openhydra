@@ -69,6 +69,10 @@ pub struct ChannelView {
     pub remaining: u64,
     /// Signed beyond what is confirmed: what a dishonest seller could still claim.
     pub at_risk: u64,
+    /// What the seller has claimed on chain so far (the channel's `settled`), when it was read
+    /// ([`Buyer::views_with_claims`]); left out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claimed: Option<u64>,
 }
 
 /// The buyer's payment-channel desk.
@@ -151,11 +155,25 @@ impl<P: Post> Buyer<P> {
             spent: o.channel.confirmed(),
             remaining: o.channel.remaining(),
             at_risk: o.channel.at_risk(),
+            claimed: None,
         })
     }
 
     pub fn views(&self) -> Vec<ChannelView> {
         self.channels.keys().filter_map(|s| self.view(s)).collect()
+    }
+
+    /// [`Self::views`], each with what its seller has claimed on chain so far, read now (`None` for
+    /// a channel that couldn't be read). One chain read per channel.
+    pub fn views_with_claims(&self) -> Vec<ChannelView> {
+        self.channels
+            .iter()
+            .filter_map(|(seller, o)| {
+                let mut v = self.view(seller)?;
+                v.claimed = self.rpc.channel(&o.channel.id).ok().flatten().map(|c| c.settled);
+                Some(v)
+            })
+            .collect()
     }
 
     /// Whether this buyer pays `seller` under `requirements` from a channel (its channel was opened
@@ -355,6 +373,44 @@ impl<P: Post> Buyer<P> {
 mod tests {
     use super::*;
     use crate::paychan::wire::tests::{key, offer};
+
+    /// U7: the close question says what the seller has already claimed, read from the chain; the
+    /// plain list reads nothing and says nothing of it; a channel the chain can't be asked about
+    /// has no figure (never a made-up 0).
+    #[test]
+    fn a_channels_claimed_figure_is_read_from_the_chain_only_when_asked() {
+        use base64::Engine;
+        struct Node(std::sync::Mutex<Vec<serde_json::Value>>, std::sync::atomic::AtomicUsize);
+        impl Post for &Node {
+            fn post_json(&self, _: &str, _: &str) -> Result<String, String> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut r = self.0.lock().unwrap();
+                if r.is_empty() { Err("connection refused".into()) } else { Ok(r.remove(0).to_string()) }
+            }
+        }
+        let mut o = offer(0);
+        o.extra.pricing = Some(super::super::wire::PRICING_PER_TOKEN.into());
+        let terms = o.check().unwrap();
+        let config = ChannelConfig::for_terms(&terms, &Address::from_key(&key(1).verifying_key()), &Address::from_key(&key(2).verifying_key()), 7, 100);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("buyer.json");
+        let saved = SavedState { version: STATE_VERSION, channels: vec![SavedChannel { seller: "S".into(), requirements: o, channel_config: config, deposit: "1000000".into(), confirmed: "4100".into(), signed: "4100".into() }] };
+        std::fs::write(&file, serde_json::to_string(&saved).unwrap()).unwrap();
+        let mut account = vec![0u8; svm::CHANNEL_ACCOUNT_LEN];
+        account[0] = svm::ACCOUNT_CHANNEL;
+        account[12..20].copy_from_slice(&1_000_000u64.to_le_bytes());
+        account[20..28].copy_from_slice(&4_100u64.to_le_bytes());
+        let reply = serde_json::json!({ "result": { "value": { "owner": svm::PROGRAM_ID, "lamports": 988_800, "data": [base64::engine::general_purpose::STANDARD.encode(&account), "base64"] } } });
+        let node = Node(std::sync::Mutex::new(vec![reply]), Default::default());
+        let usdc = Address::parse(svm::USDC_DEVNET).unwrap();
+        let buyer = Buyer::new(Wallet::from_key(key(1)), Address::from_key(&key(2).verifying_key()), Rpc::new("http://node", &node), Some(file), svm::NETWORK_DEVNET.into(), usdc).unwrap();
+        let plain = buyer.views();
+        assert_eq!((plain.len(), plain[0].spent, plain[0].claimed), (1, 4_100, None));
+        assert!(serde_json::to_value(&plain[0]).unwrap().get("claimed").is_none(), "left out when not read");
+        assert_eq!(node.1.load(std::sync::atomic::Ordering::SeqCst), 0, "the plain list asks the chain nothing");
+        assert_eq!(buyer.views_with_claims()[0].claimed, Some(4_100), "the seller has claimed what was spent");
+        assert_eq!(buyer.views_with_claims()[0].claimed, None, "the chain couldn't be asked");
+    }
 
     #[test]
     fn a_buyer_opens_channels_only_under_an_offer_it_can_pay_per_token() {

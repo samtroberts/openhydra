@@ -169,7 +169,7 @@ test("warnings a person decides on stay in view in their windows and rows", asyn
   // Payment channels: what moves and what comes back, said where the money is put in.
   S.chOpenForm = { provider: "12D3KooWpeer", amount: "", err: "" };
   const ch = visible(await modal("chopen", "12D3KooWpeer"));
-  assert.match(ch, /It is spent only on this provider's answers; what's left comes back when the channel closes\. The provider pays the network fee\./);
+  assert.match(ch, /It is spent only on this provider's answers; what's left comes back when the channel closes\. The provider pays the network fee and the channel's rent \(about 0\.0017 SOL\), which it gets back when the channel closes\./);
   // Remove my data: what is deleted is listed in the window.
   assert.match(visible(await modal("removedata")), /<p>This deletes, from this device only:<\/p>[\s\S]*Your identity keys, so your reputation and group ownership are lost/);
   // A card that works as a key: the warning is in view in its share sheet.

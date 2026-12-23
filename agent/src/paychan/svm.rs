@@ -40,6 +40,17 @@ const BINDING_MEMO_PREFIX: &str = "x402:batch-settlement:svm:rcvauth:v1:";
 pub const FULL_SHARE_BPS: u16 = 10_000;
 /// The channel account's size on chain.
 pub const CHANNEL_ACCOUNT_LEN: usize = 256;
+/// An SPL token account's size on chain: the channel's escrow is one.
+pub const TOKEN_ACCOUNT_LEN: usize = 165;
+/// The accounts an open creates, by size: the channel and its escrow token account. Their rent is
+/// paid by the seller's fee payer, and comes back to it when the channel closes (the escrow's at the
+/// close, the channel's once it is reclaimed).
+pub const OPEN_ACCOUNT_LENS: [usize; 2] = [CHANNEL_ACCOUNT_LEN, TOKEN_ACCOUNT_LEN];
+/// The rent an open locks, in lamports, when the chain can't be asked: what devnet and mainnet both
+/// charged on 23 Dec 2026 for [`OPEN_ACCOUNT_LENS`] (988,800 + 754,475; 2,575 a byte with the 128-byte
+/// account overhead). The private test chain of 7 Dec charged the older rate (4,711,920), which is
+/// why the figure is read from the chain where there is one ([`super::rpc::Rpc::open_rent`]).
+pub const OPEN_RENT_FALLBACK_LAMPORTS: u64 = 1_743_275;
 /// The first byte of a channel account; a closed channel's marker starts with the other value.
 pub const ACCOUNT_CHANNEL: u8 = 1;
 pub const ACCOUNT_CLOSED_CHANNEL: u8 = 2;

@@ -5423,6 +5423,7 @@ impl<A: EngineAdapter> Provider<A> {
                     counterparty: source_peer.to_string(),
                     tokens: receipt.payload.tokens,
                     credits: Some(receipt_credits(receipt)),
+                    paid: None,
                 });
             }
         }

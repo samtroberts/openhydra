@@ -1704,7 +1704,8 @@ struct ProvideArgs {
     #[arg(long = "channel-grace-secs", default_value_t = 86_400)]
     channel_grace_secs: u64,
     /// With payment channels: the smallest deposit a channel opens with (in the token, e.g. "1.00").
-    /// Each open locks about 0.0047 SOL of this provider's rent until it closes.
+    /// This provider pays each channel's rent (about 0.0017 SOL on devnet and mainnet; it is logged at
+    /// start), which comes back when the channel closes.
     #[arg(long = "channel-min-deposit", default_value = "1.00")]
     channel_min_deposit: String,
     /// With payment channels: claim on chain once a channel owes this much (e.g. "0.10"); a channel
@@ -3800,6 +3801,12 @@ fn run_provider<A: EngineAdapter + Send + Sync + 'static>(
             seller.wallet(),
             seller.requirements().pay_to,
             state.display()
+        );
+        let (rent, read) = seller.open_rent();
+        eprintln!(
+            "openhydra-agent: each channel opened with this provider locks {rent} lamports ({:.4} SOL) of its wallet as rent, {}; it comes back when the channel closes",
+            rent as f64 / 1e9,
+            if read { "as the chain charges it now" } else { "the usual figure (the chain couldn't be asked)" }
         );
         provider = provider.with_payment_channels(seller);
     }

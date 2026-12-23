@@ -35,11 +35,29 @@ export function fmtUsdc(micros) {
   while (f.length > 2 && f.endsWith("0")) f = f.slice(0, -1);
   return `${Math.floor(n / 1000000)}.${f}`;
 }
-export const usd = (micros) => "$" + fmtUsdc(micros);
-/** "$0.10 in · $0.30 out" for a price `{ in, out }` in micro-USDC. */
-export const priceWords = (p) => `${usd(p.in)} in · ${usd(p.out)} out`;
-/** "$0.10 / $0.30": the same, for a table cell (question / answer). */
-export const priceShort = (p) => `${usd(p.in)} / ${usd(p.out)}`;
+/** "0.10 USDC": an amount, never with a dollar sign (it is USDC, not dollars). */
+export const usd = (micros) => fmtUsdc(micros) + " USDC";
+/** What a price is counted in, written after the figures or in a table's heading. */
+export const PRICE_UNIT = "USDC per 1M tokens";
+/** "0.10 in / 0.30 out": a price `{ in, out }` in micro-USDC, for a table cell whose heading says {@link PRICE_UNIT}. */
+export const priceShort = (p) => `${fmtUsdc(p.in)} in / ${fmtUsdc(p.out)} out`;
+/** "0.10 in / 0.30 out USDC per 1M tokens": the same, with its unit, anywhere else. */
+export const priceWords = (p) => `${priceShort(p)} ${PRICE_UNIT}`;
+/**
+ * About how many tokens `micros` buys at price `p`, counting every token at the dearer of the two
+ * rates (so it is a floor for that mix); null when the price is free on both sides.
+ */
+export function tokensFor(micros, p) {
+  const rate = dearest(p);
+  return rate > 0 ? Math.floor((Number(micros) || 0) * 1e6 / rate) : null;
+}
+/** 1234567 → "about 1.2 million", 52000 → "about 52,000": a rough count for people. */
+export function aboutTokens(n) {
+  if (n == null) return "";
+  if (n >= 1e6) return `about ${(Math.round(n / 1e5) / 10).toLocaleString("en-US")} million`;
+  if (n >= 1e4) return `about ${(Math.round(n / 1e3) * 1e3).toLocaleString("en-US")}`;
+  return `about ${Math.round(n).toLocaleString("en-US")}`;
+}
 export const isFree = (p) => !p || (!p.in && !p.out);
 /** The dearer of a price's two sides: what a cap is held against. */
 export const dearest = (p) => (p ? Math.max(p.in, p.out) : 0);

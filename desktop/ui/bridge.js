@@ -267,8 +267,8 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
   /** A kept answer's receipt as `answer_receipt` reports it: pending for its first 1.5 s. */
   function mockReceipt(r) {
     const settled = Date.now() - r.at_ms > (mk.receiptDelay ?? 1500);
-    const st = !settled ? "pending" : mk.receiptState || "co_signed";
-    return { nonce: r.nonce, state: st, reason: st === "not_co_signed" ? "the peer that answered didn't sign it" : null, provider: r.provider, model: r.model, tokens: r.tokens, credits: st === "co_signed" ? Math.floor(r.tokens * 2.5) : null, at_ms: r.at_ms };
+    const st = !settled ? "pending" : r.charge ? "paid" : mk.receiptState || "co_signed";
+    return { nonce: r.nonce, state: st, reason: st === "not_co_signed" ? "the peer that answered didn't sign it" : null, provider: r.provider, model: r.model, tokens: r.tokens, credits: st === "co_signed" ? Math.floor(r.tokens * 2.5) : null, at_ms: r.at_ms, charge: st === "paid" ? r.charge : null };
   }
   // Made cards live in the preview's storage (a reload keeps them, as a restart keeps the real file).
   const MADE_KEY = "oh_mock_made_cards";
@@ -1214,8 +1214,19 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       if (c.enabled && !/^(https:\/\/|http:\/\/(127\.0\.0\.1|localhost))/.test(c.rpc || "")) throw "the Solana endpoint must be an https:// address (or a local one)";
       mk.channels = { ...c }; return JSON.parse(JSON.stringify(mk.channels));
     }
-    if (cmd === "channel_wallet") return mk.channels?.enabled ? { address: "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU", network: mk.channels.network, lamports: 48_250_000, usdc_micros: mk.walletUsdc ?? 20_000_000, error: null } : null;
-    if (cmd === "payment_channels") { if (!mk.gateway) return null; return { channels: (mk.payChannels ||= []).map((c) => ({ ...c })) }; }
+    // `open_rent_lamports`: what an open locks in rent on this network (the chain's figure; the agent
+    // falls back to 1,743,275 when it can't ask). `mk.walletDelayMs`: the wallet read takes that long.
+    if (cmd === "channel_wallet") {
+      const w = mk.channels?.enabled ? { address: "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU", network: mk.channels.network, lamports: 48_250_000, usdc_micros: mk.walletUsdc ?? 20_000_000, open_rent_lamports: mk.openRent ?? 1_743_275, open_rent_live: true, error: null } : null;
+      return mk.walletDelayMs ? new Promise((r) => setTimeout(() => r(w), mk.walletDelayMs)) : w;
+    }
+    // With `claimed`, what each provider has claimed on chain (`c.claimed`, 0 when unset), as the
+    // gateway's `?claimed=1` reads it; never otherwise.
+    if (cmd === "payment_channels") {
+      if (!mk.gateway) return null;
+      const rows = (mk.payChannels ||= []).map((c) => { const { claimed, ...rest } = c; return args?.claimed ? { ...rest, claimed: claimed ?? 0 } : rest; });
+      return mk.channelsDelayMs ? new Promise((r) => setTimeout(() => r({ channels: rows }), mk.channelsDelayMs)) : { channels: rows };
+    }
     if (cmd === "open_payment_channel") {
       if (!mk.gateway) throw "the local API isn't running";
       const micros = Math.round(Number(args?.amount) * 1e6), ex = (mk.payChannels ||= []).find((c) => c.seller === args?.provider);
@@ -1228,13 +1239,18 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
     if (cmd === "close_payment_channel") {
       const c = (mk.payChannels || []).find((x) => x.seller === args?.provider);
       if (!c) throw "no channel with that seller";
-      mk.walletUsdc = (mk.walletUsdc ?? 20_000_000) + c.remaining; mk.payChannels = mk.payChannels.filter((x) => x !== c); return { closed: true };
+      const done = () => { mk.walletUsdc = (mk.walletUsdc ?? 20_000_000) + c.remaining; mk.payChannels = mk.payChannels.filter((x) => x !== c); return { closed: true }; };
+      // `mk.closeDelayMs`: the close takes that long (a transaction on the network).
+      return mk.closeDelayMs ? new Promise((r) => setTimeout(() => r(done()), mk.closeDelayMs)) : done();
     }
     if (cmd === "seller_channels") return (mk.sellerChannels || []).map((c) => ({ ...c }));
     if (cmd === "model_prices") {
       if (!mk.gateway && !mk.provider) return null;
       const offer = (provider, i, o, ch) => ({ provider, input_usdc_per_mtok: (i / 1e6).toFixed(2), output_usdc_per_mtok: (o / 1e6).toFixed(2), input_micros: i, output_micros: o, pay_to: null, channels: ch ? { network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", asset: "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU", min_deposit: "1000000", pay_to: "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin" } : null });
       const entry = (offers) => ({ from: offers[0], offers, priced_providers: offers.length });
+      // `mk.pricesLearning`: that many reads answer as a gateway that has just started with channels
+      // on and hasn't heard from a provider yet (nothing, still refreshing).
+      if (mk.pricesLearning > 0) { mk.pricesLearning--; return { unit: "usdc_per_mtok", asset: "USDC", network: null, settlement: "live", refreshing: true, models: {} }; }
       return { unit: "usdc_per_mtok", asset: "USDC", network: null, settlement: "not-live", refreshing: false, models: mk.noPrices ? {} : {
         "qwen2.5:7b": entry([offer("12D3KooWEzegXr4qcjEW3WT", 150000, 600000, true)]),
         "tinyllama:latest": entry([offer("12D3KooWSecondTiny99xyz", 20000, 40000)]),
@@ -1870,6 +1886,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
           ],
           answers: Object.values(mk.receipts || {}).map(mockReceipt).reverse(),
           recent: [
+            ...(mk.paidRows || []),
             { ts_ms: Date.now() - 120000, kind: "served", model: "tinyllama:latest", counterparty: "12D3KooWEzegXr4qcjEW3WT", tokens: 128 },
             { ts_ms: Date.now() - 840000, kind: "used", model: "qwen2.5:7b", counterparty: "12D3KooWM2qsVg5WbR6Asusn2XN7", tokens: 512 },
             { ts_ms: Date.now() - 1860000, kind: "served", model: "tinyllama:latest", counterparty: "12D3KooWaBcSXB", tokens: 64 },
@@ -1926,7 +1943,19 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       var answerFacts = mk.noAnswerFacts || !left.length ? {} : (() => {
         const nonce = Array.from({ length: 32 }, () => "0123456789abcdef"[Math.floor(Math.random() * 16)]).join("");
         (mk.receipts ||= {})[nonce] = { nonce, provider: left[0].id, model: asked, tokens: 42, at_ms: Date.now() };
-        return { provider: left[0].id, route: left[0].route, receipt: { nonce }, audit_copy: !!mk.auditCopy, measured_tps: 58.3 };
+        // `mk.paidAnswers`: answers are paid from a channel at 20 USDC a million tokens each way, the
+        // input being the whole chat so far (about 13 tokens a message here), as the devnet test's were.
+        let payment = null;
+        if (mk.paidAnswers) {
+          const tin = 26 + 13 * (args?.messages?.length || 1), tout = 42, usdc = (tin + tout) * 20;
+          const charge = { input_tokens: tin, output_tokens: tout, charge_micros: usdc, in_per_mtok_micros: 20_000_000, out_per_mtok_micros: 20_000_000, provider: left[0].id, channel: "8RrKV2qr6rgyazJ3n2gSr3knPw5qdoEDXWZpdppee754" };
+          mk.receipts[nonce].charge = charge;
+          payment = mk.paidAnswers === "pending" ? { state: "pending", asset: "USDC" } : { state: "charged", asset: "USDC", charge_micros: usdc, input_tokens: tin, output_tokens: tout, price: { unit: "usdc_micros_per_mtok", input: 20_000_000, output: 20_000_000 }, provider: left[0].id, channel: charge.channel };
+          (mk.paidRows ||= []).unshift({ ts_ms: Date.now(), kind: "paid", model: asked, counterparty: "oh_" + left[0].id.slice(-6), tokens: tout, credits: 0, input_tokens: tin, usdc_micros: usdc, network: mk.channels?.network === "mainnet" ? "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" : "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1" });
+          const ch = (mk.payChannels || []).find((c) => c.seller === left[0].id);
+          if (ch) { ch.spent += usdc; ch.remaining -= usdc; }
+        }
+        return { provider: left[0].id, route: left[0].route, receipt: { nonce }, audit_copy: !!mk.auditCopy, measured_tps: 58.3, payment };
       })();
       var mockModel = servers.length ? asked : "qwen3.5-4b-mlx";
       // vary by prompt so the reasoning-model render paths are testable in the browser mock:

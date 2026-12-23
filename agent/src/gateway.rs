@@ -238,6 +238,16 @@ enum GatewayEvent {
 /// An error's HTTP status and OpenAI error `type`.
 type ErrorClass = (StatusCode, &'static str);
 
+/// A payment refusal's class, on every API surface: 402 with error `type` `payment_required`.
+const PAYMENT_REQUIRED: ErrorClass = (StatusCode::PAYMENT_REQUIRED, "payment_required");
+
+/// The Anthropic error `type` an error is answered with: Anthropic's generic `api_error`, but the
+/// class's own type for an error a client acts on (a card's provider, with details) and a payment
+/// refusal.
+fn anthropic_type(etype: &'static str, details: &Option<Value>) -> &'static str {
+    if details.is_some() || etype == PAYMENT_REQUIRED.1 { etype } else { "api_error" }
+}
+
 /// The most completion text a non-streaming response is assembled from (round 8 G8-3); past it the
 /// request fails rather than the gateway holding whatever an upstream sends. Room for a media
 /// result's data URL (round 9 B9-1).
@@ -305,6 +315,11 @@ fn classify_error(msg: &str) -> (StatusCode, &'static str) {
 /// the older kinds fall back to [`classify_error`].
 pub(crate) fn error_class(e: &crate::adapter::AdapterError) -> ErrorClass {
     use crate::adapter::AdapterError;
+    // A provider that charges refused before serving: it wants a payment channel (or more in it), or
+    // settlement on its terms. Not a broken provider (U6, devnet test 23 Dec: it was a 502).
+    if crate::serve::is_payment_refusal(e) {
+        return PAYMENT_REQUIRED;
+    }
     match e {
         AdapterError::Route(m) if m.contains("no provider") => (StatusCode::SERVICE_UNAVAILABLE, "no_provider"),
         AdapterError::Route(_) | AdapterError::Provider(_) | AdapterError::Cancelled(_) => {
@@ -1120,15 +1135,39 @@ async fn list_prices(State(state): State<AppState>) -> Response {
     }
     let models: serde_json::Map<String, Value> = node.price_list().iter().map(|(m, offers)| (m.clone(), price_entry(offers))).collect();
     let live = node.channels().is_some();
-    Json(json!({ "unit": "usdc_per_mtok", "asset": "USDC", "network": Value::Null, "settlement": if live { "live" } else { "not-live" }, "refreshing": due || node.prices_refreshing(), "models": models })).into_response()
+    // Still learning of providers just after start (with channels on): not "this is all" yet.
+    let refreshing = due || node.prices_refreshing() || node.prices_learning(crate::swarms::now_unix_ms());
+    Json(json!({ "unit": "usdc_per_mtok", "asset": "USDC", "network": Value::Null, "settlement": if live { "live" } else { "not-live" }, "refreshing": refreshing, "models": models })).into_response()
+}
+
+/// How often a gateway with payment channels looks for providers it hasn't asked for prices yet.
+const PRICE_WATCH_EVERY: Duration = Duration::from_secs(3);
+
+/// A gateway with payment channels asks each provider it learns of for its prices at once (and one
+/// that didn't answer again soon), so a priced model's quote, which a channel is opened from, is
+/// known before anyone asks for the price list (U4, devnet test 23 Dec: it took 30 s to 3 minutes).
+/// Its first look is at start, which is when channels were switched on (the app restarts the gateway
+/// to apply them). Asks only providers never asked: the 10-minute refresh is left to the list.
+fn watch_new_prices(node: Arc<ConsumerNode>) {
+    std::thread::spawn(move || loop {
+        let now = crate::swarms::now_unix_ms();
+        if !node.prices_refreshing() && node.prices_due_of(now, true) > 0 {
+            let asked = node.refresh_prices_of(now, true);
+            tracing::debug!(asked, "asked newly learned providers for their prices");
+        }
+        std::thread::sleep(PRICE_WATCH_EVERY);
+    });
 }
 
 /// `GET /v1/openhydra/channels`: this node's payment channels (x402 `batch-settlement` on Solana),
 /// one per provider it pays from one: deposit, spent, remaining and what is at risk (signed but not
-/// yet confirmed). 404 when this node has no wallet for channels.
-async fn list_channels(State(state): State<AppState>) -> Response {
+/// yet confirmed). With `?claimed=1`, also what each provider has claimed so far (`claimed`, read
+/// from the chain; null when it couldn't be read), for the close question. 404 when this node has
+/// no wallet for channels.
+async fn list_channels(State(state): State<AppState>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
     let node = state.node.clone();
-    match tokio::task::spawn_blocking(move || node.channels()).await.ok().flatten() {
+    let claimed = q.get("claimed").is_some_and(|v| v == "1" || v == "true");
+    match tokio::task::spawn_blocking(move || if claimed { node.channels_with_claims() } else { node.channels() }).await.ok().flatten() {
         Some(channels) => Json(json!({ "channels": channels })).into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!({ "error": "this node has no wallet for payment channels" }))).into_response(),
     }
@@ -1494,6 +1533,8 @@ fn openhydra_block(summary: &ServeSummary, wall: std::time::Duration, ttft: std:
         "receipt": summary.facts.receipt_nonce.map(|n| json!({ "nonce": hex::encode(n) })),
         "audit_copy": summary.facts.audit_copy,
         "measured_tps": summary.facts.measured_tps_tenths.map(|t| t as f64 / 10.0),
+        // What a paid answer cost from the payment channel with its provider; null when unpaid.
+        "payment": payment_value(summary),
         "engine": {
             "native_tps": rate(e.eval_count, e.eval_duration_ns),
             "prefill_tps": rate(e.prompt_eval_count, e.prompt_eval_duration_ns),
@@ -1828,11 +1869,76 @@ async fn chat_completions(
 
     let served = model.clone();
     let resp = if stream {
-        stream_response(id, model, created, want_usage, rx, started, state.metrics.clone())
+        let wait = refusal_wait(&state, &model).await;
+        openai_stream(id, model, created, want_usage, wait, rx, started, state.metrics.clone()).await
     } else {
         buffered_response(id, model, created, rx, started, state.metrics.clone()).await
     };
     with_route(resp, &served, route)
+}
+
+/// Whether a streamed request for `model` waits up to [`STREAM_REFUSAL_WAIT`] for a payment
+/// refusal before its stream starts (D5): only on a gateway with payment channels, for a model
+/// some provider states a price for ([`ConsumerNode::stream_waits_for_refusal`]). Every other
+/// stream (a free model, a gateway without channels) starts at once, as before.
+async fn refusal_wait(state: &AppState, model: &str) -> Option<Duration> {
+    let node = state.node.clone();
+    let m = model.to_string();
+    let waits = tokio::task::spawn_blocking(move || node.stream_waits_for_refusal(&m)).await.unwrap_or(false);
+    waits.then_some(STREAM_REFUSAL_WAIT)
+}
+
+/// `stream: true` on the OpenAI surface: with a `wait` ([`refusal_wait`]), a payment refusal that
+/// comes within it is a 402 with an OpenAI error body ([`early_refusal`]); anything else is the
+/// SSE stream ([`stream_response`]), which starts at once when there is no wait.
+#[allow(clippy::too_many_arguments)]
+async fn openai_stream(id: String, model: String, created: u64, want_usage: bool, wait: Option<Duration>, mut rx: EventRx, started: std::time::Instant, metrics: Arc<Metrics>) -> Response {
+    match early_refusal(&mut rx, wait).await {
+        Ok(first) => stream_response(id, model, created, want_usage, first, rx, started, metrics),
+        Err((m, details)) => {
+            metrics.record_error();
+            (PAYMENT_REQUIRED.0, Json(json!({ "error": error_body(&m, PAYMENT_REQUIRED.1, details) }))).into_response()
+        }
+    }
+}
+
+/// `stream: true` on the Anthropic surface: as [`openai_stream`], with an Anthropic error body.
+async fn anthropic_stream(id: String, model: String, wait: Option<Duration>, mut rx: EventRx, started: std::time::Instant, metrics: Arc<Metrics>) -> Response {
+    match early_refusal(&mut rx, wait).await {
+        Ok(first) => anthropic_stream_response(id, model, first, rx, started, metrics),
+        Err((m, details)) => {
+            metrics.record_error();
+            anthropic_error_with(PAYMENT_REQUIRED.0, &m, PAYMENT_REQUIRED.1, details)
+        }
+    }
+}
+
+/// How long a streamed request's first event is waited for before its stream starts (only for a
+/// priced model on a gateway with payment channels: [`refusal_wait`]), so that a payment refusal, which a provider sends at once, before serving, is answered with its own HTTP
+/// status (402) and an error body, as a buffered request's is (U6). A first event that comes later,
+/// or isn't a refusal, starts the stream as before; a refusal after it arrives as the stream's error
+/// event, with the same `payment_required` type.
+const STREAM_REFUSAL_WAIT: Duration = Duration::from_secs(2);
+
+/// The events a stream starts with, read for up to `wait` (up to and including the first that isn't
+/// `auto`'s next choice), to be sent first; or the error, when that first event is a payment
+/// refusal. No wait: nothing is read, and the stream starts at once.
+async fn early_refusal(rx: &mut EventRx, wait: Option<Duration>) -> Result<Vec<GatewayEvent>, (String, Option<Value>)> {
+    let Some(wait) = wait else { return Ok(Vec::new()) };
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut read = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(GatewayEvent::Error(m, class, details))) if class == PAYMENT_REQUIRED => return Err((m, details)),
+            Ok(Some(GatewayEvent::Rerouted(m))) => read.push(GatewayEvent::Rerouted(m)),
+            Ok(Some(ev)) => {
+                read.push(ev);
+                return Ok(read);
+            }
+            // Closed, or nothing yet: the stream starts with what there is.
+            Ok(None) | Err(_) => return Ok(read),
+        }
+    }
 }
 
 /// A dispatch failure that each API surface renders in its own error shape (OpenAI vs Anthropic).
@@ -2157,11 +2263,13 @@ fn served_label<'a>(summary: &'a ServeSummary, requested: &'a str) -> &'a str {
 /// `stream: true` → SSE. First an assistant-role chunk, then content deltas, then a
 /// terminal `stop` chunk (with `usage` when requested) carrying the `openhydra` block, then
 /// the OpenAI `[DONE]` sentinel. A mid-flight failure is surfaced as an error chunk.
+#[allow(clippy::too_many_arguments)]
 fn stream_response(
     id: String,
     model: String,
     created: u64,
     want_usage: bool,
+    first: Vec<GatewayEvent>,
     rx: EventRx,
     started: std::time::Instant,
     metrics: Arc<Metrics>,
@@ -2174,7 +2282,8 @@ fn stream_response(
     // P1 streaming: stamp the first delta so `ttft_ms` reflects real time-to-first-token — the
     // whole point of streaming is that this lands far ahead of `wall`.
     let mut ttft: Option<std::time::Duration> = None;
-    let body = ReceiverStream::new(rx).map(move |ev| {
+    // What was read before the stream started (`early_refusal`), then the rest.
+    let body = tokio_stream::iter(first).chain(ReceiverStream::new(rx)).map(move |ev| {
         let data = match ev {
             // `auto`'s next choice: later chunks carry its name (an SSE comment, which clients ignore).
             GatewayEvent::Rerouted(m) => {
@@ -2726,7 +2835,31 @@ fn anthropic_openhydra(summary: &ServeSummary) -> Value {
         // As on the OpenAI surface: a fallback is never silent, whichever API asked.
         "card": card_fallback_value(summary),
         "auto_fallback": auto_fallback_value(summary),
+        // As on the OpenAI surface: what a paid answer cost.
+        "payment": payment_value(summary),
     })
+}
+
+/// A paid answer's charge (U1, devnet test 23 Dec: the charge counted the input, which in a chat
+/// is the whole conversation, while the reply showed only the output): `state` `charged` with the
+/// exact charge, the tokens it is for and the price; `pending` while the bill is still being checked
+/// (the charge is then on the answer's receipt, `GET /status` → `transfers.answers`, once known);
+/// null for an answer settled in credit.
+fn payment_value(summary: &ServeSummary) -> Value {
+    match &summary.facts.payment {
+        Some(p) => json!({
+            "state": "charged",
+            "asset": "USDC",
+            "charge_micros": p.charge_micros,
+            "input_tokens": p.input_tokens,
+            "output_tokens": p.output_tokens,
+            "price": { "unit": "usdc_micros_per_mtok", "input": p.in_per_mtok_micros, "output": p.out_per_mtok_micros },
+            "provider": p.provider,
+            "channel": (!p.channel.is_empty()).then(|| p.channel.clone()),
+        }),
+        None if summary.facts.payment_pending => json!({ "state": "pending", "asset": "USDC" }),
+        None => Value::Null,
+    }
 }
 
 /// A card's provider couldn't serve and another provider of the same version did; else null.
@@ -2810,7 +2943,8 @@ async fn messages(
 
     let served = model.clone();
     let resp = if stream {
-        anthropic_stream_response(id, model, rx, started, state.metrics.clone())
+        let wait = refusal_wait(&state, &model).await;
+        anthropic_stream(id, model, wait, rx, started, state.metrics.clone()).await
     } else {
         anthropic_buffered_response(id, model, rx, started, state.metrics.clone()).await
     };
@@ -2859,7 +2993,7 @@ async fn anthropic_buffered_response(
         }
         Some(Err((m, (status, etype), details))) => {
             metrics.record_error();
-            anthropic_error_with(status, &m, if details.is_some() { etype } else { "api_error" }, details)
+            anthropic_error_with(status, &m, anthropic_type(etype, &details), details)
         }
         None => anthropic_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2881,6 +3015,7 @@ fn ant_sse(name: &str, data: Value) -> Event {
 fn anthropic_stream_response(
     id: String,
     model: String,
+    first: Vec<GatewayEvent>,
     rx: EventRx,
     started: std::time::Instant,
     metrics: Arc<Metrics>,
@@ -2888,7 +3023,7 @@ fn anthropic_stream_response(
     // The worker emits `(event_name, json)` frames; convert to axum SSE `Event` only at the boundary
     // so the translation logic stays unit-testable without axum.
     let (etx, erx) = tokio::sync::mpsc::channel::<(&'static str, Value)>(STREAM_BACKLOG);
-    tokio::spawn(anthropic_stream_worker(id, model, rx, started, metrics, etx));
+    tokio::spawn(anthropic_stream_worker(id, model, first, rx, started, metrics, etx));
     let body = ReceiverStream::new(erx)
         .map(|(name, data)| Ok::<Event, std::convert::Infallible>(ant_sse(name, data)));
     Sse::new(body)
@@ -2903,6 +3038,7 @@ fn anthropic_stream_response(
 async fn anthropic_stream_worker(
     id: String,
     model: String,
+    first: Vec<GatewayEvent>,
     mut rx: EventRx,
     started: std::time::Instant,
     metrics: Arc<Metrics>,
@@ -2919,10 +3055,15 @@ async fn anthropic_stream_worker(
     // `auto`'s next choice, when its first failed before answering, comes before any frame: the
     // message carries its name.
     let mut model = model;
+    // What the handler read before the stream started (`early_refusal`) comes first.
+    let mut pending = std::collections::VecDeque::from(first);
     let first = loop {
-        let f = tokio::select! {
-            f = rx.recv() => f,
-            _ = out.closed() => return,
+        let f = match pending.pop_front() {
+            Some(ev) => Some(ev),
+            None => tokio::select! {
+                f = rx.recv() => f,
+                _ = out.closed() => return,
+            },
         };
         match f {
             Some(GatewayEvent::Rerouted(m)) => model = m,
@@ -2932,7 +3073,7 @@ async fn anthropic_stream_worker(
     let first = match first {
         Some(GatewayEvent::Error(m, (_, etype), details)) => {
             metrics.record_error();
-            let _ = out.send(("error", anthropic_error_value(&m, if details.is_some() { etype } else { "api_error" }, details))).await;
+            let _ = out.send(("error", anthropic_error_value(&m, anthropic_type(etype, &details), details))).await;
             return;
         }
         Some(ev) => ev, // a Delta or Done — the message really started
@@ -3018,7 +3159,7 @@ async fn anthropic_stream_worker(
             }
             GatewayEvent::Error(m, (_, etype), details) => {
                 metrics.record_error();
-                if out.send(("error", anthropic_error_value(&m, if details.is_some() { etype } else { "api_error" }, details))).await.is_err() {
+                if out.send(("error", anthropic_error_value(&m, anthropic_type(etype, &details), details))).await.is_err() {
                     return;
                 }
                 break 'drain;
@@ -3027,6 +3168,9 @@ async fn anthropic_stream_worker(
         // Await the next frame; emit a `ping` on a mid-content stall (biased → a ready frame wins,
         // so no ping once tokens are flowing). Only reached after a `Delta` (Done/Error broke).
         ev = loop {
+            if let Some(ev) = pending.pop_front() {
+                break ev;
+            }
             tokio::select! {
                 biased;
                 f = rx.recv() => match f {
@@ -3433,6 +3577,9 @@ pub fn router(
     // D2: the buyer's floor for every request (a request can raise it, see MIN_AUTHENTICITY_HEADER).
     let node = node.with_assurance_policy(assurance);
     let node = Arc::new(node);
+    if node.channels().is_some() {
+        watch_new_prices(Arc::clone(&node));
+    }
     // SL1: a new user's model list and first "Best available" shouldn't wait ~30–60 s for provider
     // announcements: ask the bootstraps for the seed models every few seconds for the first two
     // minutes, until they're all known (the seed list itself may still be on its way).
@@ -3739,7 +3886,7 @@ mod tests {
         }
         assert_eq!(b["audit_copy"], false);
         s.provider = PEER.into();
-        s.facts = crate::serve::AnswerFacts { route: Some("relayed"), receipt_nonce: Some([0xab; 16]), audit_copy: true, measured_tps_tenths: Some(423) };
+        s.facts = crate::serve::AnswerFacts { route: Some("relayed"), receipt_nonce: Some([0xab; 16]), audit_copy: true, measured_tps_tenths: Some(423), ..Default::default() };
         let b = openhydra_block(&s, one, one);
         assert_eq!(b["provider"], PEER);
         assert_eq!(b["route"], "relayed");
@@ -4781,6 +4928,7 @@ mod tests {
         anthropic_stream_worker(
             "msg_x".into(),
             "m".into(),
+            Vec::new(),
             rx,
             std::time::Instant::now(),
             Arc::new(Metrics::new()),
@@ -4812,7 +4960,7 @@ mod tests {
         }
         drop(tx);
         let (otx, mut orx) = tokio::sync::mpsc::channel(64);
-        anthropic_stream_worker("msg_x".into(), "first-model".into(), rx, std::time::Instant::now(), Arc::new(Metrics::new()), otx).await;
+        anthropic_stream_worker("msg_x".into(), "first-model".into(), Vec::new(), rx, std::time::Instant::now(), Arc::new(Metrics::new()), otx).await;
         let (name, start) = orx.try_recv().unwrap();
         assert_eq!((name, start["message"]["model"].as_str()), ("message_start", Some("next-model")));
 
@@ -4888,6 +5036,7 @@ mod tests {
         let worker = tokio::spawn(anthropic_stream_worker(
             "id".into(),
             "m".into(),
+            Vec::new(),
             rx,
             std::time::Instant::now(),
             Arc::new(Metrics::new()),
@@ -5273,5 +5422,196 @@ mod tests {
         assert_eq!(v["content"][0]["text"], "hi");
         assert_eq!(v["stop_reason"], "end_turn");
         assert_eq!(v["usage"]["output_tokens"], 0);
+    }
+
+    // ── U1: what a paid answer cost, in its `openhydra` block ──
+
+    fn paid(input: u64, output: u64) -> crate::serve::PaidCharge {
+        crate::serve::PaidCharge {
+            input_tokens: input,
+            output_tokens: output,
+            charge_micros: (input + output) * 20,
+            in_per_mtok_micros: 20_000_000,
+            out_per_mtok_micros: 20_000_000,
+            provider: "12D3KooWseller".into(),
+            channel: "Hkynfmko9Ufwez3x2cvWXSb7m3Z77AgD4rJKPLPi68uY".into(),
+        }
+    }
+
+    /// The devnet test's first answer (39 in, 3 out at 20 USDC a million each way: 840 micro-USDC)
+    /// reports its charge and both counts on both surfaces, buffered and in a stream's last event;
+    /// an unpaid answer reports none; one whose bill is still being checked says so.
+    #[tokio::test]
+    async fn a_paid_answer_says_what_it_cost_and_for_how_many_tokens_each_way() {
+        let one = Duration::from_millis(1);
+        let mut s = summary(3, 39);
+        s.facts.payment = Some(paid(39, 3));
+        for b in [openhydra_block(&s, one, one), anthropic_openhydra(&s)] {
+            let p = &b["payment"];
+            assert_eq!((p["state"].as_str(), p["asset"].as_str(), p["charge_micros"].as_u64()), (Some("charged"), Some("USDC"), Some(840)));
+            assert_eq!((p["input_tokens"].as_u64(), p["output_tokens"].as_u64()), (Some(39), Some(3)));
+            assert_eq!((p["price"]["input"].as_u64(), p["price"]["output"].as_u64(), p["price"]["unit"].as_str()), (Some(20_000_000), Some(20_000_000), Some("usdc_micros_per_mtok")));
+            assert_eq!(p["channel"], "Hkynfmko9Ufwez3x2cvWXSb7m3Z77AgD4rJKPLPi68uY");
+        }
+        // The buffered completion: in the block, beside the usage (which counts the same tokens).
+        let v = completion_object("id", "m", 0, "Paris.", &s, one, one);
+        assert_eq!((v["usage"]["prompt_tokens"].as_u64(), v["usage"]["completion_tokens"].as_u64()), (Some(39), Some(3)));
+        assert_eq!(v["openhydra"]["payment"]["charge_micros"], 840);
+        // A stream: on its last chunk.
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.try_send(GatewayEvent::Delta("Paris.".into())).unwrap();
+        tx.try_send(GatewayEvent::Done(Box::new(s.clone()))).unwrap();
+        drop(tx);
+        let resp = openai_stream("id".into(), "m".into(), 0, true, Some(STREAM_REFUSAL_WAIT), rx, std::time::Instant::now(), Arc::new(Metrics::new())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = String::from_utf8(axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        let last: Value = text.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]").last().map(|d| serde_json::from_str(d).unwrap()).unwrap();
+        assert_eq!(last["openhydra"]["payment"]["charge_micros"], 840, "{text}");
+        assert!(text.contains("\"content\":\"Paris.\""), "the text read before the stream started is sent: {text}");
+        // The Anthropic stream: on its `message_delta`.
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.try_send(GatewayEvent::Done(Box::new(s.clone()))).unwrap();
+        drop(tx);
+        let (otx, mut orx) = tokio::sync::mpsc::channel(64);
+        anthropic_stream_worker("msg".into(), "m".into(), Vec::new(), rx, std::time::Instant::now(), Arc::new(Metrics::new()), otx).await;
+        let mut delta = Value::Null;
+        while let Ok((name, v)) = orx.try_recv() {
+            if name == "message_delta" {
+                delta = v;
+            }
+        }
+        assert_eq!(delta["openhydra"]["payment"]["input_tokens"], 39);
+        // Unpaid: null, as before. Pending: says so, with nothing made up.
+        assert!(openhydra_block(&summary(3, 39), one, one)["payment"].is_null());
+        assert!(anthropic_openhydra(&summary(3, 39))["payment"].is_null());
+        let mut pending = summary(3, 39);
+        pending.facts.payment_pending = true;
+        assert_eq!(openhydra_block(&pending, one, one)["payment"], json!({ "state": "pending", "asset": "USDC" }));
+    }
+
+    // ── U6: payment refusals are 402 `payment_required` ──
+
+    const REFUSAL: &str = "payment required: open a payment channel with this provider to be served its priced models";
+
+    #[test]
+    fn a_payment_refusal_is_a_402_not_a_broken_provider() {
+        use crate::adapter::AdapterError;
+        assert_eq!(error_class(&AdapterError::Provider(REFUSAL.into())), (StatusCode::PAYMENT_REQUIRED, "payment_required"));
+        assert_eq!(error_class(&AdapterError::Http(REFUSAL.into())), (StatusCode::PAYMENT_REQUIRED, "payment_required"));
+        let exhausted = "payment required: the payment channel with this provider has 40 left; this request may cost up to 4000: top it up";
+        assert_eq!(error_class(&AdapterError::Provider(exhausted.into())).0, StatusCode::PAYMENT_REQUIRED);
+        // Only a refusal: a provider's error that merely mentions it, or one after the serve began, is
+        // still an upstream error.
+        assert_eq!(error_class(&AdapterError::Provider(format!("engine said: {REFUSAL}"))), (StatusCode::BAD_GATEWAY, "upstream_error"));
+        assert_eq!(error_class(&AdapterError::Provider("refused payment after the serve began: x".into())), (StatusCode::BAD_GATEWAY, "upstream_error"));
+        assert_eq!(error_class(&AdapterError::Route("all providers failed for 'm'".into())).0, StatusCode::BAD_GATEWAY);
+        // On the Anthropic surface its type is kept (Anthropic's generic `api_error` otherwise).
+        assert_eq!(anthropic_type("payment_required", &None), "payment_required");
+        assert_eq!(anthropic_type("upstream_error", &None), "api_error");
+    }
+
+    fn refused() -> EventRx {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let e = crate::adapter::AdapterError::Provider(REFUSAL.into());
+        tx.try_send(GatewayEvent::Error(e.to_string(), error_class(&e), error_details(&e))).unwrap();
+        drop(tx);
+        rx
+    }
+
+    /// Buffered and streamed, OpenAI- and Anthropic-shaped: a refusal before anything was served is
+    /// HTTP 402 with an error body of type `payment_required` that a client (an SDK, a coding tool,
+    /// the app) reads as an error, as it did the 502.
+    #[tokio::test]
+    async fn a_payment_refusal_is_answered_402_on_every_surface() {
+        let metrics = || Arc::new(Metrics::new());
+        let now = std::time::Instant::now;
+        let read = |r: Response| async move {
+            let status = r.status();
+            (status, serde_json::from_slice::<Value>(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap())
+        };
+        // OpenAI buffered and streamed: `{"error": {"type": "payment_required", "message": …}}`.
+        for (status, v) in [
+            read(buffered_response("id".into(), "m".into(), 0, refused(), now(), metrics()).await).await,
+            read(openai_stream("id".into(), "m".into(), 0, true, Some(STREAM_REFUSAL_WAIT), refused(), now(), metrics()).await).await,
+        ] {
+            assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+            assert_eq!(v["error"]["type"], "payment_required");
+            assert!(v["error"]["message"].as_str().unwrap().contains("open a payment channel"), "{v}");
+        }
+        // Anthropic buffered and streamed: `{"type": "error", "error": {"type": "payment_required", …}}`.
+        for (status, v) in [
+            read(anthropic_buffered_response("id".into(), "m".into(), refused(), now(), metrics()).await).await,
+            read(anthropic_stream("id".into(), "m".into(), Some(STREAM_REFUSAL_WAIT), refused(), now(), metrics()).await).await,
+        ] {
+            assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+            assert_eq!((v["type"].as_str(), v["error"]["type"].as_str()), (Some("error"), Some("payment_required")));
+        }
+    }
+
+    /// A stream whose refusal comes after the stream started (later than the wait) still carries the
+    /// type in its error event, on both surfaces; a stream that answers isn't held up by the wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_refusal_is_a_stream_error_of_the_same_type_and_an_answer_is_not_held_up() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let started = tokio::time::Instant::now();
+        let first = tokio::spawn(async move {
+            let mut rx = rx;
+            (early_refusal(&mut rx, Some(STREAM_REFUSAL_WAIT)).await.map(|f| f.len()), rx)
+        });
+        tokio::time::sleep(STREAM_REFUSAL_WAIT + Duration::from_millis(10)).await;
+        let (out, _rx) = first.await.unwrap();
+        assert_eq!(out, Ok(0), "nothing within the wait: the stream starts");
+        drop(tx);
+        assert!(started.elapsed() >= STREAM_REFUSAL_WAIT);
+        // A delta at once: returned at once, to be sent first.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tx.try_send(GatewayEvent::Rerouted("next".into())).unwrap();
+        tx.try_send(GatewayEvent::Delta("hi".into())).unwrap();
+        let at = tokio::time::Instant::now();
+        assert_eq!(early_refusal(&mut rx, Some(STREAM_REFUSAL_WAIT)).await.map(|f| f.len()), Ok(2));
+        assert!(at.elapsed() < Duration::from_millis(1));
+        // The refusal as a stream event: OpenAI's error chunk and Anthropic's error frame.
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let e = crate::adapter::AdapterError::Provider(REFUSAL.into());
+        tx.try_send(GatewayEvent::Error(e.to_string(), error_class(&e), None)).unwrap();
+        drop(tx);
+        let resp = stream_response("id".into(), "m".into(), 0, false, Vec::new(), rx, std::time::Instant::now(), Arc::new(Metrics::new()));
+        let text = String::from_utf8(axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        assert!(text.contains("\"type\":\"payment_required\""), "{text}");
+        let (otx, mut orx) = tokio::sync::mpsc::channel(8);
+        anthropic_stream_worker("id".into(), "m".into(), Vec::new(), refused(), std::time::Instant::now(), Arc::new(Metrics::new()), otx).await;
+        let (name, v) = orx.try_recv().unwrap();
+        assert_eq!((name, v["error"]["type"].as_str()), ("error", Some("payment_required")));
+    }
+
+    /// D5: with no wait (a free model, or a gateway without payment channels), a stream starts at
+    /// once, exactly as before the wait was added: nothing is read first, on either surface, even
+    /// when nothing has come yet; a refusal then arrives as the stream's error event (HTTP 200).
+    /// With the wait, the same refusal is a 402.
+    #[tokio::test(start_paused = true)]
+    async fn with_no_wait_a_stream_starts_at_once_on_both_surfaces() {
+        // Nothing has come: returned at once, with nothing read.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<GatewayEvent>(4);
+        let at = tokio::time::Instant::now();
+        assert_eq!(early_refusal(&mut rx, None).await.map(|f| f.len()), Ok(0));
+        assert_eq!(at.elapsed(), Duration::ZERO, "no wait at all");
+        // Something has come: still not read, so it goes out through the stream itself.
+        tx.try_send(GatewayEvent::Delta("hi".into())).unwrap();
+        assert_eq!(early_refusal(&mut rx, None).await.map(|f| f.len()), Ok(0));
+        assert!(matches!(rx.try_recv(), Ok(GatewayEvent::Delta(_))));
+        drop(tx);
+        let metrics = || Arc::new(Metrics::new());
+        let now = std::time::Instant::now;
+        // OpenAI: a 200 stream, the refusal in its error chunk.
+        let resp = openai_stream("id".into(), "m".into(), 0, false, None, refused(), now(), metrics()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = String::from_utf8(axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        assert!(text.contains("\"type\":\"payment_required\""), "{text}");
+        // Anthropic: a 200 stream too.
+        let resp = anthropic_stream("id".into(), "m".into(), None, refused(), now(), metrics()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        // The same refusal with the wait: 402.
+        let resp = openai_stream("id".into(), "m".into(), 0, false, Some(STREAM_REFUSAL_WAIT), refused(), now(), metrics()).await;
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
     }
 }

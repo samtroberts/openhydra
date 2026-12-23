@@ -90,9 +90,9 @@ test("C2 + C10: a card's price shows on its tile and in Details; the preview goe
   assert.equal(S.cw.step, 4, "made");
   S.screen = "cards"; S.cardTab = "mine";
   const page = draw(UI.screens.cards);
-  assert.match(page, /\$0\.25 in · \$0\.75 out/, "on the tile");
+  assert.match(page, /0\.25 in \/ 0\.75 out USDC per 1M tokens/, "on the tile");
   const det = drawer("card", MODEL);
-  assert.match(det, /\$0\.25 in · \$0\.75 out, in USDC for a million tokens/);
+  assert.match(det, /0\.25 in \/ 0\.75 out USDC per 1M tokens\. That is the provider/);
   assert.match(det, /Nothing is charged unless payment channels are on/);
   assert.doesNotMatch(det, /<dd>Paid<\/dd>/);
   // Preview the page, then Back: the same sheet (the card made, not a fresh dialog).
@@ -176,7 +176,7 @@ test("C12 + extras: Sort sits with its menu; prices read as reading at first; ma
   await settle(); await settle();
   page = draw(UI.screens.models);
   assert.doesNotMatch(page, /Reading…/);
-  assert.match(page, /\$0\.15 \/ \$0\.60/);
+  assert.match(page, /0\.15 in \/ 0\.60 out/);
   // Sort and its menu stay together.
   assert.match(page, /<span class="row nw tight sortby"><span class="sm sub">Sort<\/span><select/);
   // Logos: the marks carry the model's id, which logos.js asks about.
