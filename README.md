@@ -46,22 +46,40 @@ One binary, `openhydra-agent` (installed as `openhydra`), plays two roles, alone
 
 - **`provide`** finds the engines running on this machine (`--engine-kind auto`, the default,
   probes every supported engine on its standard port), announces the models you choose to
-  share on a Kademlia DHT, and answers requests by passing them to your engine.
+  share by gossip (the bootstrap nodes keep what they hear and answer "who serves this model?"),
+  and answers requests by passing them to your engine.
 - **`serve`** is the local gateway your tools talk to. For each request it finds providers of
   the requested model, picks one by measured round-trip time and reported load (keeping a
   conversation's later turns on the same provider, whose engine has its prompt cached), streams
   the answer back over libp2p, and both sides sign a receipt.
 
-Peers find each other through the DHT, mDNS and a few bootstrap nodes; libp2p handles NAT
-(AutoNAT, UPnP, DCUtR hole-punching) and falls back to Circuit Relay v2 when no direct path
-works. Connections are encrypted in transit (Noise over TCP, TLS 1.3 over QUIC). A relay
+Peers find each other through a few bootstrap nodes, the Kademlia DHT and mDNS; libp2p
+handles NAT (AutoNAT, UPnP, DCUtR hole-punching) and falls back to Circuit Relay v2 when no
+direct path works. Connections are encrypted in transit (Noise over TCP, TLS 1.3 over QUIC). A relay
 forwards encrypted bytes; **the provider that serves a request reads it in plain text**,
 because its engine has to.
 
-The network is free today: there is no token, and payments aren't live. Serving gives your
-requests priority on other providers (give-to-get: a short delay for heavy consumers who
-don't serve, never a refusal). The repo also contains draft settlement contracts in
-[`onchain/`](onchain/); they are not audited, not deployed, and not used by the app.
+Since 0.4.0, peers connect directly more often: a hole punch offers only addresses of this
+device that are known to work (with a fresh QUIC address taken just before), a failed punch is
+tried again within limits, TCP punches avoid ports still held by an earlier connection, and
+this device measures whether its router allows direct paths at all. `--punch-legacy` (or
+`OPENHYDRA_PUNCH_LEGACY=1`) turns all of this off and punches as 0.3.25 did. In the app,
+**Network › Health › This device** shows the router type, IPv6, the kinds of direct-path address
+on offer and how recent attempts went. A node that only uses the network closes its connections
+after 3 idle minutes and reconnects on its next request (`--consumer-connection held` keeps them);
+a node holds relay slots only while it shares models (`--reserve-relays all` holds them always).
+
+Network flags (`--bootstrap`, `--identity`, `--public-relays`, `--punch-legacy` and the others
+in `openhydra --help`) go before the role: `openhydra --public-relays off serve`.
+
+Using the network costs nothing unless you turn on payment channels and use a peer that states
+a price: there is no token. Payment channels (x402 on Solana, the test network devnet by
+default, `mainnet` for real USDC) are opt-in, in the app's Wallet or with the `--channel-*` flags.
+A provider states prices with `--prices-file`; with payment channels on, it serves a priced model
+only to a gateway whose channel can pay for the answer. Serving gives your requests priority
+on other providers (give-to-get: a short delay for heavy consumers who don't serve, never a
+refusal). The repo also contains draft settlement contracts in [`onchain/`](onchain/); they are
+not audited, not deployed, and not used by the app.
 
 ## Gateway endpoints
 
@@ -137,7 +155,7 @@ openhydra connect <tool>     # only write the config;  openhydra disconnect <too
 
 `launch` writes the tool's config (keeping a `.openhydra.bak` backup) and starts the tool. It
 doesn't start a gateway; run `openhydra serve` or the app first. In the app, the same thing is
-**Connectors → Connect**. Disconnect gives back any setting Connect replaced, even after you've
+**Connect tools → Connect**. Disconnect gives back any setting Connect replaced, even after you've
 edited the file since.
 
 Pick a network model with `--model <id>` (`openhydra connect claude --model qwen3-coder:30b`):
@@ -170,29 +188,47 @@ openhydra provide --share-models llama3.2,qwen3     # only these models
 
 Useful flags: `--max-concurrency` (parallel requests, default 8), `--share-models` /
 `--share-policy-file` (what to share), `--db <path>` (keep the receipt ledger across restarts),
-`--aup-*` (optional request limits, off by default). In the app, sharing is per model, from the
-Share screen; the app has no contribution cap yet.
+`--aup-*` (optional request limits, off by default).
 
-Sharing runs whenever the agent runs. It doesn't detect whether you're using the machine.
+In the app, sharing is per model, from the **Share models** screen, where "Who can use it" is
+this device only, your private groups, people who hold a card, or everyone. Its schedule sets each
+hour of the week to full, light (fewer requests at a time), only your devices and groups, or off,
+with rules that hold sharing on battery, while you are using this device, while it runs hot or
+during a call (where the system can tell), and a limit on the memory of models offered.
+
+On the command line, `provide --schedule-file schedule.json` follows the same kind of schedule
+(`openhydra schedule validate` / `show` check one). Without it, sharing runs whenever the agent
+runs. `openhydra pause [--until 2h]` and `openhydra resume` pause and resume a running provider
+started with `--status-bind` and `OPENHYDRA_STATUS_TOKEN` (see `openhydra pause --help`).
 
 ## Private groups and private deployments
 
-- **Swarms** (private groups). Create one, admit members by exchanging a copy-paste request and
-  a signed credential, and mark models "Only my swarms". Your provider serves those models only
-  to members and never announces them on the public DHT. `openhydra swarm` does the same on the
-  CLI (`create`, `request`, `approve`, `accept`, `list`, `revoke`, `leave`, `forget`).
-- **`.openhydra` cards.** A signed, secret-free description of one provider and one model.
-  `openhydra card export` / `verify` / `import` on the CLI; the app opens card files and
-  `openhydra:` links. A card for a private model is useless without a swarm credential, and a
-  request for it goes only to that swarm's providers (and your own machine): never to a public
-  provider, even one announcing the same model name; if none can serve it, the request fails.
+- **Private groups** (swarms on the CLI). Create one, admit members by exchanging a copy-paste
+  request and a signed credential (or an online invite), and set a model's "Who can use it" to
+  "My private groups". Your provider serves those models only to members and never announces
+  them on the public network. `openhydra swarm` does the same on the CLI (`create`, `request`,
+  `approve`, `accept`, `invite`, `join`, `list`, `revoke`, `leave`, `forget`, and more in
+  `openhydra swarm --help`). An owner can make a passphrase-sealed backup (`swarm backup`) and
+  restore it on another device (`swarm restore`, with `--lost-machine` to revoke a lost device's
+  keys). Every member needs v0.4.0: a v0.3.25 member's group pass is refused with "needs update".
+- **`.openhydra` cards.** A signed description of one provider and one model.
+  `openhydra card export` / `verify` / `import` on the CLI; the app's Cards screen makes them and
+  opens card files and `openhydra:` links. A card made with `card export --holder` works as a
+  key: only people who hold it can use the model, so send it only to people you trust;
+  `card link` prints its link again and `card cancel` stops it for good. Cards that work as a
+  key, or that state a source, need v0.4.0 to open. A card for a private model is useless
+  without a swarm credential, and a request for it goes only to that swarm's providers (and your
+  own machine): never to a public provider, even one announcing the same model name; if none can
+  serve it, the request fails.
   For a public card, `card fallback` sets what happens when its provider is offline: `ask`,
   `same-version` (the default: another provider of the exact same version) or `never`.
   *Limit:* a model requested by name, without a card, is looked up on the public network.
 - **Private deployments.** `--public-relays off` (app: Settings → Network → "Use OpenHydra's
   public network" off) uses only bootstrap peers you list, and refuses OpenHydra's own network
   servers. (The desktop app still checks dl.openhydra.co for updates unless you turn off
-  automatic checks in Settings → General.) To keep outsiders off the network altogether:
+  automatic checks in Settings → General.) `--no-openhydra-relays` stays on the public network
+  but never relays through OpenHydra's relays, so behind NAT only direct connections work. To
+  keep outsiders off the network altogether:
   - `openhydra network-key --out swarm.key`, then `--private-network-key-file swarm.key` on
     every node: TCP connections and relay circuits are encrypted with the shared key, so a node
     without it can't connect or relay. QUIC can't carry the key and is off unless you add
@@ -227,7 +263,7 @@ requests); and whether answers are good. A low-reputation provider is ranked low
   `temperature: 0` to a public model may be sent again, as is, to up to three other providers
   of that model (usually one) so their answers can be compared. Private-swarm requests are never
   replayed. Turn it off with `--audit-replay off`. **The desktop app has it off** (Settings →
-  Network → "Check providers with my own requests").
+  Trust and safety → "Check providers with my own requests").
 - **Token counts.** The gateway downloads the tokenizer index from `dl.openhydra.co` once a day
   (the whole list, so it says nothing about your models) and, the first time you use a listed
   model, that model's tokenizer from huggingface.co, which tells Hugging Face that this gateway
@@ -239,7 +275,10 @@ requests); and whether answers are good. A low-reputation provider is ranked low
   sharing it, who then see your IP address and get pieces from you. Never in a private deployment.
   Every request is listed in [PIRATEFACE.md](PIRATEFACE.md).
 - **Network metadata.** Bootstrap nodes and relays see your peer id and IP address; providers
-  announce their model names on the DHT.
+  announce their model names to the network (the bootstraps keep them), and peers this device connects to learn its addresses.
+  The desktop app announces only temporary (privacy) IPv6 addresses, and none where the system
+  has them turned off; on the command line a node announces its global IPv6 addresses, the stable
+  one included, unless you add `--ipv6-temporary-only`.
 - **No accounts and no telemetry.** Your identity is an ed25519 key in `~/.openhydra/` that
   never leaves the agent; receipts are signed in-process. The app keeps chat history in
   `~/.openhydra/sessions.json` (not encrypted) and checks `dl.openhydra.co` for updates.
@@ -263,9 +302,10 @@ Full policy: [openhydra.co/privacy](https://openhydra.co/privacy).
 ## Downloads and signing
 
 - **Desktop app:** macOS (Apple Silicon) `.dmg`, Windows x64 `.msi`, Linux x86-64 `.AppImage`,
-  `.deb` and `.rpm`. The macOS app is signed and notarized by Apple. The
-  Windows build isn't code-signed yet, so SmartScreen may warn on first run. The app updates
-  itself from `dl.openhydra.co`.
+  `.deb` and `.rpm`. The macOS app is signed and notarized by Apple. Since 0.4.0 the `.msi` is
+  the only Windows installer (the setup `.exe` is gone; updating replaces a setup `.exe`
+  install). It isn't code-signed yet, so Windows shows "unknown publisher" and SmartScreen may
+  warn on first run. The app updates itself from `dl.openhydra.co`.
 - **CLI:** `openhydra-agent-<target>` for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`,
   `aarch64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`, each with `openhydra-scorer-<target>`,
   the scorer the opt-in log-prob check runs (and `openhydra-mlx-scorer` on the Mac). The binaries
@@ -277,7 +317,7 @@ Full policy: [openhydra.co/privacy](https://openhydra.co/privacy).
 
 ## Build from source
 
-Needs [Rust](https://rustup.rs) 1.88 or newer and `protoc`, the Protocol Buffers compiler
+Needs [Rust](https://rustup.rs) 1.89 or newer and `protoc`, the Protocol Buffers compiler
 (`brew install protobuf`, `apt install protobuf-compiler` or `choco install protoc`). No Python.
 
 ```bash
@@ -302,7 +342,7 @@ cargo build --release -p openhydra-agent
 
 ## Say hello
 
-Running OpenHydra, or sharing a model on it? We'd love to hear from you: who you are, where you run it from, and what you share. Say hello on [Discord](https://discord.gg/vNn3fWxAqP) or in [GitHub Discussions](https://github.com/samtroberts/openhydra/discussions). It's entirely up to you: the network never records where you are.
+Running OpenHydra, or sharing a model on it? Say hello on [Discord](https://discord.gg/vNn3fWxAqP) or in [GitHub Discussions](https://github.com/samtroberts/openhydra/discussions): who you are, where you run it from, and what you share. It's entirely up to you: the network never records where you are.
 
 ## Security
 

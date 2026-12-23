@@ -7,15 +7,17 @@ here, please [report it](https://github.com/samtroberts/openhydra/issues/new/cho
 
 ## Using the network
 
-- **Payments aren't live.** Sharing your machine earns credits that let you use the network more; it
-  doesn't earn money yet, and nothing you do in the app costs money.
+- **Payments are opt-in.** Sharing your machine earns credits that let you use the network more;
+  credits aren't money. Nothing costs money unless you turn on payment channels in *Wallet* and use a
+  peer that states a price; they start on Solana's test network (devnet), where USDC isn't real.
 - **The provider that answers can read your prompt.** Prompts travel encrypted, but the machine running
   the model sees them in plain text, as with any hosted AI service. Don't send anything you wouldn't
   give a stranger's computer. Private groups keep a model to machines you choose.
 - **The command-line gateway sometimes double-checks an answer.** With `openhydra serve`, a request
-  may also go to up to four other providers of the same model, to check that the answers match
-  (`--audit-replay on`, the default). Turn it off with `--audit-replay off`. The desktop app has it off
-  unless you switch on *Check providers with my own requests* in Settings.
+  may also go to up to three other providers of the same model (usually one), to check that the
+  answers match (`--audit-replay on`, the default). Turn it off with `--audit-replay off`. The desktop
+  app has it off unless you switch on *Check providers with my own requests* in Settings › Trust and
+  safety.
 - **The model list can take about a minute to fill after you start.** Providers announce their models
   every two minutes, so a freshly started app or gateway lists them as the announcements arrive
   (30–60 seconds in our tests). Asking for a model by name works sooner.
@@ -35,10 +37,11 @@ here, please [report it](https://github.com/samtroberts/openhydra/issues/new/cho
 - **Windows: the installer isn't code-signed yet.** SmartScreen shows "Windows protected your PC".
   Choose *More info*, then *Run anyway*.
 - **Linux: `openhydra:` links and `.openhydra` files may not open the app.** The AppImage doesn't
-  register them at all; with the `.deb` or `.rpm` it hasn't been tested yet. Paste the card into
-  *Add a model by card* instead.
+  register them at all; with the `.deb` or `.rpm` it hasn't been tested yet. In *Cards*, use
+  *Add a card* and paste the link instead.
 - **Linux on Arm (64-bit: Raspberry Pi 4/5 on a 64-bit OS, Graviton): command line only.** `install.sh`
-  installs `openhydra-agent`; there's no desktop app for Arm Linux yet, and 32-bit Arm isn't supported.
+  installs the command line (`openhydra`); there's no desktop app for Arm Linux yet, and 32-bit Arm
+  isn't supported.
 - **Behind a strict router, connections may go through a relay** and be slower. This is expected.
 
 ## Reporting security issues

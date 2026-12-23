@@ -21,8 +21,8 @@ Five decisions shape everything below.
    loads a model or owns a tensor. It speaks the OpenAI wire format to external engines over
    their local HTTP APIs and forwards those requests across the network. This is the result of
    the **2026-06-14 pivot** away from an in-process, Python/sharding inference stack toward a
-   thin, pure-Rust coordination layer. (Some pre-pivot tensor-streaming machinery survives in
-   the `network` crate — see §4.6 — but the request path is engine-agnostic proxying.)
+   thin, pure-Rust coordination layer. (The request stream keeps its pre-pivot name,
+   `/openhydra/tensor/1.0.0` — see §4.5 — but the request path is engine-agnostic proxying.)
 
 2. **One binary, two roles.** `openhydra-agent` runs as either a **provider** (`provide` —
    wraps a local engine and offers it to the network) or a **gateway** (`serve` — exposes an
@@ -87,7 +87,7 @@ compiled `openhydra-agent` binary as a **sidecar** it supervises.
 │  network/  — async libp2p shell (Tokio)                                │
 │   • transport: QUIC + TCP on :4001 · Kademlia DHT · Circuit Relay v2   │
 │   • NAT:      DCUtR hole-punch · AutoNAT v2 · UPnP/NAT-PMP · PCP (v6)   │
-│   • discovery: gossipsub PEX · mDNS · one-query DHT lookup             │
+│   • discovery: gossip announces · bootstrap registries · mDNS          │
 │   • proxy:    request/response forwarding over /openhydra/tensor/1.0.0 │
 ├──────────────────────────────────────────────────────────────────────┤
 │  protocol/ — pure synchronous core (no async, no libp2p, no FFI)       │
@@ -109,21 +109,24 @@ handle** (`NetworkHandle`) that the agent host and the `openhydra-bootstrap` bin
 exposes an inbound queue of proxied requests.
 
 ### 4.1 Transport & swarm
-- **Dual transport:** QUIC (`/udp/4001/quic-v1`) and TCP (`/tcp/4001`), dual-stack v4/v6. A
-  patched `libp2p-quic` (tuned `initial_mtu`) is vendored under `network/patched-deps/` and
-  consumed via a Cargo `[patch]`.
+- **Dual transport:** QUIC (`/udp/4001/quic-v1`) and TCP (`/tcp/4001`), dual-stack v4/v6.
+  Patched copies of several libp2p crates (QUIC, mDNS, Kademlia, DCUtR, relay and others; the
+  list is in the root `Cargo.toml`) are vendored under `network/patched-deps/` and consumed via a
+  Cargo `[patch]`.
 - `swarm.rs` / `behaviour.rs` assemble the libp2p `NetworkBehaviour`; `transport.rs` builds the
-  transport stack; `event_loop.rs` (the ~5.7k-line heart) is the single-threaded swarm poll loop
+  transport stack; `event_loop.rs` (the heart) is the single-threaded swarm poll loop
   that reacts to every libp2p event and drives all the sub-protocols below.
 
-### 4.2 Discovery — Kademlia DHT + gossipsub PEX + mDNS
-- **Kademlia DHT** (`/openhydra/kad/1.0.0`, `dht.rs`): providers publish liveness-aware
-  capability records keyed by canonical model id; consumers do **one-query discovery** to find
-  providers. Records are signed and bound to a pubkey-derived peer id (records that don't verify,
-  or whose addrs are self-declared, are rejected and never auto-added to the routing table).
-- **Gossipsub PEX**: providers announce over a gossip topic so mesh-local peers learn about them
-  without a full DHT walk (discovery is intentionally partial/eventually-consistent — a
-  browse-list is *not* a liveness guarantee; on-demand routing is the robust path).
+### 4.2 Discovery — gossip announces + bootstrap registries + mDNS
+- **Gossipsub announces** (`PROVIDER_ANNOUNCE`): since 1 Dec 2026 providers announce their
+  signed, liveness-aware records (keyed by canonical model id) over a gossip topic only, not as
+  DHT records. Records are signed and bound to a pubkey-derived peer id; ones that don't verify
+  are dropped. Gossip alone is partial (a browse-list is *not* a liveness guarantee).
+- **Bootstrap registries** (`registry.rs`, `/openhydra/registry/1.0.0`): each bootstrap keeps the
+  verified records it hears, bounded and TTL-swept, and answers "who serves model X?"; a
+  consumer's lookup asks its bootstraps and re-verifies every record before use.
+- **Kademlia** (`/openhydra/kad/1.0.0`, `dht.rs`) is kept for peer routing; bootstraps store no
+  model records (they refuse `PUT_RECORD` / `ADD_PROVIDER`).
 - **mDNS** (`mdns.rs`): zero-config LAN discovery.
 - `routing_cache.rs`: a persistent routing table so a node re-bootstraps fast after a restart.
 
@@ -149,25 +152,22 @@ id, so operators pin it. (PQC migration is staged behind the `crypto_agility` re
 
 ### 4.5 Request forwarding (the inference path)
 When a gateway routes a request to a remote provider, it travels as a **request/response** over
-the `/openhydra/tensor/1.0.0` stream (`tensor_stream.rs`, `forward_msg.rs`, `proxy.rs`,
-`dispatcher.rs`). Despite the legacy "tensor" name, the payload today is the engine request/
+the `/openhydra/tensor/1.0.0` stream (`proxy.rs`). Despite the legacy "tensor" name, the payload today is the engine request/
 response (OpenAI-style JSON / streamed chunks), not raw tensors. `proxy.rs` selects the best
 available connection (preferring a direct path over a relay once one exists);
 `event_loop.rs` grace-closes a relay only after a direct path is confirmed, and sweeps leaked
 pending forwards. Reads are bounded (`read_framed` alloc caps + per-peer stream caps) to resist
 pre-auth memory abuse.
 
-### 4.6 Legacy / transitional modules
-`ring.rs`, `batcher.rs`, `sampler_bridge.rs`, and parts of `tensor_stream.rs` originate in the
-pre-pivot sharded-inference design. They are still compiled and referenced by the dispatch
-machinery, but the **current product path is engine-agnostic proxying**, not in-process sharding.
-Treat these as transitional when reasoning about the live system.
+### 4.6 Legacy modules
+The pre-pivot sharded-inference modules (`ring`, `batcher`, `sampler_bridge`, `tensor_stream`,
+`dispatcher`, `forward_msg`, `ipc`) are gone from `network/src/`; only the stream's name remains.
 
 ### 4.7 The `openhydra-bootstrap` binary
 `bootstrap_bin.rs` builds a headless, always-on relay/DHT-server node. Four are deployed —
 `bootstrap-{us,eu,ap}.openhydra.co` + a DE/netcup node — on `:4001` dual-stack. New nodes join by
-dialing one of these; the desktop app ships with them absent by default and reads the real one
-from `~/.openhydra/desktop.json`.
+dialing one of these; release builds of the desktop app have them built in, and nodes on the
+public network can refresh the list from a signed list on `dl.openhydra.co` (`--bootstrap-list-url`).
 
 ---
 
@@ -206,14 +206,14 @@ The host that ties the pure core to a live engine and the network. `main.rs` is 
 global node flags (`--listen`, `--bootstrap`, `--identity`, `--status-bind`) then a subcommand.
 
 ### 6.1 Roles
-- **`provide` (`provider.rs`).** Detects/selects a local engine, announces its models to the DHT,
+- **`provide` (`provider.rs`).** Detects/selects a local engine, announces its models by gossip,
   and serves inbound requests: for each request it proxies to the engine, streams the response
   back over libp2p, produces a co-signed receipt, and updates reputation/credit. A bounded
   **worker pool** (`workpool.rs`) caps concurrent generations so one long request can't
   head-of-line-block the node; `autostart.rs` can start engines that support unattended launch
   (`ollama serve`, `lms server start`).
 - **`serve` (`gateway.rs` + `serve.rs`).** An OpenAI-compatible HTTP/SSE gateway (default
-  `127.0.0.1:8080`). It accepts `/v1/chat/completions`, `/v1/models`, etc., resolves the model,
+  `127.0.0.1:16527`). It accepts `/v1/chat/completions`, `/v1/models`, etc., resolves the model,
   asks the router for a provider, forwards over the network (`consumer.rs` is the consumer-side
   request path), and streams the result back to the caller — with rich `openhydra` telemetry
   (discovery/RTT/serve timings) attached.
@@ -249,8 +249,8 @@ calls ride the terminal return value, so the streaming trait signature stays unc
 ## 7. Desktop app — `desktop/`
 
 A Tauri v2 shell (standalone workspace) around the `openhydra-agent` **sidecar**, plus a
-one-click **engine installer**. Frontend is vanilla `ui/{index.html,styles.css,app.js}` in the
-webview; backend is `src-tauri/`.
+one-click **engine installer**. Frontend is vanilla HTML/CSS/JS in `ui/` (`index.html`, with the
+screens in `ui/app/`) in the webview; backend is `src-tauri/`.
 
 ### 7.1 Backend commands (`src-tauri/main.rs`)
 Tauri commands bridge the webview to the agent + host: `system_info`, `detect_engines_now`,
@@ -292,7 +292,7 @@ Probes CPU/chip, RAM, GPU/VRAM (macOS `sysctl`/`system_profiler`, Linux `/proc`+
   serve  (gateway.rs)                      ── AUP + rate-limit + auth (optional API key)
         │  model_id::canonicalize → router::rank
         ▼
-  network (consumer.rs → proxy)            ── DHT/PEX discovery → pick provider → dial
+  network (consumer.rs → proxy)            ── registry/gossip discovery → pick provider → dial
         │  /openhydra/tensor/1.0.0  (direct if punched, else via relay)
         ▼
   provide (provider.rs)                    ── worker-pool slot
@@ -355,9 +355,9 @@ metered*, not purchased.
 
 **`network/`** — `event_loop` (swarm poll loop) · `swarm`/`behaviour`/`transport` (libp2p
 assembly) · `dht` (Kademlia) · `relay`/`nat`/`pcp` (NAT traversal) · `mdns` · `identity` ·
-`routing_cache` · `proxy`/`dispatcher`/`forward_msg`/`tensor_stream` (request forwarding) ·
-`handle` (sync API) · `bootstrap_bin` (relay binary) · `ring`/`batcher`/`sampler_bridge`
-(transitional) · `ipc`/`ipc_codec` (local IPC).
+`routing_cache` · `registry`/`registry_proto` (bootstrap registries) · `proxy` (request
+forwarding) · `punch`/`punch_retry`/`address_book`/`observe_dial`/`router_kind`/`tcp_guard`/
+`ipv6_announce` (hole punching, 0.4.0) · `handle` (sync API) · `bootstrap_bin` (relay binary).
 
 **`protocol/`** — `model_id` · `router` · `receipts` · `credit` · `verify` · `store` ·
 `crypto_agility`.
@@ -367,7 +367,7 @@ assembly) · `dht` (Kademlia) · `relay`/`nat`/`pcp` (NAT traversal) · `mdns` �
 `hardening` · `status` · `metrics`/`telemetry` · `http`.
 
 **`desktop/src-tauri/`** — `main` (Tauri commands) · `installer` (recipes/steps/health/progress) ·
-`hostinfo` (host probe). Frontend: `desktop/ui/{index.html,styles.css,app.js}`.
+`hostinfo` (host probe). Frontend: `desktop/ui/index.html` and the screens in `desktop/ui/app/`.
 
 ---
 

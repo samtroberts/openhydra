@@ -24,7 +24,7 @@ OpenHydra follows the [Contributor Covenant](https://www.contributor-covenant.or
 
 ### Reporting Bugs
 
-Open a [GitHub Issue](../../issues/new?template=bug_report.md) and include:
+Open a [GitHub Issue](../../issues/new?template=bug_report.yml) and include:
 
 - Your OS, Rust toolchain version (`rustc --version`), and which inference engine you ran (Ollama / vLLM / llama.cpp / …)
 - Steps to reproduce
@@ -33,7 +33,7 @@ Open a [GitHub Issue](../../issues/new?template=bug_report.md) and include:
 
 ### Requesting Features
 
-Open a [GitHub Issue](../../issues/new?template=feature_request.md) with:
+Open a [GitHub Issue](../../issues/new?template=feature_request.yml) with:
 
 - A clear description of the use case
 - How it fits the decentralised inference model
@@ -55,7 +55,8 @@ OpenHydra is a pure-Rust workspace — three crates (`network/`, `protocol/`, `a
 
 ### Prerequisites
 
-- **Rust toolchain** (stable) — install via <https://rustup.rs>
+- **Rust toolchain** (stable, 1.89 or newer) — install via <https://rustup.rs>
+- **`protoc`**, the Protocol Buffers compiler — `brew install protobuf`, `apt install protobuf-compiler` or `choco install protoc`
 - **A C/C++ compiler** — `xcode-select --install` (macOS) or `apt install build-essential libssl-dev pkg-config` (Linux)
 - **An inference engine** for end-to-end testing (optional for unit tests) — e.g. [Ollama](https://ollama.com), vLLM, LM Studio, or llama.cpp
 
@@ -79,15 +80,13 @@ The workspace is pure Rust — no Python toolchain is required.
 
 ```bash
 # Whole workspace
-make test
-# equivalently:
-cargo test --workspace --no-default-features
+make test           # cargo test --workspace
 
 # A single crate
-cargo test -p openhydra-agent --no-default-features
+cargo test -p openhydra-agent
 
 # Lint (clippy, warnings as errors) and format
-make clippy        # cargo clippy --workspace --no-default-features --all-targets -- -D warnings
+make clippy        # cargo clippy --workspace --all-targets -- -D warnings
 make fmt           # cargo fmt --all
 ```
 
