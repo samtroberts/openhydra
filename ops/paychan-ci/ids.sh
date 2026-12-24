@@ -1,0 +1,10 @@
+# Mainnet addresses the validator clones or reads (agent/src/paychan/svm.rs, program.rs).
+# Read by chain.sh (sourced) and by the Python helpers (as KEY=VALUE lines).
+PROGRAM=CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX
+PROGRAM_DATA=CghQXkmw2F6p1exMETiZdNeUx9QGraWsNZ4eom1Cuiw1
+USDC=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v
+TREASURY_OWNER=Cs2zdfUNonRdRGsiZUQQLdTxzxVvJZmgiX2mpLYKuEqP
+TREASURY_USDC=3m3xS513PgjPwnLbmGbgL4Nk62QEtwzuoXphVN3kfMNh
+TOKEN_PROGRAM=TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA
+ATA_PROGRAM=ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL
+MEMO_PROGRAM=MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr

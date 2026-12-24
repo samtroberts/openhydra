@@ -308,6 +308,12 @@ impl EngineAdapter for MultiAdapter {
         adapter.and_then(|a| a.weights_path(model_ref))
     }
 
+    /// The prompt count of a stopped answer (fix round 12, P7-1), from the engine that serves it.
+    fn count_prompt(&self, request: &InferenceRequest) -> Option<u64> {
+        let adapter = self.table.read().ok().and_then(|t| t.routes.get(&request.model_ref).cloned());
+        adapter.and_then(|a| a.count_prompt(request))
+    }
+
     /// The engine (detection label) the route table sends `model_ref` to: the first that listed it.
     fn serving_engine(&self, model_ref: &str) -> Option<&'static str> {
         self.table.read().ok().and_then(|t| t.labels.get(model_ref).copied())

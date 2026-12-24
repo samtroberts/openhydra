@@ -129,6 +129,12 @@ pub(crate) fn world_with(url: &str, all_accounts: bool) -> World {
     ixs.push(Instruction { program: token, accounts: vec![AccountMeta::writable(mint), AccountMeta::writable(svm::associated_token_account(&addr(&buyer), &mint, &token)), AccountMeta::signer(addr(&funder))], data: mint_to });
     run(&rpc, &funder, &[], &ixs).expect("token accounts and the buyer's tokens");
 
+    super::rpc::test_hooks::accept_test_chain(&rpc, svm::NETWORK_MAINNET, mint); // G1/G8: this test chain and its token count as mainnet and USDC, on this thread
+    // G4 and the stop switch, on this thread (and for the desks made on it): the rig's clone of
+    // mainnet's program passes (its bytes and authority; the clone's deploy slot is 0), and the
+    // signed list allows. A test of a refusal sets its own.
+    super::pin::testing::use_pin_on_this_thread(Some(super::pin::testing::rig_clone_pin()));
+    crate::bootstrap_list::testing::set_verdict_on_this_thread(Some(Ok(())));
     let offer = Requirements {
         scheme: SCHEME.into(),
         network: svm::NETWORK_MAINNET.into(), // the node runs the mainnet program
@@ -539,7 +545,7 @@ fn the_desks_open_pay_claim_and_close_on_a_test_chain() {
         assert_eq!(id, channel.0);
         let paid = seller.check_paid(&channel, charge, t, &voucher, now_ms()).unwrap();
         seller.count_paid(paid).unwrap();
-        buyer.paid("seller", t, charge).unwrap();
+        buyer.paid("seller", t).unwrap();
         total = t;
     }
     assert_eq!(total, 1_396);
@@ -569,15 +575,15 @@ fn the_desks_open_pay_claim_and_close_on_a_test_chain() {
         let (_, t, voucher) = buyer.pay("seller", charge, &sign).unwrap();
         let paid = seller.check_paid(&channel, charge, t, &voucher, now_ms()).unwrap();
         seller.count_paid(paid).unwrap();
-        buyer.paid("seller", t, charge).unwrap();
+        buyer.paid("seller", t).unwrap();
     }
 
     // A cooperative close: only its buyer may ask; then everything is settled at once.
-    let request = buyer.refund_request("seller").unwrap();
+    let request = buyer.refund_request("seller", None).unwrap();
     assert!(matches!(request.payload, super::wire::Payload::Refund { .. }));
-    let refused = seller.refund(&channel, &addr(&w.buyer), now_ms());
+    let refused = seller.refund(&channel, &addr(&w.buyer), None, now_ms());
     assert!(!refused.success && refused.error_reason.unwrap().contains("only the channel's buyer"));
-    let answer = seller.refund(&channel, &addr(&w.voucher_key), now_ms());
+    let answer = seller.refund(&channel, &addr(&w.voucher_key), None, now_ms());
     assert!(answer.success, "{:?}", answer.error_reason);
     buyer.refunded("seller", &answer).unwrap();
     assert_eq!(buyer.view("seller"), None);
@@ -595,7 +601,7 @@ fn the_desks_open_pay_claim_and_close_on_a_test_chain() {
         let (_, t, voucher) = buyer.pay("seller", charge, &sign).unwrap();
         let paid = seller.check_paid(&second, charge, t, &voucher, now_ms()).unwrap();
         seller.count_paid(paid).unwrap();
-        buyer.paid("seller", t, charge).unwrap();
+        buyer.paid("seller", t).unwrap();
     }
     let id = w.rpc.airdrop(&addr(&w.buyer), 1_000_000).unwrap();
     w.rpc.confirm(&id, WAIT).unwrap();
@@ -633,7 +639,7 @@ fn the_desk_takes_the_rent_back_after_the_window() {
     let answer = seller.deposit(&pending.payload, now_ms());
     let channel = Address::parse(&buyer.deposited(pending, &answer).unwrap().channel).unwrap();
     let rent = w.rpc.account(&channel).unwrap().unwrap().lamports;
-    let answer = seller.refund(&channel, &addr(&w.voucher_key), now_ms());
+    let answer = seller.refund(&channel, &addr(&w.voucher_key), None, now_ms());
     assert!(answer.success, "{:?}", answer.error_reason);
     assert_eq!(w.rpc.channel(&channel).unwrap().map(|c| c.status), Some(ChannelStatus::Distributed));
     assert_eq!(seller.look_after(now_ms()), vec![], "too early: nothing to do");
@@ -652,8 +658,12 @@ fn the_desk_takes_the_rent_back_after_the_window() {
         assert!(started.elapsed().as_secs() < 1_200, "the window should have passed by now");
     }
     assert_eq!(w.rpc.account(&channel).unwrap(), None, "the channel account is gone");
-    assert!(seller.channels().is_empty(), "and forgotten by the desk");
-    assert_eq!(seller.look_after(now_ms()), vec![]);
+    // Review 7 (R7-1): kept on the desk, missing, until the miss rule forgets it (3 reads over 6
+    // hours), so a bill that comes after its close is still counted; nothing more is sent for it.
+    assert_eq!(seller.channels().iter().map(|c| c.0).collect::<Vec<_>>(), vec![channel], "kept, missing");
+    let before = w.rpc.balance(&addr(&w.fee_payer)).unwrap();
+    assert_eq!(seller.look_after(now_ms()), vec![Action::NotFound { channel, misses: 2 }]);
+    assert_eq!(w.rpc.balance(&addr(&w.fee_payer)).unwrap(), before, "nothing sent for it");
 }
 
 /// Cross-test with the x402 reference code (`x402-foundation/x402`, Go,
@@ -757,4 +767,27 @@ fn our_code_and_the_x402_reference_code_take_each_others_transactions() {
     let actions = seller.look_after(now_ms());
     assert!(actions.contains(&Action::Claimed { channel: ref_channel, settled: 800 }), "{actions:?}");
     println!("INTEROP | the reference buyer's open, top-up and vouchers were taken and claimed: {actions:?}");
+
+    // Both channels closed, so nothing is left in escrow (PHASE4-TEST-PLAN §6): ours cooperatively
+    // at our buyer's request (nothing was claimed on it: the vouchers above were for the reference's
+    // check only); the reference buyer's from the seller's side, `settle_and_seal` + `distribute`
+    // in one transaction, asked with its voucher key.
+    let token = a(svm::TOKEN_PROGRAM);
+    let request = buyer.refund_request("seller", None).unwrap();
+    assert!(matches!(request.payload, Payload::Refund { .. }));
+    let answer = seller.refund(&ours.id, &addr(&w.voucher_key), None, now_ms());
+    assert!(answer.success, "our channel's cooperative close: {:?}", answer.error_reason);
+    buyer.refunded("seller", &answer).unwrap();
+    assert_eq!(buyer.view("seller"), None);
+    let answer = seller.refund(&ref_channel, &addr(&ref_signer), None, now_ms());
+    assert!(answer.success, "the reference channel's close: {:?}", answer.error_reason);
+    assert_eq!(answer.amount.as_deref(), Some("800"), "the seller keeps exactly what it claimed");
+    for (name, channel) in [("ours", ours.id), ("the reference's", ref_channel)] {
+        assert_eq!(w.rpc.channel(&channel).unwrap().map(|c| c.status), Some(ChannelStatus::Distributed), "{name}");
+        let escrow = w.rpc.token_account(&svm::associated_token_account(&channel, &w.mint, &token)).unwrap();
+        assert!(escrow.map_or(true, |t| t.2 == 0), "{name}: nothing left in escrow ({escrow:?})");
+    }
+    assert_eq!(w.tokens(&addr(&w.buyer)), 1_000_000 - 800, "the buyer has every unclaimed micro-unit back: 100,000 and 149,200");
+    assert_eq!(w.tokens(&w.pay_to), 800, "payTo has the reference buyer's two vouchers, no more");
+    println!("INTEROP | both channels closed: buyer {} · payTo {}", w.tokens(&addr(&w.buyer)), w.tokens(&w.pay_to));
 }

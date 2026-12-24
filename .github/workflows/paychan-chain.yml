@@ -1,0 +1,127 @@
+name: Payment-channels chain tests
+
+# N8 (payment-channels Mainnet Beta): before each release, the forced-exit chain tests run on a
+# validator that clones mainnet: mainnet's payment-channels program and programData, mainnet's SPL
+# Token, Associated Token and Memo bytes and feature set, USDC's mint (with this run's own key as mint
+# authority) and the treasury's USDC account. Then every balance the tests touched is reconciled from
+# the validator's own ledger. Any failure fails the job, and release.yml publishes nothing without it.
+# The steps are ops/paychan-ci/chain.sh, which runs the same on any Ubuntu x86_64 machine.
+#
+# No secrets and no paid RPC: mainnet is read through Solana's public endpoint (with retries and
+# backoff), and nothing is sent to it. The keys are made at the start of the job, live only on this
+# local chain and are never printed. GH_TOKEN (this run's read-only token) only downloads Agave.
+#
+# Called by release.yml (workflow_call), or run by hand (workflow_dispatch).
+
+# The same two inputs either way; release.yml passes neither, so a release runs the whole list against
+# Solana's own endpoint.
+on:
+  workflow_call:
+    inputs:
+      tests:
+        description: "Comma list of chain tests instead of ops/paychan-ci/forced-exit-tests.txt (empty: the list)"
+        type: string
+        required: false
+        default: ""
+      mainnet_rpc:
+        description: "Public mainnet RPC to clone from (no key in it: the URL is shown in the log)"
+        type: string
+        required: false
+        default: "https://api.mainnet-beta.solana.com"
+  workflow_dispatch:
+    inputs:
+      tests:
+        description: "Comma list of chain tests instead of ops/paychan-ci/forced-exit-tests.txt (empty: the list)"
+        type: string
+        required: false
+        default: ""
+      mainnet_rpc:
+        description: "Public mainnet RPC to clone from (no key in it: the URL is shown in the log)"
+        type: string
+        required: false
+        default: "https://api.mainnet-beta.solana.com"
+
+permissions:
+  contents: read
+
+jobs:
+  forced-exit:
+    name: Forced-exit chain tests (mainnet clone)
+    runs-on: ubuntu-latest
+    # The build (cold on a release, ~10–15 min) + the tests (~17 min: the 900 s grace period runs on
+    # the chain clock) + the reconcile; double that leaves room for slow runners and RPC retries.
+    timeout-minutes: 75
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      # Line tables only: backtraces keep file and line, the build is smaller and links faster.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # chain.sh keeps its state in $RUNNER_TEMP/paychan-ci and the Agave download in
+      # ~/.cache/paychan-ci (its defaults).
+      PAYCHAN_CI_TESTS: ${{ inputs.tests }}
+      MAINNET_RPC: ${{ inputs.mainnet_rpc || 'https://api.mainnet-beta.solana.com' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable branch
+        with:
+          toolchain: stable
+
+      - name: Install protoc
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+
+      # The Agave download, always cached: chain.sh checks the file against agave.env's SHA-256 before
+      # it extracts it, so a cache entry can't change what runs.
+      - name: Cache the Agave download
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/paychan-ci
+          key: agave-${{ hashFiles('ops/paychan-ci/agave.env') }}
+
+      # The cargo build, cached only when this isn't a release (a tag push, or a publishing dispatch
+      # of release.yml), as release.yml does: a release's check is built from source, never from a
+      # cache another workflow could have written.
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        # In a called workflow `github` is the caller's: release.yml's `publish` input is
+        # github.event.inputs.publish there (a string in the event; both forms are checked).
+        if: github.event_name != 'push' && github.event.inputs.publish != 'true' && github.event.inputs.publish != true
+        with:
+          key: paychan-chain
+
+      - name: Build the agent's tests
+        run: cargo test --locked -p openhydra-agent --lib --no-run
+
+      - name: Install Agave (pinned, checksum checked)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ops/paychan-ci/chain.sh install
+
+      - name: Keys and mainnet's accounts (read-only)
+        run: bash ops/paychan-ci/chain.sh prepare
+
+      - name: Start the mainnet-clone validator
+        run: bash ops/paychan-ci/chain.sh start
+
+      - name: Forced-exit chain tests and the reconcile
+        run: bash ops/paychan-ci/chain.sh test
+
+      - name: Stop the validator
+        if: always()
+        run: bash ops/paychan-ci/chain.sh stop
+
+      # The logs, for a failed run (pubkeys and hashes only: chain.sh deletes any file holding a
+      # key's contents, and the keys folder isn't uploaded).
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: paychan-chain-logs
+          path: |
+            ${{ runner.temp }}/paychan-ci/run/
+            ${{ runner.temp }}/paychan-ci/facts.json
+            ${{ runner.temp }}/paychan-ci/validator.out
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true # a re-run of the job replaces its own

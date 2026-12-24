@@ -12,11 +12,15 @@ import { hl, parseFences, mediaKind } from "../text.js";
 import { S, UI, go, render, toast, errorToast } from "./core.js";
 import { mname, ic, tech, planned, plannedInline, pill, sw, chk, seg, segAct, sel, fld, note, empty, code, trust, heads, mlogo, hopDiagram, tierNum, TRUST, more, moreLine, moreNote } from "./kit.js";
 import { sharing, gateway, ownPeerIds } from "./live.js";
-import { chat, AUTO_MODEL, CARD_REASON, currentModel, kindOf, isMedia, bestOfKind, modelFacts, privateGroupOf, keepChatTemp, retryLast, nudgeOf, payOf } from "./chats.js";
+import { chat, AUTO_MODEL, CARD_REASON, currentModel, kindOf, isMedia, bestOfKind, modelFacts, privateGroupOf, keepChatTemp, retryLast, nudgeOf, payOf, saveSessions } from "./chats.js";
 import { peerRegion, blockedPeers } from "./s-network.js";
 import { peerShort } from "../dom.js";
 
 const KIND = { chat: "Chat", code: "Code", image: "Image", audio: "Audio", video: "Video", embed: "Embeddings" };
+/** P7-1 (fix round 12): Stop's tooltip while an answer paid from a channel streams. A peer counts a
+ *  stopped answer's prompt when its engine can; an older peer, or an engine too busy to count in time,
+ *  charges it at its most, so stopping can then cost more than letting the answer finish. */
+export const STOP_PAID_TIP = "A stopped answer is charged for what arrived. If the peer can't count the prompt, it is charged at its most.";
 const known = (v) => v != null && v !== "" && v !== "—";
 
 // ── the composer (Home and Chat) ──
@@ -26,7 +30,7 @@ export function askBox(id, ph) {
   const label = !model ? "No models yet" : model === AUTO_MODEL ? "Best available" : displayModelName(model);
   const holder = mode === "image" ? "Describe an image…" : mode === "audio" ? "Describe the music or sound…" : mode === "video" ? "Describe a short clip…" : ph;
   const sendBtn = S.streaming
-    ? html`<button class="btn sm badf" data-act="stop" ${S.stopping ? html`disabled` : ""}>${ic("stop")}${S.stopping ? "Stopping…" : "Stop"}</button>`
+    ? html`<button class="btn sm badf" data-act="stop"${S.livePaid ? html` title="${STOP_PAID_TIP}"` : ""} ${S.stopping ? html`disabled` : ""}>${ic("stop")}${S.stopping ? "Stopping…" : "Stop"}</button>`
     : html`<button class="btn pri sm" data-act="send" data-arg="${id}" title="Enter to send · Shift+Enter for a new line" ${busy ? html`disabled` : ""}>${mode === "chat" ? "Send" : "Generate"} ${ic("send")}</button>`;
   // The text itself is not in the markup: it lives in S.draft and is put back after each repaint
   // (syncDom), so typing never makes the thread above it redraw.
@@ -109,19 +113,35 @@ const nf = (n) => Number(n || 0).toLocaleString("en-US");
 /** A paid answer's cost, for the line under it: "0.00084 USDC · 39 tokens in, 3 out". */
 export function payWords(p) {
   if (!p) return "";
+  if (p.refused) return "Not paid";
+  if (p.unconfirmed) return "Payment not taken yet";
   if (p.pending) return "Paid from your payment channel";
-  return `${fmtUsdc(p.usdc)} USDC · ${nf(p.tin)} tokens in, ${nf(p.tout)} out`;
+  return `${fmtUsdc(p.usdc)} USDC · ${nf(p.tin)} tokens in, ${nf(p.tout)} out${p.atMost ? " · prompt counted at its most" : ""}`;
+}
+/** P4-1 (fix round 9): the line under an answer a peer cut short at the limit it lowered. */
+export function cutWords(n) {
+  return `Cut short at ${nf(n)} tokens: the peer allows longer answers once this device has paid it more.`;
 }
 /** What the cost line says on hover: where it was paid from, at what rate, and why the input is large. */
 export function payTip(p) {
+  if (p.refused) return `This device didn't pay for this answer${p.reason ? `: ${p.reason}` : ""}. It signed nothing for it, so the peer can't claim it.`;
+  if (p.unconfirmed) return `This device signed its payment for this answer, but the peer hasn't taken it yet${p.reason ? `: ${p.reason}` : ""}. This device sends it again until the peer has it.`;
   if (p.pending) return "The exact cost is worked out in a moment. Wallet › History shows it.";
   const rate = p.pin != null && p.pout != null ? `, at ${priceWords({ in: p.pin, out: p.pout })}` : "";
-  return `Paid from your payment channel with this peer${rate}. Tokens in are your question and the chat before it, which is sent again with each question.`;
+  return `Paid from your payment channel with this peer${rate}. Tokens in are your question and the chat before it, which is sent again with each question.${p.atMost ? " The peer couldn't count the prompt this time, so it was charged at the most it could be." : ""}`;
 }
 /** A paid answer's charge: as the answer said, or, while it was still being worked out, from its receipt. */
 function payOfAnswer(m) {
   if (!m.pay?.pending || !m.receipt) return m.pay || null;
-  return payOf(receiptOf(m.receipt)?.res?.charge) || m.pay;
+  const res = receiptOf(m.receipt)?.res;
+  // B6: the charge came out over what this device signs (the per-answer ceiling, the input bound).
+  if (res?.state === "payment_refused") return { refused: true, reason: res.reason || "" };
+  // P3-1: signed, but the provider hasn't taken the voucher: not shown as paid.
+  if (res?.state === "payment_unconfirmed") return { unconfirmed: true, reason: res.reason || "" };
+  const charged = payOf(res?.charge);
+  // Kept with the answer once known (a stopped answer's comes only here), so it stays after a restart.
+  if (charged) { m.pay = charged; saveSessions(); }
+  return charged || m.pay;
 }
 // Under an answer: the model, where it ran, how far that computer is trusted, the time, what it cost
 // when it was paid from a channel; then what can be done with the answer.
@@ -135,12 +155,12 @@ function metaRow(x, i, last) {
   const pay = payOfAnswer(m);
   if (pay) parts.push(html`<span class="num" title="${payTip(pay)}">${payWords(pay)}</span>`);
   // A paid answer's tokens are on its cost line, each way.
-  const nums = [known(m.tok) && !(pay && !pay.pending) && `${m.tok} tokens`, known(m.tps) && `${m.tps} tok/s`, known(m.rtt) && `${m.rtt} ms network`].filter(Boolean).join(" · ");
+  const nums = [known(m.tok) && !(pay && !pay.pending && !pay.refused && !pay.unconfirmed) && `${m.tok} tokens`, known(m.tps) && `${m.tps} tok/s`, known(m.rtt) && `${m.rtt} ms network`].filter(Boolean).join(" · ");
   const hasText = typeof x[1] === "string" && x[1].trim();
   return html`<div class="meta">${parts.map((p, k) => (k ? html`·${p}` : p))}
     ${nums ? tech(html`·<span class="num">${nums}</span>`) : ""}
     <span class="acts">${hasText ? html`<button class="ib sm" data-act="copyMsg" data-arg="${i}" title="Copy">${ic("copy", "sm")}</button>` : ""}${last && !S.busy ? html`<button class="ib sm" data-act="pop" data-arg="${"retry|" + i + "|260"}" title="Try again">${ic("redo", "sm")}</button>` : ""}${plannedInline(html`<button class="ib sm" title="Good answer">${ic("thumbu", "sm")}</button><button class="ib sm" title="Bad answer">${ic("thumbd", "sm")}</button>`, "Rating an answer is an idea, not built")}<button class="ib sm" data-act="drawer" data-arg="${"answer|" + i}" title="Who answered, and how">${ic("shield", "sm")}</button></span>
-  </div>${m.avoided ? html`<div class="xs dim" style="margin-top:3px">Asked on a different peer than the answer before.</div>` : ""}${m.claimed != null && known(m.tok) ? html`<div class="xs dim" style="margin-top:3px" title="The provider billed more tokens than its answer holds; your gateway pays only what was delivered">Charged ${m.tok} tokens (provider asked for ${m.claimed}, corrected).</div>` : ""}${m.note ? html`<div class="xs dim" style="margin-top:3px">${m.note}</div>` : ""}`;
+  </div>${m.avoided ? html`<div class="xs dim" style="margin-top:3px">Asked on a different peer than the answer before.</div>` : ""}${m.claimed != null && known(m.tok) ? html`<div class="xs dim" style="margin-top:3px" title="The provider billed more tokens than its answer holds; your gateway pays only what was delivered">Charged ${m.tok} tokens (provider asked for ${m.claimed}, corrected).</div>` : ""}${m.note ? html`<div class="xs dim" style="margin-top:3px">${m.note}</div>` : ""}${Number.isInteger(m.cut) && m.cut > 0 ? html`<div class="xs dim" style="margin-top:3px">${cutWords(m.cut)}</div>` : ""}`;
 }
 function msgMarkup(x, i, id, last) {
   if (!Array.isArray(x)) return "";
@@ -298,16 +318,18 @@ UI.pops.thumbdown = () => planned(html`<div class="gh">What was wrong?</div>${["
 
 // ── about this answer ──
 // An answer's receipt, read from the chat helper by its number (answer_receipt). It settles just
-// after the answer, so a pending one is asked again a few times.
+// after the answer, so a pending one is asked again a few times: for up to about 16 s, as a stopped
+// answer's settles only once its peer has counted its prompt (up to 7.5 s, fix round 12).
 const receipts = new Map();   // nonce -> { res, at, tries, busy }
+const RECEIPT_TRIES = 10;
 function receiptOf(nonce) {
   let r = receipts.get(nonce);
-  const again = !r || (!r.busy && r.res?.state === "pending" && r.tries < 6 && Date.now() - r.at > 1500);
+  const again = !r || (!r.busy && r.res?.state === "pending" && r.tries < RECEIPT_TRIES && Date.now() - r.at > 1500);
   if (!again) return r;
   r = r || { res: undefined, at: 0, tries: 0, busy: false };
   r.busy = true; r.tries++; receipts.set(nonce, r);
   call("answer_receipt", { nonce }).then((res) => { r.res = res ?? null; r.err = ""; }, (e) => { r.err = String(e); r.res = null; })
-    .finally(() => { r.busy = false; r.at = Date.now(); render(); if (r.res?.state === "pending" && r.tries < 6) setTimeout(render, 1600); });
+    .finally(() => { r.busy = false; r.at = Date.now(); render(); if (r.res?.state === "pending" && r.tries < RECEIPT_TRIES) setTimeout(render, 1600); });
   return r;
 }
 /** For tests: forget the receipts read. */
@@ -315,6 +337,8 @@ export function forgetReceipts() { receipts.clear(); }
 /** "Paid" in an answer's numbers: the charge and the rate. */
 function paidRows(p) {
   if (!p) return "";
+  if (p.refused) return html`<dt>Paid</dt><dd>Not paid${p.reason ? html` <span class="dim sm">· ${p.reason}</span>` : ""}</dd>`;
+  if (p.unconfirmed) return html`<dt>Paid</dt><dd>Not taken by the peer yet${p.reason ? html` <span class="dim sm">· ${p.reason}</span>` : ""}</dd>`;
   if (p.pending) return html`<dt>Paid</dt><dd class="dim">Being worked out</dd>`;
   return html`<dt>Paid</dt><dd class="num">${fmtUsdc(p.usdc)} USDC${p.pin != null && p.pout != null ? html` <span class="dim sm">at ${priceWords({ in: p.pin, out: p.pout })}</span>` : ""}</dd>`;
 }
@@ -326,9 +350,9 @@ function receiptMarkup(m, here) {
   if (!r || res === undefined) return html`<div class="row tight sm sub"><span class="spin"></span>Reading the receipt…</div>`;
   if (r.err) return html`<div class="sm sub">The receipt couldn't be read: ${r.err}</div>`;
   if (res === null) return html`<div class="sm sub">${moreLine("chat.answer.receipt-gone", "The local API no longer has this receipt.", "It keeps the receipts of the latest 256 answers, and forgets them when it restarts.", "receipts the local API keeps")}</div>${S.adv ? html`<dl class="kv">${nonce}</dl>` : ""}`;
-  const state = { pending: "Being settled. This device and the peer that answered both sign it just after the answer.", co_signed: "Both signatures check out: this device's and the answering peer's.", not_co_signed: `Not co-signed${res.reason ? `: ${res.reason}` : ""}. Nothing was counted for it.`, paid: "Settled through a payment channel at the peer's price." }[res.state] || res.state;
+  const state = { pending: "Being settled. This device and the peer that answered both sign it just after the answer.", co_signed: "Both signatures check out: this device's and the answering peer's.", not_co_signed: `Not co-signed${res.reason ? `: ${res.reason}` : ""}. Nothing was counted for it.`, paid: "Settled through a payment channel at the peer's price.", payment_unconfirmed: `Signed, but the peer hasn't taken this device's payment yet${res.reason ? `: ${res.reason}` : ""}. This device sends it again until the peer has it.`, payment_refused: `Not paid${res.reason ? `: ${res.reason}` : ""}. This device signed nothing for it, so the peer can't claim it, and no credits were counted.` }[res.state] || res.state;
   const charge = payOf(res.charge);
-  return html`<div class="sm">${state}</div><dl class="kv">${charge ? html`<dt>Paid</dt><dd class="num">${fmtUsdc(charge.usdc)} USDC</dd><dt>Tokens</dt><dd class="num">${nf(charge.tin)} in, ${nf(charge.tout)} out</dd>` : html`<dt>Tokens</dt><dd class="num">${res.tokens}</dd>`}${res.credits != null ? html`<dt>Credits counted</dt><dd class="num">${res.credits.toLocaleString("en-US")}</dd>` : ""}<dt>With</dt><dd class="mono" title="${res.provider}">${peerShort(res.provider)}</dd>${nonce}</dl>${moreNote("chat.answer.receipt-note", "Both sides sign each receipt. It is what credits and reputation are built from.", { label: "About receipts", name: "receipts" })}`;
+  return html`<div class="sm">${state}</div><dl class="kv">${charge ? html`<dt>Paid</dt><dd class="num">${fmtUsdc(charge.usdc)} USDC</dd><dt>Tokens</dt><dd class="num">${nf(charge.tin)} in, ${nf(charge.tout)} out${charge.atMost ? " · prompt counted at its most" : ""}</dd>` : html`<dt>Tokens</dt><dd class="num">${res.tokens}</dd>`}${res.credits != null ? html`<dt>Credits counted</dt><dd class="num">${res.credits.toLocaleString("en-US")}</dd>` : ""}<dt>With</dt><dd class="mono" title="${res.provider}">${peerShort(res.provider)}</dd>${nonce}</dl>${moreNote("chat.answer.receipt-note", "Both sides sign each receipt. It is what credits and reputation are built from.", { label: "About receipts", name: "receipts" })}`;
 }
 // "Don't use this computer again": blocks the computer that answered, as Network › Peers does
 // (block_peer, after the same question). Not offered for an answer from this computer or one that
@@ -378,7 +402,7 @@ UI.drawers.answer = (i) => {
     <div class="col tight"><h4>Who could read it</h4>${readers}</div>
     <div class="col tight"><h4>Is it the model it claims?</h4><div class="panel pad col">${claim}</div></div>
     <div class="col tight"><h4>How it got here</h4>${route}${m.avoided ? html`<div class="sm sub">Asked on a different peer than the answer before (<span class="mono" title="${m.avoided}">${peerShort(m.avoided)}</span>).</div>` : ""}</div>
-    <div class="col tight"><h4>Numbers</h4><dl class="kv"><dt>Model</dt><dd class="mname">${name}</dd>${where ? html`<dt>Answered</dt><dd>${where}</dd>` : ""}${m.provider ? html`<dt>Peer</dt><dd>${who}</dd>` : ""}${known(m.at) ? html`<dt>Time</dt><dd>${m.at}</dd>` : ""}${paidRows(paid)}<dt>Tokens</dt><dd class="num">${paid?.tin != null ? `${nf(paid.tin)} in, ${nf(paid.tout)} out` : known(m.tok) ? m.tok : "—"}${m.claimed != null && known(m.tok) ? ` (provider claimed ${m.claimed})` : ""}</dd><dt>Speed</dt><dd class="num">${known(m.tps) ? `${m.tps} tokens a second` : "—"}</dd>${Number.isFinite(m.mtps) ? html`<dt>Received at</dt><dd class="num">${m.mtps} tokens a second</dd>` : ""}<dt>Network round trip</dt><dd class="num">${known(m.rtt) ? `${m.rtt} ms` : "—"}</dd></dl>
+    <div class="col tight"><h4>Numbers</h4><dl class="kv"><dt>Model</dt><dd class="mname">${name}</dd>${where ? html`<dt>Answered</dt><dd>${where}</dd>` : ""}${m.provider ? html`<dt>Peer</dt><dd>${who}</dd>` : ""}${known(m.at) ? html`<dt>Time</dt><dd>${m.at}</dd>` : ""}${paidRows(paid)}<dt>Tokens</dt><dd class="num">${paid?.tin != null ? `${nf(paid.tin)} in, ${nf(paid.tout)} out${paid.atMost ? " · prompt counted at its most" : ""}` : known(m.tok) ? m.tok : "—"}${m.claimed != null && known(m.tok) ? ` (provider claimed ${m.claimed})` : ""}</dd><dt>Speed</dt><dd class="num">${known(m.tps) ? `${m.tps} tokens a second` : "—"}</dd>${Number.isFinite(m.mtps) ? html`<dt>Received at</dt><dd class="num">${m.mtps} tokens a second</dd>` : ""}<dt>Network round trip</dt><dd class="num">${known(m.rtt) ? `${m.rtt} ms` : "—"}</dd></dl>
       ${planned(html`<dl class="kv"><dt>First word</dt><dd class="num">0.6 s</dd></dl>`, "How long the first word took isn't kept with an answer yet. Example shown.")}</div>
     <div class="col tight"><h4>Receipt</h4>${receiptMarkup(m, here)}</div>`,
     f: html`${blockButton(m, here)}<span class="grow"></span><button class="btn sm gh" data-act="openLink" data-arg="report">Report a problem</button>` };

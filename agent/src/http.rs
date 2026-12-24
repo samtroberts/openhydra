@@ -51,6 +51,44 @@ fn quiet_failure(probing: bool, connect: bool, timeout: bool) -> bool {
     probing && (connect || timeout)
 }
 
+/// `url` as a log may show it: scheme, host and port, nothing that could carry a key.
+pub(crate) fn url_for_log(url: &reqwest::Url) -> String {
+    // `host_str` writes an IPv6 address in brackets, as a URL does.
+    let host = url.host_str().unwrap_or("");
+    match url.port() {
+        Some(p) => format!("{}://{host}:{p}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
+    }
+}
+
+/// Log a failed request: where it went (`url`, already [`url_for_log`]'s) and the error without its
+/// URL. Tests see each line on the thread that logged it ([`testing::take_logged`]), whatever
+/// `tracing`'s dispatch does under a parallel test run.
+fn log_failed(quiet: bool, url: &str, error: &dyn std::fmt::Display) {
+    #[cfg(test)]
+    testing::LOGGED.with(|l| l.borrow_mut().push(format!("{} {} url={url} error={error}", if quiet { "DEBUG" } else { "WARN" }, if quiet { "engine probe: nothing answering" } else { "engine request failed" })));
+    if quiet {
+        tracing::debug!(%url, error = %error, "engine probe: nothing answering");
+    } else {
+        tracing::warn!(%url, error = %error, "engine request failed");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// What [`super::log_failed`] logged on this thread, as one line each.
+        pub static LOGGED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Take what this thread has logged of failed requests so far.
+    pub fn take_logged() -> Vec<String> {
+        LOGGED.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+}
+
 fn http_err(e: reqwest::Error) -> AdapterError {
     // Without the engine's URL: an error's text reaches the consumer that asked, and where this
     // provider's engine listens is its own business (review 11 Nov: replies named
@@ -58,14 +96,15 @@ fn http_err(e: reqwest::Error) -> AdapterError {
     // At warning level: the default log shows warnings, and without the address an operator
     // couldn't tell which engine failed (review 11 Nov). A probe that finds nothing listening is
     // not a failure worth a warning ([`probing`]).
-    if let Some(url) = e.url() {
-        if quiet_failure(is_probing(), e.is_connect(), e.is_timeout()) {
-            tracing::debug!(%url, error = %e, "engine probe: nothing answering");
-        } else {
-            tracing::warn!(%url, error = %e, "engine request failed");
-        }
-    }
+    //
+    // M3 (review 23 Dec): logged as scheme, host and port only. A URL's path, query and user part
+    // can hold an API key (a Solana RPC provider's), and reqwest's own text names the whole URL.
+    let shown = e.url().map(url_for_log);
+    let quiet = quiet_failure(is_probing(), e.is_connect(), e.is_timeout());
     let e = e.without_url();
+    if let Some(url) = shown {
+        log_failed(quiet, &url, &e);
+    }
     // reqwest's text for a timeout doesn't say so: callers tell timeouts by "timed out" (round 10).
     if e.is_timeout() {
         AdapterError::Http(format!("timed out: {e}"))
@@ -318,11 +357,15 @@ impl HttpClient for ReqwestClient {
     }
 
     fn post_json(&self, url: &str, body: &str) -> Result<String, AdapterError> {
+        self.post_json_within(url, body, POST_JSON_TIMEOUT)
+    }
+
+    fn post_json_within(&self, url: &str, body: &str, total: Duration) -> Result<String, AdapterError> {
         self.client(url)?
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_string())
-            .timeout(POST_JSON_TIMEOUT)
+            .timeout(total)
             .send()
             .map_err(http_err)
             .and_then(ok_or_status)?
@@ -455,5 +498,34 @@ mod engine_error_tests {
         assert_eq!(engine_message(&"x ".repeat(400)).chars().count(), 300);
         let AdapterError::Http(m) = status_error(400, "Bad Request", "") else { panic!() };
         assert_eq!(m, "HTTP status client error (400 Bad Request)");
+    }
+
+    /// M3 (review 23 Dec): a request that fails logs where it went as scheme, host and port only:
+    /// an RPC endpoint's key (in its path, query or user part) never reaches the log, nor the error.
+    ///
+    /// The log is read from what `log_failed` hands `tracing`, captured on this thread, not from a
+    /// `tracing` subscriber scoped to this thread: under a full parallel run on Windows that
+    /// subscriber was handed nothing (rig run, 24 Dec), so the test said nothing about the scrub.
+    #[test]
+    fn a_failed_request_logs_no_key_from_its_url() {
+        let client = ReqwestClient::new().unwrap();
+        // A port nothing listens on: one just given back.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let _ = testing::take_logged();
+        let err = client.post_json(&format!("http://alice:pw-SECRET@127.0.0.1:{port}/v2/path-SECRET?api-key=query-SECRET"), "{}").unwrap_err();
+        let logged = testing::take_logged();
+        assert_eq!(logged.len(), 1, "one line for the failed request: {logged:?}; error: {err}");
+        let text = &logged[0];
+        assert!(text.starts_with(&format!("WARN engine request failed url=http://127.0.0.1:{port} error=")), "log: {text:?}; error: {err}");
+        assert!(!text.contains("SECRET") && !text.contains("alice"), "{text}");
+        assert!(!err.to_string().contains("SECRET") && !err.to_string().contains("alice"), "{err}");
+        // The scrub itself, on every part of a URL that can carry a key.
+        for (url, shown) in [
+            ("https://alice:pw-SECRET@rpc.example.com/v2/key-SECRET?api-key=SECRET#SECRET", "https://rpc.example.com"),
+            ("https://rpc.example.com:8899/SECRET", "https://rpc.example.com:8899"),
+            ("http://[::1]:8899/?k=SECRET", "http://[::1]:8899"),
+        ] {
+            assert_eq!(url_for_log(&reqwest::Url::parse(url).unwrap()), shown);
+        }
     }
 }

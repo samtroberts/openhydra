@@ -97,6 +97,14 @@ pub struct ServeMetrics {
     /// that predate it (an older consumer ignores it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement: Option<crate::card_drift::ModelStatement>,
+    /// Fix round 9 (P4-1): the output limit the provider lowered this priced channel answer's to, so
+    /// its worst case fits what its buyer may still owe (a new buyer at a high price: the earned
+    /// allowance). An answer that stops there ends with `finish_reason` "length", and the gateway
+    /// says the limit, so the app can say why it was cut short. Self-reported and only shown, never
+    /// billed by: the buyer pays for the tokens it received. Absent when the request was served as
+    /// asked, and from providers that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_limit: Option<u32>,
 }
 
 /// How busy a provider is, reported with each serve it finishes: what consumers use to pick the less
@@ -143,6 +151,71 @@ pub const PAYMENT_REFUSAL: &str = "payment required: ";
 /// admission, never mid-stream.
 pub fn is_payment_refusal(error: &crate::adapter::AdapterError) -> bool {
     matches!(error, crate::adapter::AdapterError::Provider(m) | crate::adapter::AdapterError::Http(m) if m.starts_with(PAYMENT_REFUSAL))
+}
+
+/// How a channel seller's [`PAYMENT_REFUSAL`] starts when what the buyer's channel owes it (billed
+/// and not yet paid by a voucher), with its priced answers in flight at their worst and this
+/// request's worst case, would pass the seller's allowance (fix round 3, `--channel-max-unpaid`, in
+/// USDC). The buyer clears it by paying (its node sends its newest voucher again), so a consumer
+/// doesn't put the provider last for it (N4, review 24 Dec).
+pub const UNPAID_LIMIT: &str = "unpaid limit: ";
+
+/// How a channel seller's [`PAYMENT_REFUSAL`] starts when the price a request offers
+/// ([`ServeRequest::channel_terms`]) is below what it asks for the model now (fix round 3): the
+/// buyer's quote is out of date. Nothing was served. The consumer asks the provider's prices again
+/// (and a rise is paid only once the buyer accepts it, B6).
+pub const PRICE_CHANGED: &str = "price changed: ";
+
+/// The words of a [`PRICE_CHANGED`] refusal (after it): the price the provider asks for `model` now
+/// (`ours`) and the one the request offered. P3-1 (devnet run, 24 Dec): they carry the new price, which
+/// the consumer takes into its quote at once ([`changed_price`]) instead of after its next price round.
+pub fn price_changed_words(model: &str, ours: crate::prices::Price, offered: crate::prices::Price) -> String {
+    use crate::prices::format_usdc;
+    format!(
+        "this provider now asks {} in, {} out USDC per million tokens for {model}; the request offers {} in, {} out: ask its prices again",
+        format_usdc(ours.in_micros),
+        format_usdc(ours.out_micros),
+        format_usdc(offered.in_micros),
+        format_usdc(offered.out_micros)
+    )
+}
+
+/// The provider's price now, read from a [`PRICE_CHANGED`] refusal ([`price_changed_words`]).
+pub fn changed_price(error: &crate::adapter::AdapterError) -> Option<crate::prices::Price> {
+    let (crate::adapter::AdapterError::Provider(m) | crate::adapter::AdapterError::Http(m)) = error else { return None };
+    let words = m.strip_prefix(PAYMENT_REFUSAL)?.strip_prefix(PRICE_CHANGED)?.strip_prefix("this provider now asks ")?;
+    let (input, rest) = words.split_once(" in, ")?;
+    let (output, _) = rest.split_once(" out USDC per million tokens")?;
+    Some(crate::prices::Price { in_micros: crate::prices::parse_usdc(input).ok()?, out_micros: crate::prices::parse_usdc(output).ok()? })
+}
+
+/// Whether a serve error is a [`PAYMENT_REFUSAL`] for a [`PRICE_CHANGED`].
+pub fn is_price_changed_refusal(error: &crate::adapter::AdapterError) -> bool {
+    matches!(error, crate::adapter::AdapterError::Provider(m) | crate::adapter::AdapterError::Http(m) if m.strip_prefix(PAYMENT_REFUSAL).is_some_and(|r| r.starts_with(PRICE_CHANGED)))
+}
+
+/// What a request paid from a payment channel says about its payment (fix round 3): the price the
+/// buyer pays for this answer (the quote it holds, no higher than the price its channel pinned,
+/// B6), in micro-USDC per million tokens, and the most this buyer pays for one answer, if it caps
+/// that. The provider bills the answer at this price, refuses it before serving when its own price
+/// is higher ([`PRICE_CHANGED`]), and refuses one whose worst case is over `max_charge` (F7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelTerms {
+    pub in_per_mtok: u64,
+    pub out_per_mtok: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_charge: Option<u64>,
+}
+
+impl ChannelTerms {
+    pub fn price(&self) -> crate::prices::Price {
+        crate::prices::Price { in_micros: self.in_per_mtok, out_micros: self.out_per_mtok }
+    }
+}
+
+/// Whether a serve error is a [`PAYMENT_REFUSAL`] for the [`UNPAID_LIMIT`].
+pub fn is_unpaid_limit_refusal(error: &crate::adapter::AdapterError) -> bool {
+    matches!(error, crate::adapter::AdapterError::Provider(m) | crate::adapter::AdapterError::Http(m) if m.strip_prefix(PAYMENT_REFUSAL).is_some_and(|r| r.starts_with(UNPAID_LIMIT)))
 }
 
 /// Tokens with no text of their own (end-of-turn and other special markers) allowed on top of the
@@ -455,6 +528,11 @@ pub struct ServeRequest {
     /// ignores it (it has no holder models).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_proof: Option<CardProof>,
+    /// A request whose answer is paid from a payment channel: the price it is paid at and the
+    /// buyer's per-answer cap ([`ChannelTerms`]). Absent otherwise (so other requests are unchanged
+    /// on the wire); an older provider ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_terms: Option<ChannelTerms>,
 }
 
 /// A holder card's proof for one request: the card's `holder_key` (64 hex) and its Ed25519
@@ -743,6 +821,12 @@ pub struct PaidCharge {
     pub provider: String,
     /// The channel it is paid from (its address, base58); "" when not known.
     pub channel: String,
+    /// Fix round 12 (P7-1): its prompt was charged at its input bound, the most the request could
+    /// be charged for, because no count of the engine's reached this node (an answer stopped
+    /// before its provider could count its prompt, a provider that predates the count on Stop, an
+    /// engine that counts none). Left out when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub input_at_bound: bool,
 }
 
 /// The rate, in tenths of a token a second, of `tokens` received over `span`: `None` under 2 tokens or
@@ -901,6 +985,23 @@ pub fn handle_serve_request_watched(
     keep_going: &mut dyn FnMut(u64) -> bool,
     still_wanted: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> ServeSummary {
+    handle_serve_request_counted(req, adapter, send_chunk, keep_going, still_wanted, false)
+}
+
+/// [`handle_serve_request_watched`]; with `count_on_stop` (a priced channel answer, fix round 12,
+/// P7-1), a serve stopped before the engine reported the prompt's count (its buyer's Stop, its
+/// consumer gone, an engine dropped past its limit) asks the engine for it
+/// ([`EngineAdapter::count_prompt`]), so its `Done` carries it and the answer is billed its prompt at
+/// the engine's count, as one that finishes is, not at its input bound. Asked once, bounded by
+/// [`crate::adapter::PROMPT_RECOUNT_TIMEOUT`]; without a count, the `Done` says none, as before.
+pub fn handle_serve_request_counted(
+    req: ServeRequest,
+    adapter: &dyn EngineAdapter,
+    send_chunk: &mut dyn FnMut(&[u8]),
+    keep_going: &mut dyn FnMut(u64) -> bool,
+    still_wanted: Option<&(dyn Fn() -> bool + Sync)>,
+    count_on_stop: bool,
+) -> ServeSummary {
     // A deterministic serve pins temperature to 0 and carries a fixed seed, overriding any
     // temperature the request also set (2b). Otherwise the request's own sampling is used.
     // Engines disagree on what a zero cap means (some read it as "no limit"), and nothing generated
@@ -945,7 +1046,15 @@ pub fn handle_serve_request_watched(
             fragments += 1;
             send_chunk(&ServeChunk::Delta(d.to_string()).encode());
             if !stop.is_set() && !keep_going(fragments) {
-                stop.set();
+                // Fix round 10 (P5-1): stopped at the request's own limit, the one its engine was asked
+                // for (`max_tokens`), the engine ends there by itself: the adapter reads on to its final
+                // chunk, for its counts, sending nothing more. Stopped short of it (the credit window,
+                // the consumer gone), at once.
+                if max_tokens.is_some_and(|m| fragments >= u64::from(m)) {
+                    stop.set_at_limit();
+                } else {
+                    stop.set();
+                }
             }
         };
         match still_wanted {
@@ -959,7 +1068,8 @@ pub fn handle_serve_request_watched(
                 let watched = stop.clone();
                 std::thread::scope(|scope| {
                     scope.spawn(move || {
-                        while !watched.is_set() {
+                        // Still watched while the adapter reads on past the limit (its consumer may go).
+                        while !watched.stopped_now() {
                             if !still_wanted() {
                                 watched.set();
                                 break;
@@ -977,7 +1087,8 @@ pub fn handle_serve_request_watched(
             }
         }
     };
-    // Stopped early, the engine never reported its count: what was sent stands in for it.
+    // Stopped early, the engine's count isn't the answer's: what was sent stands in for it. (Stopped at
+    // the limit, the engine's prompt count, read from its final chunk, stays in `o.engine`.)
     let outcome = outcome.map(|mut o| {
         if stop.is_set() {
             o.tokens = fragments;
@@ -987,6 +1098,16 @@ pub fn handle_serve_request_watched(
     });
     let provider_serve_ns = serve_start.elapsed().as_nanos() as u64;
     let first_text_ns = first_text.map(|t| t.duration_since(serve_start).as_nanos() as u64);
+    // P7-1: stopped before the engine's count came (it comes only at the end, on every engine here
+    // but MLX's, which counts first), the engine is asked for it, after the serve's own timing.
+    let outcome = outcome.map(|mut o| {
+        if count_on_stop && stop.is_set() && o.engine.prompt_eval_count == 0 {
+            if let Some(n) = adapter.count_prompt(&infer) {
+                o.engine.prompt_eval_count = n;
+            }
+        }
+        o
+    });
 
     match outcome {
         Ok(o) => {
@@ -998,6 +1119,7 @@ pub fn handle_serve_request_watched(
                 hit_token_limit: o.hit_token_limit && !stop.is_set(),
                 load: None,
                 statement: None,
+                output_limit: None,
             };
             // Tool calls (terminal, structured) go in their own frame just before `Done`, so
             // the consumer sees text deltas → tool_calls → done in order.
@@ -1345,6 +1467,101 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
     }
 
+    /// Fix round 10 (P5-1): a serve stopped at its request's own limit (the `max_tokens` its engine is
+    /// asked for) is stopped at the limit, not now: its adapter reads on to the engine's final chunk,
+    /// and the prompt count there reaches the `Done` (which a priced answer is billed by). Stopped
+    /// short of the limit (the credit window, the consumer gone), it is stopped now, as before.
+    #[test]
+    fn a_serve_stopped_at_its_limit_keeps_the_engines_prompt_count() {
+        /// Sends a piece at a time until stopped; its final chunk (the prompt's 17 tokens) is read only
+        /// when it isn't stopped now.
+        struct Engine;
+        impl EngineAdapter for Engine {
+            fn engine_name(&self) -> &'static str {
+                "engine"
+            }
+            fn detect_models(&self) -> Result<Vec<crate::adapter::DetectedModel>, AdapterError> {
+                Ok(vec![])
+            }
+            fn serve_stream(&self, r: &InferenceRequest, on_delta: &mut dyn FnMut(&str)) -> Result<crate::adapter::ServeOutcome, AdapterError> {
+                for _ in 0..10 {
+                    if r.stop.is_set() {
+                        break;
+                    }
+                    on_delta("ab");
+                }
+                let prompt_eval_count = if r.stop.stopped_now() { 0 } else { 17 };
+                Ok(crate::adapter::ServeOutcome { tokens: 10, done: true, engine: EngineMetrics { prompt_eval_count, eval_count: 10, ..Default::default() }, ..Default::default() })
+            }
+        }
+        for (budget, prompt) in [(4u64, Some(17)), (3, None)] {
+            let mut r = req("p");
+            r.max_tokens = Some(4);
+            let mut frames = Vec::new();
+            let summary = handle_serve_request_within(r, &Engine, &mut |c| frames.push(c.to_vec()), &mut |sent| sent < budget);
+            assert_eq!((summary.tokens, input_tokens(&summary.metrics), summary.metrics.stopped), (budget, prompt, true), "stopped at {budget}");
+            let mut tally = StreamTally::default();
+            frames.iter().for_each(|f| tally.push_encoded(f));
+            assert_eq!((tally.billable(Some(4)), tally.input_tokens()), (budget, prompt), "the consumer counts the same");
+        }
+    }
+
+    /// Fix round 12 (P7-1): a priced answer (`count_on_stop`) stopped before its engine's count is
+    /// counted by its engine once stopped, so its `Done` carries the count, and the consumer reads
+    /// it; once, and only then: not for an answer that isn't priced, one that finished, or one whose
+    /// engine had counted already (stopped at its limit, its final chunk read). An engine that can't
+    /// count leaves the `Done` with none, as before.
+    #[test]
+    fn a_priced_serve_stopped_before_its_count_is_counted_once_stopped() {
+        struct Engine {
+            counts: std::sync::atomic::AtomicU32,
+            answer: Option<u64>,
+        }
+        impl EngineAdapter for Engine {
+            fn engine_name(&self) -> &'static str {
+                "engine"
+            }
+            fn detect_models(&self) -> Result<Vec<crate::adapter::DetectedModel>, AdapterError> {
+                Ok(vec![])
+            }
+            fn serve_stream(&self, r: &InferenceRequest, on_delta: &mut dyn FnMut(&str)) -> Result<crate::adapter::ServeOutcome, AdapterError> {
+                for _ in 0..10 {
+                    if r.stop.is_set() {
+                        break;
+                    }
+                    on_delta("ab");
+                }
+                let prompt_eval_count = if r.stop.stopped_now() { 0 } else { 17 };
+                Ok(crate::adapter::ServeOutcome { tokens: 10, done: true, engine: EngineMetrics { prompt_eval_count, eval_count: 10, ..Default::default() }, ..Default::default() })
+            }
+            fn count_prompt(&self, r: &InferenceRequest) -> Option<u64> {
+                assert_eq!(r.max_tokens, Some(4), "the answer's own request (the adapter asks for one token of it)");
+                self.counts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.answer
+            }
+        }
+        // (priced, stopped after, the engine's own count when it isn't stopped now) → (counted, prompt in the Done)
+        for (priced, budget, answer, counted, prompt) in [
+            (true, 3u64, Some(17), 1, Some(17)),   // stopped now: counted once stopped
+            (true, 3, None, 1, None),              // the engine can't count: no count, as before
+            (false, 3, Some(17), 0, None),         // not priced: not asked
+            (true, 4, Some(17), 0, Some(17)),      // stopped at its limit, its final chunk read
+            (true, 100, Some(17), 0, Some(17)),    // finished
+        ] {
+            let engine = Engine { counts: Default::default(), answer };
+            let mut r = req("p");
+            r.max_tokens = Some(4);
+            let mut frames = Vec::new();
+            let summary = handle_serve_request_counted(r, &engine, &mut |c| frames.push(c.to_vec()), &mut |sent| sent < budget, None, priced);
+            let case = format!("priced {priced}, stopped after {budget}, count {answer:?}");
+            assert_eq!(engine.counts.load(std::sync::atomic::Ordering::SeqCst), counted, "{case}");
+            assert_eq!(input_tokens(&summary.metrics), prompt, "{case}");
+            let mut tally = StreamTally::default();
+            frames.iter().for_each(|f| tally.push_encoded(f));
+            assert_eq!((tally.billable(Some(4)), tally.input_tokens()), (budget.min(4), prompt), "{case}: the consumer counts the same");
+        }
+    }
+
     /// An engine that answers one token at once.
     struct Quick;
     impl EngineAdapter for Quick {
@@ -1389,7 +1606,7 @@ mod tests {
             settlement_peg: None,
             settlement_domain: None,
             settlement_wallet: None,
-            stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
+            stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None, channel_terms: None,
         }
     }
 
@@ -1836,6 +2053,7 @@ mod tests {
                     hit_token_limit: true,
                     load: Some(ProviderLoad { in_flight: 2, capacity: 4, decode_tok_s: 87 }),
                     statement: Some(crate::card_drift::ModelStatement { canonical_id: "qwen2/0.5b/q4_k_m/abc".into(), tool_calling: crate::adapter::ToolEvidence::Supported, ..Default::default() }),
+                    output_limit: Some(947),
                 },
             },
             ServeChunk::Error("boom".into()),

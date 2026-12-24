@@ -28,6 +28,15 @@
 //! The regions let a region's nodes spread over its bootstraps ([`rendezvous_pick`]): without them
 //! every node picks the bootstrap that answers first, so a region's users pile onto whichever is a
 //! few milliseconds nearer and a second bootstrap in the same city adds no capacity.
+//!
+//! **Deposit controls (payment-channels Mainnet Beta, Phase 3; 23 Dec 2026).** The same signed list
+//! carries the stop switch for new payment-channel deposits and an expiry ([`DepositControls`]):
+//! fields added to the signed JSON object beside the old ones, never in place of them. Format, domain
+//! prefix, envelope and signature scheme are unchanged, so a v0.4.0 node, whose serde structs ignore
+//! fields they don't name, still verifies and uses a list that carries them (proved by
+//! `tests::a_v040_node_takes_a_list_with_the_new_fields`, which runs a frozen copy of v0.4.0's
+//! [`verify`]). The controls are read with [`verify_with_controls`]; the bootstraps keep their old
+//! meaning, and an expired list is still a good list of bootstraps (only deposits look at the expiry).
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -79,6 +88,61 @@ pub struct BootstrapList {
     pub sequence: u64,
     pub issued_ms: u64,
     pub bootstraps: Vec<Bootstrap>,
+}
+
+/// The longest a list's signature is good for, for deposits: 30 days after it was issued
+/// (`issued_ms`). The owner re-signs at least monthly; an `expires_ms` further out than this counts as
+/// this.
+pub const MAX_VALIDITY_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// What the list says about new payment-channel deposits (added 23 Dec 2026). Signed with the list,
+/// as extra fields of the same JSON object; a list signed before they existed reads as all-default
+/// (no stop, no expiry), and a node that wants a fresh, unexpired list treats "no expiry" as expired.
+///
+/// Not part of [`BootstrapList`] on purpose: that struct is built field by field in other crates'
+/// code and tests, and keeping it as it was keeps the old meaning of every old field exactly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DepositControls {
+    /// The stop switch: every node refuses new mainnet opens and top-ups while the newest list it
+    /// holds says so. Claims, closes, leaving and payouts are never stopped.
+    #[serde(default)]
+    pub stop_mainnet_deposits: bool,
+    /// The same for devnet (so the switch can be tried on devnet first, through the app).
+    #[serde(default)]
+    pub stop_devnet_deposits: bool,
+    /// When the signature stops counting for deposits (Unix ms). At most [`MAX_VALIDITY_MS`] after
+    /// `issued_ms`. None in a list signed before 23 Dec: such a list allows no mainnet deposit.
+    #[serde(default)]
+    pub expires_ms: Option<u64>,
+}
+
+impl DepositControls {
+    /// When a list issued at `issued_ms` with these controls stops counting for deposits: the earlier
+    /// of `expires_ms` and `issued_ms` + [`MAX_VALIDITY_MS`]. None when it carries no expiry.
+    pub fn expiry_ms(&self, issued_ms: u64) -> Option<u64> {
+        self.expires_ms.map(|e| e.min(issued_ms.saturating_add(MAX_VALIDITY_MS)))
+    }
+
+    /// What signing checks: an expiry after `issued_ms` and no more than [`MAX_VALIDITY_MS`] after it.
+    pub fn validate(&self, issued_ms: u64) -> Result<(), String> {
+        let Some(e) = self.expires_ms else { return Err("the list needs an expiry (expires_ms)".into()) };
+        if e <= issued_ms {
+            return Err("the list's expiry isn't after its issue time".into());
+        }
+        if e - issued_ms > MAX_VALIDITY_MS {
+            return Err("the list's expiry is more than 30 days after its issue time".into());
+        }
+        Ok(())
+    }
+}
+
+/// The signed JSON object: the list's own fields, then the deposit controls, in one object.
+#[derive(Serialize)]
+struct SignedForm<'a> {
+    #[serde(flatten)]
+    list: &'a BootstrapList,
+    #[serde(flatten)]
+    controls: &'a DepositControls,
 }
 
 /// The published form: the list bytes, their signature and the signing key.
@@ -229,8 +293,35 @@ pub fn sign(list: &BootstrapList, key: &SigningKey) -> Result<String, String> {
     serde_json::to_string_pretty(&env).map_err(|e| e.to_string())
 }
 
+/// Sign `list` with its deposit `controls` (checked first: an expiry at most 30 days after
+/// `list.issued_ms`) with `key`: the JSON to publish. Only the owner's registry key signs a real list.
+pub fn sign_with_controls(list: &BootstrapList, controls: &DepositControls, key: &SigningKey) -> Result<String, String> {
+    list.validate()?;
+    controls.validate(list.issued_ms)?;
+    let bytes = serde_json::to_vec(&SignedForm { list, controls }).map_err(|e| e.to_string())?;
+    let mut msg = DOMAIN.to_vec();
+    msg.extend_from_slice(&bytes);
+    let env = Envelope {
+        list: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        signature: hex::encode(key.sign(&msg).to_bytes()),
+        key: hex::encode(key.verifying_key().to_bytes()),
+    };
+    serde_json::to_string_pretty(&env).map_err(|e| e.to_string())
+}
+
+/// [`verify`], and the deposit controls signed with the list (all-default for a list signed before
+/// they existed). Same checks; the controls are read from the same verified bytes.
+pub fn verify_with_controls(published: &str, pinned: &str) -> Result<(BootstrapList, DepositControls), String> {
+    let list = verify(published, pinned)?;
+    // `verify` decoded and checked these bytes already; this only reads them again for the controls.
+    let env: Envelope = serde_json::from_str(published).map_err(|e| format!("bootstrap list: {e}"))?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(&env.list).map_err(|e| format!("bootstrap list: {e}"))?;
+    let controls: DepositControls = serde_json::from_slice(&bytes).map_err(|e| format!("bootstrap list: {e}"))?;
+    Ok((list, controls))
+}
+
 /// Read a published list, checking its signature against the `pinned` key (64 hex digits) and every
-/// bootstrap in it.
+/// bootstrap in it. (Unchanged since v0.4.0: the deposit controls are read by [`verify_with_controls`].)
 pub fn verify(published: &str, pinned: &str) -> Result<BootstrapList, String> {
     if published.len() > MAX_LIST_BYTES {
         return Err("bootstrap list too large".into());
@@ -379,6 +470,140 @@ mod tests {
         env["list"] = base64::engine::general_purpose::STANDARD.encode(text.replace("\"us\"", "\"eu\"")).into();
         assert!(verify(&env.to_string(), &pinned()).is_err());
         assert!(verify(&"x".repeat(MAX_LIST_BYTES + 1), &pinned()).is_err());
+    }
+
+    /// A frozen copy of what v0.4.0 (tag `v0.4.0`, network/src/bootstrap_list.rs) parses and
+    /// verifies: its structs and `verify`, verbatim. Its `validate` was the same code as today's
+    /// [`BootstrapList::validate`] (the file was unchanged from v0.4.0 to 2b52196), so the copy calls
+    /// that on the same fields. Kept here so a later change to the live code can't hide a break.
+    mod v040 {
+        use base64::Engine as _;
+        use ed25519_dalek::{Signature, VerifyingKey};
+        use serde::{Deserialize, Serialize};
+
+        pub const DOMAIN: &[u8] = b"openhydra/bootstrap-list/v1\0";
+        pub const MAX_LIST_BYTES: usize = 64 << 10;
+
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct Bootstrap {
+            pub peer_id: String,
+            pub addrs: Vec<String>,
+            pub region: String,
+            #[serde(default)]
+            pub label: String,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct BootstrapList {
+            pub format: u32,
+            pub sequence: u64,
+            pub issued_ms: u64,
+            pub bootstraps: Vec<Bootstrap>,
+        }
+
+        #[derive(Debug, Serialize, Deserialize)]
+        struct Envelope {
+            list: String,
+            signature: String,
+            key: String,
+        }
+
+        impl BootstrapList {
+            fn validate(&self) -> Result<(), String> {
+                super::super::BootstrapList {
+                    format: self.format,
+                    sequence: self.sequence,
+                    issued_ms: self.issued_ms,
+                    bootstraps: self.bootstraps.iter().map(|b| super::super::Bootstrap { peer_id: b.peer_id.clone(), addrs: b.addrs.clone(), region: b.region.clone(), label: b.label.clone() }).collect(),
+                }
+                .validate()
+            }
+        }
+
+        pub fn verify(published: &str, pinned: &str) -> Result<BootstrapList, String> {
+            if published.len() > MAX_LIST_BYTES {
+                return Err("bootstrap list too large".into());
+            }
+            let env: Envelope = serde_json::from_str(published).map_err(|e| format!("bootstrap list: {e}"))?;
+            if !env.key.eq_ignore_ascii_case(pinned) {
+                return Err("bootstrap list signed by another key".into());
+            }
+            let key: [u8; 32] = hex::decode(pinned).ok().and_then(|b| b.try_into().ok()).ok_or("bad pinned key")?;
+            let key = VerifyingKey::from_bytes(&key).map_err(|_| "bad pinned key")?;
+            let sig: [u8; 64] = hex::decode(&env.signature).ok().and_then(|b| b.try_into().ok()).ok_or("bad signature")?;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(&env.list).map_err(|e| format!("bootstrap list: {e}"))?;
+            let mut msg = DOMAIN.to_vec();
+            msg.extend_from_slice(&bytes);
+            key.verify_strict(&msg, &Signature::from_bytes(&sig)).map_err(|_| "bad signature")?;
+            let list: BootstrapList = serde_json::from_slice(&bytes).map_err(|e| format!("bootstrap list: {e}"))?;
+            list.validate()?;
+            Ok(list)
+        }
+    }
+
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+    fn controls(stop: bool, expires_ms: Option<u64>) -> DepositControls {
+        DepositControls { stop_mainnet_deposits: stop, stop_devnet_deposits: false, expires_ms }
+    }
+
+    /// Compatibility (23 Dec): a list signed with the stop flag and an expiry verifies, unchanged,
+    /// under v0.4.0's own code, which takes the same bootstraps from it; and the new fields really
+    /// are in the signed bytes.
+    #[test]
+    fn a_v040_node_takes_a_list_with_the_new_fields() {
+        let l = list(4);
+        for c in [controls(true, Some(1 + 30 * DAY_MS)), controls(false, Some(2)), DepositControls { stop_mainnet_deposits: false, stop_devnet_deposits: true, expires_ms: Some(DAY_MS) }] {
+            let published = sign_with_controls(&l, &c, &key()).unwrap();
+            let old = v040::verify(&published, &pinned()).expect("v0.4.0 verifies a list with the new fields");
+            assert_eq!(serde_json::to_value(&old).unwrap(), serde_json::to_value(&l).unwrap(), "v0.4.0 reads the same list");
+            assert_eq!(verify(&published, &pinned()).unwrap(), l);
+            assert_eq!(verify_with_controls(&published, &pinned()).unwrap(), (l.clone(), c));
+            let env: serde_json::Value = serde_json::from_str(&published).unwrap();
+            assert_eq!(env.as_object().unwrap().len(), 3, "the envelope is still list, signature, key");
+            let body: serde_json::Value = serde_json::from_slice(&base64::engine::general_purpose::STANDARD.decode(env["list"].as_str().unwrap()).unwrap()).unwrap();
+            assert_eq!(body["format"], 1, "the format stays 1: v0.4.0 refuses any other");
+            assert_eq!(body["stop_mainnet_deposits"], c.stop_mainnet_deposits);
+            assert_eq!(body["expires_ms"], c.expires_ms.unwrap());
+        }
+        // And the other way: a list signed the old way reads as no controls (no stop, no expiry).
+        let old_style = sign(&l, &key()).unwrap();
+        assert_eq!(verify_with_controls(&old_style, &pinned()).unwrap(), (l, DepositControls::default()));
+    }
+
+    /// The stop flag and the expiry are covered by the signature: flipping either breaks it.
+    #[test]
+    fn the_controls_are_signed() {
+        let published = sign_with_controls(&list(4), &controls(true, Some(1 + DAY_MS)), &key()).unwrap();
+        for (from, to) in [("\"stop_mainnet_deposits\":true", "\"stop_mainnet_deposits\":false"), ("\"expires_ms\":86400001", "\"expires_ms\":86400002")] {
+            let mut env: serde_json::Value = serde_json::from_str(&published).unwrap();
+            let text = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(env["list"].as_str().unwrap()).unwrap()).unwrap();
+            assert!(text.contains(from), "{text}");
+            env["list"] = base64::engine::general_purpose::STANDARD.encode(text.replace(from, to)).into();
+            assert_eq!(verify_with_controls(&env.to_string(), &pinned()).unwrap_err(), "bad signature", "{from}");
+            assert!(v040::verify(&env.to_string(), &pinned()).is_err());
+        }
+    }
+
+    /// Signing needs an expiry after the issue time and no more than 30 days after it; a node counts
+    /// an expiry further out as 30 days.
+    #[test]
+    fn the_expiry_is_at_most_30_days_after_issue() {
+        let mut l = list(4);
+        l.issued_ms = 1_000;
+        let at = |l: &BootstrapList, e: Option<u64>| sign_with_controls(l, &controls(false, e), &key());
+        assert!(at(&l, None).unwrap_err().contains("needs an expiry"));
+        assert!(at(&l, Some(1_000)).unwrap_err().contains("isn't after"));
+        assert!(at(&l, Some(1_000 + MAX_VALIDITY_MS + 1)).unwrap_err().contains("more than 30 days"));
+        assert!(at(&l, Some(1_000 + MAX_VALIDITY_MS)).is_ok());
+        assert!(at(&l, Some(1_001)).is_ok());
+        assert_eq!(MAX_VALIDITY_MS, 2_592_000_000);
+        assert_eq!(controls(false, Some(u64::MAX)).expiry_ms(1_000), Some(1_000 + MAX_VALIDITY_MS), "capped at 30 days");
+        assert_eq!(controls(false, Some(5_000)).expiry_ms(1_000), Some(5_000));
+        assert_eq!(controls(false, None).expiry_ms(1_000), None);
+        // A bad bootstrap is still refused first.
+        l.bootstraps.clear();
+        assert!(at(&l, Some(2_000)).unwrap_err().contains("no bootstrap"));
     }
 
     #[test]

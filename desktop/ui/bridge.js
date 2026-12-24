@@ -268,7 +268,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
   function mockReceipt(r) {
     const settled = Date.now() - r.at_ms > (mk.receiptDelay ?? 1500);
     const st = !settled ? "pending" : r.charge ? "paid" : mk.receiptState || "co_signed";
-    return { nonce: r.nonce, state: st, reason: st === "not_co_signed" ? "the peer that answered didn't sign it" : null, provider: r.provider, model: r.model, tokens: r.tokens, credits: st === "co_signed" ? Math.floor(r.tokens * 2.5) : null, at_ms: r.at_ms, charge: st === "paid" ? r.charge : null };
+    return { nonce: r.nonce, state: st, reason: st === "not_co_signed" ? "the peer that answered didn't sign it" : st === "payment_refused" ? mk.refusalReason || "that answer would cost 0.5002 USDC; one answer may cost at most 0.50 USDC" : null, provider: r.provider, model: r.model, tokens: r.tokens, credits: st === "co_signed" ? Math.floor(r.tokens * 2.5) : null, at_ms: r.at_ms, charge: st === "paid" ? r.charge : null };
   }
   // Made cards live in the preview's storage (a reload keeps them, as a restart keeps the real file).
   const MADE_KEY = "oh_mock_made_cards";
@@ -1217,7 +1217,11 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
     // `open_rent_lamports`: what an open locks in rent on this network (the chain's figure; the agent
     // falls back to 1,743,275 when it can't ask). `mk.walletDelayMs`: the wallet read takes that long.
     if (cmd === "channel_wallet") {
-      const w = mk.channels?.enabled ? { address: "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU", network: mk.channels.network, lamports: 48_250_000, usdc_micros: mk.walletUsdc ?? 20_000_000, open_rent_lamports: mk.openRent ?? 1_743_275, open_rent_live: true, error: null } : null;
+      // `sol_to_leave_lamports`: what leaving a channel on one's own takes (B1); `limits`: the
+      // Mainnet Beta's caps on mainnet, none on devnet (B4). `mk.walletLamports`: the SOL it holds.
+      const mainnet = mk.channels?.network === "mainnet";
+      const limits = mainnet ? { max_channel_deposit: 10_000_000, max_wallet_deposit: 25_000_000, max_answer_charge: 500_000, max_price_per_mtok: 50_000_000, max_grace_secs: 172_800 } : { max_channel_deposit: null, max_wallet_deposit: null, max_answer_charge: null, max_price_per_mtok: null, max_grace_secs: null };
+      const w = mk.channels?.enabled ? { address: "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU", network: mk.channels.network, lamports: mk.walletLamports ?? 48_250_000, usdc_micros: mk.walletUsdc ?? 20_000_000, open_rent_lamports: mk.openRent ?? 1_743_275, open_rent_live: true, sol_to_leave_lamports: mk.solToLeave ?? 1_110_075, sol_to_leave_live: true, limits, error: null } : null;
       return mk.walletDelayMs ? new Promise((r) => setTimeout(() => r(w), mk.walletDelayMs)) : w;
     }
     // With `claimed`, what each provider has claimed on chain (`c.claimed`, 0 when unset), as the
@@ -1225,16 +1229,41 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
     if (cmd === "payment_channels") {
       if (!mk.gateway) return null;
       const rows = (mk.payChannels ||= []).map((c) => { const { claimed, ...rest } = c; return args?.claimed ? { ...rest, claimed: claimed ?? 0 } : rest; });
-      return mk.channelsDelayMs ? new Promise((r) => setTimeout(() => r({ channels: rows }), mk.channelsDelayMs)) : { channels: rows };
+      // `mk.asideRecords`: records of another network the state file keeps (B3).
+      const body = { channels: rows, other_network_records: mk.asideRecords || 0, sol_to_leave_lamports: args?.claimed ? mk.solToLeave ?? 1_110_075 : null, network: mk.channels?.network || "devnet" };
+      return mk.channelsDelayMs ? new Promise((r) => setTimeout(() => r(body), mk.channelsDelayMs)) : body;
     }
     if (cmd === "open_payment_channel") {
       if (!mk.gateway) throw "the local API isn't running";
+      // `mk.openArgs`: what the page sent, for the tests.
+      mk.openArgs = JSON.parse(JSON.stringify(args || {}));
       const micros = Math.round(Number(args?.amount) * 1e6), ex = (mk.payChannels ||= []).find((c) => c.seller === args?.provider);
-      if (!ex && micros < 1_000_000) throw "invalid_payload: a channel opens with at least 1000000";
+      // R9-2: an open names the prices its dialog showed (`shownPrices`); a price above them now (the
+      // stand-in provider's `mk.qwenPrice`) is refused before signing, in the agent's words.
+      const shown = args?.shownPrices?.["qwen2.5:7b"], now = { input_micros: mk.qwenPrice?.in ?? 150000, output_micros: mk.qwenPrice?.out ?? 600000 };
+      if (!ex && shown && (now.input_micros > shown.input_micros || now.output_micros > shown.output_micros)) {
+        const u = (m) => (m / 1e6).toFixed(2);
+        return { refused: true, error: `that provider's price for qwen2.5:7b rose to ${u(now.input_micros)} in, ${u(now.output_micros)} out USDC per million tokens since it was shown (${u(shown.input_micros)} in, ${u(shown.output_micros)} out); nothing was signed: look at the new price and open the channel again`, code: "refused", paused: false, refusal: null, reason: "price_rose", min_amount: null };
+      }
+      // A refusal comes back as the gateway's body marked `refused` (N5), in the agent's own words
+      // and codes: this device's own (400, `code` "refused") or the provider's (502).
+      const usdcText = (m) => `${(m / 1e6).toFixed(2)} USDC`;
+      if (!ex && micros < 1_000_000) return { refused: true, error: "that seller opens channels with at least 1.00 USDC", code: "refused", paused: false, refusal: null, reason: "below_min_deposit", min_amount: "1000000" };
+      // `mk.depositRefusal`: the gateway's words for a refused deposit (the program pin, the signed
+      // list, a provider's limit): this device's own when they start "New deposits are", else the
+      // provider's ("the provider refused the deposit: …"); `mk.depositRefusalCode` the pause's code.
+      if (mk.depositRefusal) {
+        const t = mk.depositRefusal, own = /^New deposits are/.test(t), paused = own ? /^New deposits are paused: /.test(t) : /new deposits are paused at this provider: /.test(t);
+        return { refused: true, error: t, code: own ? "refused" : "provider_refused", paused, refusal: paused ? (own ? mk.depositRefusalCode || "list_stale" : "deposits_paused") : null, reason: paused ? (own ? "paused" : "deposits_paused") : null, min_amount: null };
+      }
+      if (ex && mk.minTopUp && micros < mk.minTopUp) return { refused: true, error: `the provider refused the deposit: a top-up is at least ${usdcText(mk.minTopUp)}`, code: "provider_refused", paused: false, refusal: null, reason: "below_min_top_up", min_amount: String(mk.minTopUp) };
       if (micros > (mk.walletUsdc ?? 20_000_000)) throw `the wallet holds ${mk.walletUsdc ?? 20_000_000} of that token; the deposit is ${micros}`;
       mk.walletUsdc = (mk.walletUsdc ?? 20_000_000) - micros;
-      if (ex) { ex.deposit += micros; ex.remaining += micros; } else mk.payChannels.push({ seller: args.provider, channel: "8RrKV2qr6rgyazJ3n2gSr3knPw5qdoEDXWZpdppee754", deposit: micros, spent: 0, remaining: micros, atRisk: 0 });
-      return { channel: mk.payChannels.find((c) => c.seller === args.provider) };
+      // `mk.openPending`: the open was sent and isn't confirmed yet (the gateway's 202, B2).
+      if (ex) { ex.deposit += micros; ex.remaining += micros; } else mk.payChannels.push({ seller: args.provider, channel: "8RrKV2qr6rgyazJ3n2gSr3knPw5qdoEDXWZpdppee754", deposit: micros, spent: 0, remaining: micros, atRisk: 0, state: mk.openPending ? "opening" : "open", network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", graceSecs: 86400, pinnedPrices: { "qwen2.5:7b": { input_micros: 150000, output_micros: 600000 } } });
+      const ch = mk.payChannels.find((c) => c.seller === args.provider);
+      // `mk.topUpPending`: a top-up the provider sent and couldn't confirm yet (N6): the gateway's 202 too.
+      return (mk.openPending && !ex) || (mk.topUpPending && ex) ? { channel: ch, pending: true, note: "the deposit was sent but isn't confirmed yet: it is looked for on chain and listed as opening until it is" } : { channel: ch };
     }
     if (cmd === "close_payment_channel") {
       const c = (mk.payChannels || []).find((x) => x.seller === args?.provider);
@@ -1243,16 +1272,61 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       // `mk.closeDelayMs`: the close takes that long (a transaction on the network).
       return mk.closeDelayMs ? new Promise((r) => setTimeout(() => r(done()), mk.closeDelayMs)) : done();
     }
+    // Leaving on one's own (B1): `mk.leave[seller]` is where it stands ({ phase, ends_at, … }), made
+    // on first read from the row; `mk.solShort`: the wallet lacks that much SOL.
+    const leaveOf = (seller) => {
+      const c = (mk.payChannels || []).find((x) => x.seller === seller);
+      if (!c) return null;
+      const now = Math.floor(Date.now() / 1000), short = mk.solShort || 0, need = mk.solToLeave ?? 1_110_075;
+      const l = ((mk.leave ||= {})[seller] ||= { phase: c.state === "leaving" ? "waiting" : "open" });
+      return { provider: seller, channel: c.channel, phase: l.phase, grace_secs: c.graceSecs ?? 86400, ...(l.ends_at ? { ends_at: l.ends_at, chain_now: now, seconds_left: Math.max(0, l.ends_at - now) } : {}), refund_at_least_micros: c.remaining - (c.atRisk || 0), sol_needed_lamports: need, sol_balance_lamports: need - short, sol_short_lamports: short, fees_lamports: 26_000, rent_lamports: 0, account_rent_lamports: 754_475, wallet_minimum_lamports: 329_600, token_account: mk.tokenAccount || "usable" };
+    };
+    if (cmd === "payment_channel_leave_state") {
+      if (!mk.gateway) throw "the local API isn't running";
+      const l = leaveOf(args?.provider);
+      if (!l) throw "HTTP 404: no channel with that seller";
+      return l;
+    }
+    if (cmd === "leave_payment_channel") {
+      if (!mk.gateway) throw "the local API isn't running";
+      const c = (mk.payChannels || []).find((x) => x.seller === args?.provider);
+      if (!c) throw "no channel with that seller";
+      if (mk.solShort) return { error: "leaving on your own needs a little SOL: …", code: "needs_sol", leaving: leaveOf(args.provider) };
+      const now = Math.floor(Date.now() / 1000);
+      mk.leave[args.provider] = { phase: "waiting", ends_at: now + (c.graceSecs ?? 86400) };
+      c.state = "leaving"; c.leaveEndsAt = now + (c.graceSecs ?? 86400);
+      return { leaving: leaveOf(args.provider) };
+    }
+    if (cmd === "finish_leaving_payment_channel") {
+      const c = (mk.payChannels || []).find((x) => x.seller === args?.provider);
+      if (!c) throw "no channel with that seller";
+      const l = (mk.leave || {})[args.provider];
+      if (!l || l.phase !== "ready") return { error: "the grace period ends in 3600 s", code: "grace_period", leaving: leaveOf(args.provider) };
+      mk.walletUsdc = (mk.walletUsdc ?? 20_000_000) + c.remaining; mk.payChannels = mk.payChannels.filter((x) => x !== c); delete mk.leave[args.provider];
+      return { closed: true };
+    }
+    // B6: accept a provider's price for a model, which must be its quote now (`mk.quoteNow`, else
+    // the price list's); a different figure is the gateway's 409.
+    if (cmd === "accept_channel_price") {
+      const c = (mk.payChannels || []).find((x) => x.seller === args?.provider);
+      if (!c) throw "no channel with that seller";
+      const now = mk.quoteNow || mk.qwenPrice || { in: 150000, out: 600000 };
+      if (args.inputMicros !== now.in || args.outputMicros !== now.out) { mk.qwenPrice = now; return { quote_changed: true, error: `the provider's price for ${args.model} is now ${(now.in / 1e6).toFixed(2)} in, ${(now.out / 1e6).toFixed(2)} out USDC per million tokens: accept that instead` }; }
+      (c.pinnedPrices ||= {})[args.model] = { input_micros: args.inputMicros, output_micros: args.outputMicros };
+      return { channel: c };
+    }
     if (cmd === "seller_channels") return (mk.sellerChannels || []).map((c) => ({ ...c }));
     if (cmd === "model_prices") {
       if (!mk.gateway && !mk.provider) return null;
-      const offer = (provider, i, o, ch) => ({ provider, input_usdc_per_mtok: (i / 1e6).toFixed(2), output_usdc_per_mtok: (o / 1e6).toFixed(2), input_micros: i, output_micros: o, pay_to: null, channels: ch ? { network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", asset: "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU", min_deposit: "1000000", pay_to: "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin" } : null });
+      // `grace_secs`: how long leaving on one's own takes (G7); `mk.offerGrace` sets it.
+      const offer = (provider, i, o, ch) => ({ provider, input_usdc_per_mtok: (i / 1e6).toFixed(2), output_usdc_per_mtok: (o / 1e6).toFixed(2), input_micros: i, output_micros: o, pay_to: null, channels: ch ? { network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", asset: "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU", min_deposit: "1000000", pay_to: "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", grace_secs: mk.offerGrace ?? 86400 } : null });
       const entry = (offers) => ({ from: offers[0], offers, priced_providers: offers.length });
       // `mk.pricesLearning`: that many reads answer as a gateway that has just started with channels
       // on and hasn't heard from a provider yet (nothing, still refreshing).
       if (mk.pricesLearning > 0) { mk.pricesLearning--; return { unit: "usdc_per_mtok", asset: "USDC", network: null, settlement: "live", refreshing: true, models: {} }; }
       return { unit: "usdc_per_mtok", asset: "USDC", network: null, settlement: "not-live", refreshing: false, models: mk.noPrices ? {} : {
-        "qwen2.5:7b": entry([offer("12D3KooWEzegXr4qcjEW3WT", 150000, 600000, true)]),
+        // `mk.qwenPrice`: the provider's price now ({ in, out }), for a price raised since a channel opened.
+        "qwen2.5:7b": entry([offer("12D3KooWEzegXr4qcjEW3WT", mk.qwenPrice?.in ?? 150000, mk.qwenPrice?.out ?? 600000, true)]),
         "tinyllama:latest": entry([offer("12D3KooWSecondTiny99xyz", 20000, 40000)]),
       } };
     }
@@ -1947,7 +2021,8 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
         // input being the whole chat so far (about 13 tokens a message here), as the devnet test's were.
         let payment = null;
         if (mk.paidAnswers) {
-          const tin = 26 + 13 * (args?.messages?.length || 1), tout = 42, usdc = (tin + tout) * 20;
+          // `mk.outputLimit`: the peer cut the answer short at that many tokens (P4-1, fix round 9).
+          const tin = 26 + 13 * (args?.messages?.length || 1), tout = mk.outputLimit || 42, usdc = (tin + tout) * 20;
           const charge = { input_tokens: tin, output_tokens: tout, charge_micros: usdc, in_per_mtok_micros: 20_000_000, out_per_mtok_micros: 20_000_000, provider: left[0].id, channel: "8RrKV2qr6rgyazJ3n2gSr3knPw5qdoEDXWZpdppee754" };
           mk.receipts[nonce].charge = charge;
           payment = mk.paidAnswers === "pending" ? { state: "pending", asset: "USDC" } : { state: "charged", asset: "USDC", charge_micros: usdc, input_tokens: tin, output_tokens: tout, price: { unit: "usdc_micros_per_mtok", input: 20_000_000, output: 20_000_000 }, provider: left[0].id, channel: charge.channel };
@@ -1955,7 +2030,7 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
           const ch = (mk.payChannels || []).find((c) => c.seller === left[0].id);
           if (ch) { ch.spent += usdc; ch.remaining -= usdc; }
         }
-        return { provider: left[0].id, route: left[0].route, receipt: { nonce }, audit_copy: !!mk.auditCopy, measured_tps: 58.3, payment };
+        return { provider: left[0].id, route: left[0].route, receipt: { nonce }, audit_copy: !!mk.auditCopy, measured_tps: 58.3, payment, ...(mk.outputLimit ? { output_limit: mk.outputLimit } : {}) };
       })();
       var mockModel = servers.length ? asked : "qwen3.5-4b-mlx";
       // vary by prompt so the reasoning-model render paths are testable in the browser mock:
@@ -1971,9 +2046,47 @@ export function mockEmitInstall(ev) { mockInstallCbs.slice().forEach((cb) => cb(
       else if (/think/.test(q)) content = "<think>\nThe user greeted me. I should respond warmly and briefly.\n</think>\nHey! How can I help?";
       else if (/markdown/.test(q)) content = "## Summary\n91 is **not** prime: $7 \\times 13$.\n\n- uses `s[::-1]`\n- see [the docs](https://openhydra.co)\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n<script>alert(1)</script>";
       return mockReadStaleGroup(args?.model).then(() => new Promise((r) => setTimeout(() => r({
-        choices: [{ message: { content, role: "assistant" } }],
-        usage: { completion_tokens: 42 }, openhydra: { engine: { native_tps: 61 }, hops_ms: { network_rtt: 12 }, provider_authenticity: "A1-reputation-redundant", ...answerFacts }, model: mockModel,
+        choices: [{ message: { content, role: "assistant" }, finish_reason: mk.outputLimit ? "length" : "stop" }],
+        usage: { completion_tokens: mk.outputLimit || 42 }, openhydra: { engine: { native_tps: 61 }, hops_ms: { network_rtt: 12 }, provider_authenticity: "A1-reputation-redundant", ...answerFacts }, model: mockModel,
       }), 400)));
+    }
+    // The streamed chat (fix round 12, P7-1; the page streams when the app gives it a Channel): the
+    // stand-in's answer a piece at a time (`mk.streamPieces` of it, one each `mk.streamPieceMs`), an
+    // answer paid from a channel (`mk.paidAnswers`) saying its receipt number first, as the gateway's
+    // comment does. `chat_stop` ends it ("stopped", then "end"); the stopped answer is charged for the
+    // pieces that came, on its receipt (pending for `mk.receiptDelay`), its prompt at the engine's count
+    // or, with `mk.stoppedAtBound`, at its bound.
+    if (cmd === "chat_completion_stream") {
+      const send = (ev) => args?.onEvent?.onmessage?.(ev);
+      const run = ((mk.streams ||= {})[args.streamId] = { stop: false });
+      const paid = !!mk.paidAnswers, provider = "12D3KooWEzegXr4qcjEW3WT";
+      const nonce = Array.from({ length: 32 }, () => "0123456789abcdef"[Math.floor(Math.random() * 16)]).join("");
+      (mk.receipts ||= {})[nonce] = { nonce, provider, model: args.model, tokens: 0, at_ms: Date.now() };
+      return (async () => {
+        if (paid) send({ kind: "paid", nonce });
+        const pieces = mk.streamPieces ?? 40;
+        for (let i = 0; i < pieces; i++) {
+          await mockWait(mk.streamPieceMs ?? 10);
+          if (run.stop) {
+            if (paid) {
+              const tin = mk.stoppedAtBound ? 2_070 : 26 + 13 * (args?.messages?.length || 1), tout = i, usdc = (tin + tout) * 20;
+              Object.assign(mk.receipts[nonce], { tokens: tout, at_ms: Date.now(), charge: { input_tokens: tin, output_tokens: tout, charge_micros: usdc, in_per_mtok_micros: 20_000_000, out_per_mtok_micros: 20_000_000, provider, channel: "8RrKV2qr6rgyazJ3n2gSr3knPw5qdoEDXWZpdppee754", ...(mk.stoppedAtBound ? { input_at_bound: true } : {}) } });
+            }
+            send({ kind: "stopped" }); send({ kind: "end" });
+            return;
+          }
+          send({ kind: "delta", text: "word ", model: args.model });
+        }
+        const tin = 26 + 13 * (args?.messages?.length || 1), usdc = (tin + pieces) * 20;
+        const payment = paid ? { state: "charged", asset: "USDC", charge_micros: usdc, input_tokens: tin, output_tokens: pieces, price: { unit: "usdc_micros_per_mtok", input: 20_000_000, output: 20_000_000 }, provider } : null;
+        send({ kind: "done", finish_reason: "stop", openhydra: { provider, route: "relayed", receipt: { nonce }, payment, engine: { native_tps: 40 } }, usage: { completion_tokens: pieces }, model: args.model });
+        send({ kind: "end" });
+      })();
+    }
+    if (cmd === "chat_stop") {
+      const run = (mk.streams || {})[args?.streamId];
+      if (run) run.stop = true;
+      return Promise.resolve(null);
     }
     // An answer's receipt (item 3): pending for a moment, then co-signed (`mk.receiptState` tries another).
     if (cmd === "answer_receipt") {

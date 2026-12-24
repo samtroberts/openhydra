@@ -400,6 +400,39 @@ impl<H: HttpClient> EngineAdapter for OpenAiAdapter<H> {
     fn score_prompt(&self, model_ref: &str, token_ids: &[u32]) -> Result<Vec<f32>, AdapterError> {
         self.scoring.score(&self.http, &self.base_url, self.name, model_ref, token_ids)
     }
+
+    fn count_prompt(&self, request: &InferenceRequest) -> Option<u64> {
+        count_prompt_chat_completions(&self.http, &format!("{}/v1/chat/completions", self.base_url), request)
+    }
+}
+
+/// Fix round 12 (P7-1): the prompt's count for an answer stopped before the OpenAI route's `usage`
+/// chunk, the only one that carries it with `include_usage` (vLLM 0.35 `chat_completion/serving.py`,
+/// llama.cpp's server, SGLang: it comes after the finish), and that a closed request never gets (the
+/// server aborts it). So the same request is sent again for one token, not streamed, and its reply's
+/// `usage.prompt_tokens` read: the prompt was just evaluated, so it comes from the prefix cache where
+/// there is one, and the count is the whole prompt either way (llama.cpp `n_prompt_tokens`, vLLM
+/// `len(prompt_token_ids)`).
+///
+/// Its body is [`build_chat_body`]'s (the same messages, tools and template switch, so the same
+/// prompt), with `max_tokens` 1, `stream` false and no `stream_options`: vLLM refuses
+/// `stream_options` on a request that isn't streamed. `None` when the server refuses, takes longer
+/// than [`crate::adapter::PROMPT_RECOUNT_TIMEOUT`], or reports no usage.
+pub(crate) fn count_prompt_chat_completions<H: HttpClient>(http: &H, chat_url: &str, request: &InferenceRequest) -> Option<u64> {
+    let mut body: serde_json::Value = serde_json::from_str(&build_chat_body(&request.one_token())).ok()?;
+    body["stream"] = serde_json::Value::Bool(false);
+    if let Some(o) = body.as_object_mut() {
+        o.remove("stream_options");
+    }
+    let reply = http
+        .post_json_within(chat_url, &body.to_string(), crate::adapter::PROMPT_RECOUNT_TIMEOUT)
+        .map_err(|e| tracing::debug!(model = %request.model_ref, error = %e, "couldn't count a stopped answer's prompt"))
+        .ok()?;
+    let reply: serde_json::Value = serde_json::from_str(&reply).ok()?;
+    if reply.get("error").is_some_and(|e| !e.is_null()) {
+        return None;
+    }
+    reply["usage"]["prompt_tokens"].as_u64().filter(|n| *n > 0)
 }
 
 /// An engine that refused a request offering tools because it isn't set up for them (vLLM started
@@ -454,10 +487,14 @@ pub(crate) fn serve_chat_completions<H: HttpClient>(
     // engines (Ollama) already use, and anchors the decode-TPS timer on the first REAL generated
     // token — reasoning included — instead of a content token that may never arrive.
     let mut reasoning_open = false;
+    // Past the answer's output limit, read on to the finish, the `usage` chunk (the prompt's count,
+    // which a priced answer is billed by) and `[DONE]`, sending nothing (fix round 10, P5-1).
+    let mut past = crate::adapter::PastLimit::default();
     for line in lines {
         // The caller asked to stop (out of budget, or the consumer left): drop the stream, which
-        // makes the engine stop generating, and return what was sent.
-        if request.stop.is_set() {
+        // makes the engine stop generating, and return what was sent. At the answer's limit (the
+        // `max_tokens` it was asked for), only once the end is overdue.
+        if past.stop_reading(&request.stop) {
             break;
         }
         let line = line?;
@@ -488,7 +525,7 @@ pub(crate) fn serve_chat_completions<H: HttpClient>(
                     .or(choice.delta.thinking.as_deref().filter(|s| !s.is_empty()))
                     .or(choice.delta.reasoning.as_deref().filter(|s| !s.is_empty()))
                 {
-                    if !reasoning.is_empty() {
+                    if !reasoning.is_empty() && past.may_send(&request.stop) {
                         if first_token_at.is_none() {
                             first_token_at = Some(std::time::Instant::now());
                         }
@@ -501,7 +538,7 @@ pub(crate) fn serve_chat_completions<H: HttpClient>(
                     }
                 }
                 if let Some(content) = &choice.delta.content {
-                    if !content.is_empty() {
+                    if !content.is_empty() && past.may_send(&request.stop) {
                         if first_token_at.is_none() {
                             first_token_at = Some(std::time::Instant::now());
                         }
@@ -677,6 +714,47 @@ mod tests {
         let mut out = String::new();
         let outcome = adapter.serve_stream(&req(), &mut |d| out.push_str(d))?;
         Ok((out, outcome))
+    }
+
+    /// Fix round 10 (P5-1): stopped at the answer's output limit, the adapter reads on past the finish
+    /// to the `usage` chunk (the prompt's count, which the answer is billed by) and `[DONE]`, sending
+    /// nothing more; stopped now, it drops the stream at once. The usage is asked for
+    /// (`stream_options.include_usage`), as servers send none without it.
+    #[test]
+    fn at_its_limit_the_usage_chunk_is_read_and_nothing_more_is_sent() {
+        let lines: Vec<String> = [
+            r#"data: {"choices":[{"delta":{"content":"a"},"finish_reason":null}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"b"},"finish_reason":null}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"c"},"finish_reason":null}]}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            r#"data: {"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":3}}"#,
+            "data: [DONE]",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for at_limit in [true, false] {
+            let adapter = OpenAiAdapter::vllm("http://127.0.0.1:8000", MockHttp { stream_lines: lines.clone(), ..Default::default() });
+            let req = req();
+            let stop = req.stop.clone();
+            let mut out = String::new();
+            let o = adapter
+                .serve_stream(&req, &mut |d| {
+                    out.push_str(d);
+                    if out.len() == 2 {
+                        if at_limit { stop.set_at_limit() } else { stop.set() }
+                    }
+                })
+                .unwrap();
+            assert_eq!(out, "ab", "nothing past the limit is sent");
+            if at_limit {
+                assert_eq!((o.engine.prompt_eval_count, o.done, o.hit_token_limit), (50, true, true));
+            } else {
+                assert_eq!((o.engine.prompt_eval_count, o.done), (0, false));
+            }
+        }
+        let body: serde_json::Value = serde_json::from_str(&build_chat_body(&req())).unwrap();
+        assert_eq!((body["stream_options"]["include_usage"].as_bool(), body["max_tokens"].as_u64()), (Some(true), Some(16)));
     }
 
     #[test]
@@ -1194,5 +1272,59 @@ mod tests {
         }
         let adapter = OpenAiAdapter::new("http://host:8000/v1/", "vllm", UrlAssertHttp);
         adapter.detect_models().unwrap();
+    }
+
+    /// Fix round 12 (P7-1): over the OpenAI route, a stopped answer's prompt is counted by sending the
+    /// same request for one token, not streamed and with no `stream_options` (vLLM refuses them on a
+    /// request that isn't streamed), and reading `usage.prompt_tokens`; llama.cpp's and Exo's
+    /// adapters use the same. No count (refused, an error, no usage, a 0) is None.
+    #[test]
+    fn a_stopped_answers_prompt_is_counted_with_one_token_of_the_same_request() {
+        struct Recount {
+            answer: Result<String, AdapterError>,
+            asked: std::cell::RefCell<Vec<(String, serde_json::Value)>>,
+        }
+        impl HttpClient for Recount {
+            fn get(&self, url: &str) -> Result<String, AdapterError> {
+                Err(AdapterError::Http(format!("unexpected GET {url}")))
+            }
+            fn post_json(&self, url: &str, body: &str) -> Result<String, AdapterError> {
+                self.asked.borrow_mut().push((url.to_string(), serde_json::from_str(body).unwrap()));
+                self.answer.clone()
+            }
+            fn post_stream(&self, url: &str, _: &str) -> Result<Box<dyn Iterator<Item = Result<String, AdapterError>>>, AdapterError> {
+                Err(AdapterError::Http(format!("unexpected stream {url}")))
+            }
+        }
+        let request = InferenceRequest { think: Some(true), tools: vec![serde_json::json!({ "type": "function", "function": { "name": "f" } })], ..req() };
+        request.stop.set();
+        let answer = r#"{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"length"}],"usage":{"prompt_tokens":50,"completion_tokens":1,"total_tokens":51,"prompt_tokens_details":{"cached_tokens":48}}}"#;
+        let adapters: Vec<(&str, Box<dyn Fn(Recount) -> Option<u64>>)> = vec![
+            ("vllm", Box::new(|h| OpenAiAdapter::new("http://host:8000/v1", "vllm", h).count_prompt(&request))),
+            ("llama.cpp", Box::new(|h| crate::adapters::llama_cpp::LlamaCppAdapter::new("http://host:8000", h).count_prompt(&request))),
+        ];
+        for (name, count) in &adapters {
+            assert_eq!(count(Recount { answer: Ok(answer.into()), asked: Default::default() }), Some(50), "{name}");
+        }
+        // What is sent.
+        let adapter = OpenAiAdapter::new("http://host:8000/v1", "vllm", Recount { answer: Ok(answer.into()), asked: Default::default() });
+        assert_eq!(adapter.count_prompt(&request), Some(50));
+        let asked = adapter.http.asked.borrow();
+        let (url, body) = &asked[0];
+        assert_eq!(url, "http://host:8000/v1/chat/completions");
+        let served: serde_json::Value = serde_json::from_str(&build_chat_body(&request)).unwrap();
+        assert_eq!((&body["messages"], &body["tools"], &body["chat_template_kwargs"]), (&served["messages"], &served["tools"], &served["chat_template_kwargs"]), "the same prompt as the serve");
+        assert_eq!((body["stream"].as_bool(), body["max_tokens"].as_u64(), body.get("stream_options")), (Some(false), Some(1), None));
+        assert_eq!(served["stream_options"]["include_usage"], true, "the serve itself still asks for usage");
+        for (answer, why) in [
+            (Err(AdapterError::Http("timed out".into())), "refused or too slow"),
+            (Ok(r#"{"error":{"message":"max_tokens must be at least 1"}}"#.to_string()), "an error"),
+            (Ok(r#"{"choices":[]}"#.to_string()), "no usage"),
+            (Ok(r#"{"choices":[],"usage":{"prompt_tokens":0}}"#.to_string()), "a 0"),
+            (Ok("<html>".to_string()), "unreadable"),
+        ] {
+            let adapter = OpenAiAdapter::new("http://host:8000", "vllm", Recount { answer, asked: Default::default() });
+            assert_eq!(adapter.count_prompt(&request), None, "{why}");
+        }
     }
 }

@@ -38,6 +38,12 @@ test("the gateway's payment block is kept with the answer, and only a charge or 
   assert.match(schat.payTip({ usdc: 840, tin: 39, tout: 3, pin: 20000000, pout: 20000000 }), /^Paid from your payment channel with this peer, at 20\.00 in \/ 20\.00 out USDC per 1M tokens\. Tokens in are your question and the chat before it, which is sent again with each question\.$/);
 });
 
+test("an answer whose payment the peer hasn't taken yet isn't shown as paid (P3-1)", () => {
+  assert.equal(schat.payWords({ unconfirmed: true, reason: "the provider didn't answer" }), "Payment not taken yet");
+  assert.equal(schat.payTip({ unconfirmed: true, reason: "the provider didn't answer" }), "This device signed its payment for this answer, but the peer hasn't taken it yet: the provider didn't answer. This device sends it again until the peer has it.");
+  assert.doesNotMatch(schat.payWords({ unconfirmed: true }), /USDC|Paid/);
+});
+
 test("under a paid answer: the exact USDC and the tokens each way; About this answer and its receipt agree", async () => {
   UI.acts.newChat(); S.model = "qwen2.5:7b"; mk.receiptDelay = 0;
   mk.payChannels = [{ seller: "12D3KooWEzegXr4qcjEW3WT", channel: "8RrKV2qr6rgyazJ3n2gSr3knPw5qdoEDXWZpdppee754", deposit: 1_000_000, spent: 0, remaining: 1_000_000, atRisk: 0 }];
@@ -176,4 +182,29 @@ test("D7: a paid answer's History row records the network it was paid on", async
 test("connectors are told what a 402 means", async () => {
   const { readFileSync } = await import("node:fs");
   assert.match(readFileSync(new URL("../ui/app/s-connect.js", import.meta.url), "utf8"), /\["402", "payment_required · the peer asks a price: open or top up a payment channel with it in Wallet › Payment channels"\]/);
+});
+
+test("an answer a peer cut short at the limit it lowered says so under it (P4-1, fix round 9)", async () => {
+  assert.equal(chats.cutAt(947, "length"), 947);
+  assert.equal(chats.cutAt(947, null), 947, "a reply that names no finish (an older shape) goes by the limit");
+  for (const [l, f] of [[947, "stop"], [947, "tool_calls"], [null, "length"], [0, "length"], ["947", "length"], [9.5, "length"]]) assert.equal(chats.cutAt(l, f), null, `${l} ${f}`);
+  assert.equal(schat.cutWords(1923), "Cut short at 1,923 tokens: the peer allows longer answers once this device has paid it more.");
+  mk.paidAnswers = true; mk.receiptDelay = 0; mk.outputLimit = 947;
+  try {
+    await chats.doSend("Name a fruit.", false, { model: "tinyllama:latest" });
+    let [, meta] = last();
+    assert.equal(meta.cut, 947);
+    assert.equal(meta.pay.tout, 947, "paid for the tokens it was cut at");
+    S.screen = "chat"; S.adv = false;
+    assert.match(chatPage(), /<div class="xs dim" style="margin-top:3px">Cut short at 947 tokens: the peer allows longer answers once this device has paid it more\.<\/div>/);
+    // Not cut: no such line.
+    mk.outputLimit = 0;
+    await chats.doSend("Name another fruit.", false, { model: "tinyllama:latest" });
+    [, meta] = last();
+    assert.equal(meta.cut, undefined);
+    const page = chatPage();
+    assert.doesNotMatch(page.slice(page.lastIndexOf('<div class="meta">')), /Cut short/);
+  } finally {
+    mk.outputLimit = 0; mk.paidAnswers = false; mk.paidRows = [];
+  }
 });

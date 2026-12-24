@@ -29,7 +29,7 @@ use ed25519_dalek::SigningKey;
 use openhydra_agent::prompt_score::load_reference;
 use openhydra_agent::registry_client::pack_reply;
 use openhydra_agent::seed_list;
-use openhydra_network::bootstrap_list::{Bootstrap, BootstrapList};
+use openhydra_network::bootstrap_list::{Bootstrap, BootstrapList, DepositControls};
 use openhydra_agent::tokenizer_index::{self, TokenizerIndex};
 use openhydra_protocol::logprob::{normalize_weights_digest, ModelIdentity};
 use openhydra_protocol::refpool::{sign_pack, BatchStatus, PoolError, RefPool};
@@ -90,7 +90,8 @@ enum BootstrapsAction {
     Add(BootstrapsAddArgs),
     /// Remove a bootstrap from the working file.
     Remove(BootstrapsRemoveArgs),
-    /// Sign the working file with the registry key (raising its sequence) into the file to publish.
+    /// Sign the working file with the registry key (raising its sequence) into the file to publish,
+    /// with the payment-channel deposit switch and an expiry (30 days unless told otherwise).
     Sign(BootstrapsSignArgs),
 }
 
@@ -134,6 +135,43 @@ struct BootstrapsSignArgs {
     /// The signed list to write (publish this file).
     #[arg(long)]
     out: PathBuf,
+    /// New payment-channel deposits on Solana mainnet: `stop` (the stop switch: every node refuses
+    /// new opens and top-ups; claims, closes and leaving keep working) or `allow`. Left out: as the
+    /// list already at --out says (allow when there is none), so a monthly re-sign changes nothing.
+    #[arg(long, value_enum)]
+    mainnet_deposits: Option<DepositSwitch>,
+    /// The same for devnet (to try the switch on devnet first).
+    #[arg(long, value_enum)]
+    devnet_deposits: Option<DepositSwitch>,
+    /// For how many days the signature counts for deposits (1 to 30). Once it lapses, nodes refuse
+    /// new mainnet deposits until a newer list is published: re-sign and publish before then.
+    /// During the payment-channels Mainnet Beta, sign with `--valid-days 7`: a stop then reaches
+    /// every node within a week even if the stop list itself is withheld (review L4); the watcher
+    /// (`ops/paychan-watch`) reminds 2 days before the list expires.
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=30))]
+    valid_days: u64,
+}
+
+/// The deposit switch, as `registry bootstraps sign` takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum DepositSwitch {
+    Allow,
+    Stop,
+}
+
+/// The deposit controls for the list being signed at `issued_ms`: each switch as given, else as in
+/// `previous` (the list at --out); an expiry `valid_days` after `issued_ms`.
+fn deposit_controls(previous: Option<DepositControls>, mainnet: Option<DepositSwitch>, devnet: Option<DepositSwitch>, valid_days: u64, issued_ms: u64) -> Result<DepositControls, String> {
+    if !(1..=30).contains(&valid_days) {
+        return Err(format!("--valid-days {valid_days}: use 1 to 30 (nodes count a signature for 30 days at most)"));
+    }
+    let prev = previous.unwrap_or_default();
+    let pick = |s: Option<DepositSwitch>, was: bool| s.map_or(was, |s| s == DepositSwitch::Stop);
+    Ok(DepositControls {
+        stop_mainnet_deposits: pick(mainnet, prev.stop_mainnet_deposits),
+        stop_devnet_deposits: pick(devnet, prev.stop_devnet_deposits),
+        expires_ms: Some(issued_ms + valid_days * 24 * 60 * 60 * 1000),
+    })
 }
 
 #[derive(Args)]
@@ -629,13 +667,14 @@ fn bootstraps(action: BootstrapsAction) -> Result<(), String> {
             let key = load_key(&a.dir.dir)?;
             let mut list = read_working_bootstraps(&a.file.file)?;
             // Always above what was published last: nodes never take a lower sequence.
-            let published = std::fs::read_to_string(&a.out)
+            let previous = std::fs::read_to_string(&a.out)
                 .ok()
-                .and_then(|t| openhydra_network::bootstrap_list::verify(&t, &hex::encode(key.verifying_key().to_bytes())).ok())
-                .map_or(0, |p| p.sequence);
+                .and_then(|t| openhydra_network::bootstrap_list::verify_with_controls(&t, &hex::encode(key.verifying_key().to_bytes())).ok());
+            let published = previous.as_ref().map_or(0, |(p, _)| p.sequence);
             list.sequence = list.sequence.max(published) + 1;
             list.issued_ms = now_ms();
-            let signed = openhydra_network::bootstrap_list::sign(&list, &key)?;
+            let controls = deposit_controls(previous.map(|(_, c)| c), a.mainnet_deposits, a.devnet_deposits, a.valid_days, list.issued_ms)?;
+            let signed = openhydra_network::bootstrap_list::sign_with_controls(&list, &controls, &key)?;
             write_json(&a.file.file, &serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)?;
             write_json(&a.out, &signed)?;
             let pinned = hex::encode(key.verifying_key().to_bytes());
@@ -643,6 +682,13 @@ fn bootstraps(action: BootstrapsAction) -> Result<(), String> {
                 eprintln!("registry: note — this key ({pinned}) isn't the one this build pins; nodes will refuse the list");
             }
             eprintln!("registry: signed bootstrap list #{} ({} bootstraps) → {}", list.sequence, list.bootstraps.len(), a.out.display());
+            let word = |stop: bool| if stop { "STOPPED" } else { "allowed" };
+            eprintln!(
+                "registry: new mainnet deposits {}, new devnet deposits {}; the signature counts for deposits for {} day(s): re-sign and publish before then",
+                word(controls.stop_mainnet_deposits),
+                word(controls.stop_devnet_deposits),
+                a.valid_days
+            );
             Ok(())
         }
     }
@@ -947,7 +993,7 @@ mod tests {
         let (file, out) = (dir.path().join("bootstraps.json"), dir.path().join("bootstrap-list.json"));
         let fa = || BootstrapsFileArg { file: file.clone() };
         let add = |addrs: Vec<String>| bootstraps(BootstrapsAction::Add(BootstrapsAddArgs { file: fa(), addrs, region: "us".into(), label: String::new() }));
-        let sign = || bootstraps(BootstrapsAction::Sign(BootstrapsSignArgs { dir: DirArg { dir: dir.path().to_path_buf() }, file: fa(), out: out.clone() }));
+        let sign = || bootstraps(BootstrapsAction::Sign(BootstrapsSignArgs { dir: DirArg { dir: dir.path().to_path_buf() }, file: fa(), out: out.clone(), mainnet_deposits: None, devnet_deposits: None, valid_days: 30 }));
         let published = || openhydra_network::bootstrap_list::verify(&std::fs::read_to_string(&out).unwrap(), &pinned).unwrap().sequence;
 
         let err = add(vec![format!("/ip4/45.79.190.172/tcp/4001/p2p/{US}"), format!("/ip4/45.79.190.173/tcp/4001/p2p/{EU}")]).unwrap_err();
@@ -970,5 +1016,66 @@ mod tests {
         assert!(err.contains("no bootstrap"), "{err}");
         assert_eq!(published(), 43, "the published list stays");
         assert!(bootstraps(BootstrapsAction::Remove(BootstrapsRemoveArgs { file: fa(), peer_id: US.into() })).unwrap_err().contains("lists no bootstrap"));
+    }
+
+    /// Phase 3 (23 Dec): `registry bootstraps sign` signs the stop switch and an expiry (30 days by
+    /// default, 1–30 allowed); a re-sign without a switch keeps what the published list said; the
+    /// written file verifies with its controls (and under the v0.4.0 rules: `verify` unchanged).
+    #[test]
+    fn bootstraps_sign_carries_the_deposit_switch_and_an_expiry() {
+        const US: &str = "12D3KooWEL5wEL3foSWUk1E1rXHLbveqTahoHKhAsEYhDsLUkyWb";
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[14; 32]);
+        std::fs::write(key_path(dir.path()), key.to_bytes()).unwrap();
+        let pinned = hex::encode(key.verifying_key().to_bytes());
+        let (file, out) = (dir.path().join("bootstraps.json"), dir.path().join("bootstrap-list.json"));
+        bootstraps(BootstrapsAction::Add(BootstrapsAddArgs { file: BootstrapsFileArg { file: file.clone() }, addrs: vec![format!("/ip4/45.79.190.172/tcp/4001/p2p/{US}")], region: "us".into(), label: String::new() })).unwrap();
+        let sign = |mainnet: Option<DepositSwitch>, devnet: Option<DepositSwitch>, valid_days: u64| {
+            bootstraps(BootstrapsAction::Sign(BootstrapsSignArgs { dir: DirArg { dir: dir.path().to_path_buf() }, file: BootstrapsFileArg { file: file.clone() }, out: out.clone(), mainnet_deposits: mainnet, devnet_deposits: devnet, valid_days }))
+        };
+        let read = || openhydra_network::bootstrap_list::verify_with_controls(&std::fs::read_to_string(&out).unwrap(), &pinned).unwrap();
+        let day = 24 * 60 * 60 * 1000;
+
+        // First sign: nothing at --out, so deposits allowed; 30 days.
+        sign(None, None, 30).unwrap();
+        let (l, c) = read();
+        assert_eq!((l.sequence, c.stop_mainnet_deposits, c.stop_devnet_deposits), (1, false, false));
+        assert_eq!(c.expires_ms, Some(l.issued_ms + 30 * day));
+        // The stop switch.
+        sign(Some(DepositSwitch::Stop), None, 30).unwrap();
+        let (l, c) = read();
+        assert_eq!((l.sequence, c.stop_mainnet_deposits, c.stop_devnet_deposits), (2, true, false));
+        // A monthly re-sign with no switch keeps the stop.
+        sign(None, Some(DepositSwitch::Stop), 7).unwrap();
+        let (l, c) = read();
+        assert_eq!((l.sequence, c.stop_mainnet_deposits, c.stop_devnet_deposits), (3, true, true));
+        assert_eq!(c.expires_ms, Some(l.issued_ms + 7 * day));
+        // Allowed again, explicitly.
+        sign(Some(DepositSwitch::Allow), Some(DepositSwitch::Allow), 30).unwrap();
+        let (l, c) = read();
+        assert_eq!((l.sequence, c.stop_mainnet_deposits, c.stop_devnet_deposits), (4, false, false));
+        // More than 30 days (or 0) is refused, and the published file stays.
+        assert!(sign(None, None, 31).unwrap_err().contains("1 to 30"));
+        assert!(sign(None, None, 0).unwrap_err().contains("1 to 30"));
+        assert_eq!(read().0.sequence, 4);
+        // The old reader takes it.
+        assert_eq!(openhydra_network::bootstrap_list::verify(&std::fs::read_to_string(&out).unwrap(), &pinned).unwrap(), l);
+        // clap: the default is 30, the range 1–30, the switch words `stop` and `allow`.
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            action: BootstrapsAction,
+        }
+        let parse = |args: &[&str]| <Cli as clap::Parser>::try_parse_from([&["x", "sign", "--dir", "d", "--file", "f", "--out", "o"], args].concat());
+        match parse(&[]).unwrap().action {
+            BootstrapsAction::Sign(a) => assert_eq!((a.valid_days, a.mainnet_deposits, a.devnet_deposits), (30, None, None)),
+            _ => panic!("not sign"),
+        }
+        match parse(&["--mainnet-deposits", "stop", "--valid-days", "14"]).unwrap().action {
+            BootstrapsAction::Sign(a) => assert_eq!((a.valid_days, a.mainnet_deposits), (14, Some(DepositSwitch::Stop))),
+            _ => panic!("not sign"),
+        }
+        assert!(parse(&["--valid-days", "31"]).is_err());
+        assert!(parse(&["--mainnet-deposits", "pause"]).is_err());
     }
 }

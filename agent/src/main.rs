@@ -1555,9 +1555,17 @@ impl ByokArgs {
 #[derive(Args, Clone)]
 struct ChannelArgs {
     /// Take part in payment channels through this Solana JSON-RPC endpoint (with `--channel-wallet`
-    /// and `--channel-state`). Off unless given.
+    /// and `--channel-state`). Off unless given. A comma-separated list is tried in turn when one
+    /// fails (G3). Each must be on `--channel-network` (its genesis hash is checked before use: G1).
+    /// The public mainnet endpoint is rate-limited: bring your own for real use.
     #[arg(long = "channel-rpc")]
     channel_rpc: Option<String>,
+    /// `--channel-rpc` read from this file instead (the same list), so an endpoint's key isn't on
+    /// the command line, where other users of this computer can read it. On Linux and macOS the
+    /// file must be readable by its owner only (`chmod 600`). With `--channel-wallet` and neither,
+    /// the list is read from the `OPENHYDRA_CHANNEL_RPC` environment variable.
+    #[arg(long = "channel-rpc-file", conflicts_with = "channel_rpc")]
+    channel_rpc_file: Option<PathBuf>,
     /// The Solana keypair file (as `solana-keygen` writes it) of this node's channel wallet. A
     /// buyer's holds the tokens it deposits and signs its deposits; a provider's pays the fees and
     /// rent of the channels it opens for buyers, and claims. Vouchers are signed by the node's
@@ -1571,9 +1579,68 @@ struct ChannelArgs {
     /// Which Solana network: `devnet` (default) or `mainnet` (real money).
     #[arg(long = "channel-network", default_value = "devnet", value_parser = ["devnet", "mainnet"])]
     channel_network: String,
-    /// The token paid in (its mint address). Default: USDC on that network.
+    /// The token paid in (its mint address). Default: USDC on that network. On mainnet only USDC.
     #[arg(long = "channel-asset")]
     channel_asset: Option<String>,
+}
+
+/// A buyer's caps on its payment channels (B4, B6), in USDC; each unset keeps the network's
+/// default.
+#[derive(Args, Clone, Default)]
+struct BuyerCapArgs {
+    /// With payment channels: the most one channel may hold, its deposit and top-ups together (in
+    /// USDC, e.g. "10.00"). Default, and the most on mainnet during the beta: 10.00; no limit on devnet.
+    #[arg(long = "channel-max-deposit")]
+    channel_max_deposit: Option<String>,
+    /// With payment channels: the most all of this node's channels may hold together, opens still
+    /// being confirmed included (in USDC). Default, and the most on mainnet during the beta: 25.00;
+    /// no limit on devnet.
+    #[arg(long = "channel-max-wallet-deposit")]
+    channel_max_wallet_deposit: Option<String>,
+    /// With payment channels: the most one answer may be charged (in USDC, e.g. "0.50"); a dearer
+    /// answer is refused and not paid. Default, and the most on mainnet: 0.50; no limit on devnet.
+    #[arg(long = "channel-max-answer")]
+    channel_max_answer: Option<String>,
+    /// With payment channels: the highest price paid, for input or output, in USDC per million
+    /// tokens (e.g. "50"). Default, and the most on mainnet: 50; no limit on devnet.
+    #[arg(long = "channel-max-price")]
+    channel_max_price: Option<String>,
+}
+
+/// L1 (review 23 Dec): on mainnet, the refusal of a plain-http endpoint in `rpc` (a list) that isn't
+/// on this machine: what such an endpoint answers anyone on the way can change.
+fn plain_http_refusal(network: &str, rpc: &str) -> Option<String> {
+    use openhydra_agent::paychan::rpc;
+    if network != openhydra_agent::paychan::svm::NETWORK_MAINNET {
+        return None;
+    }
+    let plain = rpc::endpoint_list(rpc).into_iter().find(|u| !u.to_ascii_lowercase().starts_with("https://") && !rpc::is_on_this_machine(u))?;
+    Some(format!("on mainnet each endpoint must be https (or on this machine): {}", rpc::shown_url(&plain)))
+}
+
+/// The endpoint list in `path`, a file only its owner can read.
+fn read_rpc_file(path: &std::path::Path) -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).map_err(|e| format!("--channel-rpc-file {}: {e}", path.display()))?.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(format!("--channel-rpc-file {}: other users can read it; make it readable by its owner only (chmod 600)", path.display()));
+        }
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("--channel-rpc-file {}: {e}", path.display()))?;
+    Ok(text.trim().to_string())
+}
+
+/// The warning for an endpoint list that uses the public mainnet endpoint on mainnet (G3), if it does.
+fn public_endpoint_warning(network: &str, rpc: &str) -> Option<String> {
+    use openhydra_agent::paychan::{rpc, svm};
+    (network == svm::NETWORK_MAINNET && rpc::endpoint_list(rpc).iter().any(|u| rpc::is_public_mainnet(u))).then(|| {
+        format!(
+            "openhydra-agent: WARNING: payment channels on mainnet through the public endpoint {}: it is rate-limited and shared, so transactions can fail or wait. Give --channel-rpc your own endpoint (a list is tried in turn).",
+            rpc::PUBLIC_MAINNET_HOST
+        )
+    })
 }
 
 /// Payment-channel settings: (rpc, wallet, state, network id, asset).
@@ -1585,21 +1652,69 @@ type ChannelSettings = (
     openhydra_agent::paychan::svm::Address,
 );
 
+/// The environment variable the app passes the RPC list in (M3).
+const CHANNEL_RPC_ENV: &str = "OPENHYDRA_CHANNEL_RPC";
+
+/// [`CHANNEL_RPC_ENV`]'s value, once taken from the environment ([`take_channel_rpc_env`]).
+static CHANNEL_RPC_TAKEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Read [`CHANNEL_RPC_ENV`] and remove it from this process's environment (N12), keeping its value
+/// for [`channel_rpc_env`]. Called first thing in `main`, while the process has one thread.
+fn take_channel_rpc_env() {
+    if let Ok(v) = std::env::var(CHANNEL_RPC_ENV) {
+        std::env::remove_var(CHANNEL_RPC_ENV);
+        *CHANNEL_RPC_TAKEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    }
+}
+
+/// The RPC list from the environment, as taken at start.
+fn channel_rpc_env() -> Option<String> {
+    CHANNEL_RPC_TAKEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 impl ChannelArgs {
     /// (rpc, wallet, state, network id, asset), when payment channels are asked for. An error when
     /// they are asked for in part.
     fn settings(&self) -> Result<Option<ChannelSettings>, String> {
         use openhydra_agent::paychan::{rpc::Rpc, svm, wallet::Wallet};
-        let (rpc, wallet) = match (&self.channel_rpc, &self.channel_wallet) {
+        let rpc = match (&self.channel_rpc, &self.channel_rpc_file) {
+            (Some(r), _) => Some(r.clone()),
+            (None, Some(path)) => Some(read_rpc_file(path)?),
+            // The environment counts only for a node asked to take part (its wallet given).
+            (None, None) => self.channel_wallet.as_ref().and_then(|_| channel_rpc_env()).filter(|r| !r.trim().is_empty()),
+        };
+        let (rpc, wallet) = match (&rpc, &self.channel_wallet) {
             (None, None) => return Ok(None),
             (Some(r), Some(w)) => (r, w),
-            _ => return Err("payment channels need both --channel-rpc and --channel-wallet".into()),
+            _ => return Err("payment channels need both --channel-rpc (or --channel-rpc-file, or OPENHYDRA_CHANNEL_RPC) and --channel-wallet".into()),
         };
         let state = self.channel_state.clone().ok_or("payment channels need --channel-state: what was counted must survive a restart")?;
         let (network, usdc) = if self.channel_network == "mainnet" { (svm::NETWORK_MAINNET, svm::USDC_MAINNET) } else { (svm::NETWORK_DEVNET, svm::USDC_DEVNET) };
         let asset = svm::Address::parse(self.channel_asset.as_deref().unwrap_or(usdc)).map_err(|_| "--channel-asset isn't a Solana address")?;
+        // G8: on mainnet, USDC only.
+        if network == svm::NETWORK_MAINNET && asset.to_string() != svm::USDC_MAINNET {
+            return Err(format!("--channel-asset: on mainnet only USDC ({}) is taken", svm::USDC_MAINNET));
+        }
+        // B3: a state file named for the other network is that network's.
+        if let Some(why) = openhydra_agent::paychan::seller::state_path_refusal(&state, network) {
+            return Err(format!("--channel-state: {why}"));
+        }
+        if openhydra_agent::paychan::rpc::endpoint_list(rpc).is_empty() {
+            return Err("--channel-rpc names no endpoint".into());
+        }
+        if let Some(why) = plain_http_refusal(network, rpc) {
+            return Err(format!("--channel-rpc: {why}"));
+        }
+        if let Some(warning) = public_endpoint_warning(network, rpc) {
+            eprintln!("{warning}");
+        }
+        let wallet = Wallet::load(wallet)?;
         let http = openhydra_agent::http::ReqwestClient::new().map_err(|e| format!("payment channels: {e}"))?;
-        Ok(Some((Rpc::new(rpc.clone(), http), Wallet::load(wallet)?, state, network.to_string(), asset)))
+        let rpc = Rpc::new(rpc.clone(), http);
+        // G1: every endpoint must be on the chosen network; one that can't be asked now is asked
+        // before its first use.
+        rpc.pin_network(network).map_err(|e| format!("--channel-rpc: {e}"))?;
+        Ok(Some((rpc, wallet, state, network.to_string(), asset)))
     }
 }
 
@@ -1700,9 +1815,81 @@ struct ProvideArgs {
     #[arg(long = "channel-pay-to")]
     channel_pay_to: Option<String>,
     /// With payment channels: how long a buyer that leaves without this provider waits for its
-    /// refund, which is how long this provider has to claim (seconds, 900 to 2592000).
+    /// refund, which is how long this provider has to claim (seconds, 900 to 2592000; on mainnet at
+    /// most 172800, 48 hours, during the beta).
     #[arg(long = "channel-grace-secs", default_value_t = 86_400)]
     channel_grace_secs: u64,
+    /// With payment channels: the smallest top-up taken (in the token, e.g. "1.00"). Each top-up's
+    /// fee is paid by this provider.
+    #[arg(long = "channel-min-top-up", default_value = "1.00")]
+    channel_min_top_up: String,
+    /// With payment channels: the most deposits (an open and its top-ups) one channel may make in
+    /// an hour.
+    #[arg(long = "channel-max-deposits-per-hour", default_value_t = 6)]
+    channel_max_deposits_per_hour: u32,
+    /// With payment channels: the most channels open with this provider at once (each locks about
+    /// 0.0017 SOL of its wallet as rent until it closes).
+    #[arg(long = "channel-max-open", default_value_t = 100)]
+    channel_max_open: usize,
+    /// With payment channels: the most channels one buyer may have open with this provider.
+    #[arg(long = "channel-max-open-per-peer", default_value_t = 2)]
+    channel_max_open_per_peer: usize,
+    /// With payment channels: close a channel with no deposit and no paid answer for this long
+    /// (seconds), claiming what it owes and refunding the rest, to take its rent back. 0: never.
+    #[arg(long = "channel-idle-close-secs", default_value_t = 604_800)]
+    channel_idle_close_secs: u64,
+    /// With payment channels: the most priority fee this provider pays, in micro-lamports a
+    /// compute unit: on the opens and top-ups buyers write (which it pays for) and on its own
+    /// claims and closes. A buyer-written one may also ask at most 200000 compute units.
+    #[arg(long = "channel-max-priority-fee", default_value_t = openhydra_agent::paychan::program::PRIORITY_FEE_CEILING_MICRO_LAMPORTS)]
+    channel_max_priority_fee: u64,
+    /// With payment channels: the most buyer deposits (opens and top-ups) that land this provider
+    /// sponsors in an hour, in all (each costs it a fee; failed ones are limited per wallet apart).
+    /// One payer wallet has at most one in flight.
+    #[arg(long = "channel-max-sponsored-per-hour", default_value_t = openhydra_agent::paychan::seller::DEFAULT_MAX_SPONSORED_PER_HOUR)]
+    channel_max_sponsored_per_hour: u32,
+    /// With payment channels: the most a buyer's channel may owe this provider for priced answers
+    /// (in the token, e.g. "1.00"): billed and not yet paid by a voucher, with its answers still
+    /// running counted at their most, and the next request's worst case. Past it, that request is
+    /// served with its output limit lowered to fit (its answer cut short), or refused when not even
+    /// 256 output tokens fit, until the buyer pays. An honest buyer pays each answer within seconds;
+    /// this is what one that never pays can take from one channel at most.
+    #[arg(long = "channel-max-unpaid", default_value = "1.00")]
+    channel_max_unpaid: String,
+    /// With payment channels: what a buyer whose node key has paid this provider nothing may owe it
+    /// (in the token, e.g. "0.10"), its answers still running counted at their most and the next
+    /// request's worst case (a request past it is served with its output limit lowered to fit, at
+    /// least 256 tokens, or refused); it grows by what the buyer pays for its answers, up to
+    /// `--channel-max-unpaid`. While buyers have cost this provider `--channel-max-write-off-per-day`
+    /// in a day beyond what they paid, a twentieth of this (plus what each paid). A wallet or key
+    /// whose channels closed owing twice this beyond what it had paid in a day opens no channel here
+    /// for a day. "0": the full allowance at once, for every buyer.
+    #[arg(long = "channel-max-unpaid-new", default_value = "0.10")]
+    channel_max_unpaid_new: String,
+    /// With payment channels: close a channel that has never paid this provider (its payments covered
+    /// less than 0.01 of what it was billed) this long after its last priced request (seconds; the
+    /// open counts as one, top-ups and payments don't), refunding its deposit, to take its rent and
+    /// its slot back; while `--channel-max-open-unpaid` such channels are open, after 10 minutes.
+    /// 0: only `--channel-idle-close-secs` applies.
+    #[arg(long = "channel-idle-close-unpaid-secs", default_value_t = 3_600)]
+    channel_idle_close_unpaid_secs: u64,
+    /// With payment channels: the most channels open at once that have never paid this provider;
+    /// past it, only node keys that paid it 0.01 or more (beyond what they closed owing) may open
+    /// one. 0: no such cap.
+    #[arg(long = "channel-max-open-unpaid", default_value_t = openhydra_agent::paychan::seller::DEFAULT_MAX_OPEN_UNPAID)]
+    channel_max_open_unpaid: usize,
+    /// With payment channels: what buyers may cost this provider beyond what they had paid it, in a
+    /// rolling 24 hours (in the token, e.g. "2.00"): what their channels closed owing past what they
+    /// had paid, plus what they owe now past it; kept over a restart. Past it, a buyer may owe a
+    /// twentieth of `--channel-max-unpaid-new` plus what it paid, until the sum comes down; no open
+    /// is refused for it. "0": no budget.
+    #[arg(long = "channel-max-write-off-per-day", default_value = "2.00")]
+    channel_max_write_off_per_day: String,
+    /// With payment channels: the SOL this provider's wallet keeps for closing its channels (e.g.
+    /// "0.05"): below it, plus a new channel's rent, it opens no new channel (top-ups, claims and
+    /// closes go on).
+    #[arg(long = "channel-sol-reserve", default_value = "0.05")]
+    channel_sol_reserve: String,
     /// With payment channels: the smallest deposit a channel opens with (in the token, e.g. "1.00").
     /// This provider pays each channel's rent (about 0.0017 SOL on devnet and mainnet; it is logged at
     /// start), which comes back when the channel closes.
@@ -1819,6 +2006,8 @@ struct ServeArgs {
 
     #[command(flatten)]
     channels: ChannelArgs,
+    #[command(flatten)]
+    buyer_caps: BuyerCapArgs,
 
     /// Persist earned provider reputation to this redb file (durable across restarts).
     /// Omit for an ephemeral, in-memory reputation.
@@ -2461,6 +2650,9 @@ fn hf_tokenizers(index_url: &str, hf_base: &str, downloads: bool) -> Result<Opti
 }
 
 fn main() {
+    // N12 (review 24 Dec): the RPC list (it can hold an endpoint's key) is taken out of this
+    // process's environment first thing, before any thread starts, so nothing it runs inherits it.
+    take_channel_rpc_env();
     // PQC0.2: keep secret key material off disk (core dumps / swap) before anything
     // loads or generates the identity key. Best-effort; never fails startup.
     openhydra_agent::harden_process();
@@ -3778,7 +3970,7 @@ fn run_provider<A: EngineAdapter + Send + Sync + 'static>(
         .with_self_consumer(args.self_consumer.clone());
     if let Some(path) = args.prices_file.clone() {
         provider = provider.with_prices(openhydra_agent::prices::Prices::start(path.clone())?);
-        eprintln!("openhydra-agent: prices from {} (re-read on change; nothing is charged)", path.display());
+        eprintln!("openhydra-agent: prices from {} (re-read on change; charged only through payment channels, when they are on)", path.display());
     }
     // Payment channels: this provider sells its priced answers for payment after each one.
     if let Some((rpc, wallet, state, network, asset)) = args.channels.settings()? {
@@ -3795,20 +3987,67 @@ fn run_provider<A: EngineAdapter + Send + Sync + 'static>(
             min_deposit: usdc(&args.channel_min_deposit, "--channel-min-deposit")?,
             claim_at: usdc(&args.channel_claim_at, "--channel-claim-at")?,
         };
-        let seller = openhydra_agent::paychan::seller::Seller::new(offer, wallet, rpc, Some(state.clone()))?;
+        let limits = openhydra_agent::paychan::seller::Limits {
+            sponsoring: openhydra_agent::paychan::program::Sponsoring { max_compute_units: openhydra_agent::paychan::program::SPONSORED_MAX_COMPUTE_UNITS, max_micro_lamports: args.channel_max_priority_fee },
+            min_top_up: usdc(&args.channel_min_top_up, "--channel-min-top-up")?,
+            max_deposits_per_hour: args.channel_max_deposits_per_hour,
+            max_open: args.channel_max_open,
+            max_open_per_peer: args.channel_max_open_per_peer,
+            idle_close_ms: args.channel_idle_close_secs.saturating_mul(1_000),
+            max_sponsored_per_hour: args.channel_max_sponsored_per_hour,
+            sol_reserve: openhydra_agent::paychan::seller::parse_sol(&args.channel_sol_reserve).map_err(|e| format!("--channel-sol-reserve: {e}"))?,
+            idle_close_unpaid_ms: args.channel_idle_close_unpaid_secs.saturating_mul(1_000),
+            max_open_unpaid: args.channel_max_open_unpaid,
+            max_write_off_per_day: usdc(&args.channel_max_write_off_per_day, "--channel-max-write-off-per-day")?,
+            max_write_off_per_buyer: 0,
+        };
+        let max_unpaid = usdc(&args.channel_max_unpaid, "--channel-max-unpaid")?;
+        let max_unpaid_new = usdc(&args.channel_max_unpaid_new, "--channel-max-unpaid-new")?;
+        // Fix round 5 (R5-3): a wallet or key may close owing twice what a new key may owe (beyond
+        // what it had paid) in a day before it opens no channel here for the day.
+        let limits = openhydra_agent::paychan::seller::Limits { max_write_off_per_buyer: 2 * if max_unpaid_new > 0 { max_unpaid_new } else { max_unpaid }, ..limits };
+        // G4 and the stop switch, for an early word in the log (never fatal: each deposit a buyer
+        // sends is checked again before this provider signs it).
+        openhydra_agent::paychan::pin::at_start(&rpc, &network);
+        let seller = openhydra_agent::paychan::seller::Seller::new(offer, wallet, rpc, Some(state.clone())).map_err(|e| format!("payment channels: {e}"))?.with_limits(limits);
         eprintln!(
             "openhydra-agent: payment channels on {network}: wallet {}, paid to {}, counts saved to {}",
             seller.wallet(),
             seller.requirements().pay_to,
             state.display()
         );
+        eprintln!(
+            "openhydra-agent: payment channels: top-ups from {}, {} deposits a channel an hour, {} channels open at most ({} a buyer), idle ones closed after {} s, priority fees at most {} micro-lamports a unit",
+            args.channel_min_top_up, limits.max_deposits_per_hour, limits.max_open, limits.max_open_per_peer, args.channel_idle_close_secs, limits.sponsoring.max_micro_lamports
+        );
+        eprintln!(
+            "openhydra-agent: payment channels: a buyer's channel may owe at most {} for priced answers not yet paid; {} deposits sponsored an hour at most; no new channel while the wallet has under {} SOL for its own closes",
+            args.channel_max_unpaid, limits.max_sponsored_per_hour, args.channel_sol_reserve
+        );
+        eprintln!(
+            "openhydra-agent: payment channels: a buyer may owe {} plus what it paid, at most {}, a request past it served with its output limit lowered to fit (at least {} tokens); channels that never paid are closed after {} s idle, {} open at most; a twentieth of it once buyers cost {} beyond what they paid in a day; no opens for a day for a wallet or key that closed owing {} beyond what it paid",
+            if max_unpaid_new == 0 { "all of it".to_string() } else { args.channel_max_unpaid_new.clone() },
+            args.channel_max_unpaid,
+            openhydra_agent::provider::MIN_LOWERED_OUTPUT_TOKENS,
+            args.channel_idle_close_unpaid_secs,
+            limits.max_open_unpaid,
+            args.channel_max_write_off_per_day,
+            openhydra_agent::prices::format_usdc(limits.max_write_off_per_buyer)
+        );
+        // Fix round 6 (R6-3): prices at which a buyer that hasn't paid yet can't be served at all, or
+        // (fix round 9, P4-1) is served answers cut short.
+        if let Some(path) = &args.prices_file {
+            for warning in openhydra_agent::provider::first_request_warnings(path, max_unpaid_new, max_unpaid, network == openhydra_agent::paychan::svm::NETWORK_MAINNET) {
+                eprintln!("openhydra-agent: {warning}");
+            }
+        }
         let (rent, read) = seller.open_rent();
         eprintln!(
             "openhydra-agent: each channel opened with this provider locks {rent} lamports ({:.4} SOL) of its wallet as rent, {}; it comes back when the channel closes",
             rent as f64 / 1e9,
             if read { "as the chain charges it now" } else { "the usual figure (the chain couldn't be asked)" }
         );
-        provider = provider.with_payment_channels(seller);
+        provider = provider.with_payment_channels(seller).with_channel_max_unpaid(max_unpaid).with_channel_max_unpaid_new(Some(max_unpaid_new));
     }
     // The timetable and rules, worked out before the first announce (a provider started in an Off
     // hour, on battery or while its computer is in use announces nothing).
@@ -3932,13 +4171,23 @@ fn run_provider<A: EngineAdapter + Send + Sync + 'static>(
             })
             .map_err(|e| format!("start the card-uses thread: {e}"))?;
     }
-    // Payment channels: claim what is owed, close what buyers close, take rent back, every minute.
+    // Payment channels: claim what is owed, close what buyers close, take rent back, every minute;
+    // save what billing changed every few seconds, and at exit (fix round 4, N7).
     if provider.takes_channel_payments() {
         let p = std::sync::Arc::clone(&provider);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(60));
-            p.look_after_channels();
+        std::thread::spawn(move || {
+            let mut last = std::time::Instant::now();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(openhydra_agent::paychan::seller::BILL_SAVE_EVERY_MS));
+                p.flush_channels();
+                if last.elapsed() >= std::time::Duration::from_secs(60) {
+                    p.look_after_channels();
+                    last = std::time::Instant::now();
+                }
+            }
         });
+        let p = std::sync::Arc::clone(&provider);
+        openhydra_agent::paychan::at_exit(Box::new(move || p.flush_channels()));
     }
     // Private swarms v2: this provider's adverts to its swarms, their lists, its own credentials.
     if let (Some(dir), Some(id)) = (args.swarms_dir.clone(), node_identity()) {
@@ -4331,6 +4580,8 @@ fn spawn_exit_with_parent(app: u32, leaving: Option<Leaving>) {
 /// Exit with `code` at once: no destructors, no exit handlers (see [`spawn_departure_on_signal`]).
 /// An engine this agent started itself is stopped first (Linux; [`stop_engines_we_started`]).
 fn exit_now(code: i32) -> ! {
+    // Payment channels: what billing changed since the last save (fix round 4, N7).
+    openhydra_agent::paychan::run_exit_hooks();
     stop_engines_we_started();
     #[cfg(unix)]
     unsafe {
@@ -4532,15 +4783,59 @@ fn serve(
     // Payment channels: this node pays providers from channels opened from its wallet.
     let buyer = match args.channels.settings()? {
         Some((rpc, wallet, state, network, asset)) => {
+            let limits = buyer_limits(&args.buyer_caps, &network)?;
             let me: [u8; 32] = net.public_key_bytes()?.try_into().map_err(|_| "the node key isn't an Ed25519 key")?;
-            let buyer = openhydra_agent::paychan::buyer::Buyer::new(wallet, openhydra_agent::paychan::svm::Address(me), rpc, Some(state.clone()), network.clone(), asset)?;
+            // G4 and the stop switch, for an early word in the log (never fatal: each deposit is
+            // checked again before anything is signed).
+            openhydra_agent::paychan::pin::at_start(&rpc, &network);
+            let buyer = openhydra_agent::paychan::buyer::Buyer::new(wallet, openhydra_agent::paychan::svm::Address(me), rpc, Some(state.clone()), network.clone(), asset)?.with_limits(limits);
             eprintln!("openhydra-agent: payment channels on {network}: wallet {}, counts saved to {}", buyer.wallet(), state.display());
+            // N10 (review 24 Dec): the limits in force, after the mainnet beta's clamp of the flags.
+            eprintln!("openhydra-agent: payment channels: {}", limits_line(&buyer.limits()));
             Some(buyer)
         }
         None => None,
     };
     serve_http(net, economy, stats, &args.bind, api_key, store, aup, rate_limit, trusted_proxy, byok, embeddings, args.self_provider.clone(), cards, seeds, creds, provider_attest, logprob_refs, logprob_registry, hf_tokenizers, args.audit_replay == "on", assurance, buyer)
         .map_err(|e| format!("gateway on {}: {e}", args.bind))
+}
+
+/// The buyer's limits on `network` (a CAIP-2 id): the network's defaults
+/// ([`openhydra_agent::paychan::buyer::Limits::for_network`]: the Mainnet Beta's caps on mainnet,
+/// none on devnet), each replaced by its `--channel-max-…` flag when given (USDC, above 0).
+fn buyer_limits(args: &BuyerCapArgs, network: &str) -> Result<openhydra_agent::paychan::buyer::Limits, String> {
+    let usdc = |text: &Option<String>, flag: &str| -> Result<Option<u64>, String> {
+        match text {
+            None => Ok(None),
+            Some(t) => match openhydra_agent::prices::parse_usdc(t).map_err(|e| format!("{flag}: {e}"))? {
+                0 => Err(format!("{flag}: give an amount above 0")),
+                micros => Ok(Some(micros)),
+            },
+        }
+    };
+    let mut limits = openhydra_agent::paychan::buyer::Limits::for_network(network);
+    let set = |slot: &mut Option<u64>, value: Option<u64>| {
+        if value.is_some() {
+            *slot = value;
+        }
+    };
+    set(&mut limits.max_channel_deposit, usdc(&args.channel_max_deposit, "--channel-max-deposit")?);
+    set(&mut limits.max_wallet_deposit, usdc(&args.channel_max_wallet_deposit, "--channel-max-wallet-deposit")?);
+    set(&mut limits.max_answer_charge, usdc(&args.channel_max_answer, "--channel-max-answer")?);
+    set(&mut limits.max_price_per_mtok, usdc(&args.channel_max_price, "--channel-max-price")?);
+    Ok(limits)
+}
+
+/// The buyer's limits, for the start log.
+fn limits_line(l: &openhydra_agent::paychan::buyer::Limits) -> String {
+    let usdc = |v: Option<u64>| v.map_or("no limit".to_string(), |m| format!("{} USDC", openhydra_agent::prices::format_usdc(m)));
+    format!(
+        "a channel holds at most {}, all channels together {}, an answer costs at most {}, a price is at most {} per million tokens",
+        usdc(l.max_channel_deposit),
+        usdc(l.max_wallet_deposit),
+        usdc(l.max_answer_charge),
+        usdc(l.max_price_per_mtok)
+    )
 }
 
 /// Phase 3 (7 Dec 2026): whether a node fetches the signed bootstrap list.
@@ -4897,5 +5192,188 @@ mod bootstrap_list_url_tests {
         let (kept, dropped) = openhydra_network::relay::without_public_bootstraps(vec![(pid, addr.parse().unwrap())]);
         assert!(kept.is_empty() && dropped.len() == 1, "dropped from a private deployment's bootstraps");
         assert!(!openhydra_network::relay::uses_public_network(&[(pid, addr.parse().unwrap())], openhydra_network::relay::PublicRelays::Auto), "still not the public network");
+    }
+}
+
+#[cfg(test)]
+mod channel_args_tests {
+    use super::{public_endpoint_warning, Cli, Role};
+    use clap::Parser;
+    use openhydra_agent::paychan::svm;
+
+    fn provide(extra: &[&str]) -> super::ProvideArgs {
+        let mut argv = vec!["openhydra-agent", "provide"];
+        argv.extend_from_slice(extra);
+        match Cli::try_parse_from(argv).unwrap().role {
+            Role::Provide(a) => a,
+            _ => panic!("provide"),
+        }
+    }
+
+    fn wallet(dir: &std::path::Path) -> String {
+        let p = dir.join("w.json");
+        std::fs::write(&p, serde_json::to_string(&ed25519_dalek::SigningKey::from_bytes(&[7; 32]).to_keypair_bytes().to_vec()).unwrap()).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    /// G8: on mainnet only USDC, refused at start with a message; USDC (the default) taken.
+    #[test]
+    fn a_mainnet_asset_other_than_usdc_is_refused_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, state) = (wallet(dir.path()), dir.path().join("channels.json").to_string_lossy().into_owned());
+        let base = ["--channel-rpc", "http://127.0.0.1:9", "--channel-wallet", &w, "--channel-state", &state, "--channel-network", "mainnet"];
+        let mut other = base.to_vec();
+        other.extend(["--channel-asset", svm::USDC_DEVNET]);
+        let err = provide(&other).channels.settings().err().unwrap();
+        assert!(err.contains("only USDC") && err.contains(svm::USDC_MAINNET), "{err}");
+        let (_, _, _, network, asset) = provide(&base).channels.settings().unwrap().unwrap();
+        assert_eq!((network.as_str(), asset.to_string().as_str()), (svm::NETWORK_MAINNET, svm::USDC_MAINNET));
+        let mut usdc = base.to_vec();
+        usdc.extend(["--channel-asset", svm::USDC_MAINNET]);
+        assert!(provide(&usdc).channels.settings().is_ok());
+        // Devnet takes any token (test tokens).
+        let devnet = ["--channel-rpc", "http://127.0.0.1:9", "--channel-wallet", &w, "--channel-state", &state, "--channel-asset", svm::USDC_MAINNET];
+        assert!(provide(&devnet).channels.settings().is_ok());
+    }
+
+    /// B3: a state file named for the other network is refused at start.
+    #[test]
+    fn a_state_file_of_the_other_network_is_refused_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = wallet(dir.path());
+        let devnet_file = dir.path().join("channels-provider-devnet.json").to_string_lossy().into_owned();
+        let err = provide(&["--channel-rpc", "http://127.0.0.1:9", "--channel-wallet", &w, "--channel-state", &devnet_file, "--channel-network", "mainnet"]).channels.settings().err().unwrap();
+        assert!(err.contains("named for devnet"), "{err}");
+        assert!(provide(&["--channel-rpc", "http://127.0.0.1:9", "--channel-wallet", &w, "--channel-state", &devnet_file]).channels.settings().is_ok());
+    }
+
+    /// G3: a list in the flag; the public mainnet endpoint is warned about on mainnet only.
+    #[test]
+    fn the_rpc_flag_takes_a_list_and_the_public_endpoint_is_warned_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, state) = (wallet(dir.path()), dir.path().join("c.json").to_string_lossy().into_owned());
+        let (rpc, ..) = provide(&["--channel-rpc", "http://127.0.0.1:9,http://127.0.0.1:10", "--channel-wallet", &w, "--channel-state", &state]).channels.settings().unwrap().unwrap();
+        assert_eq!(rpc.shown_endpoints(), vec!["http://127.0.0.1:9", "http://127.0.0.1:10"]);
+        assert!(public_endpoint_warning(svm::NETWORK_MAINNET, "https://mainnet.helius-rpc.com/?api-key=x, https://api.mainnet-beta.solana.com").unwrap().contains("rate-limited"));
+        assert!(public_endpoint_warning(svm::NETWORK_MAINNET, "https://mainnet.helius-rpc.com/?api-key=x").is_none());
+        assert!(public_endpoint_warning(svm::NETWORK_DEVNET, "https://api.devnet.solana.com").is_none());
+        assert!(provide(&["--channel-rpc", " , ", "--channel-wallet", &w, "--channel-state", &state]).channels.settings().err().unwrap().contains("no endpoint"));
+    }
+
+    /// B5 and G2: the seller's limits, by flag, with their defaults.
+    #[test]
+    fn the_sellers_limits_have_flags_and_defaults() {
+        let a = provide(&[]);
+        assert_eq!((a.channel_min_top_up.as_str(), a.channel_max_deposits_per_hour, a.channel_max_open, a.channel_max_open_per_peer, a.channel_idle_close_secs, a.channel_max_priority_fee), ("1.00", 6, 100, 2, 604_800, 100_000));
+        let a = provide(&["--channel-min-top-up", "2.5", "--channel-max-open", "3", "--channel-max-open-per-peer", "1", "--channel-idle-close-secs", "0", "--channel-max-priority-fee", "5000", "--channel-max-deposits-per-hour", "2"]);
+        assert_eq!((a.channel_min_top_up.as_str(), a.channel_max_deposits_per_hour, a.channel_max_open, a.channel_max_open_per_peer, a.channel_idle_close_secs, a.channel_max_priority_fee), ("2.5", 2, 3, 1, 0, 5_000));
+        assert_eq!(openhydra_agent::paychan::seller::Limits::agent().min_top_up, 1_000_000, "the flag's default is the agent's");
+        // Fix round 4: the loss bound's flags and their defaults (the same as the desk's own).
+        let a = provide(&[]);
+        assert_eq!(
+            (a.channel_max_unpaid_new.as_str(), a.channel_idle_close_unpaid_secs, a.channel_max_open_unpaid, a.channel_max_write_off_per_day.as_str()),
+            ("0.10", 3_600, 20, "2.00")
+        );
+        let l = openhydra_agent::paychan::seller::Limits::agent();
+        assert_eq!((l.idle_close_unpaid_ms, l.max_open_unpaid, l.max_write_off_per_day, l.max_write_off_per_buyer), (3_600_000, 20, 2_000_000, 200_000));
+        assert_eq!(openhydra_agent::paychan::seller::DEFAULT_MAX_UNPAID_NEW, 100_000, "fix round 5");
+        let a = provide(&["--channel-max-unpaid-new", "0", "--channel-idle-close-unpaid-secs", "0", "--channel-max-open-unpaid", "0", "--channel-max-write-off-per-day", "0"]);
+        assert_eq!((a.channel_max_unpaid_new.as_str(), a.channel_idle_close_unpaid_secs, a.channel_max_open_unpaid, a.channel_max_write_off_per_day.as_str()), ("0", 0, 0, "0"));
+    }
+
+    /// L1 (review 23 Dec): on mainnet every RPC endpoint is https, except one on this machine; a
+    /// plain http one (whose answers anyone on the path could change) is refused at start.
+    #[test]
+    fn a_plain_http_rpc_is_refused_on_mainnet_except_on_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, state) = (wallet(dir.path()), dir.path().join("channels-mainnet.json").to_string_lossy().into_owned());
+        let with = |rpc: &str, network: &str| provide(&["--channel-rpc", rpc, "--channel-wallet", &w, "--channel-state", &state, "--channel-network", network]).channels.settings().map(|_| ());
+        let err = with("https://rpc.example.com,http://rpc.example.com", "mainnet").unwrap_err();
+        assert!(err.contains("https") && err.contains("http://rpc.example.com"), "{err}");
+        for local in ["http://127.0.0.1:9", "http://localhost:9", "http://[::1]:9"] {
+            assert!(with(local, "mainnet").is_ok(), "{local}");
+        }
+        assert_eq!(super::plain_http_refusal(svm::NETWORK_DEVNET, "http://rpc.example.com"), None, "devnet: test money");
+        assert!(super::plain_http_refusal(svm::NETWORK_MAINNET, "https://a.example.com, http://localhost.example.com").is_some(), "a name that only starts like localhost");
+    }
+
+    /// M3 (review 23 Dec): the endpoint list (which can hold a key) can come from a file only its
+    /// owner can read, instead of the command line.
+    #[test]
+    fn the_rpc_list_can_come_from_a_file_only_its_owner_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, state) = (wallet(dir.path()), dir.path().join("channels.json").to_string_lossy().into_owned());
+        let file = dir.path().join("rpc.txt");
+        std::fs::write(&file, "http://127.0.0.1:9/?api-key=SECRET\n").unwrap();
+        let f = file.to_string_lossy().into_owned();
+        let with = || provide(&["--channel-rpc-file", &f, "--channel-wallet", &w, "--channel-state", &state]).channels.settings();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = with().err().unwrap();
+            assert!(err.contains("chmod 600") && !err.contains("SECRET"), "{err}");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let (rpc, ..) = with().unwrap().unwrap();
+        assert_eq!(rpc.endpoint_urls(), vec!["http://127.0.0.1:9/?api-key=SECRET".to_string()]);
+        assert!(Cli::try_parse_from(["openhydra-agent", "provide", "--channel-rpc", "x", "--channel-rpc-file", "y"]).is_err(), "one or the other");
+    }
+
+    /// The app passes the endpoint list in `OPENHYDRA_CHANNEL_RPC`, not on the command line (where
+    /// `ps` shows it): read when `--channel-rpc` (and `--channel-rpc-file`) isn't given, with the
+    /// wallet; the flag wins when both are set. (The only test that sets the variable: every other
+    /// test reading the settings gives the flag or the file.)
+    #[test]
+    fn the_rpc_list_can_come_from_the_environment_and_the_flag_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, state) = (wallet(dir.path()), dir.path().join("channels.json").to_string_lossy().into_owned());
+        std::env::set_var("OPENHYDRA_CHANNEL_RPC", "http://127.0.0.1:9/?api-key=FROM-ENV");
+        // As `main` does first: taken, and gone from the environment (N12), so nothing this agent
+        // starts (`ps`, `pmset`, `systemctl`, an engine) inherits the key.
+        super::take_channel_rpc_env();
+        assert!(std::env::var("OPENHYDRA_CHANNEL_RPC").is_err(), "removed from the environment");
+        let from_env = provide(&["--channel-wallet", &w, "--channel-state", &state]).channels.settings();
+        let flag = provide(&["--channel-rpc", "http://127.0.0.1:8/", "--channel-wallet", &w, "--channel-state", &state]).channels.settings();
+        let no_wallet = provide(&[]).channels.settings();
+        *super::CHANNEL_RPC_TAKEN.lock().unwrap() = None;
+        let (rpc, ..) = from_env.unwrap().unwrap();
+        assert_eq!(rpc.endpoint_urls(), vec!["http://127.0.0.1:9/?api-key=FROM-ENV".to_string()]);
+        let (rpc, ..) = flag.unwrap().unwrap();
+        assert_eq!(rpc.endpoint_urls(), vec!["http://127.0.0.1:8/".to_string()], "the flag wins");
+        assert!(no_wallet.unwrap().is_none(), "without a wallet the variable alone starts nothing");
+    }
+
+    fn serve(extra: &[&str]) -> super::ServeArgs {
+        let mut argv = vec!["openhydra-agent", "serve"];
+        argv.extend_from_slice(extra);
+        match Cli::try_parse_from(argv).unwrap().role {
+            Role::Serve(a) => a,
+            _ => panic!("serve"),
+        }
+    }
+
+    /// B4 and B6: the buyer's caps, by flag in decimal USDC; unset keeps the network's defaults
+    /// (mainnet 10 / 25 / 0.50 / 50 per million tokens, devnet none).
+    #[test]
+    fn the_buyers_limits_have_flags_and_the_networks_defaults() {
+        use openhydra_agent::paychan::buyer::Limits;
+        let main = super::buyer_limits(&serve(&[]).buyer_caps, svm::NETWORK_MAINNET).unwrap();
+        assert_eq!(main, Limits::for_network(svm::NETWORK_MAINNET));
+        assert_eq!((main.max_channel_deposit, main.max_wallet_deposit, main.max_answer_charge, main.max_price_per_mtok), (Some(10_000_000), Some(25_000_000), Some(500_000), Some(50_000_000)));
+        assert_eq!(super::buyer_limits(&serve(&[]).buyer_caps, svm::NETWORK_DEVNET).unwrap(), Limits::default(), "devnet: no limit unless set");
+        let set = serve(&["--channel-max-deposit", "2.5", "--channel-max-wallet-deposit", "4", "--channel-max-answer", "0.05", "--channel-max-price", "12.345678"]);
+        for network in [svm::NETWORK_MAINNET, svm::NETWORK_DEVNET] {
+            let l = super::buyer_limits(&set.buyer_caps, network).unwrap();
+            assert_eq!((l.max_channel_deposit, l.max_wallet_deposit, l.max_answer_charge, l.max_price_per_mtok), (Some(2_500_000), Some(4_000_000), Some(50_000), Some(12_345_678)), "{network}");
+            assert_eq!(l.max_grace_secs, Limits::for_network(network).max_grace_secs, "the grace cap isn't a flag");
+        }
+        let one = super::buyer_limits(&serve(&["--channel-max-answer", "1"]).buyer_caps, svm::NETWORK_MAINNET).unwrap();
+        assert_eq!((one.max_channel_deposit, one.max_answer_charge), (Some(10_000_000), Some(1_000_000)), "one flag leaves the others' defaults");
+        for bad in [["--channel-max-deposit", "0"], ["--channel-max-wallet-deposit", "lots"], ["--channel-max-answer", "0.0000001"], ["--channel-max-price", "1,5"]] {
+            let err = super::buyer_limits(&serve(&bad).buyer_caps, svm::NETWORK_MAINNET).unwrap_err();
+            assert!(err.starts_with(bad[0]), "{err}");
+        }
+        assert!(super::limits_line(&main).contains("at most 10.00 USDC") && super::limits_line(&Limits::default()).contains("no limit"));
     }
 }

@@ -1400,7 +1400,7 @@ mod tests {
         let nonce = [7u8; 16];
         s.note_answer_receipt(&nonce, "P", "m", 3, 1);
         assert_eq!(s.answer_receipt(&hex::encode(nonce)).unwrap().charge, None);
-        let charge = crate::serve::PaidCharge { input_tokens: 39, output_tokens: 3, charge_micros: 840, in_per_mtok_micros: 20_000_000, out_per_mtok_micros: 20_000_000, provider: "P".into(), channel: "C".into() };
+        let charge = crate::serve::PaidCharge { input_tokens: 39, output_tokens: 3, charge_micros: 840, in_per_mtok_micros: 20_000_000, out_per_mtok_micros: 20_000_000, provider: "P".into(), channel: "C".into(), input_at_bound: false };
         s.charge_answer_receipt(&nonce, &charge);
         s.settle_answer_receipt(&nonce, "paid", None, 3, None);
         let got = serde_json::to_value(s.answer_receipt(&hex::encode(nonce)).unwrap()).unwrap();

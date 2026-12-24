@@ -148,7 +148,8 @@ export const kindOf = (id) => (KIND_RX.find(([, rx]) => rx.test(id || "")) || ["
 export const isMedia = (kind) => kind === "image" || kind === "audio" || kind === "video";
 /**
  * A paid answer's charge as the gateway (`openhydra.payment`) or its receipt (`charge`) states it, as
- * kept with the answer: `{ usdc, tin, tout, pin, pout }` in micro-USDC and tokens; `{ pending: true }`
+ * kept with the answer: `{ usdc, tin, tout, pin, pout }` in micro-USDC and tokens (and `atMost` when its
+ * prompt was charged at its most, fix round 12); `{ pending: true }`
  * while the bill is still being checked; null for an answer that wasn't paid from a channel.
  */
 export function payOf(p) {
@@ -158,9 +159,21 @@ export function payOf(p) {
   const usdc = n(p.charge_micros);
   if (usdc == null || (p.state != null && p.state !== "charged")) return null;
   const price = p.price || {};
-  return { usdc, tin: n(p.input_tokens), tout: n(p.output_tokens), pin: n(price.input ?? p.in_per_mtok_micros), pout: n(price.output ?? p.out_per_mtok_micros) };
+  const out = { usdc, tin: n(p.input_tokens), tout: n(p.output_tokens), pin: n(price.input ?? p.in_per_mtok_micros), pout: n(price.output ?? p.out_per_mtok_micros) };
+  // P7-1: its prompt charged at its most (no count of the engine's came).
+  if (p.input_at_bound === true) out.atMost = true;
+  return out;
 }
 const modeOf = (id) => { const k = kindOf(id); return isMedia(k) ? k : "chat"; };
+/**
+ * The output limit a peer cut an answer short at (P4-1, fix round 9): the gateway's
+ * `openhydra.output_limit`, when the answer ended at a limit (`finish_reason` "length", or not said);
+ * null otherwise.
+ */
+export function cutAt(limit, finish) {
+  if (!Number.isInteger(limit) || limit <= 0) return null;
+  return finish == null || finish === "length" ? limit : null;
+}
 
 /** The model a question goes to now: "" when none is reachable, the chosen one while it is live,
  *  otherwise Best available (never the first name on the network, which anyone can announce). */
@@ -307,6 +320,9 @@ async function completeChat(args, view, slow) {
   if (!Channel) return call("chat_completion", args);
   const streamId = "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   let done = null, error = null, stopped = false, incomplete = false, errorDetails = null, answering = "";
+  // P7-1: the receipt number of an answer paid from a channel, said before its text: a stopped one's
+  // charge is read from that receipt.
+  let paid = null;
   // The last event is "end": large messages (an image as a data URL) can arrive after the command
   // itself has returned, so the reply is complete only once "end" is seen.
   let ended; const endSeen = new Promise((r) => (ended = r));
@@ -322,6 +338,7 @@ async function completeChat(args, view, slow) {
       if (!frame) frame = requestAnimationFrame(paint);
     } else if (ev.kind === "done") done = ev;
     else if (ev.kind === "error") { error = ev.message; errorDetails = ev.details || null; }
+    else if (ev.kind === "paid" && typeof ev.nonce === "string" && /^[0-9a-f]{32}$/.test(ev.nonce)) { paid = ev.nonce; if (!S.livePaid) { S.livePaid = true; render(); } }
     else if (ev.kind === "stopped") stopped = true;
     else if (ev.kind === "incomplete") incomplete = true;
     else if (ev.kind === "end") ended();
@@ -332,17 +349,17 @@ async function completeChat(args, view, slow) {
     await Promise.race([endSeen, new Promise((r) => setTimeout(r, 30000))]);
   } finally {
     if (frame) cancelAnimationFrame(frame);
-    if (chat.stream === streamId) { chat.stream = null; S.streaming = false; S.stopping = false; }
+    if (chat.stream === streamId) { chat.stream = null; S.streaming = false; S.stopping = false; S.livePaid = false; }
   }
   const text = view.text, reasoning = view.reasoning, sp = splitThink(text);
   // A stopped, failed or cut-off reply keeps what arrived (and says so) instead of losing it.
   if (stopped || ((error || incomplete) && (sp.answer || sp.reasoning || reasoning))) {
-    return { stopped: true, why: stopped ? "stopped" : error ? `ended with an error: ${error}` : "ended early", text: sp.answer, reasoning: [reasoning, sp.reasoning].filter(Boolean).join("\n"), model: answering };
+    return { stopped: true, why: stopped ? "stopped" : error ? `ended with an error: ${error}` : "ended early", text: sp.answer, reasoning: [reasoning, sp.reasoning].filter(Boolean).join("\n"), model: answering, ...(paid ? { paid } : {}) };
   }
   // The details (a card's provider that couldn't serve) ride along: String(e) is still the message.
   if (error) throw errorDetails ? Object.assign(new String(error), { details: errorDetails }) : error;
   return {
-    choices: [{ message: { content: text, reasoning_content: reasoning || undefined } }],
+    choices: [{ message: { content: text, reasoning_content: reasoning || undefined }, finish_reason: done?.finish_reason ?? null }],
     usage: done?.usage || {}, openhydra: done?.openhydra || {}, model: done?.model || args.model,
   };
 }
@@ -452,7 +469,7 @@ export async function doSend(text, fresh, opts = {}) {
   try { await sendOne(text, fresh, opts); }
   catch (e) { console.error(e); failToast("That question couldn't be sent", e); }
   finally {
-    S.busy = false; S.streaming = false; S.stopping = false; chat.live = null; chat.stream = null;
+    S.busy = false; S.streaming = false; S.stopping = false; S.livePaid = false; chat.live = null; chat.stream = null;
     stickIfNear(); render();
   }
 }
@@ -510,7 +527,11 @@ async function sendOne(text, fresh, opts) {
         const temperature = tv != null && Number.isFinite(+tv) ? Math.round(+tv * 100) / 100 : undefined;
         const resp = await completeChat({ model, messages, maxTokens, temperature, fallback, ...(opts.avoid ? { avoid: opts.avoid } : {}), ...(here ? { here: true } : {}) }, view, slow);
         if (resp?.stopped) {
-          s.m.push(["ai", resp.text || "", { model: resp.model || model, tok: "—", tps: "—", rtt: "—", tier: null, at: clock(), stopped: resp.why || "stopped" }, resp.reasoning || null]);
+          const meta = { model: resp.model || model, tok: "—", tps: "—", rtt: "—", tier: null, at: clock(), stopped: resp.why || "stopped" };
+          // P7-1: a paid answer stopped part-way is charged for what arrived; its charge comes on its
+          // receipt a moment later, and shows under it as a finished answer's does.
+          if (resp.paid) { meta.receipt = resp.paid; meta.pay = { pending: true }; }
+          s.m.push(["ai", resp.text || "", meta, resp.reasoning || null]);
           saveSessions();
           return;
         }
@@ -538,6 +559,10 @@ async function sendOne(text, fresh, opts) {
         // is the chat so far, not only the question, which the output count alone hid.
         const pay = payOf(oh.payment);
         if (pay) meta.pay = pay;
+        // P4-1: the peer cut the answer short at the output limit it lowered (what this device may
+        // still owe it, until it has paid it more): the line under the answer says so.
+        const cut = cutAt(oh.output_limit, resp?.choices?.[0]?.finish_reason);
+        if (cut) meta.cut = cut;
         if (opts.avoid?.length) meta.avoided = opts.avoid[0];
         // Where the conversation is from now on: here when this computer answered (a concrete model:
         // Best available picks anew each time), not here when another one did (a card's included).

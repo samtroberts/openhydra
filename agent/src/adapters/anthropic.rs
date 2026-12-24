@@ -185,10 +185,14 @@ impl<H: HttpClient> EngineAdapter for AnthropicAdapter<H> {
         let mut chunk_tokens = 0u64;
         let (mut input, mut output, mut done) = (0u64, 0u64, false);
         let mut hit_token_limit = false;
+        // Past the answer's output limit, read on to the end of the message (its usage), sending
+        // nothing (fix round 10, P5-1).
+        let mut past = crate::adapter::PastLimit::default();
         for line in lines {
             // The caller asked to stop (out of budget, or the consumer left): drop the stream, which
-            // makes the engine stop generating, and return what was sent.
-            if request.stop.is_set() {
+            // makes the engine stop generating, and return what was sent. At the answer's limit (the
+            // one the API was asked for), only once the end is overdue.
+            if past.stop_reading(&request.stop) {
                 break;
             }
             let line = line?;
@@ -203,7 +207,7 @@ impl<H: HttpClient> EngineAdapter for AnthropicAdapter<H> {
             match ev.kind.as_str() {
                 "content_block_delta" => {
                     if let Some(text) = ev.delta.as_ref().and_then(|d| d.text.as_ref()) {
-                        if !text.is_empty() {
+                        if !text.is_empty() && past.may_send(&request.stop) {
                             on_delta(text);
                             chunk_tokens += 1;
                         }
@@ -312,6 +316,34 @@ mod tests {
         };
         assert!(serve("max_tokens").hit_token_limit);
         assert!(!serve("end_turn").hit_token_limit);
+    }
+
+    /// Fix round 10 (P5-1): at the answer's output limit the adapter reads on to the message's end (its
+    /// output count), sending nothing more. The input count comes first (`message_start`), so it is
+    /// kept either way.
+    #[test]
+    fn at_its_limit_the_rest_of_the_message_is_read_and_nothing_more_is_sent() {
+        let lines: Vec<String> = [
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":50,"output_tokens":1}}}"#,
+            r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"a"}}"#,
+            r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"b"}}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":2}}"#,
+            r#"data: {"type":"message_stop"}"#,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let req = req(vec![msg("user", "hi")]);
+        let stop = req.stop.clone();
+        let mut out = String::new();
+        let o = AnthropicAdapter::new(DEFAULT_ANTHROPIC_URL, "sk-test", MockHttp { stream_lines: lines, ..Default::default() })
+            .serve_stream(&req, &mut |d| {
+                out.push_str(d);
+                stop.set_at_limit();
+            })
+            .unwrap();
+        assert_eq!(out, "a");
+        assert_eq!((o.engine.prompt_eval_count, o.engine.eval_count, o.done, o.hit_token_limit), (50, 2, true, true));
     }
 
     #[test]

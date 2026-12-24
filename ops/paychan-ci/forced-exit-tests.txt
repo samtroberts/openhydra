@@ -1,0 +1,10 @@
+# The forced-exit chain tests a release waits on (plan item N8; PHASE4-TEST-PLAN.md §3.2, §3.8, §6).
+# One test path per line, as `<test binary> --list --ignored` prints it. chain.sh fails if any of
+# them is missing from the build (a rename must be made here too) or prints "nothing run".
+# Each is a buyer getting its money back with no help from the seller: `request_close`, the grace
+# period on the chain clock (900 s), then `seal` and `withdraw_payer` (or `distribute`).
+paychan::chain_test::a_buyer_leaves_on_its_own_and_the_rent_comes_back
+paychan::buyer::chain_tests::a_forced_exit_with_the_buyers_usdc_account_closed_refunds_the_buyer
+paychan::buyer::chain_tests::a_lost_open_reply_is_found_on_chain_and_left_alone
+paychan::chain_test_seller::the_sellers_round_does_not_forfeit_a_buyers_refund
+gateway::tests::a_buyer_leaves_alone_through_the_gateway_when_the_provider_is_stopped

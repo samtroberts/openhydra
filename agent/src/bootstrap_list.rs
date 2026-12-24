@@ -19,12 +19,34 @@
 //! (its first start), it fetches the list once, waiting at most [`FIRST_FETCH_WAIT`], and otherwise
 //! starts from the bootstraps built into this release. While it runs it checks for a newer list every
 //! [`REFRESH_EVERY`] and keeps it: a newer list is used from the node's next start, not mid-run (a
-//! node's bootstraps, relays and network id are set as it starts). Never on a private deployment.
+//! node's bootstraps, relays and network id are set as it starts). Never on a private deployment
+//! (unless it asks for the deposit check alone: [`watch_for_deposits`]).
+//!
+//! **The deposit gate (payment-channels Mainnet Beta, Phase 3; 23 Dec 2026).** The same list carries
+//! the stop switch and an expiry ([`openhydra_network::bootstrap_list::DepositControls`]). Unlike the
+//! bootstraps, these act mid-run: every check feeds [`DepositGate`], and
+//! [`deposit_check`] (through [`crate::paychan::pin::deposits_allowed`]) allows a new mainnet deposit
+//! only when, in this process,
+//! - the list was fetched or revalidated (a 304 to its ETag) successfully within
+//!   [`DEPOSITS_NEED_CHECK_WITHIN`] (24 hours); checks run every [`REFRESH_EVERY`] (45 minutes,
+//!   jittered to 36–54), sooner after a failure, and at once when a deposit finds the list not fresh;
+//! - the newest list held is signed for deposits until a time still to come (at most 30 days after it
+//!   was issued; a list with no expiry allows none);
+//! - and it doesn't carry the stop flag.
+//!
+//! Devnet deposits look only at the devnet stop flag of the newest list held (none held: allowed),
+//! so devnet keeps working while nothing is published. Exits are never gated.
+//!
+//! What freshness can and can't prove: a 304 is not signed, so whoever answers for
+//! dl.openhydra.co (the CDN, or anyone able to pass for it over TLS) could keep a node "fresh" on an
+//! old list, or replay an older signed list. The 30-day expiry bounds that; the stop flag reaches a
+//! node within one check of its being published, unless that answer is withheld.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use openhydra_network::bootstrap_list::{self, BootstrapList, MAX_LIST_BYTES};
+use openhydra_network::bootstrap_list::{self, BootstrapList, DepositControls, MAX_LIST_BYTES};
 
 use crate::tokenizer_index::{read_capped, write_atomic};
 
@@ -37,8 +59,10 @@ pub const DEFAULT_URL: &str = "https://dl.openhydra.co/bootstraps/index.json";
 /// it can't be handed the older list that still names it.
 pub const MIN_SEQUENCE: u64 = 1;
 
-/// How often a running node checks for a newer list (a conditional request).
-pub const REFRESH_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often a running node checks for a newer list (a conditional request): 45 minutes, so the
+/// stop switch reaches it within an hour (every wait is jittered by a fifth: 36–54 minutes). Was 6
+/// hours before the deposit gate.
+pub const REFRESH_EVERY: Duration = Duration::from_secs(45 * 60);
 /// How long a node's first start (no list kept yet) waits for the list before starting from the
 /// built-in bootstraps.
 pub const FIRST_FETCH_WAIT: Duration = Duration::from_secs(3);
@@ -46,6 +70,13 @@ pub const FIRST_FETCH_WAIT: Duration = Duration::from_secs(3);
 /// The file the last good list is kept in.
 pub fn cache_path() -> PathBuf {
     crate::tokenizer_index::openhydra_dir().join("bootstrap-list.json")
+}
+
+/// [`load_cached`], with the deposit controls signed with it; quietly None when there is none.
+fn load_cached_with_controls(path: &Path, pinned: &str) -> Option<(BootstrapList, DepositControls)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let (list, controls) = bootstrap_list::verify_with_controls(&text, pinned).ok()?;
+    current_enough(list).ok().map(|l| (l, controls))
 }
 
 /// The list kept at `path`, if it verifies against `pinned` and isn't older than [`MIN_SEQUENCE`].
@@ -213,10 +244,23 @@ pub fn forbid_network_on_this_thread() {
 pub fn start_from(url: &str, pinned: &str, cache: PathBuf, kept: Option<BootstrapList>) -> Option<u64> {
     assert!(!NO_NETWORK.with(|n| n.get()), "a command that starts no node fetched the bootstrap list from {url}");
     let (url2, pinned2, cache2) = (url.to_string(), pinned.to_string(), cache.clone());
+    let had_kept = kept.is_some();
     let list = first_list(kept, FIRST_FETCH_WAIT, move || {
         crate::hf_tokenizer::download_client().and_then(|c| fetch(&c, &url2, &pinned2, 0, &cache2, Some(FIRST_FETCH_WAIT)))
     });
     let used = list.as_ref().map(|l| l.sequence);
+    // The deposit gate: what was kept or fetched; a fetch just now (no list kept) counts as a check.
+    let fetched_now = !had_kept && list.is_some();
+    configure_watch(url, pinned, &cache);
+    {
+        let mut gate = lock_gate();
+        if let Some((l, c)) = load_cached_with_controls(&cache, pinned) {
+            gate.hold(&l, c);
+        }
+        if fetched_now {
+            gate.checked_ok(Instant::now(), now_unix_ms());
+        }
+    }
     if let Some(l) = list {
         let (seq, n) = (l.sequence, l.bootstraps.len());
         match bootstrap_list::set_signed(l) {
@@ -279,12 +323,17 @@ fn refresh_wait(failures: u32) -> Duration {
 /// Check for a newer list every [`REFRESH_EVERY`] (sooner after a failure, as the seed list does),
 /// keeping it for the next start. Every wait is [`jittered`].
 fn spawn_refresher(url: String, pinned: String, cache: PathBuf, mut have: u64) {
+    if REFRESHING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     let _ = std::thread::Builder::new().name("bootstrap-list".into()).spawn(move || {
         let Ok(client) = crate::hf_tokenizer::download_client() else { return };
         let mut failures = 0u32;
         std::thread::sleep(jittered(FIRST_CHECK_AFTER, rand::random::<f64>()));
         loop {
-            match fetch(&client, &url, &pinned, have, &cache, None) {
+            let result = fetch(&client, &url, &pinned, have, &cache, None);
+            note_check(&mut lock_gate(), &result, &cache, &pinned, Instant::now(), now_unix_ms());
+            match result {
                 Ok(Some(l)) => {
                     failures = 0;
                     have = l.sequence;
@@ -299,6 +348,285 @@ fn spawn_refresher(url: String, pinned: String, cache: PathBuf, mut have: u64) {
             std::thread::sleep(jittered(refresh_wait(failures), rand::random::<f64>()));
         }
     });
+}
+
+
+// ── The deposit gate: the stop switch and freshness ──
+
+/// New mainnet deposits need a successful fetch or revalidation of the list this recently.
+pub const DEPOSITS_NEED_CHECK_WITHIN: Duration = Duration::from_secs(24 * 60 * 60);
+/// A deposit that finds the list not fresh checks it at once, at most this often...
+const ON_DEMAND_EVERY: Duration = Duration::from_secs(60);
+/// ...waiting at most this long for the answer.
+const ON_DEMAND_WAIT: Duration = Duration::from_secs(5);
+
+/// Which network a deposit is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepositNetwork {
+    Mainnet,
+    Devnet,
+}
+
+/// Why the signed list refuses a new deposit. [`std::fmt::Display`] is a clause for the user
+/// ("New deposits are paused: …").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListRefusal {
+    /// The newest list held carries the stop flag for this network.
+    Stopped,
+    /// No check of the list has succeeded in this process yet.
+    NeverChecked,
+    /// The last successful check was longer ago than [`DEPOSITS_NEED_CHECK_WITHIN`].
+    Stale { checked_ago: Duration },
+    /// Checked, but no verified list is held (none was ever kept).
+    NoList,
+    /// The list held was signed before lists carried an expiry.
+    NoExpiry,
+    /// The list held is past its expiry.
+    Expired { ago: Duration },
+    /// This process doesn't check the list ([`start_from`] or [`watch_for_deposits`] never ran).
+    NotWatched,
+}
+
+impl ListRefusal {
+    pub fn code(&self) -> &'static str {
+        match self {
+            ListRefusal::Stopped => "deposits_stopped",
+            ListRefusal::NeverChecked => "list_not_checked",
+            ListRefusal::Stale { .. } => "list_stale",
+            ListRefusal::NoList => "list_missing",
+            ListRefusal::NoExpiry => "list_no_expiry",
+            ListRefusal::Expired { .. } => "list_expired",
+            ListRefusal::NotWatched => "list_not_watched",
+        }
+    }
+}
+
+/// "3 minutes", "25 hours", "31 days".
+fn span(d: Duration) -> String {
+    let s = d.as_secs();
+    let (n, unit) = if s < 2 * 3600 { (s / 60, "minute") } else if s < 3 * 86_400 { (s / 3600, "hour") } else { (s / 86_400, "day") };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+impl std::fmt::Display for ListRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ListRefusal::Stopped => write!(f, "OpenHydra has switched new deposits off for now"),
+            ListRefusal::NeverChecked => write!(f, "OpenHydra's signed network list couldn't be checked yet (it is checked at least once a day before new deposits)"),
+            ListRefusal::Stale { checked_ago } => write!(f, "OpenHydra's signed network list was last checked {} ago, and it must be checked at least once a day", span(*checked_ago)),
+            ListRefusal::NoList => write!(f, "no signed network list from OpenHydra is available"),
+            ListRefusal::NoExpiry => write!(f, "OpenHydra's signed network list is an older one with no expiry date"),
+            ListRefusal::Expired { ago } => write!(f, "OpenHydra's signed network list expired {} ago", span(*ago)),
+            ListRefusal::NotWatched => write!(f, "this device doesn't fetch OpenHydra's signed network list (a private network never does), and new mainnet deposits need it"),
+        }
+    }
+}
+
+/// The newest list this process holds, for deposits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldList {
+    sequence: u64,
+    issued_ms: u64,
+    controls: DepositControls,
+}
+
+/// What this process knows about the list, for deposits: the newest verified list held and when a
+/// check last succeeded. Pure: the clocks are passed in (tests use their own).
+#[derive(Debug, Default)]
+pub struct DepositGate {
+    held: Option<HeldList>,
+    /// The last successful check, on both clocks: the monotonic one doesn't run while a Mac sleeps,
+    /// the wall clock can be set back; the list counts as checked as long ago as the later says.
+    last_ok: Option<(Instant, u64)>,
+    last_error: Option<String>,
+}
+
+impl DepositGate {
+    pub const fn new() -> DepositGate {
+        DepositGate { held: None, last_ok: None, last_error: None }
+    }
+
+    /// Hold `list` (verified) with its `controls`, unless a newer one is held: lists only move
+    /// forward, so a stop is lifted only by a newer list, never by an older one replayed.
+    pub fn hold(&mut self, list: &BootstrapList, controls: DepositControls) {
+        if self.held.is_none_or(|h| list.sequence >= h.sequence) {
+            self.held = Some(HeldList { sequence: list.sequence, issued_ms: list.issued_ms, controls });
+        }
+    }
+
+    /// A check succeeded at `at` (monotonic) / `at_ms` (Unix ms): a verified list was fetched, or
+    /// the one kept was revalidated.
+    pub fn checked_ok(&mut self, at: Instant, at_ms: u64) {
+        self.last_ok = Some(self.last_ok.map_or((at, at_ms), |(t, m)| (t.max(at), m.max(at_ms))));
+        self.last_error = None;
+    }
+
+    /// A check failed (unreachable, an HTTP error, a list that doesn't verify).
+    pub fn check_failed(&mut self, error: String) {
+        self.last_error = Some(error);
+    }
+
+    /// The sequence of the list held.
+    pub fn sequence(&self) -> Option<u64> {
+        self.held.map(|h| h.sequence)
+    }
+
+    /// Whether a new deposit on `net` is allowed at `now` (monotonic) / `now_ms` (Unix ms, for the
+    /// expiry). The stop flag first (it holds whatever the list's age), then, on mainnet, freshness,
+    /// then the expiry.
+    pub fn verdict(&self, net: DepositNetwork, now: Instant, now_ms: u64) -> Result<(), ListRefusal> {
+        match net {
+            DepositNetwork::Devnet => {
+                if self.held.is_some_and(|h| h.controls.stop_devnet_deposits) {
+                    return Err(ListRefusal::Stopped);
+                }
+                Ok(())
+            }
+            DepositNetwork::Mainnet => {
+                if self.held.is_some_and(|h| h.controls.stop_mainnet_deposits) {
+                    return Err(ListRefusal::Stopped);
+                }
+                let Some((ok, ok_ms)) = self.last_ok else { return Err(ListRefusal::NeverChecked) };
+                let ago = now.saturating_duration_since(ok).max(Duration::from_millis(now_ms.saturating_sub(ok_ms)));
+                if ago > DEPOSITS_NEED_CHECK_WITHIN {
+                    return Err(ListRefusal::Stale { checked_ago: ago });
+                }
+                let h = self.held.ok_or(ListRefusal::NoList)?;
+                let expiry = h.controls.expiry_ms(h.issued_ms).ok_or(ListRefusal::NoExpiry)?;
+                if now_ms >= expiry {
+                    return Err(ListRefusal::Expired { ago: Duration::from_millis(now_ms - expiry) });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether a check now could help: on mainnet, not fresh (never checked, or stale).
+    fn wants_check(&self, net: DepositNetwork, now: Instant, now_ms: u64) -> bool {
+        matches!(self.verdict(net, now, now_ms), Err(ListRefusal::NeverChecked | ListRefusal::Stale { .. }))
+    }
+}
+
+/// Feed one check's `result` (from [`fetch`]) to `gate`. On success the list kept at `cache` is read
+/// again for its controls (a 304 means it is current; another process may have kept a newer one than
+/// this process fetched) and the check counts. A failure, including a list that doesn't verify,
+/// counts as no check.
+pub fn note_check(gate: &mut DepositGate, result: &Result<Option<BootstrapList>, String>, cache: &Path, pinned: &str, at: Instant, at_ms: u64) {
+    match result {
+        Ok(_) => {
+            if let Some((l, c)) = load_cached_with_controls(cache, pinned) {
+                gate.hold(&l, c);
+            }
+            gate.checked_ok(at, at_ms);
+        }
+        Err(e) => gate.check_failed(e.clone()),
+    }
+}
+
+static GATE: Mutex<DepositGate> = Mutex::new(DepositGate::new());
+static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_ON_DEMAND: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Where this process checks the list (set by [`start_from`] or [`watch_for_deposits`]).
+#[derive(Debug)]
+struct Watch {
+    url: String,
+    pinned: String,
+    cache: PathBuf,
+}
+
+static WATCH: OnceLock<Watch> = OnceLock::new();
+
+fn lock_gate() -> std::sync::MutexGuard<'static, DepositGate> {
+    GATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn configure_watch(url: &str, pinned: &str, cache: &Path) {
+    let _ = WATCH.set(Watch { url: url.to_string(), pinned: pinned.to_string(), cache: cache.to_path_buf() });
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// For a process that doesn't start from the signed list ([`start_from`]) but takes mainnet
+/// deposits: a private or fenced deployment, or a process that runs no node. Checks the list at
+/// `url` every [`REFRESH_EVERY`] for the deposit gate only (it never becomes this process's
+/// bootstraps; a newer list is still kept at `cache`). This contacts `url` (dl.openhydra.co), which
+/// a private deployment otherwise never does: without it, its new mainnet deposits are refused
+/// ([`ListRefusal::NotWatched`]). Nothing happens if this process already checks the list.
+pub fn watch_for_deposits(url: &str, pinned: &str, cache: PathBuf) {
+    configure_watch(url, pinned, &cache);
+    let kept = load_cached_with_controls(&cache, pinned);
+    let have = kept.as_ref().map_or(0, |(l, _)| l.sequence);
+    if let Some((l, c)) = kept {
+        lock_gate().hold(&l, c);
+    }
+    spawn_refresher(url.to_string(), pinned.to_string(), cache, have);
+}
+
+/// Check the list now, on a thread of its own (the blocking client can't be made or dropped inside
+/// an async runtime), waiting at most `wait` for it; the gate is fed either way.
+fn check_now(w: &'static Watch, wait: Duration) {
+    let have = lock_gate().sequence().unwrap_or(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().name("bootstrap-list-now".into()).spawn(move || {
+        let result = crate::hf_tokenizer::download_client().and_then(|c| fetch(&c, &w.url, &w.pinned, have, &w.cache, Some(wait)));
+        note_check(&mut lock_gate(), &result, &w.cache, &w.pinned, Instant::now(), now_unix_ms());
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(wait + Duration::from_millis(500));
+}
+
+/// Whether the signed list allows a new deposit on `net` now (see the module notes). On mainnet,
+/// a list that isn't fresh is checked at once (at most once a minute, waiting at most 5 seconds)
+/// before refusing. Exits never ask this.
+pub fn deposit_check(net: DepositNetwork) -> Result<(), ListRefusal> {
+    #[cfg(test)]
+    {
+        if let Some(v) = testing::verdict_on_this_thread() {
+            return v;
+        }
+    }
+    let verdict = || lock_gate().verdict(net, Instant::now(), now_unix_ms());
+    let now = Instant::now();
+    if !lock_gate().wants_check(net, now, now_unix_ms()) {
+        return verdict();
+    }
+    let Some(w) = WATCH.get() else { return Err(ListRefusal::NotWatched) };
+    let due = {
+        let mut last = LAST_ON_DEMAND.lock().unwrap_or_else(|e| e.into_inner());
+        let due = last.is_none_or(|t| now.saturating_duration_since(t) >= ON_DEMAND_EVERY);
+        if due {
+            *last = Some(now);
+        }
+        due
+    };
+    if due {
+        check_now(w, ON_DEMAND_WAIT);
+    }
+    verdict()
+}
+
+/// Test-only hooks (test plan §3.0: the stop switch is injectable in `#[cfg(test)]` code only).
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static VERDICT: RefCell<Option<Result<(), ListRefusal>>> = const { RefCell::new(None) };
+    }
+
+    /// On this thread, [`deposit_check`] answers `v` (None: the real gate). A chain test that serves
+    /// its own list builds a [`DepositGate`] with its own clock and sets its verdicts here.
+    pub(crate) fn set_verdict_on_this_thread(v: Option<Result<(), ListRefusal>>) {
+        VERDICT.with(|x| *x.borrow_mut() = v);
+    }
+
+    pub(crate) fn verdict_on_this_thread() -> Option<Result<(), ListRefusal>> {
+        VERDICT.with(|x| x.borrow().clone())
+    }
 }
 
 #[cfg(test)]
@@ -427,7 +755,9 @@ mod tests {
         assert_eq!(refresh_wait(0), REFRESH_EVERY);
         assert_eq!(refresh_wait(1), Duration::from_secs(300));
         assert_eq!(refresh_wait(2), Duration::from_secs(900));
-        assert_eq!(refresh_wait(3), Duration::from_secs(3600));
+        assert_eq!(refresh_wait(3), Duration::from_secs(45 * 60), "an hour, capped at REFRESH_EVERY");
+        // The stop switch's poll: every 30 to 60 minutes, jitter included.
+        assert!(REFRESH_EVERY.mul_f64(0.8) >= Duration::from_secs(30 * 60) && REFRESH_EVERY.mul_f64(1.2) <= Duration::from_secs(60 * 60));
         assert!(refresh_wait(9) <= REFRESH_EVERY);
     }
 
@@ -456,6 +786,189 @@ mod tests {
         // One that answers in time; one that fails.
         assert_eq!(first_list(None, Duration::from_millis(100), || Ok(Some(list(4)))).map(|l| l.sequence), Some(4));
         assert_eq!(first_list(None, Duration::from_millis(100), || Err("HTTP 404".into())), None);
+    }
+
+    // ── The deposit gate (test plan §3.15: `list_freshness_*`) ──
+
+    const HOUR: Duration = Duration::from_secs(3600);
+    const DAY_MS: u64 = 24 * 3600 * 1000;
+    /// A wall-clock start: 23 Dec 2026.
+    const W0: u64 = 1_798_000_000_000;
+
+    fn controls(stop: bool, expires_ms: Option<u64>) -> DepositControls {
+        DepositControls { stop_mainnet_deposits: stop, stop_devnet_deposits: false, expires_ms }
+    }
+
+    fn issued(seq: u64, at_ms: u64) -> BootstrapList {
+        BootstrapList { issued_ms: at_ms, ..list(seq) }
+    }
+
+    /// A gate holding list #`seq` issued at W0 with `c`, checked at (t0, W0).
+    fn gate_with(seq: u64, c: DepositControls, t0: Instant) -> DepositGate {
+        let mut g = DepositGate::new();
+        g.hold(&issued(seq, W0), c);
+        g.checked_ok(t0, W0);
+        g
+    }
+
+    fn at(g: &DepositGate, t0: Instant, after: Duration) -> Result<(), ListRefusal> {
+        g.verdict(DepositNetwork::Mainnet, t0 + after, W0 + after.as_millis() as u64)
+    }
+
+    #[test]
+    fn list_freshness_a_fresh_signed_list_allows_deposits() {
+        let t0 = Instant::now();
+        let g = gate_with(3, controls(false, Some(W0 + 30 * DAY_MS)), t0);
+        assert_eq!(at(&g, t0, Duration::ZERO), Ok(()));
+        assert_eq!(at(&g, t0, HOUR * 23), Ok(()));
+        assert_eq!(g.verdict(DepositNetwork::Devnet, t0, W0), Ok(()));
+    }
+
+    #[test]
+    fn list_freshness_a_list_checked_24_hours_and_a_second_ago_is_stale() {
+        let t0 = Instant::now();
+        let g = gate_with(3, controls(false, Some(W0 + 30 * DAY_MS)), t0);
+        assert_eq!(at(&g, t0, HOUR * 24), Ok(()), "24 hours exactly: still fresh");
+        let r = at(&g, t0, HOUR * 24 + Duration::from_secs(1)).unwrap_err();
+        assert_eq!(r, ListRefusal::Stale { checked_ago: HOUR * 24 + Duration::from_secs(1) });
+        assert_eq!(r.to_string(), "OpenHydra's signed network list was last checked 24 hours ago, and it must be checked at least once a day");
+        assert_eq!(r.code(), "list_stale");
+        // A Mac that slept: its monotonic clock moved an hour, the wall clock 25.
+        assert!(matches!(g.verdict(DepositNetwork::Mainnet, t0 + HOUR, W0 + 25 * 3_600_000), Err(ListRefusal::Stale { .. })));
+        // A wall clock set back: the monotonic one still counts.
+        assert!(matches!(g.verdict(DepositNetwork::Mainnet, t0 + HOUR * 25, W0 - DAY_MS), Err(ListRefusal::Stale { .. })));
+        // Devnet doesn't need a fresh list.
+        assert_eq!(g.verdict(DepositNetwork::Devnet, t0 + HOUR * 100, W0 + 100 * 3_600_000), Ok(()));
+    }
+
+    #[test]
+    fn list_freshness_a_signature_30_days_and_a_second_old_is_expired() {
+        let t0 = Instant::now();
+        let mut g = gate_with(3, controls(false, Some(W0 + 30 * DAY_MS)), t0);
+        let thirty = Duration::from_millis(30 * DAY_MS);
+        // Kept fresh by checks (revalidations) all month long.
+        g.checked_ok(t0 + thirty, W0 + 30 * DAY_MS);
+        assert_eq!(at(&g, t0, thirty - Duration::from_millis(1)), Ok(()));
+        let r = at(&g, t0, thirty + Duration::from_secs(1)).unwrap_err();
+        assert_eq!(r, ListRefusal::Expired { ago: Duration::from_secs(1) });
+        assert_eq!(r.code(), "list_expired");
+        // An expiry further out than 30 days counts as 30 days.
+        let mut g = gate_with(3, controls(false, Some(W0 + 365 * DAY_MS)), t0);
+        g.checked_ok(t0 + thirty, W0 + 30 * DAY_MS);
+        assert!(matches!(at(&g, t0, thirty + Duration::from_secs(1)), Err(ListRefusal::Expired { .. })));
+        // A list signed before lists had an expiry allows no mainnet deposit, and devnet ones still.
+        let g = gate_with(3, DepositControls::default(), t0);
+        assert_eq!(at(&g, t0, Duration::ZERO), Err(ListRefusal::NoExpiry));
+        assert_eq!(g.verdict(DepositNetwork::Devnet, t0, W0), Ok(()));
+    }
+
+    #[test]
+    fn list_freshness_the_stop_flag_refuses_and_only_a_newer_list_lifts_it() {
+        let t0 = Instant::now();
+        let mut g = gate_with(5, controls(true, Some(W0 + 30 * DAY_MS)), t0);
+        assert_eq!(at(&g, t0, Duration::ZERO), Err(ListRefusal::Stopped));
+        assert_eq!(ListRefusal::Stopped.to_string(), "OpenHydra has switched new deposits off for now");
+        assert_eq!(g.verdict(DepositNetwork::Devnet, t0, W0), Ok(()), "the mainnet flag leaves devnet alone");
+        // Stopped whatever the list's age: the stop is said first.
+        assert_eq!(at(&g, t0, HOUR * 48), Err(ListRefusal::Stopped));
+        // An older list without the flag (a replay, a stale CDN edge) doesn't lift it; a newer one does.
+        g.hold(&issued(4, W0), controls(false, Some(W0 + 30 * DAY_MS)));
+        assert_eq!(at(&g, t0, Duration::ZERO), Err(ListRefusal::Stopped));
+        g.hold(&issued(6, W0), controls(false, Some(W0 + 30 * DAY_MS)));
+        assert_eq!(at(&g, t0, Duration::ZERO), Ok(()));
+        // The devnet flag stops devnet only.
+        g.hold(&issued(7, W0), DepositControls { stop_mainnet_deposits: false, stop_devnet_deposits: true, expires_ms: Some(W0 + DAY_MS) });
+        assert_eq!(g.verdict(DepositNetwork::Devnet, t0, W0), Err(ListRefusal::Stopped));
+        assert_eq!(at(&g, t0, Duration::ZERO), Ok(()));
+    }
+
+    #[test]
+    fn list_freshness_unreachable_since_a_good_check_counts_for_24_hours() {
+        let t0 = Instant::now();
+        let mut g = gate_with(3, controls(false, Some(W0 + 30 * DAY_MS)), t0);
+        for _ in 0..30 {
+            g.check_failed("error sending request: connection refused".into());
+        }
+        assert_eq!(at(&g, t0, HOUR * 23), Ok(()), "unreachable for 23 hours since the last good check");
+        assert!(matches!(at(&g, t0, HOUR * 24 + Duration::from_secs(1)), Err(ListRefusal::Stale { .. })));
+        // Reachable again: fresh.
+        g.checked_ok(t0 + HOUR * 25, W0 + 25 * 3_600_000);
+        assert_eq!(at(&g, t0, HOUR * 25), Ok(()));
+        // Never checked at all: refused (mainnet), allowed (devnet).
+        let g = DepositGate::new();
+        assert_eq!(at(&g, t0, Duration::ZERO), Err(ListRefusal::NeverChecked));
+        assert_eq!(g.verdict(DepositNetwork::Devnet, t0, W0), Ok(()));
+    }
+
+    /// Feeding real checks: a list that doesn't verify is no check at all; a verified one is held
+    /// with its controls; a 304 re-reads the kept file (another process may have kept a newer list,
+    /// with the stop flag); a revalidation with nothing kept holds no list.
+    #[test]
+    fn list_freshness_a_bad_signature_counts_as_no_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("bootstrap-list.json");
+        let t0 = Instant::now();
+        let signed = |seq: u64, c: DepositControls| bootstrap_list::sign_with_controls(&issued(seq, W0), &c, &key()).unwrap();
+        // Another key's list, and a tampered one: errors, so not checks.
+        let mut g = DepositGate::new();
+        let theirs = bootstrap_list::sign_with_controls(&issued(9, W0), &controls(false, Some(W0 + DAY_MS)), &SigningKey::from_bytes(&[6; 32])).unwrap();
+        let r = offer(&theirs, None, &pinned(), 0, &cache);
+        assert!(r.is_err());
+        note_check(&mut g, &r, &cache, &pinned(), t0, W0);
+        let mut env: serde_json::Value = serde_json::from_str(&signed(9, controls(true, Some(W0 + DAY_MS)))).unwrap();
+        let text = String::from_utf8(base64::Engine::decode(&base64::engine::general_purpose::STANDARD, env["list"].as_str().unwrap()).unwrap()).unwrap();
+        env["list"] = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, text.replace("\"stop_mainnet_deposits\":true", "\"stop_mainnet_deposits\":false")).into();
+        let r = offer(&env.to_string(), None, &pinned(), 0, &cache);
+        assert_eq!(r.as_ref().unwrap_err(), "bad signature");
+        note_check(&mut g, &r, &cache, &pinned(), t0, W0);
+        assert_eq!(at(&g, t0, Duration::ZERO), Err(ListRefusal::NeverChecked), "a bad signature is no list and no check");
+        assert_eq!(g.sequence(), None);
+        // A revalidation (304) with nothing kept: checked, but no list.
+        note_check(&mut g, &Ok(None), &cache, &pinned(), t0, W0);
+        assert_eq!(at(&g, t0, Duration::ZERO), Err(ListRefusal::NoList));
+        // A good list: kept, held with its controls.
+        let r = offer(&signed(2, controls(false, Some(W0 + 30 * DAY_MS))), Some("\"e2\""), &pinned(), 0, &cache);
+        note_check(&mut g, &r, &cache, &pinned(), t0, W0);
+        assert_eq!((g.sequence(), at(&g, t0, Duration::ZERO)), (Some(2), Ok(())));
+        // Another process keeps #3 with the stop flag; this one's next check is a 304.
+        assert!(offer(&signed(3, controls(true, Some(W0 + 30 * DAY_MS))), Some("\"e3\""), &pinned(), 2, &cache).unwrap().is_some());
+        note_check(&mut g, &Ok(None), &cache, &pinned(), t0 + HOUR, W0 + 3_600_000);
+        assert_eq!((g.sequence(), at(&g, t0, HOUR)), (Some(3), Err(ListRefusal::Stopped)));
+        // A list kept from an older release (no expiry) is held, and refuses mainnet deposits.
+        let dir2 = tempfile::tempdir().unwrap();
+        let cache2 = dir2.path().join("bootstrap-list.json");
+        let r = offer(&sign(&issued(4, W0), &key()).unwrap(), None, &pinned(), 0, &cache2);
+        let mut g = DepositGate::new();
+        note_check(&mut g, &r, &cache2, &pinned(), t0, W0);
+        assert_eq!(at(&g, t0, Duration::ZERO), Err(ListRefusal::NoExpiry));
+    }
+
+    /// With no watch set up in this process, mainnet deposits are refused as not watched (nothing is
+    /// fetched); devnet ones are allowed. Every refusal has a code and a plain sentence.
+    #[test]
+    fn list_freshness_a_process_that_doesnt_watch_refuses_mainnet_deposits() {
+        assert!(WATCH.get().is_none(), "no lib test starts a watch");
+        assert_eq!(deposit_check(DepositNetwork::Mainnet), Err(ListRefusal::NotWatched));
+        assert_eq!(deposit_check(DepositNetwork::Devnet), Ok(()));
+        testing::set_verdict_on_this_thread(Some(Err(ListRefusal::Stopped)));
+        assert_eq!(deposit_check(DepositNetwork::Devnet), Err(ListRefusal::Stopped), "the test hook");
+        testing::set_verdict_on_this_thread(None);
+        let all = [
+            ListRefusal::Stopped,
+            ListRefusal::NeverChecked,
+            ListRefusal::Stale { checked_ago: HOUR * 30 },
+            ListRefusal::NoList,
+            ListRefusal::NoExpiry,
+            ListRefusal::Expired { ago: Duration::from_secs(4 * 86_400) },
+            ListRefusal::NotWatched,
+        ];
+        let codes: std::collections::HashSet<&str> = all.iter().map(|r| r.code()).collect();
+        assert_eq!(codes.len(), all.len());
+        assert_eq!(all[5].to_string(), "OpenHydra's signed network list expired 4 days ago");
+        assert_eq!(span(Duration::from_secs(60)), "1 minute");
+        assert_eq!(span(Duration::from_secs(90 * 60)), "90 minutes");
+        assert_eq!(span(HOUR * 30), "30 hours");
+        assert_eq!(span(Duration::from_secs(86_400 * 3)), "3 days");
     }
 
     #[test]

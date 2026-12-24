@@ -16,10 +16,14 @@ openssl genpkey -algorithm ed25519 -out "$W/key.pem" 2>/dev/null
 openssl genpkey -algorithm ed25519 -out "$W/other.pem" 2>/dev/null
 printf 'pub const PINNED_INDEX_KEY: &str = "%s";\n' "$(keypin "$W/key.pem")" > "$W/pin.rs"
 
-sign() { # $1: sequence, $2: key file, $3: out, [$4: region] → a signed list in the published form
+NOW=$(python3 -I -c 'import time; print(int(time.time() * 1000))')
+DAY=86400000
+# The deposit fields nodes read since 23 Dec: issued now, an expiry 30 days on, no stop.
+FRESH="\"issued_ms\":$NOW,\"stop_mainnet_deposits\":false,\"stop_devnet_deposits\":false,\"expires_ms\":$((NOW + 30 * DAY))"
+sign() { # $1: sequence, $2: key file, $3: out, [$4: region], [$5: the issued_ms and deposit fields, JSON] → a signed list in the published form
   local pid=12D3KooWEL5wEL3foSWUk1E1rXHLbveqTahoHKhAsEYhDsLUkyWb
-  printf '{"format":1,"sequence":%s,"issued_ms":1,"bootstraps":[{"peer_id":"%s","addrs":["/ip4/45.79.190.172/tcp/4001/p2p/%s"],"region":"%s","label":""}]}' \
-    "$1" "$pid" "$pid" "${4:-us}" > "$W/body"
+  printf '{"format":1,"sequence":%s,%s,"bootstraps":[{"peer_id":"%s","addrs":["/ip4/45.79.190.172/tcp/4001/p2p/%s"],"region":"%s","label":""}]}' \
+    "$1" "${5:-$FRESH}" "$pid" "$pid" "${4:-us}" > "$W/body"
   printf 'openhydra/bootstrap-list/v1\0' | cat - "$W/body" > "$W/msg"
   openssl pkeyutl -sign -inkey "$2" -rawin -in "$W/msg" -out "$W/sig"
   python3 -I -c 'import base64,json,sys; print(json.dumps({"list": base64.b64encode(open(sys.argv[1],"rb").read()).decode(), "signature": open(sys.argv[2],"rb").read().hex(), "key": sys.argv[3]}, indent=2))' \
@@ -29,6 +33,15 @@ sign 2 "$W/key.pem" "$W/two.json"
 sign 3 "$W/key.pem" "$W/three.json"
 sign 3 "$W/key.pem" "$W/three-eu.json" eu
 sign 9 "$W/other.pem" "$W/theirs.json"
+# The deposit fields.
+sign 4 "$W/key.pem" "$W/stopped.json" us "\"issued_ms\":$NOW,\"stop_mainnet_deposits\":true,\"expires_ms\":$((NOW + 30 * DAY))"
+sign 4 "$W/key.pem" "$W/no-expiry.json" us "\"issued_ms\":$NOW"
+sign 4 "$W/key.pem" "$W/expired.json" us "\"issued_ms\":$((NOW - 31 * DAY)),\"expires_ms\":$((NOW - DAY))"
+sign 4 "$W/key.pem" "$W/too-long.json" us "\"issued_ms\":$NOW,\"expires_ms\":$((NOW + 30 * DAY + 1))"
+sign 4 "$W/key.pem" "$W/backwards.json" us "\"issued_ms\":$NOW,\"expires_ms\":$NOW"
+sign 4 "$W/key.pem" "$W/future.json" us "\"issued_ms\":$((NOW + 2 * 3600000)),\"expires_ms\":$((NOW + 3 * DAY))"
+sign 4 "$W/key.pem" "$W/flag-word.json" us "\"issued_ms\":$NOW,\"stop_mainnet_deposits\":\"yes\",\"expires_ms\":$((NOW + DAY))"
+sign 4 "$W/key.pem" "$W/short.json" us "\"issued_ms\":$NOW,\"expires_ms\":$((NOW + 3 * DAY))"
 # One changed byte in the signed list (its region), the signature kept.
 python3 -I -c 'import base64,json,sys; e=json.load(open(sys.argv[1])); b=base64.b64decode(e["list"]).replace(b"\"us\"", b"\"eu\""); e["list"]=base64.b64encode(b).decode(); print(json.dumps(e))' \
   "$W/three.json" > "$W/tampered.json"
@@ -57,5 +70,16 @@ FIRST_PUBLISH=1 expect pass publish "nothing published, first publish" "$W/three
 FIRST_PUBLISH=1 expect fail "" "first publish of a tampered list"  "$W/tampered.json" "$LIST_SRC" "$W/pin.rs" none
 expect fail ""        "a published path that doesn't exist"        "$W/three.json" "$LIST_SRC" "$W/pin.rs" "$W/missing.json"
 expect fail ""        "no published argument at all"               "$W/three.json" "$LIST_SRC" "$W/pin.rs"
+expect pass publish   "the stop flag set (published as is)"        "$W/stopped.json" "$LIST_SRC" "$W/pin.rs" "$W/three.json"
+expect pass publish   "an expiry 3 days out (a warning only)"      "$W/short.json" "$LIST_SRC" "$W/pin.rs" "$W/three.json"
+expect fail ""        "a list with no expiry"                      "$W/no-expiry.json" "$LIST_SRC" "$W/pin.rs" "$W/three.json"
+expect fail ""        "a list already expired"                     "$W/expired.json" "$LIST_SRC" "$W/pin.rs" "$W/three.json"
+expect fail ""        "an expiry more than 30 days after issue"    "$W/too-long.json" "$LIST_SRC" "$W/pin.rs" "$W/three.json"
+expect fail ""        "an expiry not after issue"                  "$W/backwards.json" "$LIST_SRC" "$W/pin.rs" "$W/three.json"
+expect fail ""        "issued in the future"                       "$W/future.json" "$LIST_SRC" "$W/pin.rs" "$W/three.json"
+expect fail ""        "a stop flag that isn't true or false"       "$W/flag-word.json" "$LIST_SRC" "$W/pin.rs" "$W/three.json"
+out=$("$CHECK" "$W/stopped.json" "$LIST_SRC" "$W/pin.rs" "$W/three.json" 2>&1)
+if printf '%s' "$out" | grep -q "new mainnet deposits STOPPED, new devnet deposits allowed"; then echo "ok   - the log says the deposits are stopped"
+else echo "FAIL - the log doesn't say the deposits are stopped:"; printf '       %s\n' "$out"; fails=$((fails + 1)); fi
 if [ $fails -ne 0 ]; then echo "$fails failed"; exit 1; fi
 echo "all passed"

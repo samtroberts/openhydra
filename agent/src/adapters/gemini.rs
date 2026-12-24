@@ -178,10 +178,14 @@ impl<H: HttpClient> EngineAdapter for GeminiAdapter<H> {
         let mut chunk_tokens = 0u64;
         let (mut prompt, mut output, mut done) = (0u64, 0u64, false);
         let mut hit_token_limit = false;
+        // Past the answer's output limit, read on to the end of the message (its usage), sending
+        // nothing (fix round 10, P5-1).
+        let mut past = crate::adapter::PastLimit::default();
         for line in lines {
             // The caller asked to stop (out of budget, or the consumer left): drop the stream, which
-            // makes the engine stop generating, and return what was sent.
-            if request.stop.is_set() {
+            // makes the engine stop generating, and return what was sent. At the answer's limit (the
+            // one the API was asked for), only once the end is overdue.
+            if past.stop_reading(&request.stop) {
                 break;
             }
             let line = line?;
@@ -197,7 +201,7 @@ impl<H: HttpClient> EngineAdapter for GeminiAdapter<H> {
                 if let Some(content) = &cand.content {
                     for part in &content.parts {
                         if let Some(text) = &part.text {
-                            if !text.is_empty() {
+                            if !text.is_empty() && past.may_send(&request.stop) {
                                 on_delta(text);
                                 chunk_tokens += 1;
                             }
@@ -293,6 +297,31 @@ mod tests {
         };
         assert!(serve("MAX_TOKENS").hit_token_limit);
         assert!(!serve("STOP").hit_token_limit);
+    }
+
+    /// Fix round 10 (P5-1): at the answer's output limit the adapter reads on to the last chunk (its
+    /// `usageMetadata`), sending nothing more.
+    #[test]
+    fn at_its_limit_the_last_chunks_usage_is_read_and_nothing_more_is_sent() {
+        let lines: Vec<String> = [
+            r#"data: {"candidates":[{"content":{"parts":[{"text":"a"}],"role":"model"}}]}"#,
+            r#"data: {"candidates":[{"content":{"parts":[{"text":"b"}],"role":"model"}}]}"#,
+            r#"data: {"candidates":[{"content":{"parts":[{"text":""}],"role":"model"},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":2}}"#,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let req = req(vec![msg("user", "hi")]);
+        let stop = req.stop.clone();
+        let mut out = String::new();
+        let o = GeminiAdapter::new(DEFAULT_GEMINI_URL, "k", MockHttp { stream_lines: lines, ..Default::default() })
+            .serve_stream(&req, &mut |d| {
+                out.push_str(d);
+                stop.set_at_limit();
+            })
+            .unwrap();
+        assert_eq!(out, "a");
+        assert_eq!((o.engine.prompt_eval_count, o.done, o.hit_token_limit), (50, true, true));
     }
 
     #[test]

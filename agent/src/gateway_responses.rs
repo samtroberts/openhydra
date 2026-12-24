@@ -485,6 +485,8 @@ async fn responses_worker(
         match ev {
             // `auto`'s next choice, when its first failed before answering (always before text).
             GatewayEvent::Rerouted(m) => model = m,
+            // A paid answer's receipt number (fix round 12): the Responses stream has no place for it.
+            GatewayEvent::PaidAnswer(_) => {}
             GatewayEvent::Delta(t) => {
                 // The same bound as the other surfaces' buffered replies (round 8 G8-3): the whole
                 // text is kept here for the closing events, streamed or not.

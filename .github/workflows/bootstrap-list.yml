@@ -8,6 +8,14 @@ name: Bootstrap list
 # (.github/scripts/check-bootstrap-list.sh, against the object in the bucket, read with the R2
 # credentials), so a bad or stale file is never put in place. Same R2 secrets and S3 endpoint as the
 # seed-list workflow.
+#
+# The same signed list holds the payment-channel stop switch and the signature's expiry (23 Dec 2026):
+# the check also refuses a list with no expiry, one already expired or valid for more than 30 days, or
+# a stop flag that isn't true or false, and prints whether new deposits are allowed or stopped. To stop
+# new mainnet deposits: `registry bootstraps sign --mainnet-deposits stop`, commit the file, push to
+# main; nodes see it within about an hour (their 36–54 minute checks, plus up to 5 minutes of CDN
+# cache). Re-sign at least every 30 days (the watch workflow warns 7 days before), or new mainnet
+# deposits stop everywhere.
 
 on:
   push:
@@ -63,7 +71,7 @@ jobs:
             echo "$out" >&2
             exit 1
           fi
-      - name: Check the signature, and that the sequence is above the published one
+      - name: Check the signature, the deposit fields, and that the sequence is above the published one
         id: check
         env:
           PUBLISHED: ${{ steps.published.outputs.path }}

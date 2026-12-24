@@ -22,11 +22,49 @@ pub const MEMO_PROGRAM: &str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 pub const TREASURY_OWNER_MAINNET: &str = "Cs2zdfUNonRdRGsiZUQQLdTxzxVvJZmgiX2mpLYKuEqP";
 pub const TREASURY_OWNER_DEVNET: &str = "4zTeC5mVqWLruDexgU2mV66p9t5vCA9JyiZqdGDUspap";
 
-/// The most a sponsored transaction may ask for (the specification's absolute maxima).
+/// The most a sponsored transaction may ask for (the specification's absolute maxima). This
+/// seller takes far less: [`SPONSORED_MAX_COMPUTE_UNITS`] and [`PRIORITY_FEE_CEILING_MICRO_LAMPORTS`].
 pub const MAX_COMPUTE_UNITS: u32 = 400_000;
 pub const MAX_MICRO_LAMPORTS_PER_UNIT: u64 = 5_000_000;
-/// What this code asks for when it builds an open: measured use is far below.
-pub const OPEN_COMPUTE_UNITS: u32 = 120_000;
+/// What this code's own buyer asks for its open and top-up: the seller's sponsored cap. An open uses
+/// 70,136 units plus 1,500 for each failed address-derivation try (the channel's, twice its
+/// escrow's, the payer's token account's; rig run 5, 24 Dec), and each try fails about half the
+/// time, so no fixed limit below the maximum always fits: at 120,000 about one open in 52,000 ran
+/// out, at 200,000 about one in 5 × 10¹². No price is set, so the limit costs the seller nothing
+/// (it pays the two signatures); one that still runs out is asked again with a new salt
+/// ([`crate::consumer::ConsumerNode::open_channel`]).
+pub const OPEN_COMPUTE_UNITS: u32 = SPONSORED_MAX_COMPUTE_UNITS;
+/// The most compute a buyer-written open or top-up may ask of the seller who pays for it (B5): the
+/// x402 reference buyer's default (200,000). Opens measured 69,762–106,136 units on the rig (24 Dec)
+/// and top-ups 18,042–25,542; this code's own buyer asks this much ([`OPEN_COMPUTE_UNITS`]).
+pub const SPONSORED_MAX_COMPUTE_UNITS: u32 = 200_000;
+/// L7 (fix round 3): the most compute a transaction this code builds and pays for itself may use
+/// (a seller's claim, seal, pay-out or reclaim; a buyer's leave and its finish). Measured on the rig
+/// (24 Dec): the largest a seller sends is 58,591 units (a cooperative close: seal, pay-out and
+/// refund), a buyer's finish 48,539; this is about twice that. Its dry run asks this much, its
+/// limit is never set above it, and one that would need more isn't sent.
+pub const OWN_MAX_COMPUTE_UNITS: u32 = 120_000;
+/// The ceiling on the priority fee, in micro-lamports a compute unit: the most a seller pays on a
+/// buyer-written transaction (B5), and the most this code offers on its own (G2,
+/// [`super::rpc::Rpc::submit`]). 100,000 µlamports (0.1 lamport) a unit: at most 20,000 lamports
+/// (0.00002 SOL) on a sponsored transaction at [`SPONSORED_MAX_COMPUTE_UNITS`], against 2,000,000
+/// at the specification's maxima. A provider sets its own with `--channel-max-priority-fee`.
+pub const PRIORITY_FEE_CEILING_MICRO_LAMPORTS: u64 = 100_000;
+
+/// What a seller lets a buyer-written transaction it pays for ask (B5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sponsoring {
+    /// The most compute units a `SetComputeUnitLimit` may ask.
+    pub max_compute_units: u32,
+    /// The most micro-lamports a compute unit a `SetComputeUnitPrice` may offer.
+    pub max_micro_lamports: u64,
+}
+
+impl Default for Sponsoring {
+    fn default() -> Sponsoring {
+        Sponsoring { max_compute_units: SPONSORED_MAX_COMPUTE_UNITS, max_micro_lamports: PRIORITY_FEE_CEILING_MICRO_LAMPORTS }
+    }
+}
 
 const IX_OPEN: u8 = 1;
 const IX_SETTLE: u8 = 2;
@@ -204,7 +242,12 @@ pub fn distribute(seeds: &ChannelSeeds, pay_to: &Address, token_program: &Addres
     }
 }
 
-/// The buyer takes back what is unspent from a sealed channel.
+/// The buyer takes back what is unspent from a sealed channel (`withdraw_payer`, instruction 8:
+/// payer signs; channel, escrow and the payer's token account writable; mint and token program).
+/// Only the payer may send it, once; the refund goes to its own token account, which must exist
+/// and be usable (make it first with [`create_token_account`]). Unlike a sealed [`distribute`], it
+/// never sends the refund to the treasury (Cantina 3.1.4). The channel stays sealed until a
+/// `distribute`, which then pays out and closes without a refund leg.
 pub fn withdraw_payer(seeds: &ChannelSeeds, token_program: &Address) -> Instruction {
     let channel = svm::channel_id(seeds);
     Instruction {
@@ -227,7 +270,9 @@ pub fn reclaim(channel: &Address, rent_payer: &Address) -> Instruction {
 }
 
 /// Make `owner`'s associated token account for `mint`, paid by `funder`, or do nothing when it
-/// exists (the associated-token program's `CreateIdempotent`).
+/// exists (the associated-token program's `CreateIdempotent`, instruction 1: funder, account,
+/// owner, mint, system program, token program). Safe to put before a [`withdraw_payer`] whose
+/// buyer closed its account (G6); the funder pays its rent ([`super::rpc::Rpc::token_account_rent`]).
 pub fn create_token_account(funder: &Address, owner: &Address, mint: &Address, token_program: &Address) -> Instruction {
     Instruction {
         program: a(svm::ASSOCIATED_TOKEN_PROGRAM),
@@ -273,7 +318,12 @@ pub enum Setup {
 /// random nonce of at least 16 bytes in hex), and for an open the memo that binds the channel to
 /// the seller's receiver authorizer. The seller's fee payer pays; the buyer signs as payer.
 pub fn setup_message(terms: &Terms, config: &Config, setup: Setup, reference: &str, recent_blockhash: [u8; 32]) -> Result<Message, String> {
-    let mut ixs = vec![compute_unit_limit(OPEN_COMPUTE_UNITS)];
+    setup_message_with(terms, config, setup, reference, recent_blockhash, OPEN_COMPUTE_UNITS)
+}
+
+/// [`setup_message`] with a compute limit of `units` (a test's, to have an open run out).
+pub(crate) fn setup_message_with(terms: &Terms, config: &Config, setup: Setup, reference: &str, recent_blockhash: [u8; 32], units: u32) -> Result<Message, String> {
+    let mut ixs = vec![compute_unit_limit(units)];
     match setup {
         Setup::Open { deposit } => {
             ixs.push(open(&config.seeds, &terms.pay_to, deposit, terms.withdraw_delay, &terms.token_program));
@@ -313,6 +363,15 @@ pub struct CheckedSetup {
 /// `expected_memo` is the seller's `extra.memo` when it gave one. `current_slot` bounds how old
 /// an open's slot may be.
 pub fn check_setup(transaction_base64: &str, terms: &Terms, config: &Config, amount: u64, expected_memo: Option<&str>, current_slot: u64) -> Result<CheckedSetup, Refusal> {
+    check_setup_with(transaction_base64, terms, config, amount, expected_memo, current_slot, &Sponsoring::default())
+}
+
+/// [`check_setup`], with the seller's own compute and priority-fee limits (B5): a limit above
+/// `sponsoring.max_compute_units`, a price above `sponsoring.max_micro_lamports`, or a price with no
+/// limit (the runtime would then charge it on 200,000 units an instruction) is refused.
+pub fn check_setup_with(transaction_base64: &str, terms: &Terms, config: &Config, amount: u64, expected_memo: Option<&str>, current_slot: u64, sponsoring: &Sponsoring) -> Result<CheckedSetup, Refusal> {
+    let max_units = sponsoring.max_compute_units.min(MAX_COMPUTE_UNITS);
+    let max_price = sponsoring.max_micro_lamports.min(MAX_MICRO_LAMPORTS_PER_UNIT);
     let tx = Transaction::from_base64(transaction_base64).map_err(refuse)?;
     let m = &tx.message;
     if m.version != Version::V0 {
@@ -349,14 +408,17 @@ pub fn check_setup(transaction_base64: &str, terms: &Terms, config: &Config, amo
         match (ix.data.first(), ix.data.len()) {
             (Some(2), 5) if !seen_limit && !seen_price => {
                 seen_limit = true;
-                if u32::from_le_bytes(ix.data[1..5].try_into().expect("4 bytes")) > MAX_COMPUTE_UNITS {
-                    return Err(refuse("the transaction asks for more compute than is allowed"));
+                if u32::from_le_bytes(ix.data[1..5].try_into().expect("4 bytes")) > max_units {
+                    return Err(refuse(format!("the transaction asks for more compute than this seller pays for ({max_units} units at most)")));
                 }
             }
             (Some(3), 9) if !seen_price => {
                 seen_price = true;
-                if u64::from_le_bytes(ix.data[1..9].try_into().expect("8 bytes")) > MAX_MICRO_LAMPORTS_PER_UNIT {
-                    return Err(refuse("the transaction's priority fee is above what is allowed"));
+                if !seen_limit {
+                    return Err(refuse("a priority fee needs a compute limit before it"));
+                }
+                if u64::from_le_bytes(ix.data[1..9].try_into().expect("8 bytes")) > max_price {
+                    return Err(refuse(format!("the transaction's priority fee is above what this seller pays ({max_price} micro-lamports a unit at most)")));
                 }
             }
             _ => return Err(refuse("the compute-budget prefix isn't one limit and then one price at most")),
@@ -728,5 +790,86 @@ mod tests {
         let mut names_sponsor = top;
         names_sponsor.accounts.push(AccountMeta::readonly(terms.fee_payer));
         assert!(check_setup(&custom(&terms, &[names_sponsor, memo(NONCE)]), &terms, &c, 100_000, None, SLOT).is_err());
+    }
+
+    /// B5: the seller pays the fee of a buyer-written open or top-up, so it caps what the buyer may
+    /// make it pay: a compute limit and a priority fee within its own ceilings, and no price
+    /// without a limit. At the ceilings the most it pays in priority is 20,000 lamports.
+    #[test]
+    fn a_buyer_written_setup_may_not_ask_more_fee_than_the_seller_allows() {
+        let (terms, c) = setup();
+        let top = || top_up(&c.seeds, 1_000_000, &terms.token_program);
+        let check = |ixs: &[Instruction], sponsoring: &Sponsoring| check_setup_with(&custom(&terms, ixs), &terms, &c, 1_000_000, None, SLOT, sponsoring);
+        let ours = Sponsoring::default();
+        assert_eq!((ours.max_compute_units, ours.max_micro_lamports), (200_000, 100_000));
+        assert!(check(&[compute_unit_limit(200_000), compute_unit_price(100_000), top(), memo(NONCE)], &ours).is_ok(), "at the ceilings");
+        assert!(check(&[compute_unit_limit(200_000), top(), memo(NONCE)], &ours).is_ok(), "a limit and no price");
+        assert!(check(&[top(), memo(NONCE)], &ours).is_ok(), "neither");
+        for (what, ixs) in [
+            ("a limit over the seller's", vec![compute_unit_limit(200_001), top(), memo(NONCE)]),
+            ("a price over the ceiling", vec![compute_unit_limit(18_000), compute_unit_price(100_001), top(), memo(NONCE)]),
+            ("a price with no limit", vec![compute_unit_price(1), top(), memo(NONCE)]),
+            ("the specification's maxima", vec![compute_unit_limit(MAX_COMPUTE_UNITS), compute_unit_price(MAX_MICRO_LAMPORTS_PER_UNIT), top(), memo(NONCE)]),
+        ] {
+            let err = check(&ixs, &ours).expect_err(what);
+            assert_eq!(err.code, code::SETUP_TRANSACTION, "{what}");
+        }
+        assert!(check(&[compute_unit_limit(18_000), compute_unit_price(100_001), top(), memo(NONCE)], &ours).unwrap_err().detail.contains("100000 micro-lamports"));
+        // A seller with a lower ceiling (its flag), and one that asks a higher one than the
+        // specification allows: the specification still wins.
+        let tight = Sponsoring { max_compute_units: 50_000, max_micro_lamports: 10 };
+        assert!(check(&[compute_unit_limit(50_000), compute_unit_price(10), top(), memo(NONCE)], &tight).is_ok());
+        assert!(check(&[compute_unit_limit(50_001), top(), memo(NONCE)], &tight).is_err());
+        assert!(check(&[compute_unit_limit(50_000), compute_unit_price(11), top(), memo(NONCE)], &tight).is_err());
+        let loose = Sponsoring { max_compute_units: u32::MAX, max_micro_lamports: u64::MAX };
+        assert!(check(&[compute_unit_limit(MAX_COMPUTE_UNITS + 1), top(), memo(NONCE)], &loose).is_err());
+        // The most a sponsored transaction can cost the seller in priority at our ceilings.
+        assert_eq!(super::super::rpc::fee_allowance(1, SPONSORED_MAX_COMPUTE_UNITS, PRIORITY_FEE_CEILING_MICRO_LAMPORTS) - super::super::rpc::LAMPORTS_PER_SIGNATURE, 20_000);
+        // This code's own buyer stays inside them.
+        let own = signed(setup_message(&terms, &c, Setup::TopUp { amount: 1_000_000 }, NONCE, [7; 32]).unwrap());
+        assert!(check_setup_with(&own, &terms, &c, 1_000_000, None, SLOT, &ours).is_ok());
+    }
+
+    /// Phase 4, final run (rig run 5, §5.1): an open costs 70,136 units plus 1,500 for each failed
+    /// address-derivation try (the channel's, twice its escrow's, the payer's token account's), so
+    /// at 120,000 about one open in 52,000 ran out. This code's own buyer asks the seller's
+    /// sponsored cap on its open and top-up: every seller of this code takes it (v0.4.0's took up to
+    /// the specification's 400,000), and it costs the seller nothing more, as no price is set.
+    #[test]
+    fn the_buyers_own_open_and_top_up_ask_the_sellers_sponsored_cap() {
+        let (terms, c) = setup();
+        let ours = Sponsoring::default();
+        for (what, setup, amount) in [("open", Setup::Open { deposit: 100_000 }, 100_000), ("top-up", Setup::TopUp { amount: 50_000 }, 50_000)] {
+            let m = setup_message(&terms, &c, setup, NONCE, [7; 32]).unwrap();
+            let budget: Vec<Instruction> = (0..m.instructions.len()).map(|i| m.instruction(i)).filter(|ix| ix.program == a(COMPUTE_BUDGET_PROGRAM)).collect();
+            assert_eq!(budget.len(), 1, "{what}: a limit and no price, so the seller pays the two signatures only");
+            assert_eq!(budget[0].data[0], 2, "{what}: SetComputeUnitLimit");
+            let limit = u32::from_le_bytes(budget[0].data[1..5].try_into().unwrap());
+            assert_eq!(limit, SPONSORED_MAX_COMPUTE_UNITS, "{what}");
+            // 86 failed tries still fit (an open past it: about 1 in 5 × 10¹² at ½ a try).
+            assert!(70_136 + 1_500 * 86 <= limit, "{what}");
+            assert!(check_setup_with(&signed(m), &terms, &c, amount, None, SLOT, &ours).is_ok(), "{what}: within the seller's own check");
+        }
+        // Were a price set, the seller's fee ceiling still holds at this limit: 20,000 lamports.
+        assert_eq!(super::super::rpc::fee_allowance(1, OPEN_COMPUTE_UNITS, PRIORITY_FEE_CEILING_MICRO_LAMPORTS) - super::super::rpc::LAMPORTS_PER_SIGNATURE, 20_000);
+    }
+
+    /// The two instructions the buyer's own exit (G6) needs, against the program's layouts
+    /// (`withdraw_payer.rs`: payer, channel, channel token account, payer token account, mint,
+    /// token program; the associated-token program's `CreateIdempotent` = 1).
+    #[test]
+    fn the_buyers_exit_instructions_are_the_programs_layouts() {
+        let (terms, c) = setup();
+        let token = terms.token_program;
+        let ata = |o: &Address| svm::associated_token_account(o, &c.seeds.mint, &token);
+        let w = withdraw_payer(&c.seeds, &token);
+        assert_eq!((w.program, w.data.clone()), (a(PROGRAM_ID), vec![8]));
+        assert_eq!(w.accounts.iter().map(|m| (m.key, m.signer, m.writable)).collect::<Vec<_>>(), vec![(c.seeds.payer, true, false), (c.id, false, true), (ata(&c.id), false, true), (ata(&c.seeds.payer), false, true), (c.seeds.mint, false, false), (token, false, false)]);
+        let make = create_token_account(&c.seeds.payer, &c.seeds.payer, &c.seeds.mint, &token);
+        assert_eq!((make.program, make.data.clone()), (a(svm::ASSOCIATED_TOKEN_PROGRAM), vec![1]), "CreateIdempotent, not Create (0)");
+        assert_eq!(make.accounts[1].key, ata(&c.seeds.payer));
+        // Both fit one transaction with seal, paid by the buyer.
+        let m = Message::compile(&c.seeds.payer, &[compute_unit_limit(80_000), compute_unit_price(PRIORITY_FEE_CEILING_MICRO_LAMPORTS), seal(&c.id), make, w], [7; 32]).unwrap();
+        assert!(Transaction::unsigned(m).serialize().len() <= super::super::tx::MAX_TRANSACTION_BYTES);
     }
 }

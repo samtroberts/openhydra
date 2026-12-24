@@ -301,9 +301,104 @@ fn absorb_close_reply(tally: &mut crate::serve::StreamTally, framed: &[u8], max_
 
 /// The text fragments and tool calls a close brought back ([`absorb_close_reply`]).
 #[derive(Debug, Default)]
-struct CloseTail {
+pub(crate) struct CloseTail {
     texts: Vec<String>,
     tool_calls: Vec<crate::adapter::ToolCall>,
+}
+
+/// Fix round 12 (P7-1): the waits before each time a close is sent again while its provider says the
+/// stream isn't over yet (its reply's `done` false: a priced answer stopped before its `Done`, whose
+/// engine is still stopping or counting the prompt). 7.5 s in all: the provider's engine has at most
+/// [`crate::adapter::PROMPT_RECOUNT_TIMEOUT`] (4 s) to count, after the line it was reading when
+/// stopped, and that close's reply then tells the count. Past them, what was received is paid for
+/// with the prompt at its bound, as before; the provider, never asked again, bills the same.
+const CLOSE_COUNT_WAITS: [Duration; 9] = [
+    Duration::from_millis(200),
+    Duration::from_millis(300),
+    Duration::from_millis(500),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+    Duration::from_millis(1000),
+    Duration::from_millis(1000),
+    Duration::from_millis(1500),
+    Duration::from_millis(1500),
+];
+
+/// Close the stream under `nonce` at `offset` (S8) through `transport` (one [`STREAM_CLOSE`]
+/// round trip each), adding what its replies bring back to `tally`
+/// ([`absorb_close_reply`]); retried over [`CLOSE_RETRY_WAITS`] while the provider can't be reached
+/// or is throttled. Fix round 12 (P7-1): a provider that says the stream isn't over (`done` false:
+/// its engine is still stopping, or counting the prompt of a priced answer stopped before its
+/// `Done`) is asked again from where its reply left off, over [`CLOSE_COUNT_WAITS`]; the reply that
+/// carries the count does so as a `Done` frame, which `tally` takes the prompt's count from. A
+/// provider that predates this says `done` on every close, so it is asked once, as before. What the
+/// replies brought back, for the tokenizer check.
+///
+/// [`STREAM_CLOSE`]: crate::provider::STREAM_CLOSE
+pub(crate) fn close_stream_via(
+    transport: &mut dyn FnMut(&[u8]) -> Result<Vec<u8>, String>,
+    sleep: &mut dyn FnMut(Duration),
+    nonce: [u8; 16],
+    offset: u32,
+    tally: &mut crate::serve::StreamTally,
+    max_tokens: Option<u32>,
+) -> CloseTail {
+    let close = |offset: u32| {
+        let mut f = vec![crate::provider::STREAM_CLOSE];
+        f.extend_from_slice(&nonce);
+        f.extend_from_slice(&offset.to_be_bytes());
+        f
+    };
+    let mut tail = CloseTail::default();
+    let mut offset = offset;
+    let take = |tally: &mut crate::serve::StreamTally, tail: &mut CloseTail, framed: &[u8]| {
+        let more = absorb_close_reply(tally, framed, max_tokens);
+        tail.texts.extend(more.texts);
+        tail.tool_calls.extend(more.tool_calls);
+    };
+    // Whether a close was answered, and whether that answer said the stream is over.
+    let mut answered = None;
+    for wait in CLOSE_RETRY_WAITS {
+        sleep(wait);
+        match transport(&close(offset)).map(|r| FetchChunksResponse::decode(&r)) {
+            Ok(Ok(FetchChunksResponse::Chunks { framed, next_offset, done })) => {
+                take(tally, &mut tail, &framed);
+                offset = offset.max(next_offset);
+                answered = Some(done);
+                break;
+            }
+            // Throttled: try again shortly.
+            Ok(Ok(FetchChunksResponse::Overloaded)) => continue,
+            // Gone (settled, expired), not ours, or a provider without the close: pay for what we
+            // have.
+            Ok(_) => return tail,
+            // Unreachable: retry, in case the connection comes back.
+            Err(e) => tracing::debug!(error = %e, "couldn't close the stream yet"),
+        }
+    }
+    // Never answered (unreachable throughout), or over: nothing more to ask.
+    if answered != Some(false) {
+        return tail;
+    }
+    // Closed, and not over: its count may still come.
+    for wait in CLOSE_COUNT_WAITS {
+        if tally.input_tokens().is_some() {
+            break;
+        }
+        sleep(wait);
+        match transport(&close(offset)).map(|r| FetchChunksResponse::decode(&r)) {
+            Ok(Ok(FetchChunksResponse::Chunks { framed, next_offset, done })) => {
+                take(tally, &mut tail, &framed);
+                offset = offset.max(next_offset);
+                if done {
+                    break;
+                }
+            }
+            Ok(Ok(FetchChunksResponse::Overloaded)) | Err(_) => continue,
+            Ok(_) => break,
+        }
+    }
+    tail
 }
 /// The most delivered text (in [`crate::serve::DeliveredText`] units, about bytes) one attempt
 /// reads before failing (round 8 G8-3): a flat bound on what a provider can make the gateway hold.
@@ -775,6 +870,34 @@ thread_local! {
     /// The providers (libp2p ids) the request this thread serves asked not to use
     /// ([`ConsumerNode::complete_avoiding`]). Empty otherwise.
     static AVOID: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(Default::default());
+    /// Fix round 12 (P7-1): the receipt number of the priced answer the request this thread serves is
+    /// being answered with, once its first text has come ([`paid_answer_now`]). None otherwise.
+    static PAID_ANSWER: std::cell::Cell<Option<[u8; 16]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Fix round 12 (P7-1, devnet run 24 Dec, part 7): the receipt number of the answer paid from a
+/// payment channel that the request this thread serves ([`ConsumerNode::complete_avoiding`]) is
+/// being answered with, from its first text on; None before, and for an answer that isn't paid from
+/// a channel. The gateway says it ahead of the text, so an app that stops the answer part-way (and
+/// so never reads its last chunk, with its charge) can still show what it was charged, from the
+/// receipt. Asked on the thread that serves the request, between its pieces of text.
+pub fn paid_answer_now() -> Option<[u8; 16]> {
+    PAID_ANSWER.with(|p| p.get())
+}
+
+/// Clears [`PAID_ANSWER`] for this thread's request, and puts back what was there when dropped.
+struct PaidAnswerScope(Option<[u8; 16]>);
+
+impl PaidAnswerScope {
+    fn start() -> Self {
+        Self(PAID_ANSWER.with(|p| p.replace(None)))
+    }
+}
+
+impl Drop for PaidAnswerScope {
+    fn drop(&mut self) {
+        PAID_ANSWER.with(|p| p.set(self.0));
+    }
 }
 
 /// What the app is told about an answer's receipt once the provider answered it: its state, why it
@@ -1262,6 +1385,14 @@ fn holder_card_unavailable(model: &str, reason: &str, err: &AdapterError, provid
         c.message = format!("{model}: {what}. A card that works as a key is used only with its own peer, so nothing else was tried.");
     }
     e
+}
+
+/// Whether a card's serve error goes to the client as it is rather than as the card's provider
+/// failing: anything after output was delivered, a cancel, and (P3-2, devnet run 24 Dec) a payment
+/// refusal, this node's own B6 one or the provider's, which is told with its words (402) so the app
+/// can say "accept the new price" or "open a payment channel".
+fn card_error_passed_on(e: &AdapterError, delivered: bool, cancelled: bool) -> bool {
+    delivered || cancelled || matches!(e, AdapterError::Cancelled(_)) || crate::serve::is_payment_refusal(e)
 }
 
 /// The error for a private card's model on a keyed private network ([`pooled_in_private_network`]),
@@ -2247,6 +2378,15 @@ fn provider_error(msg: String, at_admission: bool) -> AdapterError {
     }
 }
 
+/// Whether a payment refusal puts its provider last for [`PAYMENT_REFUSAL_TTL_MS`]: every one but
+/// a channel seller's unpaid limit (N4, review 24 Dec), which this node clears by paying for its
+/// answers (its receipts are on their way, and its newest voucher is sent again), and a changed
+/// price (fix round 3), which it clears by asking the provider's prices again; the provider is then
+/// asked again as usual.
+fn puts_provider_last(e: &AdapterError) -> bool {
+    crate::serve::is_payment_refusal(e) && !crate::serve::is_unpaid_limit_refusal(e) && !crate::serve::is_price_changed_refusal(e)
+}
+
 /// The text of a provider's shed reply to a request its full serve pool couldn't take.
 const SHED_REPLY: &str = crate::serve::BUSY_REPLY;
 
@@ -2705,10 +2845,27 @@ pub struct ConsumerNode {
     /// given, by a voucher in its receipt. None: answers are settled in credit only.
     payment_channels: Option<Mutex<crate::paychan::buyer::Buyer<crate::http::ReqwestClient>>>,
     /// The input tokens each answer's engine counted (from its `Done` frame), by serve nonce, until
-    /// the answer is settled: a paid receipt charges for them. With when it was noted.
-    serve_inputs: Mutex<HashMap<[u8; 16], (u64, u64)>>,
+    /// the answer is settled: a paid receipt charges for them. With the most this gateway would
+    /// sign for the request's prompt ([`input_token_ceiling`], B6) and when it was noted.
+    serve_inputs: Mutex<HashMap<[u8; 16], NotedInput>>,
+    /// When each provider was last sent this node's newest voucher on its own (fix round 3).
+    vouchers_resent: Mutex<HashMap<String, u64>>,
+    /// How long a deposit's answer is waited for ([`DEPOSIT_REPLY_WAIT`]; a test shortens it).
+    deposit_reply_wait_ms: std::sync::atomic::AtomicU64,
+    /// Tests only: serve requests sent to providers, and those a provider refused over payment (U10).
+    #[cfg(test)]
+    serve_attempts: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    payment_refused_attempts: std::sync::atomic::AtomicUsize,
+    /// Tests only (fix round 9, P4-3): what a provider answers a price request with, by provider,
+    /// instead of asking it over the network.
+    #[cfg(test)]
+    price_answers: Mutex<HashMap<String, Vec<u8>>>,
     /// One paid settlement at a time per provider: each voucher builds on the one before.
     paid_turns: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Fix round 4: answers' payments on their way, by provider (libp2p id), and their end told: a
+    /// priced request to that provider waits for them a little ([`ConsumerNode::wait_for_payments`]).
+    payments_pending: (Mutex<HashMap<String, usize>>, std::sync::Condvar),
     /// Per private card model: when its swarm's provider last refused us (a revoked membership, say)
     /// or couldn't be reached, and for how long `auto` leaves it out ([`CARD_REFUSED_SKIP_MS`],
     /// [`CARD_OFFLINE_SKIP_MS`]). Review 11 Nov: a revoked member's `auto` tried the refused card
@@ -2929,6 +3086,240 @@ fn failed_pass_outcome(err: AdapterError, all_not_reachable_yet: bool, all_shed:
 fn failure_costs_reputation(self_serve: bool, refused: bool, cancelled: bool, shed: bool, unreachable: bool, missed_again: bool) -> bool {
     let excused = shed || (unreachable && !missed_again);
     !self_serve && !refused && !cancelled && !excused
+}
+
+// ── B6: the input tokens a buyer signs for ──
+//
+// A paid answer is charged for the provider's engine count of the prompt's tokens (`prompt_eval_count`),
+// which the buyer can't recount exactly: each engine (Ollama, llama.cpp, vLLM, MLX, …) renders the
+// messages through its own chat template and tokenizer. So the count is bounded, not matched, by
+// what the request itself could have taken, and a count over the bound is refused (nothing signed):
+//
+// * **The text: one token per UTF-8 byte at most.** Every tokenizer these engines run is byte-level
+//   BPE (GPT-2 style: Llama 3, Qwen, Mistral Tekken, GPT-OSS) or SentencePiece with byte fallback
+//   (Llama 2, Gemma, Mistral's older ones); every token of either stands for at least one byte, and an
+//   unknown character is one token for its bytes. Digits split one per token (Gemma, Llama 2) and CJK
+//   at 3 bytes a character still fit. So this part never refuses a fair count, from any engine, and
+//   leaves no drift to tolerate between tokenizers: it is an upper bound for all of them. (The
+//   provider's own reservation for a paid serve counts the same bytes: `provider.rs`, `channel_gate`.)
+// * **The template: [`TEMPLATE_TOKEN_ALLOWANCE`] once, [`MESSAGE_TOKEN_ALLOWANCE`] a message.** Role
+//   markers and turn ends are a handful of tokens a message (ChatML `<|im_start|>user\n…<|im_end|>\n`
+//   is 5; Llama 3's header 4–5; Gemma 5). Default system prompts the template adds are the large part:
+//   Qwen2.5's "You are Qwen…" about 20 tokens, Llama 3.1's date header about 25, GPT-OSS's harmony
+//   preamble about 70, Mistral Small 3's about 200, Magistral's reasoning prompt a few hundred. 2,048
+//   covers them all with room to spare; at the beta's highest price (50 USDC per million tokens) it
+//   is at most 0.10 USDC more than an honest count, and at ordinary prices a tenth of a cent.
+// * **Tools: their JSON's bytes twice, plus [`TOOL_TOKEN_ALLOWANCE`] each and the same allowance once
+//   for the instructions templates wrap them in.** Templates re-render the schemas (Llama 3.1 with
+//   4-space indentation, GPT-OSS as TypeScript), which can add whitespace tokens the compact JSON
+//   doesn't have; twice the bytes covers that.
+//
+// A provider-side system prompt longer than the allowance (an Ollama Modelfile's own `SYSTEM`, say)
+// isn't what the buyer asked for and is refused. A count over the bound is never trimmed and paid:
+// the provider checks that the receipt carries exactly its own count, so it is refused outright.
+
+/// The template's tokens beyond the messages' own: role markers, default system prompts.
+pub const TEMPLATE_TOKEN_ALLOWANCE: u64 = 2_048;
+/// Each message's turn markers.
+pub const MESSAGE_TOKEN_ALLOWANCE: u64 = 16;
+/// Each tool offered, and once for the instructions around them.
+pub const TOOL_TOKEN_ALLOWANCE: u64 = 256;
+
+/// The most input tokens a paid answer to `messages` (with `tools` offered) can fairly be charged
+/// for, whatever engine served it (see the reasoning above).
+pub fn input_token_ceiling(messages: &[ChatMessage], tools: &[Value]) -> u64 {
+    let message_bytes: u64 = messages
+        .iter()
+        .map(|m| {
+            let calls = m.tool_calls.as_ref().map_or(0, |c| serde_json::to_string(c).map_or(0, |t| t.len()));
+            (m.role.len() + m.content.len() + m.name.as_ref().map_or(0, String::len) + m.tool_call_id.as_ref().map_or(0, String::len) + calls) as u64
+        })
+        .sum();
+    let tool_bytes: u64 = tools.iter().map(|t| t.to_string().len() as u64).sum();
+    let tool_part = if tools.is_empty() { 0 } else { 2 * tool_bytes + TOOL_TOKEN_ALLOWANCE * (tools.len() as u64 + 1) };
+    message_bytes + TEMPLATE_TOKEN_ALLOWANCE + MESSAGE_TOKEN_ALLOWANCE * messages.len() as u64 + tool_part
+}
+
+/// What a request paid from a payment channel was sent with, and its input tokens as its engine
+/// counted them, until it is settled (fix round 3): the price it offered and its input bound, the
+/// figures its provider bills it with too.
+#[derive(Debug, Clone, Copy)]
+struct NotedInput {
+    /// The engine's count (from its `Done`), once in.
+    input: Option<u64>,
+    /// [`input_token_ceiling`] of its request.
+    ceiling: Option<u64>,
+    /// The price its request offered ([`crate::serve::ChannelTerms`]); None for a request that named
+    /// none (it isn't paid from a channel).
+    price: Option<crate::prices::Price>,
+    /// N2 (fix round 4): its provider doesn't say it takes cumulative vouchers (a v0.4.0 provider,
+    /// which takes exactly "what it counted + this charge"): paid on the confirmed total, as before.
+    legacy: bool,
+    at: u64,
+}
+
+/// How long a priced request to a provider waits for this node's payments to it still on their way
+/// (fix round 4): a provider lets a buyer that has paid it little owe it little (fix round 5:
+/// `--channel-max-unpaid-new` plus what it paid), so a request sent the moment the answer before it
+/// ended could be refused for it. A payment normally takes well under a second.
+const PAYMENT_WAIT_BEFORE_REQUEST: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One answer's payment on its way to `seller` (fix round 4), counted in
+/// [`ConsumerNode::payments_pending`] until it is dropped (its thread ends, however it ends).
+struct PendingPayment {
+    node: Arc<ConsumerNode>,
+    seller: String,
+}
+
+impl PendingPayment {
+    fn start(node: &Arc<ConsumerNode>, seller: &str) -> PendingPayment {
+        *node.payments_pending.0.lock().unwrap_or_else(|e| e.into_inner()).entry(seller.to_string()).or_default() += 1;
+        PendingPayment { node: Arc::clone(node), seller: seller.to_string() }
+    }
+}
+
+impl Drop for PendingPayment {
+    fn drop(&mut self) {
+        let (map, done) = &self.node.payments_pending;
+        let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.seller) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.seller);
+            }
+        }
+        done.notify_all();
+    }
+}
+
+/// How paying an answer from a channel went ([`ConsumerNode::settle_paid`]).
+#[derive(Debug)]
+pub(crate) enum PaidOutcome {
+    /// Not a channel-paid answer: it is settled in credit as before.
+    NotPaid,
+    Paid(crate::serve::PaidCharge),
+    /// A channel-paid answer whose charge this buyer won't sign (B6): nothing is signed or settled.
+    Refused(String),
+}
+
+/// B2: how long a deposit's answer is waited for. The provider confirms it until it lands or its
+/// blockhash expires (about 60–105 s after the buyer fetched it); past this the chain decides
+/// ([`DEPOSIT_RESOLVE_WAIT`], then the gateway's round), so a reply that comes too late loses
+/// nothing. 90 + 25 s stays inside the app's 120 s for the call.
+pub const DEPOSIT_REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Fix round 10 (PHASE4-RIG-RESULTS-6): how often a close is asked again while its seller is still
+/// confirming its open of the channel ([`crate::paychan::wire::code::CHANNEL_CONFIRMING`]: a close
+/// right after an open whose reply was lost), and for how long at most: a confirmation lasts until
+/// the open lands or its blockhash expires (about a minute), so as long as an open's reply is waited for.
+///
+/// Fix round 11 (R9-5, review 9): [`CLOSE_CONFIRMING_FOR`] bounds the whole close, every try's wait
+/// for its answer included, not only the time between answers: each try waits at most what is
+/// left of it (and never more than [`DEPOSIT_REPLY_WAIT`]). So a close answers within 90 s, as a
+/// single close did before round 10, plus the chain read after it (`Buyer::refunded`: up to 5 s to
+/// confirm, and a read), inside the app's 120 s for the call. Still confirming then, the app is
+/// told so in the seller's words ("ask again shortly"): its last answer.
+const CLOSE_CONFIRMING_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+const CLOSE_CONFIRMING_FOR: std::time::Duration = DEPOSIT_REPLY_WAIT;
+/// R9-5: a try again isn't started with less than this left of [`CLOSE_CONFIRMING_FOR`]: its answer
+/// couldn't come back in time, and the last answer ("still confirming") is the truer one to give.
+const CLOSE_CONFIRMING_MIN_TRY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `ask`'s answer, asked again every `every` while it says its seller is still confirming the
+/// channel's open ([`crate::paychan::wire::code::CHANNEL_CONFIRMING`]), for `for_at_most` in all,
+/// each try's own wait included: `ask` is given the most its answer may be waited for (what is left,
+/// at most [`DEPOSIT_REPLY_WAIT`]), and no try is started with less than `min_try` left. Then the
+/// last answer, whatever it says. Any other answer, or an error, is returned at once.
+fn ask_again_while_confirming(
+    every: std::time::Duration,
+    for_at_most: std::time::Duration,
+    min_try: std::time::Duration,
+    ask: &mut dyn FnMut(std::time::Duration) -> Result<crate::paychan::wire::SettlementResponse, String>,
+) -> Result<crate::paychan::wire::SettlementResponse, String> {
+    let until = std::time::Instant::now() + for_at_most;
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let answer = ask(left.min(DEPOSIT_REPLY_WAIT))?;
+        let confirming = !answer.success && answer.error_reason.as_deref().and_then(|r| provider_reason_code(r).1) == Some(crate::paychan::wire::code::CHANNEL_CONFIRMING);
+        if !confirming || std::time::Instant::now() + every + min_try > until {
+            return Ok(answer);
+        }
+        std::thread::sleep(every);
+    }
+}
+/// B2: how long more an open whose answer didn't confirm it is looked for on chain before the
+/// call answers "opening" (it is settled from the chain later, never dropped while it could land).
+pub const DEPOSIT_RESOLVE_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+/// How long an open the provider's dry run refused for compute is waited on before it is asked
+/// again with a new salt: until the chain shows the first can't land (its blockhash lives about 150
+/// blocks, a minute, and is read at the finalized height), or shows it landed.
+pub const OPEN_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(150);
+/// How often a gateway with payment channels looks after its channels from the chain (pending
+/// opens, leaves, records to confirm): [`ConsumerNode::look_after_buyer_channels`].
+pub const BUYER_ROUND_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+/// Fix round 3: a voucher a provider hasn't acknowledged is sent to it again at most this often by
+/// the round ([`ConsumerNode::resend_vouchers`]), and its answer waited for this long.
+pub const VOUCHER_RESEND_MS: u64 = 60_000;
+pub const VOUCHER_RESEND_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What [`ConsumerNode::open_channel`] got to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelOpen {
+    /// On chain and counted.
+    Open(crate::paychan::buyer::ChannelView),
+    /// Sent, its outcome not known yet: kept as "opening" and settled from the chain.
+    Pending(crate::paychan::buyer::ChannelView),
+}
+
+/// Why [`ConsumerNode::open_channel`] didn't open: refused before anything was signed (a cap, the
+/// offer, the wallet), or after (the provider, the chain).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelRefusal {
+    pub before_signing: bool,
+    pub message: String,
+    /// New deposits are paused (G4, the stop switch): by this node's own check (nothing signed), or
+    /// by the provider's (`deposits_paused`). Channels already open can still be paid, closed and
+    /// left.
+    pub paused: bool,
+    /// The pause's stable code: this node's own ([`crate::paychan::pin::Refusal::code`], such as
+    /// `program_changed:authority` or `list_stale`), or `deposits_paused` for the provider's.
+    pub code: Option<&'static str>,
+    /// N5 (review 24 Dec): why, as a stable code an app goes by instead of the words: the
+    /// provider's own x402 code (`below_min_deposit`, `below_min_top_up`,
+    /// `deposits_paused`, or the specification's), or this node's (`below_min_deposit`, `over_cap`,
+    /// `paused`). None when there is none.
+    pub reason: Option<String>,
+    /// With `below_min_deposit` or `below_min_top_up`: the smallest amount taken (the token's
+    /// smallest units).
+    pub min_amount: Option<u64>,
+}
+
+/// A provider's x402 `errorReason` (`"<code>: <detail>"`) split into its detail, for a person, and
+/// its code (None without one).
+fn provider_reason_code(reason: &str) -> (&str, Option<&str>) {
+    match reason.split_once(": ") {
+        Some((code, detail)) if !code.is_empty() && code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') => (detail, Some(code)),
+        _ => (reason, None),
+    }
+}
+
+/// Fix round 9 (P4-3): the stable reason of an open refused because the provider's price rose since
+/// this node last read it (its quote is updated; nothing was signed).
+pub const PRICE_ROSE: &str = "price_rose";
+
+/// This node's own stable code for a deposit it refused before signing (N5): `paused` (the pin or
+/// the signed list), `below_min_deposit` (under the seller's smallest open), `over_cap` (a beta cap),
+/// or None.
+fn own_refusal_reason(message: &str) -> Option<String> {
+    if crate::paychan::pin::is_pause(message) {
+        Some("paused".into())
+    } else if message.starts_with("that seller opens channels with at least") {
+        Some(crate::paychan::wire::code::BELOW_MIN_DEPOSIT.into())
+    } else if message.contains("may hold at most") || message.contains("one answer may cost at most") {
+        Some("over_cap".into())
+    } else {
+        None
+    }
 }
 
 /// A provider is asked for its prices again after this long.
@@ -3202,7 +3593,16 @@ impl ConsumerNode {
             created_ms: now_unix_ms(),
             payment_channels: None,
             serve_inputs: Mutex::new(HashMap::new()),
+            vouchers_resent: Mutex::new(HashMap::new()),
+            deposit_reply_wait_ms: std::sync::atomic::AtomicU64::new(DEPOSIT_REPLY_WAIT.as_millis() as u64),
+            #[cfg(test)]
+            serve_attempts: Default::default(),
+            #[cfg(test)]
+            payment_refused_attempts: Default::default(),
+            #[cfg(test)]
+            price_answers: Mutex::new(HashMap::new()),
             paid_turns: Mutex::new(HashMap::new()),
+            payments_pending: (Mutex::new(HashMap::new()), std::sync::Condvar::new()),
             card_misses: Mutex::new(HashMap::new()),
             served_ok: Mutex::new(HashMap::new()),
             writer_candidates: Mutex::new(HashMap::new()),
@@ -3571,6 +3971,22 @@ impl ConsumerNode {
         self.self_provider.as_deref() == Some(provider_libp2p)
     }
 
+    /// Fix round 12 (P7-1): the receipt number `request` to `provider` is answered under when it is
+    /// paid from a payment channel (it names a price, and isn't to this machine's own provider).
+    fn paid_answer_of(&self, request: &ServeRequest, provider: &str) -> Option<[u8; 16]> {
+        (request.channel_terms.is_some() && !self.is_self_serve(provider)).then_some(request.nonce)
+    }
+
+    /// Fix round 12 (P7-1): a paid answer's first text has come: its receipt number is this thread's
+    /// [`paid_answer_now`] (the gateway says it ahead of the text), and its receipt is kept as pending
+    /// from now on, so an app whose person stops the answer finds it, and its charge once paid.
+    fn announce_paid_answer(&self, nonce: [u8; 16], provider: &str, model: &str) {
+        PAID_ANSWER.with(|p| p.set(Some(nonce)));
+        if let Some(stats) = &self.stats {
+            stats.note_answer_receipt(&nonce, provider, model, 0, now_unix_ms());
+        }
+    }
+
     /// Where a reply from `provider` was served, for the person reading it ([`crate::serve::ServedOn`]).
     /// `swarm` is the swarm the selected candidate is gated on (non-empty only when it came from a
     /// private card for this model): the reply was private to that swarm only when the request
@@ -3670,7 +4086,16 @@ impl ConsumerNode {
             created_ms: now_unix_ms(),
             payment_channels: None,
             serve_inputs: Mutex::new(HashMap::new()),
+            vouchers_resent: Mutex::new(HashMap::new()),
+            deposit_reply_wait_ms: std::sync::atomic::AtomicU64::new(DEPOSIT_REPLY_WAIT.as_millis() as u64),
+            #[cfg(test)]
+            serve_attempts: Default::default(),
+            #[cfg(test)]
+            payment_refused_attempts: Default::default(),
+            #[cfg(test)]
+            price_answers: Mutex::new(HashMap::new()),
             paid_turns: Mutex::new(HashMap::new()),
+            payments_pending: (Mutex::new(HashMap::new()), std::sync::Condvar::new()),
             card_misses: Mutex::new(HashMap::new()),
             served_ok: Mutex::new(HashMap::new()),
             writer_candidates: Mutex::new(HashMap::new()),
@@ -4367,7 +4792,7 @@ impl ConsumerNode {
             due
         };
         for peer in &due {
-            let answer = self.net.proxy_forward_timeout(peer.clone(), vec![crate::provider::PRICE_REQUEST], std::time::Duration::from_secs(3)).ok();
+            let answer = self.ask_prices(peer);
             match answer {
                 Some(bytes) => {
                     let quotes = read_price_answer(&bytes, &serves[peer]);
@@ -4384,6 +4809,36 @@ impl ConsumerNode {
             }
         }
         due.len()
+    }
+
+    /// `provider`'s answer to a price request (one ask, at most 3 s), or None when it gives none.
+    fn ask_prices(&self, provider: &str) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        if let Some(answer) = self.price_answers.lock().unwrap_or_else(|e| e.into_inner()).get(provider) {
+            return Some(answer.clone());
+        }
+        self.net.proxy_forward_timeout(provider.to_string(), vec![crate::provider::PRICE_REQUEST], std::time::Duration::from_secs(3)).ok()
+    }
+
+    /// Fix round 9 (P4-3, devnet run 24 Dec): ask `provider` for its prices now, not at the next
+    /// round (up to [`PRICE_TTL_MS`] away), and keep its answer as its quote: for the models it is
+    /// known to serve, and those it is quoted for already. Before a channel with it is opened (so the
+    /// channel pins what it asks now, not a price it has since lowered), when its refusal says its
+    /// price changed, and before its new price is accepted. True when it answered; with no answer,
+    /// what was known of it is kept.
+    pub fn requote(&self, provider: &str) -> bool {
+        let Some(bytes) = self.ask_prices(provider) else { return false };
+        let mut serves: std::collections::BTreeSet<String> = self.net.known_providers().unwrap_or_default().into_iter().filter(|p| p.libp2p_peer_id == provider).map(|p| p.model_id).collect();
+        let mut kept = self.prices.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, quotes)) = kept.get(provider) {
+            serves.extend(quotes.keys().cloned());
+        }
+        let quotes = read_price_answer(&bytes, &serves);
+        tracing::debug!(provider, models = quotes.len(), "asked a provider for its prices again");
+        kept.insert(provider.to_string(), (now_unix_ms(), quotes));
+        drop(kept);
+        self.price_misses.lock().unwrap_or_else(|e| e.into_inner()).remove(provider);
+        true
     }
 
     /// How many providers a round of [`Self::refresh_prices`] would ask now: those known to serve
@@ -4425,6 +4880,12 @@ impl ConsumerNode {
         self.prices_refreshing.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Whether this node pays priced answers from payment channels (it has a buyer desk), without
+    /// taking the desk's lock: what `/v1/models` and `/v1/openhydra/prices` say as `"settlement"`.
+    pub fn pays_from_channels(&self) -> bool {
+        self.payment_channels.is_some()
+    }
+
     /// Pay providers from payment channels through `buyer` (see the `payment_channels` field).
     pub fn with_payment_channels(mut self, buyer: crate::paychan::buyer::Buyer<crate::http::ReqwestClient>) -> Self {
         self.payment_channels = Some(Mutex::new(buyer));
@@ -4436,9 +4897,22 @@ impl ConsumerNode {
     }
 
     /// The channel offer `provider` (its libp2p id) made in its latest quote, if any.
+    /// Whether `provider`'s quotes say it takes cumulative vouchers (N2, fix round 4).
+    fn takes_cumulative_vouchers(&self, provider: &str) -> bool {
+        let kept = self.prices.lock().unwrap_or_else(|e| e.into_inner());
+        kept.get(provider).is_some_and(|(_, quotes)| quotes.values().any(|q| q.channel_offer.is_some() && q.cumulative_vouchers))
+    }
+
     fn channel_offer_of(&self, provider: &str) -> Option<crate::paychan::wire::Requirements> {
         let kept = self.prices.lock().unwrap_or_else(|e| e.into_inner());
         kept.get(provider)?.1.values().find_map(|q| q.channel_offer.clone())
+    }
+
+    /// Tests elsewhere in the crate (the gateway's): hold `quoted` as `provider`'s quote for `model`,
+    /// as an answered price request would.
+    #[cfg(test)]
+    pub(crate) fn hold_quote_for_tests(&self, provider: &str, model: &str, quoted: crate::prices::Quoted) {
+        self.prices.lock().unwrap_or_else(|e| e.into_inner()).entry(provider.to_string()).or_insert_with(|| (now_unix_ms(), Default::default())).1.insert(model.to_string(), quoted);
     }
 
     /// `provider`'s quote for `model`, if it has one.
@@ -4446,42 +4920,367 @@ impl ConsumerNode {
         self.prices.lock().unwrap_or_else(|e| e.into_inner()).get(provider)?.1.get(model).cloned()
     }
 
-    /// Send a payment-channel message to `provider` and read its x402 settlement response.
-    fn paychan_round_trip(&self, provider: &str, payload: &crate::paychan::wire::PaymentPayload) -> Result<crate::paychan::wire::SettlementResponse, String> {
+    /// Send a payment-channel message to `provider` and read its x402 settlement response, waiting
+    /// at most `wait` for it.
+    fn paychan_round_trip(&self, provider: &str, payload: &crate::paychan::wire::PaymentPayload, wait: std::time::Duration) -> Result<crate::paychan::wire::SettlementResponse, String> {
         let mut framed = vec![crate::provider::PAYCHAN_REQUEST];
         framed.extend_from_slice(&serde_json::to_vec(payload).map_err(|e| e.to_string())?);
-        // Opening sends a transaction and waits for it to confirm: allow for that.
-        let reply = self.net.proxy_forward_timeout(provider.to_string(), framed, std::time::Duration::from_secs(90)).map_err(|e| format!("the provider didn't answer: {e}"))?;
+        let reply = self.net.proxy_forward_timeout(provider.to_string(), framed, wait).map_err(|e| format!("the provider didn't answer: {e}"))?;
         serde_json::from_slice(&reply).map_err(|_| "the provider's answer isn't an x402 settlement response (does it take payment from channels?)".to_string())
+    }
+
+    /// The prices `provider` quotes now for each model, as a channel opened now pins them (B6).
+    fn quoted_pins(&self, provider: &str) -> std::collections::BTreeMap<String, crate::paychan::buyer::PinnedPrice> {
+        let kept = self.prices.lock().unwrap_or_else(|e| e.into_inner());
+        kept.get(provider)
+            .map(|(_, quotes)| quotes.iter().filter(|(_, q)| q.channel_offer.is_some()).map(|(m, q)| (m.clone(), crate::paychan::buyer::PinnedPrice { input_micros: q.price.in_micros, output_micros: q.price.out_micros })).collect())
+            .unwrap_or_default()
     }
 
     /// Open a payment channel with `provider` (its libp2p id) holding `amount` of its offer's token
     /// from this node's wallet, or top up the one there is. The provider's quote must offer
-    /// channels (ask for prices first). The deposit is checked on chain before it is counted.
-    pub fn open_channel(&self, provider: &str, amount: u64) -> Result<crate::paychan::buyer::ChannelView, String> {
+    /// channels (ask for prices first); an open pins the prices it quotes now (B6). The deposit is
+    /// checked on chain before it is counted.
+    ///
+    /// B2: the open is on record before it leaves ([`crate::paychan::buyer::Buyer::deposit_pinned`]).
+    /// The provider's answer is waited for [`DEPOSIT_REPLY_WAIT`]; whatever it says (or if it says
+    /// nothing), the chain decides: the deposit is looked for until [`DEPOSIT_RESOLVE_WAIT`] more
+    /// has passed or its blockhash can no longer land, and what is still undecided then stays
+    /// "opening" ([`ChannelOpen::Pending`]) for the gateway's round ([`Self::look_after_buyer_channels`]).
+    pub fn open_channel(&self, provider: &str, amount: u64) -> Result<ChannelOpen, ChannelRefusal> {
+        self.open_channel_shown(provider, amount, None)
+    }
+
+    /// [`Self::open_channel`] with the prices the buyer was shown for `provider`'s models (`shown`,
+    /// model → price; fix round 11, R9-2): an open is refused before signing (`price_rose`) when the
+    /// provider's price now (asked again first; with no answer, the quote held) is above what was
+    /// shown for any of them. Without `shown`, the quote this device held at the call is the
+    /// measure, as before. A top-up pins nothing new, so it is never refused for it.
+    pub fn open_channel_shown(&self, provider: &str, amount: u64, shown: Option<&std::collections::BTreeMap<String, crate::paychan::buyer::PinnedPrice>>) -> Result<ChannelOpen, ChannelRefusal> {
+        self.open_channel_shown_via(provider, amount, shown, &|payload, wait| self.paychan_round_trip(provider, payload, wait))
+    }
+
+    /// [`Self::open_channel`], sending each deposit to the provider with `round_trip` (a test's
+    /// stand-in for the network).
+    #[cfg(test)]
+    fn open_channel_via(&self, provider: &str, amount: u64, round_trip: &dyn Fn(&crate::paychan::wire::PaymentPayload, std::time::Duration) -> Result<crate::paychan::wire::SettlementResponse, String>) -> Result<ChannelOpen, ChannelRefusal> {
+        self.open_channel_shown_via(provider, amount, None, round_trip)
+    }
+
+    /// [`Self::open_channel_shown`], sending each deposit to the provider with `round_trip`.
+    fn open_channel_shown_via(
+        &self,
+        provider: &str,
+        amount: u64,
+        shown: Option<&std::collections::BTreeMap<String, crate::paychan::buyer::PinnedPrice>>,
+        round_trip: &dyn Fn(&crate::paychan::wire::PaymentPayload, std::time::Duration) -> Result<crate::paychan::wire::SettlementResponse, String>,
+    ) -> Result<ChannelOpen, ChannelRefusal> {
+        let refused = |e: String| {
+            let reason = own_refusal_reason(&e);
+            ChannelRefusal { before_signing: true, paused: crate::paychan::pin::is_pause(&e), code: None, reason, min_amount: None, message: e }
+        };
         if self.payment_channels.is_none() {
-            return Err("this node has no wallet for payment channels".into());
+            return Err(refused("this node has no wallet for payment channels".into()));
         }
-        let offer = self.channel_offer_of(provider).ok_or("that provider's quote offers no payment channels (or its prices haven't been asked yet)")?;
-        let pending = self.buyer().ok_or("this node has no wallet for payment channels")?.deposit(provider, &offer, amount)?;
-        let answer = self.paychan_round_trip(provider, &pending.payload)?;
-        let view = self.buyer().ok_or("no wallet")?.deposited(pending, &answer)?;
+        // P4-3 (devnet run, 24 Dec): an open pins the prices quoted, so they are asked again first:
+        // a price lowered since the last round is pinned as it is now. A price risen since is what
+        // the buyer wasn't shown: nothing is signed, and it is told the new price.
+        //
+        // R9-2 (fix round 11): with the prices the buyer was shown (the app's dialog), the measure is
+        // those, not the quote held at the click, which a price round or the requote after a "price
+        // changed" refusal may have moved up since; the price now is then compared with them whether
+        // or not the provider answered (the quote held is its price as far as this device knows).
+        if self.buyer().is_some_and(|b| b.view(provider).is_none()) {
+            let held = self.quoted_pins(provider);
+            let answered = self.requote(provider);
+            if answered || shown.is_some() {
+                let now = self.quoted_pins(provider);
+                let was_of = shown.unwrap_or(&held);
+                if let Some((model, was, is)) = was_of.iter().find_map(|(m, was)| now.get(m).filter(|is| is.input_micros > was.input_micros || is.output_micros > was.output_micros).map(|is| (m, was, is))) {
+                    let usdc = crate::prices::format_usdc;
+                    let since = if shown.is_some() { "since it was shown" } else { "since this device last read it" };
+                    return Err(ChannelRefusal {
+                        reason: Some(PRICE_ROSE.into()),
+                        ..refused(format!(
+                            "that provider's price for {model} rose to {} in, {} out USDC per million tokens {since} ({} in, {} out); nothing was signed: look at the new price and open the channel again",
+                            usdc(is.input_micros),
+                            usdc(is.output_micros),
+                            usdc(was.input_micros),
+                            usdc(was.output_micros)
+                        ))
+                    });
+                }
+            }
+        }
+        let offer = self.channel_offer_of(provider).ok_or_else(|| refused("that provider's quote offers no payment channels (or its prices haven't been asked yet)".into()))?;
+        // N2 (fix round 4): on mainnet no new channel with a provider that doesn't say it takes
+        // cumulative vouchers (v0.4.0): it takes exactly "what it counted + this charge", refuses
+        // the rest, and holds answers it counted no payment for against its buyer. A channel this
+        // node has with one already is paid its way (`pay_answer_with`) until it closes.
+        let opening = self.buyer().is_some_and(|b| b.view(provider).is_none());
+        if opening && offer.network == crate::paychan::svm::NETWORK_MAINNET && !self.takes_cumulative_vouchers(provider) {
+            return Err(refused("that provider runs an older OpenHydra (v0.4.0) whose payment channels this version doesn't open on mainnet: it can't be paid safely after a lost receipt; ask its owner to update it, or choose another provider".into()));
+        }
+        let pins = self.quoted_pins(provider);
+        // N14 (review 24 Dec): the deposit gate asked once without the buyer's lock (a list fetch or
+        // a pin read can take seconds, and every answer's payment waits on that lock); the check
+        // under the lock below is the one that counts, and is then a cache hit.
+        if let Some(gate) = self.buyer().map(|b| b.deposit_gate()) {
+            let _ = gate.check();
+        }
+        let build = || {
+            let mut buyer = self.buyer().ok_or_else(|| refused("no wallet".into()))?;
+            buyer.deposit_pinned(provider, &offer, amount, (!pins.is_empty()).then(|| pins.clone())).map_err(|e| {
+                let code = buyer.take_pause_code().filter(|_| crate::paychan::pin::is_pause(&e));
+                let min_amount = (own_refusal_reason(&e).as_deref() == Some(crate::paychan::wire::code::BELOW_MIN_DEPOSIT)).then(|| offer.check().ok().and_then(|t| t.min_deposit)).flatten();
+                ChannelRefusal { code, min_amount, ..refused(e) }
+            })
+        };
+        let mut pending = build()?;
+        let opening = pending.is_open();
+        let mut started = std::time::Instant::now();
+        let wait = std::time::Duration::from_millis(self.deposit_reply_wait_ms.load(std::sync::atomic::Ordering::SeqCst));
+        let mut answer = round_trip(&pending.payload, wait);
+        let failed = |e: String| ChannelRefusal { before_signing: false, paused: false, code: None, reason: None, min_amount: None, message: e };
+        // Phase 4, final run: an open the provider's dry run refused for compute (its address
+        // derivations took more tries than its limit) is asked again once, with a new salt. Its
+        // record isn't dropped on the provider's word: the chain must show it can't land any more
+        // (its blockhash past, about a minute), or show it landed, which makes it the channel.
+        if opening && answer.as_ref().is_ok_and(|a| !a.success && a.error_reason.as_deref().is_some_and(crate::paychan::buyer::refused_for_compute)) {
+            tracing::warn!(provider, reason = ?answer.as_ref().ok().and_then(|a| a.error_reason.clone()), "the provider's dry run of this open ran out of compute; it is asked again with a new salt once the chain shows the first can't land");
+            let until = std::time::Instant::now() + OPEN_RETRY_WAIT;
+            loop {
+                // The buyer's lock let go before the arms (one builds the next open under it).
+                let outcome = self.buyer().ok_or_else(|| failed("no wallet".into()))?.resolve(provider);
+                match outcome {
+                    Ok(crate::paychan::buyer::Resolved::Adopted(view)) => {
+                        self.payment_refusals.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _), _| p != provider);
+                        return Ok(ChannelOpen::Open(view));
+                    }
+                    Ok(crate::paychan::buyer::Resolved::Dropped) => {
+                        pending = build()?;
+                        started = std::time::Instant::now();
+                        answer = round_trip(&pending.payload, wait);
+                        break;
+                    }
+                    // Not decided in time: the provider's refusal is said, the record kept.
+                    _ if std::time::Instant::now() >= until => break,
+                    _ => std::thread::sleep(std::time::Duration::from_secs(2)),
+                }
+            }
+        }
+        // N6 (review 24 Dec): "sent, not confirmed yet" is no refusal: the deposit landed or may
+        // have, so it is looked for on chain like an answer that never came.
+        let unconfirmed = answer.as_ref().ok().filter(|a| !a.success).and_then(|a| a.error_reason.as_deref()).is_some_and(|r| provider_reason_code(r).1 == Some(crate::paychan::wire::code::DEPOSIT_SENT_UNCONFIRMED));
+        let confirmed = match &answer {
+            Ok(a) => self.buyer().ok_or_else(|| failed("no wallet".into()))?.deposited(pending, a),
+            Err(e) => {
+                self.buyer().ok_or_else(|| failed("no wallet".into()))?.deposited(pending, &crate::paychan::wire::SettlementResponse { success: false, error_reason: Some(e.clone()), payer: None, transaction: String::new(), network: String::new(), amount: None, extra: None })
+            }
+        };
+        let view = match confirmed {
+            Ok(view) => view,
+            // The provider answered and refused (its caps: a top-up under its minimum, too many
+            // deposits or channels, a fee): said at once, in its words. The open's record stays
+            // until the chain shows nothing landed (a provider could say "refused" and send it
+            // anyway); the gateway's round settles it.
+            Err(why) if !unconfirmed && answer.as_ref().is_ok_and(|a| !a.success) => {
+                let kept = if opening { "; the open's record is kept until the chain shows it never landed" } else { "" };
+                let (why, code) = provider_reason_code(&why);
+                let paused = code == Some(crate::paychan::wire::code::DEPOSITS_PAUSED);
+                let min_amount = matches!(code, Some(crate::paychan::wire::code::BELOW_MIN_DEPOSIT | crate::paychan::wire::code::BELOW_MIN_TOP_UP))
+                    .then(|| answer.as_ref().ok().and_then(|a| a.amount.as_deref()).and_then(crate::paychan::wire::parse_amount))
+                    .flatten();
+                return Err(ChannelRefusal {
+                    paused,
+                    code: paused.then_some(crate::paychan::wire::code::DEPOSITS_PAUSED),
+                    reason: code.map(str::to_string),
+                    min_amount,
+                    ..failed(format!("the provider refused the deposit: {why}{kept}"))
+                });
+            }
+            Err(why) => {
+                tracing::warn!(provider, error = %why, "a deposit wasn't confirmed by its answer; looking for it on chain");
+                let budget = DEPOSIT_RESOLVE_WAIT.max(std::time::Duration::from_secs(5));
+                let until = std::time::Instant::now() + budget;
+                loop {
+                    let outcome = self.buyer().ok_or_else(|| failed("no wallet".into()))?.resolve(provider);
+                    match outcome {
+                        Ok(crate::paychan::buyer::Resolved::Adopted(view)) => break view,
+                        Ok(crate::paychan::buyer::Resolved::Dropped) => return Err(failed(format!("{why} (the deposit never reached the chain: nothing moved)"))),
+                        Ok(_) | Err(_) => {}
+                    }
+                    if std::time::Instant::now() >= until || started.elapsed() >= DEPOSIT_REPLY_WAIT + DEPOSIT_RESOLVE_WAIT {
+                        let view = self.buyer().and_then(|b| b.views().into_iter().find(|v| v.seller == provider));
+                        return match view {
+                            // A top-up the provider sent and couldn't confirm (N6) is pending too:
+                            // its amount is held against the caps until the chain settles it (M4).
+                            Some(v) if opening || unconfirmed => Ok(ChannelOpen::Pending(v)),
+                            _ => Err(failed(format!("{why} (the top-up is looked for on chain; it is counted if it lands)"))),
+                        };
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+            }
+        };
         // It refused us its priced models for want of a channel (or of what was in it): not now.
         self.payment_refusals.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _), _| p != provider);
-        Ok(view)
+        Ok(ChannelOpen::Open(view))
     }
 
     /// Ask `provider` to close the channel now and return what is unspent (no grace period). A
-    /// provider that won't: [`crate::paychan::buyer::Buyer::leave`] closes it without it.
+    /// provider that won't, or is gone: [`Self::leave_channel`] closes it without it.
     pub fn close_channel(&self, provider: &str) -> Result<(), String> {
-        let request = self.buyer().ok_or("this node has no wallet for payment channels")?.refund_request(provider)?;
-        let answer = self.paychan_round_trip(provider, &request)?;
-        self.buyer().ok_or("no wallet")?.refunded(provider, &answer)
+        // Fix round 3: with this node's newest voucher in it, if the provider hasn't acknowledged it.
+        let sign = |m: &[u8]| -> Result<[u8; 64], String> { self.net.sign(m)?.try_into().map_err(|_| "a signature of the wrong size".to_string()) };
+        // Fix round 10: asked again while the seller is still confirming its open of the channel.
+        // R9-5 (fix round 11): each try waits for its answer only as long as is left of the close.
+        let answer = ask_again_while_confirming(CLOSE_CONFIRMING_EVERY, CLOSE_CONFIRMING_FOR, CLOSE_CONFIRMING_MIN_TRY, &mut |wait| {
+            let request = self.buyer().ok_or("this node has no wallet for payment channels")?.refund_request(provider, Some(&sign))?;
+            self.paychan_round_trip(provider, &request, wait)
+        })?;
+        // The provider's refusal in its words, without its x402 code.
+        self.buyer().ok_or("no wallet")?.refunded(provider, &answer).map_err(|e| provider_reason_code(&e).0.to_string())
+    }
+
+    /// B1: leave `provider`'s channel without it: ask to close on chain (the wallet pays a little
+    /// SOL). The rest comes back after the grace period, by the gateway's round
+    /// ([`Self::look_after_buyer_channels`]) or [`Self::finish_leaving`]. Returns where it stands.
+    pub fn leave_channel(&self, provider: &str) -> Result<crate::paychan::buyer::LeaveState, String> {
+        let mut buyer = self.buyer().ok_or("this node has no wallet for payment channels")?;
+        buyer.leave(provider)?;
+        buyer.leave_state(provider)
+    }
+
+    /// Where leaving `provider`'s channel stands, and the SOL it needs (read from the chain now).
+    pub fn leave_state(&self, provider: &str) -> Result<crate::paychan::buyer::LeaveState, String> {
+        self.buyer().ok_or("this node has no wallet for payment channels")?.leave_state(provider)
+    }
+
+    /// Take the rest of a channel being left back now, if its grace period is over.
+    pub fn finish_leaving(&self, provider: &str) -> Result<(), String> {
+        self.buyer().ok_or("this node has no wallet for payment channels")?.finish_leaving(provider)
+    }
+
+    /// B6: the buyer accepts `provider`'s price for `model`, as it quotes it now, which must be
+    /// `price` (what the buyer was shown). It is the channel's price for that model from then on.
+    pub fn accept_price(&self, provider: &str, model: &str, price: crate::paychan::buyer::PinnedPrice) -> Result<crate::paychan::buyer::ChannelView, String> {
+        // P4-3: what it asks now, not at the last price round (with no answer, the quote held).
+        self.requote(provider);
+        let quote = self.quote_of(provider, model).ok_or("that provider has no quote for that model (ask for prices first)")?;
+        let now = crate::paychan::buyer::PinnedPrice { input_micros: quote.price.in_micros, output_micros: quote.price.out_micros };
+        if now != price {
+            return Err(format!(
+                "the provider's price for {model} is now {} in, {} out USDC per million tokens: accept that instead",
+                crate::prices::format_usdc(now.input_micros),
+                crate::prices::format_usdc(now.output_micros)
+            ));
+        }
+        self.buyer().ok_or("this node has no wallet for payment channels")?.accept_price(provider, model, price)
+    }
+
+    /// One round of looking after this node's channels from the chain (B1, B2, B3): pending opens
+    /// and lost top-ups settled, leaves finished once their grace period is over, records the chain
+    /// no longer shows confirmed before they are forgotten. The gateway runs it at start and then
+    /// every [`BUYER_ROUND_EVERY`].
+    pub fn look_after_buyer_channels(&self) -> Vec<crate::paychan::buyer::BuyerAction> {
+        let Some(mut buyer) = self.buyer() else { return Vec::new() };
+        let actions = buyer.look_after();
+        drop(buyer);
+        // Fix round 3: the newest voucher of each channel whose provider hasn't acknowledged it.
+        self.resend_vouchers(None);
+        for a in &actions {
+            match a {
+                crate::paychan::buyer::BuyerAction::Failed { seller, error } => tracing::warn!(provider = %seller, error = %error, "a payment channel couldn't be looked after"),
+                crate::paychan::buyer::BuyerAction::StillLeaving { .. } => tracing::debug!(?a, "payment channel round"),
+                other => tracing::info!(action = ?other, "payment channel round"),
+            }
+        }
+        actions
+    }
+
+    /// Fix round 3: send `only` (or every provider whose channel holds a voucher it hasn't
+    /// acknowledged) this node's newest voucher on its channel, and take its answer: its count is
+    /// confirmed, or caught up with on the strength of this node's own voucher. A provider is sent
+    /// one at most once a [`VOUCHER_RESEND_MS`] unless `only` names it (an unpaid-limit refusal).
+    /// Vouchers are cumulative, so this pays every answer this node accepted, whichever receipts
+    /// were lost. Returns how many were acknowledged.
+    pub fn resend_vouchers(&self, only: Option<&str>) -> usize {
+        let sellers = match only {
+            Some(s) => vec![s.to_string()],
+            None => match self.buyer() {
+                Some(b) => b.unacknowledged(),
+                None => return 0,
+            },
+        };
+        let now = now_unix_ms();
+        let mut acknowledged = 0;
+        for seller in sellers {
+            {
+                let mut sent = self.vouchers_resent.lock().unwrap_or_else(|e| e.into_inner());
+                if only.is_none() && sent.get(&seller).is_some_and(|at| now.saturating_sub(*at) < VOUCHER_RESEND_MS) {
+                    continue;
+                }
+                if sent.len() >= 1_024 {
+                    sent.clear();
+                }
+                sent.insert(seller.clone(), now);
+            }
+            // One at a time with the answers paid to that provider (their vouchers are signed in turn).
+            let turn = Arc::clone(self.paid_turns.lock().unwrap_or_else(|e| e.into_inner()).entry(seller.clone()).or_default());
+            let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+            let sign = |m: &[u8]| -> Result<[u8; 64], String> { self.net.sign(m)?.try_into().map_err(|_| "a signature of the wrong size".to_string()) };
+            let payload = match self.buyer().map(|b| b.voucher_request(&seller, &sign)) {
+                Some(Ok(Some(p))) => p,
+                _ => continue,
+            };
+            match self.paychan_round_trip(&seller, &payload, VOUCHER_RESEND_WAIT) {
+                Ok(answer) => match self.buyer().map(|mut b| b.acknowledged(&seller, &answer)) {
+                    Some(Ok(())) => {
+                        acknowledged += 1;
+                        tracing::info!(provider = %seller, "the provider has this node's newest voucher on its channel");
+                    }
+                    Some(Err(e)) => tracing::warn!(provider = %seller, error = %e, "the provider didn't take this node's newest voucher"),
+                    None => {}
+                },
+                Err(e) => tracing::debug!(provider = %seller, error = %e, "couldn't send this node's newest voucher; tried again later"),
+            }
+        }
+        acknowledged
+    }
+
+    /// P3-1 (devnet run, 24 Dec): `provider` refused a request because its price for `model` is now
+    /// `price` (its refusal says so, [`crate::serve::changed_price`]): that is its quote from now, at
+    /// once, not after the next price round (up to [`PRICE_TTL_MS`]). A rise over the channel's pin is
+    /// then refused here until the buyer accepts it (B6); the request is never served at a price the
+    /// provider doesn't ask.
+    fn take_changed_price(&self, provider: &str, model: &str, price: crate::prices::Price) {
+        let mut kept = self.prices.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(q) = kept.get_mut(provider).and_then(|(_, quotes)| quotes.get_mut(model)) {
+            tracing::info!(provider, model, input = price.in_micros, output = price.out_micros, "the provider's price changed; its quote is updated");
+            q.price = price;
+        }
+    }
+
+    /// The SOL this node's wallet needs to leave a channel on its own (U8), read from the chain.
+    pub fn sol_to_leave(&self) -> Option<u64> {
+        self.buyer()?.sol_to_leave().ok()
     }
 
     /// This node's payment channels.
     pub fn channels(&self) -> Option<Vec<crate::paychan::buyer::ChannelView>> {
         Some(self.buyer()?.views())
+    }
+
+    /// The network this node's channels are on (`mainnet` or `devnet`, or the CAIP-2 id of
+    /// another), None without a wallet. N8: an app asks the running gateway, not its own settings.
+    pub fn channel_network(&self) -> Option<String> {
+        Some(crate::paychan::svm::network_name(self.buyer()?.network()).to_string())
+    }
+
+    /// How many records of the channel state file are another network's (kept, not used).
+    pub fn channel_records_set_aside(&self) -> usize {
+        self.buyer().map_or(0, |b| b.records_set_aside())
     }
 
     /// This node's payment channels, each with what its provider has claimed on chain so far (read
@@ -4490,73 +5289,152 @@ impl ConsumerNode {
         Some(self.buyer()?.views_with_claims())
     }
 
-    /// Note the input tokens the engine counted for the answer under `nonce` (from its `Done`).
-    fn note_input(&self, nonce: [u8; 16], input: Option<u64>) {
-        let Some(input) = input else { return };
+    /// Note the input tokens the engine counted for the answer under `nonce` (from its `Done`), with
+    /// the most its request's prompt could fairly be charged ([`input_token_ceiling`]). The request's
+    /// own figures ([`Self::note_request`]) are kept: its bound is the one its provider bills with.
+    fn note_input(&self, nonce: [u8; 16], input: Option<u64>, ceiling: Option<u64>) {
         if self.payment_channels.is_none() {
             return;
         }
         let now = now_unix_ms();
         let mut inputs = self.serve_inputs.lock().unwrap_or_else(|e| e.into_inner());
-        inputs.retain(|_, (_, at)| now.saturating_sub(*at) < 30 * 60 * 1000);
-        if inputs.len() < 10_000 {
-            inputs.insert(nonce, (input, now));
+        inputs.retain(|_, n| now.saturating_sub(n.at) < 30 * 60 * 1000);
+        if let Some(n) = inputs.get_mut(&nonce) {
+            n.input = input.or(n.input);
+            n.ceiling = n.ceiling.or(ceiling);
+        } else if inputs.len() < 10_000 && input.is_some() {
+            inputs.insert(nonce, NotedInput { input, ceiling, price: None, legacy: false, at: now });
         }
     }
 
-    /// Pay for the answer under `nonce` from the channel with its provider, if it is a paid one: a
-    /// user's answer, from a provider with a price for the model and a channel offer, with which this
-    /// node has a channel under that offer, whose input tokens were counted when input has a price.
-    /// Returns false when it isn't (it is settled in credit as before). The settlement runs on its
-    /// own thread, one at a time per provider: sign the voucher for the channel's confirmed total
-    /// plus this answer's charge, sign the receipt carrying it, send it (again, unchanged, if the
-    /// provider can't be reached), and confirm the total once the receipt comes back co-signed.
-    fn settle_paid(self: &Arc<Self>, provider: &SelectedProvider, output: u64, nonce: [u8; 16], purpose: SettlePurpose) -> Option<crate::serve::PaidCharge> {
-        let (quote, channel) = self.paid_quote(provider, purpose)?;
-        let seller = provider.libp2p_peer_id.clone();
-        let input = self.serve_inputs.lock().unwrap_or_else(|e| e.into_inner()).remove(&nonce).map(|(n, _)| n);
-        if quote.price.in_micros > 0 && input.is_none() {
-            tracing::info!(provider = %provider.peer_id, "the engine didn't count this answer's input tokens; settled in credit, not paid");
+    /// Note what a request paid from a payment channel is sent with (fix round 3): the price it
+    /// offers and its input bound, so its answer is paid at the figures its provider bills it at,
+    /// whatever its quote says by the time it is paid.
+    fn note_request(&self, request: &ServeRequest, legacy: bool) {
+        let Some(terms) = request.channel_terms else { return };
+        let now = now_unix_ms();
+        let mut inputs = self.serve_inputs.lock().unwrap_or_else(|e| e.into_inner());
+        inputs.retain(|_, n| now.saturating_sub(n.at) < 30 * 60 * 1000);
+        if inputs.len() < 10_000 {
+            inputs.insert(request.nonce, NotedInput { input: None, ceiling: Some(input_token_ceiling(&request.messages, &request.tools)), price: Some(terms.price()), legacy, at: now });
+        }
+    }
+
+    /// Wait, at most `most`, until no payment of this node's to `seller` is on its way (fix round 4).
+    /// True when none is.
+    fn wait_for_payments(&self, seller: &str, most: std::time::Duration) -> bool {
+        let (map, done) = &self.payments_pending;
+        let deadline = std::time::Instant::now() + most;
+        let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+        while m.get(seller).is_some_and(|n| *n > 0) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            m = done.wait_timeout(m, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        true
+    }
+
+    /// Whether the request under `nonce` was noted as one to a v0.4.0 provider (N2).
+    fn noted_legacy(&self, nonce: &[u8; 16]) -> bool {
+        self.serve_inputs.lock().unwrap_or_else(|e| e.into_inner()).get(nonce).is_some_and(|n| n.legacy)
+    }
+
+    /// B6: why `provider` isn't to be paid from its channel for `model` at the price it quotes now
+    /// (a rise since the channel opened, a model whose price wasn't agreed, a price over the cap),
+    /// or None. Only for a provider this node has a channel with under its offer.
+    fn channel_price_refusal(&self, provider: &SelectedProvider) -> Option<String> {
+        self.payment_channels.as_ref()?;
+        let seller = &provider.libp2p_peer_id;
+        let quote = self.quote_of(seller, &provider.model_id)?;
+        let offer = quote.channel_offer.as_ref()?;
+        let buyer = self.buyer()?;
+        if !buyer.pays(seller, offer) {
             return None;
         }
-        let input = input.unwrap_or(0);
-        let charge = quote.price.charge(input, output)?;
-        let (Ok(provider_pub), Ok(consumer_pub)) = (hex::decode(&provider.public_key), self.net.public_key_bytes()) else { return None };
+        buyer.price_refusal(seller, &provider.model_id, crate::paychan::buyer::PinnedPrice { input_micros: quote.price.in_micros, output_micros: quote.price.out_micros })
+    }
+
+    /// Pay for the answer under `nonce` from the channel with its provider, if it is a paid one: its
+    /// request named a price ([`crate::serve::ChannelTerms`], [`Self::note_request`]), and this node
+    /// has a channel with the provider under its offer. A user's answer and an audit's alike (F1,
+    /// review 24 Dec, third: the provider can't tell them apart, D1, and bills both). Fix round 3:
+    /// charged at the price its request offered and with its input as both sides take it
+    /// ([`crate::prices::Price::answer_charge`]: the engine's count cut to the request's bound, the
+    /// bound without one), the figures its provider bills. [`PaidOutcome::NotPaid`] when it isn't a
+    /// paid one (it is settled in credit as before). B6: refused, with nothing signed, when the price
+    /// rose since the channel opened (or is over the cap), or the charge is over the answer ceiling.
+    /// The settlement runs on its own thread, one at a time per provider: sign the voucher for all
+    /// this node accepted on the channel plus this answer's charge, sign the receipt carrying it,
+    /// send it (again, unchanged, if the provider can't be reached), and confirm the total once the
+    /// receipt comes back co-signed.
+    fn settle_paid(self: &Arc<Self>, provider: &SelectedProvider, output: u64, nonce: [u8; 16]) -> PaidOutcome {
+        let noted = self.serve_inputs.lock().unwrap_or_else(|e| e.into_inner()).remove(&nonce);
+        let Some((price, ceiling)) = noted.and_then(|n| n.price.zip(n.ceiling)) else { return PaidOutcome::NotPaid };
+        let legacy = noted.is_some_and(|n| n.legacy);
+        let seller = provider.libp2p_peer_id.clone();
+        let refuse = |why: String| {
+            tracing::warn!(provider = %provider.peer_id, reason = %why, "a paid answer's charge refused: nothing signed");
+            PaidOutcome::Refused(why)
+        };
+        if price.is_zero() {
+            return PaidOutcome::NotPaid;
+        }
+        // N4 (fix round 4): a request that named a price is paid at that price from this node's
+        // channel with its provider, whatever its quote says by now (it may have been refreshed to
+        // another offer, or dropped): its provider billed it at those figures. And it is never
+        // settled in credit (its provider refuses an unpriced receipt for a priced answer, so it
+        // would stay billed and never be paid).
+        let Some(channel) = self.buyer().and_then(|b| b.view(&seller)).map(|v| v.channel) else {
+            return refuse("this answer was asked for with a price, but this node has no payment channel with its provider any more (it was closed), so it isn't paid and nothing was signed; open a new channel with that provider to be served its priced models again".into());
+        };
+        let pinned = crate::paychan::buyer::PinnedPrice { input_micros: price.in_micros, output_micros: price.out_micros };
+        if let Some(Err(why)) = self.buyer().map(|mut b| b.pin_if_unpinned(&seller, &provider.model_id, pinned)) {
+            return refuse(why);
+        }
+        let counted = noted.and_then(|n| n.input);
+        let input = price.charged_input(counted, ceiling);
+        let Some(charge) = price.charge(input, output) else {
+            return refuse(format!("this answer's charge ({input} input and {output} output tokens) doesn't fit in a number"));
+        };
+        if let Some(Err(why)) = self.buyer().map(|b| b.check_charge(charge)) {
+            return refuse(why);
+        }
+        let network = self.buyer().map(|b| b.network().to_string());
+        let (Ok(provider_pub), Ok(consumer_pub)) = (hex::decode(&provider.public_key), self.net.public_key_bytes()) else {
+            return refuse("this answer's provider has no key to sign its receipt with, so it can't be paid".into());
+        };
         // What it cost, for the answer's `openhydra` block, its receipt and the History row.
         let charged = crate::serve::PaidCharge {
             input_tokens: input,
             output_tokens: output,
             charge_micros: charge,
-            in_per_mtok_micros: quote.price.in_micros,
-            out_per_mtok_micros: quote.price.out_micros,
+            in_per_mtok_micros: price.in_micros,
+            out_per_mtok_micros: price.out_micros,
             provider: seller.clone(),
             channel,
+            // P7-1: no count of the engine's: its prompt charged at its bound (said under the answer).
+            input_at_bound: counted.is_none() && price.in_micros > 0,
         };
         let node = Arc::clone(self);
         let (model, canonical, peer) = (provider.model_id.clone(), provider.canonical_model_id.clone(), provider.peer_id.clone());
+        let paying = charged.clone();
+        let pending = PendingPayment::start(self, &seller);
         std::thread::spawn(move || {
+            let _pending = pending;
+            let charged = paying;
             let turn = Arc::clone(node.paid_turns.lock().unwrap_or_else(|e| e.into_inner()).entry(seller.clone()).or_default());
             let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
             let sign_voucher = |m: &[u8]| -> Result<[u8; 64], String> { node.net.sign(m)?.try_into().map_err(|_| "a signature of the wrong size".to_string()) };
             let sign = |m: &[u8]| node.net.sign(m).unwrap_or_default();
-            // At most twice, the provider's count is ahead of ours (a reply we never got): we take
-            // it up to our own signature and pay again on top of it.
-            for _resync in 0..3 {
-                let paid = match node.buyer().map(|mut b| b.pay(&seller, charge, &sign_voucher)) {
-                    Some(Ok(p)) => p,
-                    Some(Err(e)) => return tracing::warn!(provider = %peer, error = %e, "couldn't pay for an answer from the channel"),
-                    None => return,
-                };
-                let (channel, total, voucher) = paid;
-                let priced = openhydra_protocol::receipts::PricedCharge { in_per_mtok: quote.price.in_micros, out_per_mtok: quote.price.out_micros, charge, channel, voucher };
+            let mut send = |channel: [u8; 32], total: u64, voucher: [u8; 64]| -> Result<(), crate::receipt::ReceiptFailure> {
+                let priced = openhydra_protocol::receipts::PricedCharge { in_per_mtok: price.in_micros, out_per_mtok: price.out_micros, charge, channel, voucher };
                 let request = crate::receipt::sign_receipt_request(
                     &sign, &provider_pub, &consumer_pub, &model, input + output, nonce, now_unix_ms(), &canonical, Some(total), None, None,
                     Some(crate::receipt::PaidAnswer { completion_tokens: output, priced }), None,
-                );
-                let request = match request {
-                    Ok(r) => r,
-                    Err(e) => return tracing::warn!(provider = %peer, error = %e, "couldn't sign a paid receipt"),
-                };
+                )
+                .map_err(|e| crate::receipt::ReceiptFailure::Failed(AdapterError::Http(format!("couldn't sign a paid receipt: {e}"))))?;
                 // Sent again, unchanged, if the provider can't be reached: its replay cache answers a
                 // request it already co-signed.
                 let mut outcome = Err(crate::receipt::ReceiptFailure::Failed(AdapterError::Http("not sent".into())));
@@ -4569,54 +5447,116 @@ impl ConsumerNode {
                         Err(e) => outcome = Err(crate::receipt::ReceiptFailure::Failed(AdapterError::Http(e.to_string()))),
                     }
                 }
-                match outcome {
-                    Ok(()) => {
-                        match node.buyer().map(|mut b| b.paid(&seller, total, charge)) {
-                            Some(Ok(())) => {
-                                tracing::info!(provider = %peer, charge, total, input, output, "answer paid from the channel");
-                                let network = quote.channel_offer.as_ref().map(|o| o.network.as_str());
-                                node.record_paid(&model, &peer, input, output, charge, network);
-                            }
-                            Some(Err(e)) => tracing::warn!(provider = %peer, error = %e, "a paid receipt came back, but the channel's count disagrees"),
-                            None => {}
-                        }
-                        return;
+                outcome
+            };
+            match node.pay_answer_with(&seller, charge, legacy, &sign_voucher, &mut send) {
+                Ok(total) => {
+                    tracing::info!(provider = %peer, charge, total, input, output, "answer paid from the channel");
+                    node.record_paid(&model, &peer, input, output, charge, network.as_deref());
+                    if let Some(stats) = &node.stats {
+                        stats.settle_answer_receipt(&nonce, "paid", None, output, None);
+                        stats.charge_answer_receipt(&nonce, &charged);
                     }
-                    Err(crate::receipt::ReceiptFailure::PaidBehind(corrective)) => {
-                        let adopted = serde_json::from_slice::<serde_json::Value>(&corrective)
-                            .ok()
-                            .and_then(|v| {
-                                let state: crate::paychan::wire::ChannelState = serde_json::from_value(v.get("channelState")?.clone()).ok()?;
-                                let proof: crate::paychan::wire::VoucherState = serde_json::from_value(v.get("voucherState")?.clone()).ok()?;
-                                Some((state, proof))
-                            })
-                            .ok_or_else(|| "the provider's corrective answer isn't readable".to_string())
-                            .and_then(|(state, proof)| node.buyer().ok_or("no wallet")?.adopt(&seller, &state, &proof));
-                        match adopted {
-                            Ok(()) => tracing::info!(provider = %peer, "caught up with the provider's count of the channel; paying again"),
-                            Err(e) => return tracing::warn!(provider = %peer, error = %e, "the provider's count of the channel can't be taken"),
-                        }
-                    }
-                    // The voucher stays counted as at risk: the provider may have it.
-                    Err(e) => {
-                        let e = match e {
-                            crate::receipt::ReceiptFailure::Failed(e) => e.to_string(),
-                            _ => "the provider holds a later receipt".into(),
-                        };
-                        return tracing::warn!(provider = %peer, charge, total, error = %e, "an answer's payment wasn't taken");
+                }
+                // P3-1: the provider didn't take the voucher (yet): not shown as paid. It is sent
+                // again until the provider acknowledges it ([`ConsumerNode::resend_vouchers`]).
+                Err(e) => {
+                    tracing::warn!(provider = %peer, charge, error = %e, "an answer's payment wasn't taken");
+                    if let Some(stats) = &node.stats {
+                        stats.settle_answer_receipt(&nonce, "payment_unconfirmed", Some(e), output, None);
                     }
                 }
             }
         });
-        Some(charged)
+        PaidOutcome::Paid(charged)
+    }
+
+    /// Pay one answer of `charge` to `seller` from its channel: sign the voucher for the channel's
+    /// confirmed total plus `charge`, hand it to `send` (which signs the receipt carrying it and
+    /// sends it), and confirm the total once the receipt comes back co-signed. When the provider's
+    /// count is ahead of ours (a reply we never got: `PaidBehind`), its count is taken up to our own
+    /// signature and the answer is paid again on top of it. Returns the channel's new total.
+    #[cfg(test)]
+    pub(crate) fn pay_answer(
+        &self,
+        seller: &str,
+        charge: u64,
+        sign_voucher: crate::paychan::buyer::VoucherSigner<'_>,
+        send: &mut dyn FnMut([u8; 32], u64, [u8; 64]) -> Result<(), crate::receipt::ReceiptFailure>,
+    ) -> Result<u64, String> {
+        self.pay_answer_with(seller, charge, false, sign_voucher, send)
+    }
+
+    /// [`Self::pay_answer`]; with `legacy` (N2, fix round 4: a v0.4.0 provider, which takes exactly
+    /// "what it counted + this charge") the voucher is built on the total it confirmed, as before
+    /// round 3, so one receipt it never counted can't put the two out of step for good.
+    pub(crate) fn pay_answer_with(
+        &self,
+        seller: &str,
+        charge: u64,
+        legacy: bool,
+        sign_voucher: crate::paychan::buyer::VoucherSigner<'_>,
+        send: &mut dyn FnMut([u8; 32], u64, [u8; 64]) -> Result<(), crate::receipt::ReceiptFailure>,
+    ) -> Result<u64, String> {
+        // H1 (review 23 Dec): the provider's count is taken at most once per answer, and never on
+        // the strength of a voucher signed for this answer: a "count" built on it would make the
+        // buyer sign it again on top (the provider's fault; nothing more is signed).
+        // N13 (review 24 Dec): any other voucher this buyer signed is proof enough, even above what
+        // its saved count says it had signed (the state file can go back after a lost write; the
+        // voucher's own signature shows it was this buyer's).
+        // Fix round 3: the voucher is for all this node accepted on the channel before this answer
+        // (`base`) plus its charge, so it pays any earlier answer whose receipt was lost too.
+        let mut signed_now: Vec<u64> = Vec::new();
+        let mut base = {
+            let buyer = self.buyer().ok_or("no wallet")?;
+            if legacy { buyer.confirmed_of(seller) } else { buyer.signed_of(seller) }.ok_or("no channel with that seller")?
+        };
+        for _resync in 0..2 {
+            let (channel, total, voucher) = self.buyer().ok_or("no wallet")?.pay_on(seller, base, charge, sign_voucher).map_err(|e| format!("couldn't pay for an answer from the channel: {e}"))?;
+            signed_now.push(total);
+            match send(channel, total, voucher) {
+                Ok(()) => {
+                    self.buyer().ok_or("no wallet")?.paid(seller, total).map_err(|e| format!("a paid receipt came back, but the channel's count disagrees: {e}"))?;
+                    return Ok(total);
+                }
+                Err(crate::receipt::ReceiptFailure::PaidBehind(corrective)) => {
+                    serde_json::from_slice::<serde_json::Value>(&corrective)
+                        .ok()
+                        .and_then(|v| {
+                            let state: crate::paychan::wire::ChannelState = serde_json::from_value(v.get("channelState")?.clone()).ok()?;
+                            let proof: crate::paychan::wire::VoucherState = serde_json::from_value(v.get("voucherState")?.clone()).ok()?;
+                            Some((state, proof))
+                        })
+                        .ok_or_else(|| "the provider's corrective answer isn't readable".to_string())
+                        .and_then(|(state, proof)| {
+                            let charged = state.charged_cumulative_amount.as_deref().and_then(crate::paychan::wire::parse_amount).unwrap_or(u64::MAX);
+                            let shown = crate::paychan::wire::parse_amount(&proof.signed_max_claimable).unwrap_or(u64::MAX);
+                            if charged == u64::MAX || signed_now.iter().any(|t| *t == shown || *t == charged) {
+                                tracing::warn!(provider = %seller, charged, shown, "a provider claimed a count built on this answer's own voucher; not paying again");
+                                return Err(format!("the provider counts {charged} on the strength of the voucher this node signed for this answer"));
+                            }
+                            self.buyer().ok_or("no wallet")?.adopt(seller, &state, &proof)?;
+                            // Paid again on top of the voucher shown, an earlier one of this node's.
+                            base = base.max(shown);
+                            Ok(())
+                        })
+                        .map_err(|e| format!("the provider's count of the channel can't be taken: {e}"))?;
+                    tracing::info!(provider = %seller, "caught up with the provider's count of the channel; paying again");
+                }
+                // The voucher stays counted as at risk: the provider may have it.
+                Err(crate::receipt::ReceiptFailure::Failed(e)) => return Err(e.to_string()),
+                Err(_) => return Err("the provider holds a later receipt".into()),
+            }
+        }
+        Err("the provider's count kept moving ahead of this node's".into())
     }
 
     /// The quote an answer from `provider` is paid at from a channel, and that channel's address,
-    /// when it is a paid one: a user's answer, from a provider with a price for the model and a
-    /// channel offer, with which this node has a channel under that offer. `None` otherwise (it is
-    /// settled in credit).
-    fn paid_quote(&self, provider: &SelectedProvider, purpose: SettlePurpose) -> Option<(crate::prices::Quoted, String)> {
-        if purpose != SettlePurpose::User || self.payment_channels.is_none() {
+    /// when it is a paid one: from a provider with a price for the model and a channel offer, with
+    /// which this node has a channel under that offer; a user's answer and an audit's alike (F1).
+    /// `None` otherwise (it is settled in credit).
+    fn paid_quote(&self, provider: &SelectedProvider) -> Option<(crate::prices::Quoted, String)> {
+        if self.payment_channels.is_none() {
             return None;
         }
         let seller = &provider.libp2p_peer_id;
@@ -5239,6 +6179,7 @@ impl ConsumerNode {
     ) -> Result<ServeSummary, AdapterError> {
         // The serve runs on this thread (its passes and attempts too), so the set is scoped to it.
         let _avoid = AvoidScope::set(avoid.clone());
+        let _paid = PaidAnswerScope::start();
         let result = self.complete_inner(model, messages, max_tokens, temperature, tools, think, min_authenticity, only, fallback, whole, cancel, on_delta);
         self.note_card_outcome(model, &result, now_unix_ms());
         result
@@ -5346,7 +6287,7 @@ impl ConsumerNode {
                 return match result {
                     Ok(summary) => Ok(summary),
                     // A non-member is served by whoever may serve it; its errors are theirs.
-                    Err(e) if !member || delivered.get() || cancel() || matches!(e, AdapterError::Cancelled(_)) => Err(e),
+                    Err(e) if !member || card_error_passed_on(&e, delivered.get(), cancel()) => Err(e),
                     // A member is told what happened to its swarm's model, as on the public network
                     // (the generic "dial failed" said nothing, live 11 Nov).
                     Err(e) => {
@@ -5428,7 +6369,7 @@ impl ConsumerNode {
         };
         let err = match first {
             Ok(summary) => return Ok(summary),
-            Err(e) if delivered.get() || cancel() || matches!(e, AdapterError::Cancelled(_)) => return Err(e),
+            Err(e) if card_error_passed_on(&e, delivered.get(), cancel()) => return Err(e),
             Err(e) => e,
         };
         let reason = card_reason(&err, &card_peers, &|p| self.said_not_shared(p, now_unix_ms()));
@@ -5862,11 +6803,26 @@ impl ConsumerNode {
         // (providers that said "closed" aside: they are not busy, they are not serving).
         let mut all_shed = true;
         let (mut shed_attempts, mut closed_attempts) = (0usize, 0usize);
+        // U10: attempts refused over payment before serving (the provider's refusal, or our own
+        // refusal of its price). When every attempt was, a fresh lookup changes nothing: no retry.
+        let mut payment_refused = 0usize;
+        // B6: the most input tokens this request's prompt can be charged for, whoever serves it.
+        let input_ceiling = input_token_ceiling(messages, tools);
         let mut closed_reasons: Vec<&str> = Vec::new();
         for (i, provider) in candidates.into_iter().enumerate() {
             // Its client left: don't open anything more at providers (L6).
             if cancel() {
                 return AttemptOutcome::Fatal(AdapterError::Cancelled("the client left".into()));
+            }
+            // B6: a provider whose price rose since our channel with it opened (or that is over the
+            // cap) isn't asked: its answer would go unpaid. Said as a payment refusal (402).
+            if let Some(why) = self.channel_price_refusal(&provider) {
+                tracing::info!(provider = %provider.libp2p_peer_id, reason = %why, "not asked: its price isn't the one agreed");
+                payment_refused += 1;
+                all_not_reachable_yet = false;
+                all_shed = false;
+                answered_err = Some(AdapterError::Provider(format!("{}{why}", crate::serve::PAYMENT_REFUSAL)));
+                continue;
             }
             let _attempt_span = tracing::info_span!(
                 "serve_attempt",
@@ -5876,7 +6832,12 @@ impl ConsumerNode {
             .entered();
             // B-S1: the request commits a fresh receipt nonce up front, so the provider records
             // what it serves under it; the settlement receipt then reuses this exact nonce.
+            #[cfg(test)]
+            self.serve_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let request = self.serve_request_for(&provider, messages, max_tokens, temperature, tools, think).taken_whole_with(whole, STREAM_HOLD_WHOLE.as_millis() as u32);
+            // R5 (review 24 Dec, third): this attempt is billed under the output limit its request
+            // carries (a channel's may be lower than the caller's), as its provider bills it.
+            let max_tokens = request.max_tokens;
             let provider_libp2p = provider.libp2p_peer_id.clone();
             let open = self.open_serve(&provider_libp2p);
             let t_serve = std::time::Instant::now();
@@ -5901,6 +6862,10 @@ impl ConsumerNode {
             // When the first and the latest text arrived: the speed this consumer measured.
             let first_at: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None);
             let last_at: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None);
+            // P7-1: an answer paid from a channel is said, with its receipt number, before its first
+            // text (`paid_answer_now`), with its receipt kept as pending from then on: an app whose
+            // person stops it part-way reads its charge there once it is paid.
+            let paid_answer = self.paid_answer_of(&request, &provider_libp2p);
             let exchange = {
                 let mut guarded = |d: &str| {
                     if oversized.get() {
@@ -5909,6 +6874,9 @@ impl ConsumerNode {
                     let at = std::time::Instant::now();
                     if first_at.get().is_none() {
                         first_at.set(Some(at));
+                        if let Some(n) = paid_answer {
+                            self.announce_paid_answer(n, &provider_libp2p, model);
+                        }
                     }
                     last_at.set(Some(at));
                     delivered = true;
@@ -6004,7 +6972,7 @@ impl ConsumerNode {
                             }
                         }
                         let claimed = summary.tokens;
-                        self.note_input(nonce, crate::serve::input_tokens(&summary.metrics));
+                        self.note_input(nonce, crate::serve::input_tokens(&summary.metrics), Some(input_ceiling));
                         if tokens < summary.tokens {
                             over_reported = over_reported_by_billing(&summary, tokens, max_tokens);
                             tracing::warn!(provider = %provider.peer_id, reported = summary.tokens, signable = tokens,
@@ -6035,15 +7003,15 @@ impl ConsumerNode {
                                     Recounted::Now { pay, over, paid } => {
                                         over_reported |= over;
                                         summary.tokens = pay;
-                                        summary.facts.payment = paid;
+                                        summary.facts.payment_pending = paid.is_some();
                                     }
                                     // Settled once counted; the usage shows the bill meanwhile (and a
                                     // paid answer's charge is on its receipt once known).
                                     Recounted::Later => {
                                         summary.recount_pending = true;
-                                        summary.facts.payment_pending = self.paid_quote(&provider, SettlePurpose::User).is_some();
+                                        summary.facts.payment_pending = self.paid_quote(&provider).is_some();
                                     }
-                                    Recounted::Unchecked { paid } => summary.facts.payment = paid,
+                                    Recounted::Unchecked { paid } => summary.facts.payment_pending = paid.is_some(),
                                 }
                                 true
                             }
@@ -6054,8 +7022,10 @@ impl ConsumerNode {
                         if let Some(stats) = &self.stats {
                             stats.note_answer_receipt(&nonce, &provider.libp2p_peer_id, model, tokens, now_unix_ms());
                         }
+                        // P3-1 (devnet run, 24 Dec): a paid answer's charge is on its receipt once the
+                        // provider has taken its voucher; until then the answer says it is pending.
                         if !recounted {
-                            summary.facts.payment = self.settle_receipt(&provider, tokens, nonce, SettlePurpose::User);
+                            summary.facts.payment_pending = self.settle_receipt(&provider, tokens, nonce, SettlePurpose::User).is_some();
                         }
                         // What the provider claimed, when it's more than what is paid (shown to the client).
                         summary.claimed_tokens = (claimed > summary.tokens).then_some(claimed);
@@ -6155,7 +7125,25 @@ impl ConsumerNode {
                     // output was delivered is a failed serve like any other.
                     let refused = !delivered && crate::serve::is_payment_refusal(&e);
                     if refused {
-                        self.note_payment_refusal(&provider.libp2p_peer_id, &provider.model_id, now);
+                        if puts_provider_last(&e) {
+                            self.note_payment_refusal(&provider.libp2p_peer_id, &provider.model_id, now);
+                        }
+                        // Fix round 3: refused for the unpaid limit, this node's newest voucher goes
+                        // to the provider again (an earlier receipt may have been lost); refused for a
+                        // changed price, its prices are asked again.
+                        if crate::serve::is_unpaid_limit_refusal(&e) {
+                            let (node, seller) = (Arc::clone(self), provider.libp2p_peer_id.clone());
+                            std::thread::spawn(move || node.resend_vouchers(Some(&seller)));
+                        }
+                        if let Some(price) = crate::serve::changed_price(&e) {
+                            self.take_changed_price(&provider.libp2p_peer_id, &provider.model_id, price);
+                            // P4-3: its other models' prices (and its offer) may have changed too.
+                            let (node, seller) = (Arc::clone(self), provider.libp2p_peer_id.clone());
+                            std::thread::spawn(move || node.requote(&seller));
+                        }
+                        payment_refused += 1;
+                        #[cfg(test)]
+                        self.payment_refused_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                     // A shed (its pool was full) or a provider we couldn't reach, before anything was
                     // served, goes last for a minute; only a second miss within ten minutes costs it
@@ -6210,7 +7198,7 @@ impl ConsumerNode {
                     if opened && !self.is_self_serve(&provider.libp2p_peer_id) {
                         let tokens = tally.billable(max_tokens);
                         tracing::info!(provider = %provider.peer_id, tokens, "stream ended early; closing it and settling for what was received");
-                        self.close_and_settle(&provider, nonce, stream_offset, tally, max_tokens, SettlePurpose::User, recount);
+                        self.close_and_settle(&provider, nonce, stream_offset, tally, max_tokens, SettlePurpose::User, recount, Some(input_ceiling));
                     } else if opened {
                         // Our own provider: nothing to settle, but it stops generating for nobody
                         // (round 8 G8-2).
@@ -6219,7 +7207,7 @@ impl ConsumerNode {
                         // A buffered serve that failed after its text reached us: owed for that text,
                         // which the provider counts the same way (round 8 S8-2).
                         let tokens = tally.billable(max_tokens);
-                        self.note_input(nonce, tally.input_tokens());
+                        self.note_input(nonce, tally.input_tokens(), Some(input_ceiling));
                         if tokens > 0 {
                             tracing::info!(provider = %provider.peer_id, tokens, "serve failed part-way; settling for what was received");
                             match recount {
@@ -6247,6 +7235,16 @@ impl ConsumerNode {
         }
         // Every candidate failed, but nothing was streamed → safe for the caller to bypass the
         // discovery cache and retry once.
+        // U10 (devnet test 23 Dec, finding 5: each refused request reached the provider twice,
+        // 0.5 s apart): every provider tried refused over payment, before serving anything. That is
+        // the answer: the cache-bypass retry `run_passes` makes for a failed pass would only ask the
+        // same provider again.
+        if payment_refused == total && total > 0 {
+            if let Some(e) = answered_err.or(last_err) {
+                return AttemptOutcome::Fatal(e);
+            }
+            return AttemptOutcome::Fatal(AdapterError::Route(format!("all providers failed for '{model}'")));
+        }
         // Every provider tried said "closed": nobody is serving it, and that is the answer now.
         if closed_attempts == total && total > 0 {
             return AttemptOutcome::Fatal(match answered_err.or(last_err) {
@@ -6263,6 +7261,33 @@ impl ConsumerNode {
             all_not_reachable_yet,
             all_shed,
         )
+    }
+
+    /// N4 (review 24 Dec): the output limit of a request whose answer is paid from a channel: at most
+    /// what keeps its worst case (its whole input ceiling, [`input_token_ceiling`], and that many
+    /// output tokens at the channel's price) within this node's per-answer cap, so the provider never
+    /// serves an answer this node would then refuse to pay for. `max_tokens` as asked otherwise (no
+    /// channel, no cap, or a limit already within it); a prompt that alone is over the cap is left
+    /// to the provider, which refuses it before serving.
+    ///
+    /// Fix round 11 (R9-1, review 9): a request that names no limit is filled in with at most
+    /// [`crate::provider::DEFAULT_RESERVE_TOKENS`] (8,192), what its provider asks its engine for
+    /// when none is given. At cheap prices what fits the cap is millions of tokens, and an engine
+    /// that checks the prompt plus `max_tokens` against its context (vLLM, SGLang) refuses that.
+    fn channel_output_limit(&self, provider: &SelectedProvider, messages: &[ChatMessage], tools: &[Value], max_tokens: Option<u32>) -> Option<u32> {
+        let Some((quote, _)) = self.paid_quote(provider) else { return max_tokens };
+        let Some(cap) = self.buyer().and_then(|b| b.limits().max_answer_charge) else { return max_tokens };
+        if quote.price.out_micros == 0 {
+            return max_tokens;
+        }
+        let input = u128::from(input_token_ceiling(messages, tools)) * u128::from(quote.price.in_micros);
+        let Some(room) = (u128::from(cap) * u128::from(openhydra_protocol::receipts::PRICE_BASIS_TOKENS)).checked_sub(input) else { return max_tokens };
+        let most = u32::try_from(room / u128::from(quote.price.out_micros)).unwrap_or(u32::MAX);
+        if most == 0 {
+            return max_tokens;
+        }
+        let filled = u32::try_from(crate::provider::DEFAULT_RESERVE_TOKENS).unwrap_or(u32::MAX).min(most);
+        Some(max_tokens.map_or(filled, |m| m.min(most)))
     }
 
     /// The request a serve of `messages` at `provider` sends, with a fresh receipt nonce. Every serve
@@ -6289,7 +7314,26 @@ impl ConsumerNode {
                 .and_then(|c| c.holder_secret_for(&provider.holder_key, &provider.libp2p_peer_id))
                 .and_then(|secret| crate::serve::CardProof::sign(&secret, &provider.libp2p_peer_id, self.net.libp2p_peer_id(), &provider.model_id, &nonce))
         };
-        ServeRequest {
+        let max_tokens = self.channel_output_limit(provider, messages, tools, max_tokens);
+        // Fix round 3: a request paid from a channel names the price it pays (the quote held, no
+        // higher than the channel's pin, B6) and this node's per-answer cap (F7); the provider bills
+        // at that price and refuses a request over the cap before serving.
+        let paid = self.paid_quote(provider);
+        let channel_terms = paid.as_ref().map(|(quote, _)| crate::serve::ChannelTerms {
+            in_per_mtok: quote.price.in_micros,
+            out_per_mtok: quote.price.out_micros,
+            max_charge: self.buyer().and_then(|b| b.limits().max_answer_charge),
+        });
+        // N2 (fix round 4): a provider whose quote doesn't say it takes cumulative vouchers is paid
+        // the way v0.4.0 takes it.
+        let legacy = paid.as_ref().is_some_and(|(quote, _)| !quote.cumulative_vouchers);
+        // An honest buyer pays each answer just after it: a priced request waits (a little) for the
+        // payments to this provider still on their way, so it isn't refused for the one before it
+        // (a provider lets a buyer that has paid it little owe it little: fix rounds 4 and 5).
+        if channel_terms.is_some() {
+            self.wait_for_payments(&provider.libp2p_peer_id, PAYMENT_WAIT_BEFORE_REQUEST);
+        }
+        let request = ServeRequest {
             reply_to: self.net.libp2p_peer_id().to_string(),
             model_ref: provider.model_id.clone(),
             messages: messages.to_vec(),
@@ -6328,7 +7372,10 @@ impl ConsumerNode {
             // The answer is kept only for a computer this node holds a card from (`note_statement`).
             accepts: vec![crate::serve::ACCEPTS_CLOSED.to_string(), crate::serve::ACCEPTS_STATEMENT.to_string()],
             card_proof,
-        }
+            channel_terms,
+        };
+        self.note_request(&request, legacy);
+        request
     }
 
     /// Send `request` to `provider_libp2p` the way every serve travels: as a stream (polled), or as
@@ -6444,12 +7491,13 @@ impl ConsumerNode {
         max_tokens: Option<u32>,
         purpose: SettlePurpose,
         mut recount: Option<RecountInput>,
+        input_ceiling: Option<u64>,
     ) {
         use std::sync::atomic::Ordering;
         if self.closes_in_flight.fetch_add(1, Ordering::AcqRel) >= MAX_CLOSES_IN_FLIGHT {
             self.closes_in_flight.fetch_sub(1, Ordering::AcqRel);
             let tokens = tally.billable(max_tokens);
-            self.note_input(nonce, tally.input_tokens());
+            self.note_input(nonce, tally.input_tokens(), input_ceiling);
             if tokens > 0 {
                 match recount {
                     Some(r) => self.settle_recounted(provider, tokens, nonce, purpose, r),
@@ -6466,33 +7514,15 @@ impl ConsumerNode {
         let ceiling = tally.billable(max_tokens).saturating_add(close_tail_cap(max_tokens));
         std::thread::spawn(move || {
             let _slot = slot;
-            let mut close = vec![crate::provider::STREAM_CLOSE];
-            close.extend_from_slice(&nonce);
-            close.extend_from_slice(&offset.to_be_bytes());
-            for wait in CLOSE_RETRY_WAITS {
-                std::thread::sleep(wait);
-                let reply = node.net.proxy_forward_timeout(provider.libp2p_peer_id.clone(), close.clone(), SETTLE_TIMEOUT);
-                match reply.map(|r| FetchChunksResponse::decode(&r)) {
-                    Ok(Ok(FetchChunksResponse::Chunks { framed, .. })) => {
-                        let tail = absorb_close_reply(&mut tally, &framed, max_tokens);
-                        if let Some(r) = recount.as_mut() {
-                            r.push_tail(tail);
-                        }
-                        break;
-                    }
-                    // Throttled: try again shortly.
-                    Ok(Ok(FetchChunksResponse::Overloaded)) => continue,
-                    // Gone (settled, expired), not ours, or a provider without the close: pay for
-                    // what we have.
-                    Ok(_) => break,
-                    // Unreachable: retry, in case the connection comes back.
-                    Err(e) => tracing::debug!(provider = %provider.peer_id, error = %e, "couldn't close the stream yet"),
-                }
+            let mut transport = |frame: &[u8]| node.net.proxy_forward_timeout(provider.libp2p_peer_id.clone(), frame.to_vec(), SETTLE_TIMEOUT);
+            let tail = close_stream_via(&mut transport, &mut std::thread::sleep, nonce, offset, &mut tally, max_tokens);
+            if let Some(r) = recount.as_mut() {
+                r.push_tail(tail);
             }
             // The close adds at most its cap to the bill, however large the frames it returned (a
             // `Done` bounds the count by the text's size, and fragments can be any size).
             let tokens = tally.billable(max_tokens).min(ceiling);
-            node.note_input(nonce, tally.input_tokens());
+            node.note_input(nonce, tally.input_tokens(), input_ceiling);
             if tokens > 0 {
                 match recount {
                     // Already off the request's thread: counted here.
@@ -6592,6 +7622,7 @@ impl ConsumerNode {
                         tracing::debug!(provider = %provider, "reconnect-fetch NotFound → re-serve");
                         let mut again = request.clone();
                         again.nonce = rand::random();
+                        self.note_request(&again, self.noted_legacy(&request.nonce));
                         nonce_out.set(again.nonce);
                         let mut framed = Vec::with_capacity(1 + again.messages.len() * 32);
                         framed.push(SERVE_REQUEST);
@@ -6627,12 +7658,16 @@ impl ConsumerNode {
             }
         };
         // Paid from a payment channel at the provider's price, when this answer is one.
-        if let Some(charged) = self.settle_paid(provider, tokens, nonce, purpose) {
-            tell("paid", None);
-            if let Some(stats) = &self.stats {
-                stats.charge_answer_receipt(&nonce, &charged);
+        match self.settle_paid(provider, tokens, nonce) {
+            // P3-1 (devnet run, 24 Dec): not "paid" yet: its receipt says so, with the charge, only
+            // once the provider has taken the voucher (`settle_paid`'s thread).
+            PaidOutcome::Paid(charged) => return Some(charged),
+            // B6: a charge this buyer won't sign: nothing is settled at all (not in credit either).
+            PaidOutcome::Refused(why) => {
+                tell("payment_refused", Some(&why));
+                return None;
             }
-            return Some(charged);
+            PaidOutcome::NotPaid => {}
         }
         self.serve_inputs.lock().unwrap_or_else(|e| e.into_inner()).remove(&nonce);
         // Cheap up-front checks on the caller thread so an unkeyed provider costs nothing.
@@ -7998,7 +9033,7 @@ impl ConsumerNode {
             Err(e) => {
                 if paying && exchange.opened {
                     tally.push_tool_calls(&exchange.tool_calls);
-                    self.close_and_settle(writer, exchange.nonce, exchange.stream_offset, tally, request.max_tokens, SettlePurpose::Check, None);
+                    self.close_and_settle(writer, exchange.nonce, exchange.stream_offset, tally, request.max_tokens, SettlePurpose::Check, None, None);
                 } else if paying && tally.billable(request.max_tokens) > 0 {
                     self.settle_receipt(writer, tally.billable(request.max_tokens), exchange.nonce, SettlePurpose::Check);
                 }
@@ -8047,7 +9082,7 @@ impl ConsumerNode {
         if matches!(&result, Err(AdapterError::Cancelled(m)) if m.is_empty()) {
             if paying && exchange.opened {
                 tally.push_tool_calls(&exchange.tool_calls);
-                self.close_and_settle(provider, exchange.nonce, exchange.stream_offset, tally, serve.max_tokens, SettlePurpose::Check, None);
+                self.close_and_settle(provider, exchange.nonce, exchange.stream_offset, tally, serve.max_tokens, SettlePurpose::Check, None, None);
             }
             return Ok(answer);
         }
@@ -8063,7 +9098,7 @@ impl ConsumerNode {
             Err(e) => {
                 if paying && exchange.opened {
                     tally.push_tool_calls(&exchange.tool_calls);
-                    self.close_and_settle(provider, exchange.nonce, exchange.stream_offset, tally, serve.max_tokens, SettlePurpose::Check, None);
+                    self.close_and_settle(provider, exchange.nonce, exchange.stream_offset, tally, serve.max_tokens, SettlePurpose::Check, None, None);
                 } else if paying && tally.billable(serve.max_tokens) > 0 {
                     // A buffered serve that failed part-way is owed for its text (round 9 B9-4).
                     self.settle_receipt(provider, tally.billable(serve.max_tokens), exchange.nonce, SettlePurpose::Check);
@@ -8665,6 +9700,397 @@ fn recount_pay(
     }
 }
 
+/// Tests only: a buyer's node and a seller's node on this machine over libp2p, with the money on
+/// a real test chain (`OPENHYDRA_SVM_TEST_RPC`), for the ignored network tests of the payment
+/// channels (here and in the gateway's).
+#[cfg(test)]
+pub(crate) mod chain_pair {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::adapter::{DetectedModel, EngineAdapter, EngineMetrics, InferenceRequest, ServeOutcome};
+    use crate::paychan::{buyer::Buyer, chain_test, seller, svm, wallet::Wallet};
+
+    /// An engine that answers four words, counting `prompt` input tokens; it counts its serves in
+    /// its second field; while its third is not 0 it answers with one tool call and no text; its
+    /// fourth is how many milliseconds it waits before answering (rig run 5: an answer in flight);
+    /// while its fifth is not 0 it answers as many tokens as the request's `max_tokens` (the limit it
+    /// was asked for, a lowered one included: P4-1 on the rig); while its sixth is not 0 it is served
+    /// by the real Ollama adapter over [`FakeOllama`]'s stream (rig run 7, P5-1: the prompt's count
+    /// comes in the final chunk only, and the adapter's stop is obeyed as for a real engine), which
+    /// records in its seventh the `num_predict` it was last asked for.
+    pub(crate) struct Engine(pub Arc<AtomicU64>, pub Arc<AtomicU64>, pub Arc<AtomicU64>, pub Arc<AtomicU64>, pub Arc<AtomicU64>, pub Arc<AtomicU64>, pub Arc<AtomicU64>);
+    impl EngineAdapter for Engine {
+        fn engine_name(&self) -> &'static str {
+            "stub"
+        }
+        fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
+            Ok(vec![DetectedModel { engine_ref: "priced".into(), canonical_id: String::new(), family: String::new(), params: String::new(), quant: String::new(), size_bytes: 0, weight_digest: String::new(), tool_calling: Default::default(), decision: Default::default() }])
+        }
+        fn serve_stream(&self, req: &InferenceRequest, on_delta: &mut dyn FnMut(&str)) -> Result<ServeOutcome, AdapterError> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            let wait = self.3.load(Ordering::SeqCst);
+            if wait > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+            }
+            if self.5.load(Ordering::SeqCst) != 0 {
+                let http = FakeOllama { prompt: self.0.load(Ordering::SeqCst), asked: Arc::clone(&self.6) };
+                return crate::adapters::ollama::OllamaAdapter::new("http://fake-ollama.invalid:1", http).serve_stream(req, on_delta);
+            }
+            if self.2.load(Ordering::SeqCst) != 0 {
+                let call = crate::adapter::ToolCall { id: "call_1".into(), kind: "function".into(), function: crate::adapter::ToolCallFunction { name: "get_weather".into(), arguments: r#"{"city":"Pune"}"#.into() } };
+                return Ok(ServeOutcome { tokens: 4, done: true, engine: EngineMetrics { prompt_eval_count: self.0.load(Ordering::SeqCst), eval_count: 4, ..Default::default() }, tool_calls: vec![call], hit_token_limit: false });
+            }
+            if self.4.load(Ordering::SeqCst) != 0 {
+                let n = req.max_tokens.map_or(4, u64::from);
+                for _ in 0..n {
+                    on_delta("ab ");
+                }
+                return Ok(ServeOutcome { tokens: n, done: true, engine: EngineMetrics { prompt_eval_count: self.0.load(Ordering::SeqCst), eval_count: n, ..Default::default() }, tool_calls: Vec::new(), hit_token_limit: true });
+            }
+            for word in ["paid ", "after ", "the ", "answer "] {
+                on_delta(word);
+            }
+            Ok(ServeOutcome { tokens: 4, done: true, engine: EngineMetrics { prompt_eval_count: self.0.load(Ordering::SeqCst), eval_count: 4, ..Default::default() }, tool_calls: Vec::new(), hit_token_limit: false })
+        }
+    }
+
+    /// Rig run 7 (P5-1): an Ollama engine's HTTP, with no socket (nothing is contacted). It honours
+    /// the limit it is asked for (`options.num_predict`, which it must be asked for): that many
+    /// tokens, one a line, then its final chunk, `done` at its limit, the only line with the
+    /// prompt's count (`prompt_eval_count`), as Ollama's `/api/chat` stream ends. Its lines are made
+    /// as they are read, so a stream the adapter drops early never reaches the final chunk.
+    pub(crate) struct FakeOllama {
+        pub prompt: u64,
+        pub asked: Arc<AtomicU64>,
+    }
+    impl crate::adapter::HttpClient for FakeOllama {
+        fn get(&self, url: &str) -> Result<String, AdapterError> {
+            Err(AdapterError::Http(format!("no GET {url} here")))
+        }
+        fn post_json(&self, url: &str, _body: &str) -> Result<String, AdapterError> {
+            Err(AdapterError::Http(format!("no POST {url} here")))
+        }
+        fn post_stream(&self, _url: &str, body: &str) -> Result<Box<dyn Iterator<Item = Result<String, AdapterError>>>, AdapterError> {
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            let n = body["options"]["num_predict"].as_u64().expect("the engine is asked for a limit");
+            self.asked.store(n, Ordering::SeqCst);
+            let prompt = self.prompt;
+            let tokens = (0..n).map(|_| Ok(r#"{"model":"priced","message":{"role":"assistant","content":"ab "},"done":false}"#.to_string()));
+            let last = std::iter::once_with(move || Ok(format!(r#"{{"model":"priced","message":{{"role":"assistant","content":""}},"done":true,"done_reason":"length","prompt_eval_count":{prompt},"eval_count":{n},"eval_duration":1000}}"#)));
+            Ok(Box::new(tokens.chain(last)))
+        }
+    }
+
+    /// Rig run 7 (fix round 10, §7): an HTTP proxy on 127.0.0.1 to the test chain's RPC `upstream`
+    /// that holds each answer to `getSignatureStatuses` for `hold` before passing it on (every other
+    /// call passes at once). A seller pointed at it confirms its sends that much later, so the window
+    /// in which a buyer's close reaches it while its open is still confirming (rig run 6, §4) is
+    /// seconds wide, not a 500 ms poll. Its URL. Plain HTTP/1.1 with `Content-Length` (what the test
+    /// validator and reqwest speak); each request goes upstream on its own connection.
+    pub(crate) fn slow_status_proxy(upstream: &str, hold: std::time::Duration) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let up = upstream.trim_start_matches("http://").trim_end_matches('/').to_string();
+        assert!(!up.contains('/'), "a bare http://host:port RPC: {upstream}");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // One HTTP message (head and body) from `r`; None at the end of the stream.
+        fn message(r: &mut BufReader<std::net::TcpStream>) -> Option<Vec<u8>> {
+            let mut head = Vec::new();
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).ok()? == 0 {
+                    return None;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    length = v.trim().parse::<usize>().ok();
+                }
+                assert!(!lower.starts_with("transfer-encoding:"), "the slow-status proxy reads Content-Length messages only: {line}");
+                head.extend_from_slice(line.as_bytes());
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0u8; length.unwrap_or(0)];
+            r.read_exact(&mut body).ok()?;
+            head.extend_from_slice(&body);
+            Some(head)
+        }
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let up = up.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(client.try_clone().unwrap());
+                    let mut client = client;
+                    while let Some(request) = message(&mut reader) {
+                        let Ok(mut upstream) = std::net::TcpStream::connect(&up) else { return };
+                        if upstream.write_all(&request).is_err() {
+                            return;
+                        }
+                        let Some(answer) = message(&mut BufReader::new(upstream)) else { return };
+                        if String::from_utf8_lossy(&request).contains("\"getSignatureStatuses\"") {
+                            std::thread::sleep(hold);
+                        }
+                        if client.write_all(&answer).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    pub(crate) fn net(dir: &std::path::Path) -> openhydra_network::handle::NetworkHandle {
+        net_with(dir, vec![])
+    }
+
+    /// [`net`], bootstrapping from `bootstrap` (so a consumer can discover its provider, rig run 3).
+    pub(crate) fn net_with(dir: &std::path::Path, bootstrap: Vec<String>) -> openhydra_network::handle::NetworkHandle {
+        openhydra_network::handle::NetworkHandle::start(openhydra_network::node::NodeConfig {
+            identity_path: dir.join("id.key"),
+            listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".into()],
+            bootstrap_peers: bootstrap,
+            enable_peer_relay: false,
+            enable_connection_reversal: false,
+            pcp_gateway: None,
+            public_relays: openhydra_network::relay::PublicRelays::Off,
+            reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+            consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+            provides: false,
+        })
+        .unwrap()
+    }
+
+    pub(crate) struct Pair {
+        pub url: String,
+        pub w: chain_test::World,
+        pub pay_to: svm::Address,
+        pub provider: Option<Arc<crate::provider::Provider<Engine>>>,
+        pub provider_id: String,
+        pub inbound: Option<std::thread::JoinHandle<()>>,
+        pub consumer: Arc<ConsumerNode>,
+        pub consumer_id: String,
+        pub prices: std::path::PathBuf,
+        pub prompt: Arc<AtomicU64>,
+        /// How many times the provider's engine served.
+        pub served: Arc<AtomicU64>,
+        /// Not 0: the engine answers with a tool call only.
+        pub tool_calls: Arc<AtomicU64>,
+        /// Not 0: the engine waits this many milliseconds before answering.
+        pub slow_ms: Arc<AtomicU64>,
+        /// Not 0: the engine answers as many tokens as the request's `max_tokens`.
+        pub to_limit: Arc<AtomicU64>,
+        /// Not 0: the real Ollama adapter serves, over [`FakeOllama`] (rig run 7, P5-1).
+        pub ollama: Arc<AtomicU64>,
+        /// The `num_predict` [`FakeOllama`] was last asked for.
+        pub ollama_asked: Arc<AtomicU64>,
+        pub buyer_file: std::path::PathBuf,
+        pub _pdir: tempfile::TempDir,
+        pub cdir: tempfile::TempDir,
+    }
+
+    /// The two nodes: the seller priced at `price` ("in", "out" USDC per million tokens),
+    /// re-announcing its models every `reannounce` (its inbound loop runs until
+    /// [`Pair::stop_provider`] takes its node off the network); the buyer's desk saving to a file.
+    pub(crate) fn start(url: &str, price: (&str, &str), reannounce: std::time::Duration) -> Pair {
+        start_with(url, price, reannounce, false)
+    }
+
+    /// [`start`]; with `discoverable`, the buyer's node bootstraps from the seller's, so the
+    /// gateway's own serve path ([`ConsumerNode::complete`]) finds it (rig run 3).
+    pub(crate) fn start_with(url: &str, price: (&str, &str), reannounce: std::time::Duration, discoverable: bool) -> Pair {
+        start_tuned(url, price, reannounce, discoverable, |p| p)
+    }
+
+    /// [`start_with`], the provider set up further by `tune` (its flags, rig run 4).
+    pub(crate) fn start_tuned(url: &str, price: (&str, &str), reannounce: std::time::Duration, discoverable: bool, tune: impl FnOnce(crate::provider::Provider<Engine>) -> crate::provider::Provider<Engine>) -> Pair {
+        start_tuned_rpc(url, url, price, reannounce, discoverable, tune)
+    }
+
+    /// [`start_tuned`], the seller's desk reaching the chain at `seller_url` (rig run 7: through
+    /// [`slow_status_proxy`]); the buyer and the test world at `url`.
+    pub(crate) fn start_tuned_rpc(url: &str, seller_url: &str, price: (&str, &str), reannounce: std::time::Duration, discoverable: bool, tune: impl FnOnce(crate::provider::Provider<Engine>) -> crate::provider::Provider<Engine>) -> Pair {
+        openhydra_network::node::disable_mdns();
+        let w = chain_test::world_with(url, false);
+        let rpc = || crate::paychan::rpc::Rpc::new(url.to_string(), crate::http::ReqwestClient::new().unwrap());
+        let seller_rpc = crate::paychan::rpc::Rpc::new(seller_url.to_string(), crate::http::ReqwestClient::new().unwrap());
+        let pdir = tempfile::tempdir().unwrap();
+        let prices = pdir.path().join("prices.json");
+        write_prices(&prices, price);
+        let pay_to = chain_test::addr(&chain_test::fresh_key());
+        let offer = seller::Offer { network: svm::NETWORK_MAINNET.into(), asset: w.mint, pay_to: Some(pay_to), withdraw_delay: 900, min_deposit: 100_000, claim_at: 1 };
+        let desk = seller::Seller::new(offer, Wallet::from_key(w.fee_payer.clone()), seller_rpc, Some(pdir.path().join("seller.json"))).unwrap();
+        let prompt = Arc::new(AtomicU64::new(1_234));
+        let served = Arc::new(AtomicU64::new(0));
+        let tool_calls = Arc::new(AtomicU64::new(0));
+        let slow_ms = Arc::new(AtomicU64::new(0));
+        let to_limit = Arc::new(AtomicU64::new(0));
+        let ollama = Arc::new(AtomicU64::new(0));
+        let ollama_asked = Arc::new(AtomicU64::new(0));
+        let provider = crate::provider::Provider::new(Engine(Arc::clone(&prompt), Arc::clone(&served), Arc::clone(&tool_calls), Arc::clone(&slow_ms), Arc::clone(&to_limit), Arc::clone(&ollama), Arc::clone(&ollama_asked)), net(pdir.path()))
+            .with_shared_models(["priced"])
+            .with_prices(crate::prices::Prices::start(prices.clone()).unwrap())
+            .with_payment_channels(desk)
+            .with_channel_max_unpaid_new(Some(MAX_UNPAID_NEW));
+        let provider = Arc::new(tune(provider));
+        provider.announce_models().unwrap();
+        let provider_id = provider.net().libp2p_peer_id().to_string();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let addr = loop {
+            if let Some(a) = provider.net().status().unwrap().listen_addrs.into_iter().find(|a: &String| a.starts_with("/ip4/127.0.0.1/tcp/")) {
+                break a;
+            }
+            assert!(std::time::Instant::now() < deadline, "no listen address");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let inbound = {
+            let p = Arc::clone(&provider);
+            std::thread::spawn(move || p.run_inbound(std::time::Duration::from_millis(20), reannounce, 4))
+        };
+        let cdir = tempfile::tempdir().unwrap();
+        let cnet = if discoverable { net_with(cdir.path(), vec![format!("{addr}/p2p/{provider_id}")]) } else { net(cdir.path()) };
+        cnet.pin_peer_addrs(&provider_id, &[addr]).unwrap();
+        cnet.proxy_forward_timeout(provider_id.clone(), vec![crate::provider::OWN_MODELS_REQUEST], std::time::Duration::from_secs(10)).unwrap();
+        let me = svm::Address(cnet.public_key_bytes().unwrap().try_into().unwrap());
+        let consumer_id = cnet.libp2p_peer_id().to_string();
+        let buyer_file = cdir.path().join("buyer.json");
+        let buyer = Buyer::new(Wallet::from_key(w.buyer.clone()), me, rpc(), Some(buyer_file.clone()), svm::NETWORK_MAINNET.into(), w.mint).unwrap();
+        let consumer = Arc::new(ConsumerNode::new(cnet).with_payment_channels(buyer));
+        let pair = Pair { url: url.into(), w, pay_to, provider: Some(provider), provider_id, inbound: Some(inbound), consumer, consumer_id, prices, prompt, served, tool_calls, slow_ms, to_limit, ollama, ollama_asked, buyer_file, _pdir: pdir, cdir };
+        pair.requote();
+        pair
+    }
+
+    /// The pair's seller's `--channel-max-unpaid-new` (fix round 5): 0.50 USDC, round 4's, so its
+    /// tests' answers (about 0.11 USDC at their worst at 50 USDC a million tokens, the "hi" prompt
+    /// counted at its bound) fit a buyer's first request; the default is 0.10.
+    pub(crate) const MAX_UNPAID_NEW: u64 = 500_000;
+
+    pub(crate) fn write_prices(path: &std::path::Path, (i, o): (&str, &str)) {
+        std::fs::write(path, format!(r#"{{"version":1,"models":{{"priced":{{"in_per_mtok":"{i}","out_per_mtok":"{o}"}}}}}}"#)).unwrap();
+    }
+
+    impl Pair {
+        /// Ask the seller for its quote again (as the gateway's price round does).
+        pub(crate) fn requote(&self) {
+            let answer = self.consumer.net.proxy_forward_timeout(self.provider_id.clone(), vec![crate::provider::PRICE_REQUEST], std::time::Duration::from_secs(5)).unwrap();
+            let quotes = read_price_answer(&answer, &["priced".to_string()].into_iter().collect());
+            assert!(quotes["priced"].channel_offer.is_some(), "{quotes:?}");
+            self.consumer.prices.lock().unwrap().insert(self.provider_id.clone(), (now_unix_ms(), quotes));
+        }
+
+        pub(crate) fn selected(&self) -> SelectedProvider {
+            SelectedProvider {
+                libp2p_peer_id: self.provider_id.clone(),
+                peer_id: "p".into(),
+                state_id: "p".into(),
+                public_key: hex::encode(self.provider.as_ref().expect("serving").net().public_key_bytes().unwrap()),
+                model_id: "priced".into(),
+                canonical_model_id: String::new(),
+                swarm_public_key: String::new(),
+                holder_key: String::new(),
+            }
+        }
+
+        /// One answer to `prompt`, under nonce `n`, then its payment as the gateway settles it
+        /// (the input bound of the prompt, the price check, the ceiling). The answer's outcome.
+        pub(crate) fn answer(&self, n: u8, prompt: &str, max_tokens: u32) -> PaidOutcome {
+            let messages = vec![crate::adapter::ChatMessage { role: "user".into(), content: prompt.into(), ..Default::default() }];
+            let selected = self.selected();
+            if let Some(why) = self.consumer.channel_price_refusal(&selected) {
+                return PaidOutcome::Refused(why);
+            }
+            let request = self.request(n, prompt, max_tokens);
+            let out = self.consumer.exchange(&self.provider_id, &request, &|| false, &mut |_| {});
+            // A provider's refusal before serving (N4: a request whose worst case is over the cap).
+            let summary = match out.result {
+                Ok(s) => s,
+                Err(e) if crate::serve::is_payment_refusal(&e) => return PaidOutcome::Refused(format!("the provider refused it: {e}")),
+                Err(e) => panic!("not served: {e:?}"),
+            };
+            self.consumer.note_input(out.nonce, crate::serve::input_tokens(&summary.metrics), Some(input_token_ceiling(&messages, &[])));
+            self.consumer.settle_paid(&selected, summary.tokens, out.nonce)
+        }
+
+        /// The request a gateway sends for `prompt` (fix round 3: built as every serve is, so a paid
+        /// one names the price it pays and this node's cap), under the fixed nonce `n`, noted under
+        /// that nonce so its answer is paid at the figures its provider bills.
+        pub(crate) fn request(&self, n: u8, prompt: &str, max_tokens: u32) -> crate::serve::ServeRequest {
+            let messages = vec![crate::adapter::ChatMessage { role: "user".into(), content: prompt.into(), ..Default::default() }];
+            let mut request = self.consumer.serve_request_for(&self.selected(), &messages, Some(max_tokens), None, &[], None);
+            request.nonce = [n; 16];
+            self.consumer.note_request(&request, false);
+            request
+        }
+
+        /// Mint `micros` more of the world's test token to the buyer (its funder is the mint's
+        /// authority).
+        pub(crate) fn mint_to_buyer(&self, micros: u64) {
+            use crate::paychan::tx::{AccountMeta, Instruction, Message, Transaction};
+            let token = svm::Address::parse(svm::TOKEN_PROGRAM).unwrap();
+            let mut data = vec![7u8];
+            data.extend_from_slice(&micros.to_le_bytes());
+            let ix = Instruction { program: token, accounts: vec![AccountMeta::writable(self.w.mint), AccountMeta::writable(svm::associated_token_account(&chain_test::addr(&self.w.buyer), &self.w.mint, &token)), AccountMeta::signer(chain_test::addr(&self.w.funder))], data };
+            let mut tx = Transaction::unsigned(Message::compile(&chain_test::addr(&self.w.funder), &[ix], self.w.rpc.latest_blockhash().unwrap()).unwrap());
+            tx.sign(&self.w.funder).unwrap();
+            let id = self.w.rpc.send(&tx).unwrap();
+            self.w.rpc.confirm(&id, std::time::Duration::from_secs(60)).unwrap();
+        }
+
+        /// Wait until the provider's node is listed for the model (for [`ConsumerNode::complete`]).
+        pub(crate) fn wait_listed(&self) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                self.provider.as_ref().expect("serving").announce_models().unwrap();
+                if self.consumer.net.discover("priced").is_ok_and(|p| p.iter().any(|p| p.libp2p_peer_id == self.provider_id)) {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "the provider was never listed");
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+
+        /// Wait until the buyer's count of the channel is `spent`.
+        pub(crate) fn wait_spent(&self, spent: u64) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while self.consumer.channels().unwrap()[0].spent != spent {
+                assert!(std::time::Instant::now() < deadline, "not paid: {:?}", self.consumer.channels());
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+
+        /// The buyer node's key: its channels' voucher key.
+        pub(crate) fn me(&self) -> svm::Address {
+            svm::Address(self.consumer.net.public_key_bytes().unwrap().try_into().unwrap())
+        }
+
+        pub(crate) fn tokens(&self, owner: &svm::Address) -> u64 {
+            self.w.tokens(owner)
+        }
+
+        /// Stop the seller: its node leaves the network (its swarm stops, so nothing reaches it any
+        /// more) and the test lets go of it. Its inbound loop never returns
+        /// ([`crate::provider::Provider::run_inbound`] is `-> !`), so it isn't joined: with the swarm
+        /// gone it only polls an empty queue until the test process ends (rig run 1: joining it
+        /// hung the B1 gateway test).
+        pub(crate) fn stop_provider(&mut self) {
+            if let Some(p) = self.provider.take() {
+                let _ = p.net().departure_handle().depart(std::time::Duration::from_secs(5));
+            }
+            drop(self.inbound.take());
+        }
+
+        /// How long the buyer waits for a deposit's answer (a lost reply, B2).
+        pub(crate) fn set_deposit_reply_wait(&self, wait: std::time::Duration) {
+            self.consumer.deposit_reply_wait_ms.store(wait.as_millis() as u64, Ordering::SeqCst);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8867,6 +10293,104 @@ mod tests {
             tally.push_encoded(&crate::serve::ServeChunk::Delta("ab".into()).encode());
         }
         tally
+    }
+
+    /// A close's reply: `chunks`, up to `next_offset`, over or not.
+    fn close_answer(chunks: &[crate::serve::ServeChunk], next_offset: u32, done: bool) -> Vec<u8> {
+        FetchChunksResponse::Chunks { framed: close_reply(chunks), next_offset, done }.encode()
+    }
+
+    /// The `Done` a close tells a stopped answer's prompt count with (fix round 12, P7-1).
+    fn count_done(tokens: u64, prompt: u64) -> crate::serve::ServeChunk {
+        let metrics = crate::serve::ServeMetrics { engine: crate::adapter::EngineMetrics { prompt_eval_count: prompt, ..Default::default() }, stopped: true, ..Default::default() };
+        crate::serve::ServeChunk::Done { tokens, metrics }
+    }
+
+    /// Fix round 12 (P7-1): an answer paid from a channel has its receipt number said on its thread
+    /// (for the gateway to say ahead of its text) and its receipt kept as pending from its first text;
+    /// one that isn't paid from a channel, or is served by this machine's own provider, has neither.
+    /// Each request's thread starts with none, and puts back what was there.
+    #[test]
+    fn p7_1_a_paid_answer_is_said_with_its_receipt_number_from_its_first_text() {
+        let (_dir, node) = test_node();
+        let stats = Arc::new(crate::status::TransferStats::default());
+        let node = node.with_stats(stats.clone()).with_self_provider(Some("own".into()));
+        let priced = ServeRequest { channel_terms: Some(crate::serve::ChannelTerms { in_per_mtok: 30_000_000, out_per_mtok: 40_000_000, max_charge: None }), nonce: [5; 16], ..request() };
+        assert_eq!(node.paid_answer_of(&priced, "seller"), Some([5; 16]));
+        assert_eq!(node.paid_answer_of(&priced, "own"), None, "this machine's own provider charges nothing");
+        assert_eq!(node.paid_answer_of(&request(), "seller"), None, "not paid from a channel");
+        PAID_ANSWER.with(|p| p.set(Some([1; 16])));
+        {
+            let _scope = PaidAnswerScope::start();
+            assert_eq!(paid_answer_now(), None, "each request starts with none");
+            node.announce_paid_answer([5; 16], "seller", "priced");
+            assert_eq!(paid_answer_now(), Some([5; 16]));
+            let row = stats.answer_receipt(&hex::encode([5u8; 16])).unwrap();
+            assert_eq!((row.state, row.provider.as_str(), row.model.as_str(), row.charge.is_none()), ("pending", "seller", "priced", true));
+        }
+        assert_eq!(paid_answer_now(), Some([1; 16]), "put back");
+        PAID_ANSWER.with(|p| p.set(None));
+    }
+
+    /// Fix round 12 (P7-1): a buyer stops a priced answer and its node closes the stream. A provider
+    /// that says the stream isn't over (its engine still stopping, or counting the prompt) is asked
+    /// again, from where its reply left off, until the reply that carries the count; the tally takes
+    /// the prompt's count from it, and the output stays what was read.
+    #[test]
+    fn p7_1_a_close_is_asked_again_until_the_stopped_answers_count_comes() {
+        let mut sent: Vec<Vec<u8>> = Vec::new();
+        let mut transport = |f: &[u8]| -> Result<Vec<u8>, String> {
+            sent.push(f.to_vec());
+            Ok(match sent.len() {
+                // The tail it missed, not over yet; then still not over; then throttled; then the count.
+                1 => close_answer(&[crate::serve::ServeChunk::Delta("ab".into())], 13, false),
+                2 => close_answer(&[], 13, false),
+                3 => FetchChunksResponse::Overloaded.encode(),
+                _ => close_answer(&[count_done(13, 50)], 13, true),
+            })
+        };
+        let mut waits = Vec::new();
+        let mut tally = read_deltas(12);
+        let tail = close_stream_via(&mut transport, &mut |d| waits.push(d), [3; 16], 12, &mut tally, Some(947));
+        assert_eq!((tally.billable(Some(947)), tally.input_tokens()), (13, Some(50)));
+        assert_eq!(tail.texts, vec!["ab".to_string()], "the tail, for the tokenizer check");
+        assert_eq!(sent.len(), 4);
+        assert!(sent.iter().all(|f| f[0] == crate::provider::STREAM_CLOSE && f[1..17] == [3; 16]));
+        assert_eq!(sent[0][17..21], 12u32.to_be_bytes(), "first at what it had");
+        assert!(sent[1..].iter().all(|f| f[17..21] == 13u32.to_be_bytes()), "then from where the reply left off");
+        assert_eq!(waits, [Duration::ZERO, CLOSE_COUNT_WAITS[0], CLOSE_COUNT_WAITS[1], CLOSE_COUNT_WAITS[2]]);
+    }
+
+    /// Fix round 12 (P7-1): a provider that predates it says `done` on its close, so it is closed once,
+    /// as before, and the answer is paid with no count (its prompt at the bound). One that never says
+    /// the count is asked for the waits' 7.5 s at most, then paid the same way. One that can't be
+    /// reached is tried over CLOSE_RETRY_WAITS only, as before.
+    #[test]
+    fn p7_1_a_close_without_a_count_ends_as_before() {
+        // Over at once.
+        let mut sent = 0;
+        let mut tally = read_deltas(12);
+        close_stream_via(&mut |_| { sent += 1; Ok(close_answer(&[], 12, true)) }, &mut |_| {}, [3; 16], 12, &mut tally, Some(947));
+        assert_eq!((sent, tally.input_tokens(), tally.billable(Some(947))), (1, None, 12));
+        // Never over: asked again over the waits, then left.
+        let mut sent = 0;
+        let mut waited = Duration::ZERO;
+        let mut tally = read_deltas(12);
+        close_stream_via(&mut |_| { sent += 1; Ok(close_answer(&[], 12, false)) }, &mut |d| waited += d, [3; 16], 12, &mut tally, Some(947));
+        assert_eq!((sent, tally.input_tokens()), (1 + CLOSE_COUNT_WAITS.len(), None));
+        assert_eq!(waited, CLOSE_COUNT_WAITS.iter().sum::<Duration>());
+        assert!(waited <= Duration::from_millis(7_500) && waited > crate::adapter::PROMPT_RECOUNT_TIMEOUT, "past the provider's own wait for its engine");
+        // Gone (settled, expired): left at once.
+        let mut sent = 0;
+        let mut tally = read_deltas(12);
+        close_stream_via(&mut |_| { sent += 1; Ok(FetchChunksResponse::NotFound.encode()) }, &mut |_| {}, [3; 16], 12, &mut tally, Some(947));
+        assert_eq!(sent, 1);
+        // Unreachable: the close's own tries, no count waits.
+        let mut sent = 0;
+        let mut waits = Vec::new();
+        let mut tally = read_deltas(12);
+        close_stream_via(&mut |_| { sent += 1; Err("unreachable".into()) }, &mut |d| waits.push(d), [3; 16], 12, &mut tally, Some(947));
+        assert_eq!((sent, waits), (CLOSE_RETRY_WAITS.len(), CLOSE_RETRY_WAITS.to_vec()));
     }
 
     #[test]
@@ -9424,7 +10948,7 @@ mod tests {
             settlement_peg: None,
             settlement_domain: None,
             settlement_wallet: None,
-            stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None,
+            stream_hold_ms: None, stream_whole: false, accepts: Vec::new(), card_proof: None, channel_terms: None,
         }
     }
 
@@ -11051,6 +12575,18 @@ mod tests {
         assert!(!pooled_in_private_network(false), "the public network: pinned to the swarm");
     }
 
+    /// P3-2 (devnet run, 24 Dec): on a private card (pooled in a keyed private network or not), a
+    /// payment refusal reaches the client as itself (402 `payment_required`), not as the card's
+    /// provider failing (503); other failures are still the card's.
+    #[test]
+    fn a_payment_refusal_on_a_private_card_is_told_as_it_is() {
+        let refusal = AdapterError::Provider(format!("{}qwen's price rose to 0.30 in, 0.40 out USDC per million tokens since the channel opened at 0.20 in, 0.20 out: accept the new price first", crate::serve::PAYMENT_REFUSAL));
+        assert!(card_error_passed_on(&refusal, false, false));
+        assert_eq!(crate::gateway::error_class(&refusal).0, axum::http::StatusCode::PAYMENT_REQUIRED);
+        assert!(!card_error_passed_on(&AdapterError::Network("dial failed".into()), false, false), "a failure is the card's");
+        assert!(card_error_passed_on(&AdapterError::Network("dial failed".into()), true, false), "after output");
+    }
+
     #[test]
     fn a_pooled_private_cards_failure_is_a_card_error_that_says_the_others_were_asked() {
         let e = pooled_card_unavailable("qwen", "offline", &AdapterError::Network("dial failed".into()), vec!["…swarm".into()]);
@@ -11751,7 +13287,7 @@ mod tests {
     #[test]
     fn a_stream_waits_for_a_refusal_only_for_a_priced_model_with_channels_on() {
         use crate::paychan::{buyer::Buyer, rpc::Rpc, svm, wallet::Wallet};
-        let quoted = |in_micros, out_micros| crate::prices::Quoted { price: crate::prices::Price { in_micros, out_micros }, settlement_live: true, channel_offer: None };
+        let quoted = |in_micros, out_micros| crate::prices::Quoted { price: crate::prices::Price { in_micros, out_micros }, settlement_live: true, channel_offer: None, cumulative_vouchers: true };
         let book = |now| -> (u64, std::collections::BTreeMap<String, crate::prices::Quoted>) {
             (now, [("priced".to_string(), quoted(100_000, 400_000)), ("free".to_string(), quoted(0, 0))].into_iter().collect())
         };
@@ -12928,41 +14464,6 @@ mod tests {
         assert!(quotes["priced"].channel_offer.is_some(), "{quotes:?}");
         consumer.prices.lock().unwrap().insert(provider_id.clone(), (now_unix_ms(), quotes));
 
-        let request = |nonce: u8| crate::serve::ServeRequest {
-            reply_to: consumer_id.clone(),
-            model_ref: "priced".into(),
-            messages: vec![crate::adapter::ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }],
-            max_tokens: Some(64),
-            temperature: None,
-            tools: Vec::new(),
-            think: None,
-            nonce: [nonce; 16],
-            credential: None,
-            deterministic: None,
-            settlement_peg: None,
-            settlement_domain: None,
-            settlement_wallet: None,
-            stream_hold_ms: None,
-            stream_whole: false,
-            accepts: Vec::new(), card_proof: None,
-        };
-        // Without a channel, its priced model isn't served to us.
-        let refused = consumer.exchange(&provider_id, &request(70), &|| false, &mut |_| {});
-        let err = format!("{:?}", refused.result.expect_err("refused"));
-        assert!(err.contains("open a payment channel"), "{err}");
-
-        // Open a channel with 0.10 in it, through the seller.
-        let view = consumer.open_channel(&provider_id, 100_000).unwrap();
-        assert_eq!((view.deposit, view.spent), (100_000, 0));
-        let channel = svm::Address::parse(&view.channel).unwrap();
-        assert_eq!(w.tokens(&chain_test::addr(&w.buyer)), 900_000);
-
-        // An answer, then its payment: 1,234 input and 4 output tokens, 125 micro-USDC.
-        let mut text = String::new();
-        let out = consumer.exchange(&provider_id, &request(77), &|| false, &mut |d| text.push_str(d));
-        let summary = out.result.expect("served");
-        assert_eq!(text, "paid after the answer ");
-        consumer.note_input(out.nonce, crate::serve::input_tokens(&summary.metrics));
         let provider_pub = hex::encode(provider.net().public_key_bytes().unwrap());
         let selected = SelectedProvider {
             libp2p_peer_id: provider_id.clone(),
@@ -12974,7 +14475,35 @@ mod tests {
             swarm_public_key: String::new(),
             holder_key: String::new(),
         };
-        let charged = consumer.settle_paid(&selected, summary.tokens, out.nonce, SettlePurpose::User).expect("a paid answer");
+        // Fix round 3: built as every serve is (a paid request names the price it pays), under a
+        // fixed nonce, and noted under it so its answer is paid at the figures its provider bills.
+        let request = |nonce: u8| {
+            let messages = vec![crate::adapter::ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }];
+            let mut r = consumer.serve_request_for(&selected, &messages, Some(64), None, &[], None);
+            r.nonce = [nonce; 16];
+            assert_eq!(r.reply_to, consumer_id);
+            consumer.note_request(&r, false);
+            r
+        };
+        // Without a channel, its priced model isn't served to us (N8, fix round 4: told to open one).
+        let refused = consumer.exchange(&provider_id, &request(70), &|| false, &mut |_| {});
+        let err = format!("{:?}", refused.result.expect_err("refused"));
+        assert!(err.contains("open a payment channel"), "{err}");
+
+        // Open a channel with 0.10 in it, through the seller.
+        let Ok(ChannelOpen::Open(view)) = consumer.open_channel(&provider_id, 100_000) else { panic!("opened") };
+        assert_eq!((view.deposit, view.spent), (100_000, 0));
+        let channel = svm::Address::parse(&view.channel).unwrap();
+        assert_eq!(w.tokens(&chain_test::addr(&w.buyer)), 900_000);
+
+        // An answer, then its payment: 1,234 input and 4 output tokens, 125 micro-USDC.
+        let mut text = String::new();
+        let out = consumer.exchange(&provider_id, &request(77), &|| false, &mut |d| text.push_str(d));
+        let summary = out.result.expect("served");
+        assert_eq!(text, "paid after the answer ");
+        let ceiling = Some(input_token_ceiling(&request(77).messages, &[]));
+        consumer.note_input(out.nonce, crate::serve::input_tokens(&summary.metrics), ceiling);
+        let PaidOutcome::Paid(charged) = consumer.settle_paid(&selected, summary.tokens, out.nonce) else { panic!("a paid answer") };
         let charge = crate::prices::Price { in_micros: 100_000, out_micros: 400_000 }.charge(1_234, summary.tokens).unwrap();
         // What the answer's `openhydra` block reports (U1): the exact charge, both counts, the price.
         assert_eq!(
@@ -13005,8 +14534,8 @@ mod tests {
         // and the buyer catches up (its own voucher is the proof) and pays on top of that.
         let out = consumer.exchange(&provider_id, &request(79), &|| false, &mut |_| {});
         let third = out.result.expect("served");
-        consumer.note_input(out.nonce, crate::serve::input_tokens(&third.metrics));
-        assert!(consumer.settle_paid(&selected, third.tokens, out.nonce, SettlePurpose::User).is_some());
+        consumer.note_input(out.nonce, crate::serve::input_tokens(&third.metrics), ceiling);
+        assert!(matches!(consumer.settle_paid(&selected, third.tokens, out.nonce), PaidOutcome::Paid(_)));
         let expected = lost_total + charge;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while consumer.channels().unwrap()[0].spent != expected {
@@ -13028,5 +14557,1810 @@ mod tests {
         assert_eq!(consumer.channels().unwrap(), vec![]);
         assert_eq!(w.tokens(&chain_test::addr(&w.buyer)), 1_000_000 - charge);
         println!("E2E | closed: the buyer has {} back", 100_000 - charge);
+    }
+
+    // ── B6, B4 and U10 (Mainnet Beta plan, Phase 1) ──
+
+    /// B6: the input bound never refuses a fair count, whatever engine and tokenizer, and refuses an
+    /// inflated one. "Fair" here is the most any byte-level or byte-fallback tokenizer can make of
+    /// the text (one token a byte: digits split one per token, a worst case) plus the largest
+    /// default system prompt of the templates in use (about 300 tokens); typical counts are a
+    /// quarter of that.
+    #[test]
+    fn the_input_bound_takes_any_fair_count_and_refuses_an_inflated_one() {
+        let msg = |role: &str, text: &str| ChatMessage { role: role.into(), content: text.into(), ..Default::default() };
+        let worst_template = 300u64;
+        let code = "fn main() {\n    let xs: Vec<u64> = (0..10).map(|i| i * i).collect();\n    println!(\"{:?}\", xs);\n}\n".repeat(40);
+        let chat = vec![
+            msg("system", "You are a careful coding assistant. Answer briefly and show code."),
+            msg("user", &format!("Why does this print squares, and how would I make it lazy?\n```rust\n{code}```")),
+            msg("assistant", "It maps each index to its square and collects the results into a vector. Use an iterator."),
+            msg("user", "Show me the lazy version, with a doc comment."),
+        ];
+        let digits = vec![msg("user", &"3.14159265358979323846264338327950288419716939937510".repeat(20))];
+        let cjk = vec![msg("user", &"请用三句话解释支付通道是如何工作的。".repeat(15))];
+        let tools = vec![serde_json::json!({ "type": "function", "function": { "name": "get_weather", "description": "The weather in a city now", "parameters": { "type": "object", "properties": { "city": { "type": "string", "description": "The city's name" }, "unit": { "type": "string", "enum": ["c", "f"] } }, "required": ["city"] } } })];
+        let tool_turn = vec![msg("user", "What's the weather in Pune?")];
+        for (what, messages, tools) in [("hi", vec![msg("user", "hi")], vec![]), ("a coding chat", chat, vec![]), ("digits", digits, vec![]), ("CJK", cjk, vec![]), ("a tool call", tool_turn, tools)] {
+            let ceiling = input_token_ceiling(&messages, &tools);
+            let text_bytes: u64 = messages.iter().map(|m| (m.role.len() + m.content.len()) as u64).sum();
+            // Llama 3.1 re-renders the schemas indented: about twice their compact bytes at most.
+            let tool_bytes: u64 = tools.iter().map(|t| t.to_string().len() as u64 * 2 + 200).sum();
+            let fair_worst = text_bytes + worst_template + 8 * messages.len() as u64 + tool_bytes;
+            let fair_typical = text_bytes / 4 + 30 + 5 * messages.len() as u64;
+            assert!(fair_worst <= ceiling && fair_typical <= ceiling, "{what}: {fair_worst} / {fair_typical} vs {ceiling}");
+            // A provider padding the count tenfold over the worst fair one, or claiming a million.
+            assert!(fair_worst * 10 > ceiling && 1_000_000 > ceiling, "{what}: an inflated count is over the bound {ceiling}");
+        }
+        assert_eq!(input_token_ceiling(&[msg("user", "hi")], &[]), 6 + TEMPLATE_TOKEN_ALLOWANCE + MESSAGE_TOKEN_ALLOWANCE);
+    }
+
+    /// A buyer desk over a pretend chain (served over HTTP), with a channel open to provider "P"
+    /// pinned at `pins`, and the consumer holding that provider's quote at `quote`.
+    fn paying_node(network: &str, pins: (u64, u64), quote: (u64, u64)) -> (tempfile::TempDir, Arc<ConsumerNode>, Arc<crate::paychan::buyer::fake_chain::FakeChain>, crate::paychan::wire::Requirements) {
+        use crate::paychan::buyer::{fake_chain::FakeChain, Buyer, PinnedPrice};
+        use crate::paychan::{rpc::Rpc, svm, wallet::Wallet, wire::tests::{key, offer, who}};
+        let chain = FakeChain::new(400_000_000, 1_800_000_000);
+        chain.set_network(network);
+        if network == svm::NETWORK_MAINNET {
+            // G4 and the stop switch: this chain's program passes the test pin; the list allows.
+            chain.put_fake_program();
+            crate::paychan::pin::testing::allow_fake_mainnet_on_this_thread();
+        }
+        let mint = svm::Address::parse(if network == svm::NETWORK_MAINNET { svm::USDC_MAINNET } else { svm::USDC_DEVNET }).unwrap();
+        chain.mint(&mint);
+        chain.tokens_to(&who(1), &mint, 20_000_000);
+        let url = chain.serve_http();
+        let (dir, node) = test_node();
+        // Its vouchers are signed by the node's own key, as in a gateway.
+        let me = svm::Address(node.net.public_key_bytes().unwrap().try_into().unwrap());
+        let mut buyer = Buyer::new(Wallet::from_key(key(1)), me, Rpc::new(url, crate::http::ReqwestClient::new().unwrap()), None, network.into(), mint).unwrap();
+        let mut o = offer(0);
+        o.extra.pricing = Some(crate::paychan::wire::PRICING_PER_TOKEN.into());
+        o.network = network.into();
+        o.asset = mint.to_string();
+        let pinned = std::collections::BTreeMap::from([("m".to_string(), PinnedPrice { input_micros: pins.0, output_micros: pins.1 })]);
+        let pending = buyer.deposit_pinned("P", &o, 5_000_000, Some(pinned)).unwrap();
+        chain.land(&pending);
+        buyer.deposited(pending, &crate::paychan::wire::SettlementResponse { success: true, error_reason: None, payer: None, transaction: String::new(), network: String::new(), amount: None, extra: None }).unwrap();
+        let node = node.with_payment_channels(buyer).with_stats(Arc::new(crate::status::TransferStats::default()));
+        let q = crate::prices::Quoted { price: crate::prices::Price { in_micros: quote.0, out_micros: quote.1 }, settlement_live: true, channel_offer: Some(o.clone()), cumulative_vouchers: true };
+        node.prices.lock().unwrap().insert("P".into(), (now_unix_ms(), std::collections::BTreeMap::from([("m".to_string(), q)])));
+        (dir, Arc::new(node), chain, o)
+    }
+
+    fn priced_provider() -> SelectedProvider {
+        SelectedProvider { public_key: hex::encode([9u8; 32]), ..selected("P") }
+    }
+
+    /// Note a request for `messages` to `p` under `[n; 16]`, as every request is built
+    /// ([`ConsumerNode::serve_request_for`]): the price it offers and its input bound are kept.
+    fn requested(node: &ConsumerNode, p: &SelectedProvider, n: u8, messages: &[ChatMessage]) -> ServeRequest {
+        let mut r = node.serve_request_for(p, messages, Some(100), None, &[], None);
+        r.nonce = [n; 16];
+        node.note_request(&r, false);
+        r
+    }
+
+    /// B6 at the consumer, fix round 3: an inflated input count is charged at the request's bound
+    /// (the figure its provider bills too), never past it; a price risen since the channel opened,
+    /// and an answer over the ceiling, are refused with nothing signed; a fair answer is paid at the
+    /// price its request offered; the buyer's acceptance of the new price lets it be paid. An answer
+    /// whose request named no price isn't paid from the channel.
+    #[test]
+    fn a_paid_answer_signs_nothing_past_its_bounds() {
+        let (_d, node, _chain, _o) = paying_node(crate::paychan::svm::NETWORK_DEVNET, (100_000, 400_000), (100_000, 400_000));
+        let p = priced_provider();
+        let ceiling = input_token_ceiling(&user("hi"), &[]);
+        let price = crate::prices::Price { in_micros: 100_000, out_micros: 400_000 };
+        let at_risk = |node: &ConsumerNode| node.channels().unwrap()[0].at_risk;
+        let signed = |node: &ConsumerNode| node.buyer().unwrap().signed_of("P").unwrap();
+        // Not asked with a price: not paid from the channel.
+        node.note_input([9; 16], Some(31), Some(ceiling));
+        assert!(matches!(node.settle_paid(&p, 4, [9; 16]), PaidOutcome::NotPaid));
+        // Inflated: a million input tokens for "hi": charged at the bound.
+        let r = requested(&node, &p, 1, &user("hi"));
+        assert_eq!(r.channel_terms, Some(crate::serve::ChannelTerms { in_per_mtok: 100_000, out_per_mtok: 400_000, max_charge: None }));
+        node.note_input([1; 16], Some(1_000_000), Some(ceiling));
+        let PaidOutcome::Paid(charged) = node.settle_paid(&p, 4, [1; 16]) else { panic!("paid") };
+        assert_eq!((charged.input_tokens, charged.charge_micros), (ceiling, price.charge(ceiling, 4).unwrap()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while signed(&node) != charged.charge_micros {
+            assert!(std::time::Instant::now() < deadline, "the voucher was never signed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Fair: paid at the price its request offered, on top of all accepted before.
+        requested(&node, &p, 2, &user("hi"));
+        node.note_input([2; 16], Some(31), Some(ceiling));
+        let PaidOutcome::Paid(fair) = node.settle_paid(&p, 4, [2; 16]) else { panic!("paid") };
+        assert_eq!(fair.charge_micros, price.charge(31, 4).unwrap());
+        let both = charged.charge_micros + fair.charge_micros;
+        while signed(&node) != both {
+            assert!(std::time::Instant::now() < deadline, "the voucher was never signed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The provider raises its price: not asked any more, and an answer is refused unsigned.
+        let raised = crate::prices::Quoted { price: crate::prices::Price { in_micros: 200_000, out_micros: 800_000 }, ..node.quote_of("P", "m").unwrap() };
+        node.prices.lock().unwrap().get_mut("P").unwrap().1.insert("m".into(), raised);
+        assert!(node.channel_price_refusal(&p).unwrap().contains("rose to 0.20 in, 0.80 out"));
+        requested(&node, &p, 3, &user("hi"));
+        node.note_input([3; 16], Some(31), Some(ceiling));
+        assert!(matches!(node.settle_paid(&p, 4, [3; 16]), PaidOutcome::Refused(w) if w.contains("accept the new price")));
+        assert_eq!(signed(&node), both, "nothing more signed");
+        // The buyer accepts what it is shown (a stale figure is refused): paid again.
+        let pinned = |i, o| crate::paychan::buyer::PinnedPrice { input_micros: i, output_micros: o };
+        assert!(node.accept_price("P", "m", pinned(150_000, 800_000)).unwrap_err().contains("is now 0.20 in, 0.80 out"));
+        node.accept_price("P", "m", pinned(200_000, 800_000)).unwrap();
+        assert_eq!(node.channel_price_refusal(&p), None);
+        requested(&node, &p, 4, &user("hi"));
+        node.note_input([4; 16], Some(31), Some(ceiling));
+        assert!(matches!(node.settle_paid(&p, 4, [4; 16]), PaidOutcome::Paid(_)));
+        let _ = at_risk;
+    }
+
+    /// N4 (fix round 4): a request that named a price is paid at that price, from this node's
+    /// channel with its provider, whatever its quote says by the time it is paid (dropped, or
+    /// refreshed to another offer); and it is never settled in credit: with no channel left with its
+    /// provider it is refused, nothing signed, saying why.
+    #[test]
+    fn a_priced_answer_is_paid_at_its_requests_price_whatever_the_quote_says_now() {
+        let (_d, node, _chain, o) = paying_node(crate::paychan::svm::NETWORK_DEVNET, (100_000, 400_000), (100_000, 400_000));
+        let p = priced_provider();
+        let ceiling = input_token_ceiling(&user("hi"), &[]);
+        let price = crate::prices::Price { in_micros: 100_000, out_micros: 400_000 };
+        requested(&node, &p, 1, &user("hi"));
+        node.note_input([1; 16], Some(31), Some(ceiling));
+        // Its quote is refreshed to another offer (a new pay-to) before the answer is paid.
+        let mut other = o.clone();
+        other.pay_to = crate::paychan::wire::tests::who(77).to_string();
+        let changed = crate::prices::Quoted { channel_offer: Some(other), ..node.quote_of("P", "m").unwrap() };
+        node.prices.lock().unwrap().get_mut("P").unwrap().1.insert("m".into(), changed);
+        assert!(node.paid_quote(&p).is_none(), "the quote no longer names the channel's offer");
+        let PaidOutcome::Paid(c) = node.settle_paid(&p, 4, [1; 16]) else { panic!("paid at the request's price") };
+        assert_eq!((c.charge_micros, c.in_per_mtok_micros, c.out_per_mtok_micros), (price.charge(31, 4).unwrap(), 100_000, 400_000));
+        // Its quote dropped altogether (the request was sent while it held).
+        let back = crate::prices::Quoted { channel_offer: Some(o.clone()), ..node.quote_of("P", "m").unwrap() };
+        node.prices.lock().unwrap().get_mut("P").unwrap().1.insert("m".into(), back);
+        requested(&node, &p, 2, &user("hi"));
+        node.prices.lock().unwrap().clear();
+        node.note_input([2; 16], Some(31), Some(ceiling));
+        assert!(matches!(node.settle_paid(&p, 4, [2; 16]), PaidOutcome::Paid(_)));
+        // No channel with its provider any more: refused, not settled in credit.
+        let mut r = requested(&node, &p, 3, &user("hi"));
+        r.channel_terms = Some(crate::serve::ChannelTerms { in_per_mtok: 100_000, out_per_mtok: 400_000, max_charge: None });
+        node.note_request(&r, false);
+        node.note_input([3; 16], Some(31), Some(ceiling));
+        let gone = SelectedProvider { libp2p_peer_id: "Q".into(), ..priced_provider() };
+        match node.settle_paid(&gone, 4, [3; 16]) {
+            PaidOutcome::Refused(why) => assert!(why.contains("no payment channel with its provider any more"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// N2 (fix round 4): a provider's quote says whether it takes cumulative vouchers. One that
+    /// doesn't (v0.4.0, which takes exactly "what it counted + this charge") is paid on the total it
+    /// confirmed, so one receipt it never counted doesn't put the two out of step for good; and on
+    /// mainnet no new channel is opened with one.
+    #[test]
+    fn a_v040_provider_is_paid_its_way_and_no_new_mainnet_channel_is_opened_with_one() {
+        let (_d, node, _chain, o) = paying_node(crate::paychan::svm::NETWORK_DEVNET, (100_000, 400_000), (100_000, 400_000));
+        let sign = |m: &[u8]| -> Result<[u8; 64], String> { node.net.sign(m)?.try_into().map_err(|_| "size".to_string()) };
+        // A receipt the provider never counted: 100 signed, nothing confirmed.
+        node.buyer().unwrap().pay("P", 100, &sign).unwrap();
+        // A v0.4.0 seller takes exactly "what it counted + this charge" (`v0.4.0:ledger.rs`
+        // `check_paid`), and says "behind" only below what it counted.
+        let counted = std::cell::Cell::new(0u64);
+        let mut v040 = |_: [u8; 32], total: u64, _: [u8; 64]| -> Result<(), crate::receipt::ReceiptFailure> {
+            if total == counted.get() + 30 {
+                counted.set(total);
+                Ok(())
+            } else {
+                Err(crate::receipt::ReceiptFailure::Failed(AdapterError::Http(format!("cumulative_amount_mismatch: the voucher is for {total} in all; this seller has charged {} and this answer cost 30", counted.get()))))
+            }
+        };
+        assert_eq!(node.pay_answer_with("P", 30, true, &sign, &mut v040), Ok(30), "a v0.4.0 provider: on what it confirmed (0)");
+        assert_eq!(node.pay_answer_with("P", 30, true, &sign, &mut v040), Ok(60), "and in step from then on");
+        // A current provider takes any higher voucher: on all this node signed.
+        let mut seen = Vec::new();
+        let mut current = |_: [u8; 32], total: u64, _: [u8; 64]| -> Result<(), crate::receipt::ReceiptFailure> {
+            seen.push(total);
+            Ok(())
+        };
+        assert_eq!(node.pay_answer_with("P", 30, false, &sign, &mut current), Ok(130));
+        assert_eq!(seen, vec![130]);
+        // Which one a request goes to is noted with it, from its quote.
+        let p = priced_provider();
+        requested(&node, &p, 1, &user("hi"));
+        assert!(!node.noted_legacy(&[1; 16]));
+        let old = crate::prices::Quoted { cumulative_vouchers: false, ..node.quote_of("P", "m").unwrap() };
+        node.prices.lock().unwrap().get_mut("P").unwrap().1.insert("m".into(), old.clone());
+        let r = node.serve_request_for(&p, &user("hi"), Some(100), None, &[], None);
+        assert!(node.noted_legacy(&r.nonce), "a v0.4.0 provider's request is noted so");
+        // On mainnet: no new channel with a provider whose quote doesn't say it.
+        let (_d, node, _chain, o_main) = paying_node(crate::paychan::svm::NETWORK_MAINNET, (100_000, 400_000), (100_000, 400_000));
+        let quote = |marked: bool| crate::prices::Quoted { price: crate::prices::Price { in_micros: 100_000, out_micros: 400_000 }, settlement_live: true, channel_offer: Some(o_main.clone()), cumulative_vouchers: marked };
+        node.prices.lock().unwrap().insert("Q".into(), (now_unix_ms(), std::collections::BTreeMap::from([("m".to_string(), quote(false))])));
+        let err = node.open_channel("Q", 5_000_000).err().expect("refused");
+        assert!(err.before_signing && err.message.contains("older OpenHydra (v0.4.0)"), "{}", err.message);
+        assert!(!node.takes_cumulative_vouchers("Q"));
+        node.prices.lock().unwrap().insert("Q".into(), (now_unix_ms(), std::collections::BTreeMap::from([("m".to_string(), quote(true))])));
+        assert!(node.takes_cumulative_vouchers("Q"), "a current provider isn't refused for it");
+        let _ = (o, old);
+    }
+
+    /// Fix round 4: a priced request waits (a little) for this node's payments to its provider still
+    /// on their way, so an honest buyer isn't refused for the answer before it; at most the wait.
+    #[test]
+    fn a_priced_request_waits_for_the_payments_before_it() {
+        let (_d, node, _chain, _o) = paying_node(crate::paychan::svm::NETWORK_DEVNET, (100_000, 400_000), (100_000, 400_000));
+        assert!(node.wait_for_payments("P", Duration::from_secs(5)), "none on its way");
+        let pending = PendingPayment::start(&node, "P");
+        let t = std::time::Instant::now();
+        assert!(!node.wait_for_payments("P", Duration::from_millis(100)), "at most the wait");
+        assert!(t.elapsed() >= Duration::from_millis(100));
+        assert!(node.wait_for_payments("Q", Duration::from_secs(5)), "another provider's isn't waited for");
+        let ender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(pending);
+        });
+        let t = std::time::Instant::now();
+        assert!(node.wait_for_payments("P", Duration::from_secs(5)));
+        assert!(t.elapsed() >= Duration::from_millis(100) && t.elapsed() < Duration::from_secs(4));
+        ender.join().unwrap();
+    }
+
+    /// B6: on mainnet, an answer whose charge would pass 0.50 USDC is refused before signing, and a
+    /// price over 50 USDC per million tokens isn't paid or asked. Every request names this node's
+    /// per-answer cap (F7), so its provider refuses one that could pass it before serving.
+    #[test]
+    fn a_mainnet_answer_over_the_ceiling_or_price_cap_is_refused() {
+        let (_d, node, _chain, _o) = paying_node(crate::paychan::svm::NETWORK_MAINNET, (50_000_000, 50_000_000), (50_000_000, 50_000_000));
+        let p = priced_provider();
+        // 10,000 input tokens of a fair long prompt, 4 out, at 50 USDC per million: 0.5002 USDC.
+        let long = user(&"word ".repeat(2_400));
+        let ceiling = input_token_ceiling(&long, &[]);
+        let r = requested(&node, &p, 6, &long);
+        assert_eq!(r.channel_terms.unwrap().max_charge, Some(crate::paychan::buyer::MAINNET_MAX_ANSWER_CHARGE));
+        node.note_input([6; 16], Some(10_000), Some(ceiling));
+        match node.settle_paid(&p, 4, [6; 16]) {
+            PaidOutcome::Refused(why) => assert!(why.contains("0.5002 USDC") && why.contains("at most 0.50 USDC"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(node.channels().unwrap()[0].at_risk, 0);
+        requested(&node, &p, 7, &long);
+        node.note_input([7; 16], Some(9_990), Some(ceiling));
+        assert!(matches!(node.settle_paid(&p, 4, [7; 16]), PaidOutcome::Paid(_)), "0.4997 USDC is within it");
+        let over = crate::prices::Quoted { price: crate::prices::Price { in_micros: 50_000_001, out_micros: 1 }, ..node.quote_of("P", "m").unwrap() };
+        node.prices.lock().unwrap().get_mut("P").unwrap().1.insert("m".into(), over);
+        assert!(node.channel_price_refusal(&p).unwrap().contains("above the beta's cap"));
+    }
+
+    /// P3-1 (devnet run, 24 Dec): a provider that refuses a request because its price changed says
+    /// its new price, which this node takes into its quote at once (not after its next price round):
+    /// a rise is then refused here until it is accepted, and the provider isn't put last for it.
+    #[test]
+    fn a_price_change_refusal_updates_the_quote_at_once() {
+        let (_d, node, _chain, _o) = paying_node(crate::paychan::svm::NETWORK_DEVNET, (100_000, 400_000), (100_000, 400_000));
+        let p = priced_provider();
+        let now_price = crate::prices::Price { in_micros: 300_000, out_micros: 800_000 };
+        let words = crate::serve::price_changed_words("m", now_price, crate::prices::Price { in_micros: 100_000, out_micros: 400_000 });
+        let err = AdapterError::Provider(format!("{}{}{words}", crate::serve::PAYMENT_REFUSAL, crate::serve::PRICE_CHANGED));
+        assert_eq!(crate::serve::changed_price(&err), Some(now_price));
+        assert!(!puts_provider_last(&err));
+        node.take_changed_price("P", "m", now_price);
+        assert_eq!(node.quote_of("P", "m").unwrap().price, now_price);
+        assert!(node.channel_price_refusal(&p).unwrap().contains("rose to 0.30 in, 0.80 out"));
+    }
+
+    /// P3-1 (devnet run, 24 Dec): an answer is shown paid, with its charge, only once its provider
+    /// took the voucher. One whose voucher wasn't taken (the provider unreachable here) is said so on
+    /// its receipt, without a charge, and the answer itself says its payment is pending.
+    #[test]
+    fn an_answer_is_shown_paid_only_once_its_provider_took_the_voucher() {
+        let (_d, node, _chain, _o) = paying_node(crate::paychan::svm::NETWORK_DEVNET, (100_000, 400_000), (100_000, 400_000));
+        let p = priced_provider();
+        let stats = node.stats.clone().unwrap();
+        requested(&node, &p, 1, &user("hi"));
+        node.note_input([1; 16], Some(31), Some(input_token_ceiling(&user("hi"), &[])));
+        stats.note_answer_receipt(&[1; 16], "P", "m", 4, now_unix_ms());
+        let paying = node.settle_receipt(&p, 4, [1; 16], SettlePurpose::User);
+        assert!(paying.is_some(), "paid from the channel");
+        let receipt = || stats.answer_receipt(&hex::encode([1u8; 16])).unwrap();
+        assert_ne!(receipt().state, "paid", "not before the provider took the voucher");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while receipt().state == "pending" {
+            assert!(std::time::Instant::now() < deadline, "the payment was never tried");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let r = receipt();
+        assert_eq!(r.state, "payment_unconfirmed");
+        assert!(r.charge.is_none(), "no charge shown: {:?}", r.charge);
+    }
+
+    /// A provider's corrective answer (`PaidBehind`) naming `total` with the buyer's `voucher` as
+    /// its proof.
+    fn behind(channel: [u8; 32], total: u64, voucher: [u8; 64]) -> crate::receipt::ReceiptFailure {
+        let v = serde_json::json!({
+            "channelState": { "channelId": crate::paychan::svm::Address(channel).to_string(), "balance": "5000000", "totalClaimed": "0", "withdrawRequestedAt": 0, "chargedCumulativeAmount": total.to_string() },
+            "voucherState": { "signedMaxClaimable": total.to_string(), "expiresAt": 0, "signature": bs58::encode(voucher).into_string() },
+        });
+        crate::receipt::ReceiptFailure::PaidBehind(serde_json::to_vec(&v).unwrap())
+    }
+
+    /// H1 (review 23 Dec): a provider that answers "behind", showing the voucher it was just sent as
+    /// its proof, can't make the buyer sign past one answer's charge: a proof above what was signed
+    /// before this answer is the provider's fault, and nothing more is signed. Fix round 3 (F3 b): an
+    /// earlier answer whose reply was lost needs no catch-up: the next voucher is built on all this
+    /// buyer accepted, so it pays both, in one send.
+    #[test]
+    fn a_provider_echoing_the_buyers_fresh_voucher_as_behind_gets_one_charge_signed_at_most() {
+        let (_d, node, _chain, _o) = paying_node(crate::paychan::svm::NETWORK_DEVNET, (100_000, 400_000), (100_000, 400_000));
+        let sign_voucher = |m: &[u8]| -> Result<[u8; 64], String> { node.net.sign(m)?.try_into().map_err(|_| "size".to_string()) };
+        let signed = |node: &ConsumerNode| node.channels().unwrap().iter().map(|c| c.spent + c.at_risk).sum::<u64>();
+        // The echo: every voucher sent comes back as the provider's "count".
+        let mut sends = 0;
+        let mut echo = |channel: [u8; 32], total: u64, voucher: [u8; 64]| {
+            sends += 1;
+            Err(behind(channel, total, voucher))
+        };
+        let outcome = node.pay_answer("P", 100, &sign_voucher, &mut echo);
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert_eq!(signed(&node), 100, "one answer's charge signed, not more ({sends} sent)");
+        assert_eq!(node.channels().unwrap()[0].spent, 0, "nothing taken as confirmed on the provider's echo");
+        // Honestly behind: an earlier answer of 70 was co-signed, its reply lost. The provider shows
+        // that older voucher; the buyer catches up and pays this answer on top, once.
+        let (_d, node, _chain, _o) = paying_node(crate::paychan::svm::NETWORK_DEVNET, (100_000, 400_000), (100_000, 400_000));
+        let sign_voucher = |m: &[u8]| -> Result<[u8; 64], String> { node.net.sign(m)?.try_into().map_err(|_| "size".to_string()) };
+        let (channel, earlier_total, earlier) = node.buyer().unwrap().pay("P", 70, &sign_voucher).unwrap();
+        let mut calls = Vec::new();
+        let mut honest = |c: [u8; 32], total: u64, _voucher: [u8; 64]| {
+            calls.push(total);
+            if total == earlier_total + 30 { Ok(()) } else { Err(behind(c, earlier_total, earlier)) }
+        };
+        assert_eq!(node.pay_answer("P", 30, &sign_voucher, &mut honest), Ok(100));
+        assert_eq!(calls, vec![100], "the earlier answer paid with this one");
+        assert_eq!((node.channels().unwrap()[0].spent, signed(&node)), (100, 100));
+        let _ = channel;
+    }
+
+    /// N4 (review 24 Dec): a request paid from a channel goes out with an output limit that keeps
+    /// its worst case within this node's per-answer cap (0.50 USDC on mainnet), so the provider
+    /// never serves an answer this node would then refuse to pay; a limit already within it, and a
+    /// node without a cap, are left as asked. A provider's refusal for the unpaid limit doesn't put
+    /// it last for ten minutes; its other payment refusals do.
+    #[test]
+    fn a_channel_paid_request_asks_no_more_output_than_one_answer_may_cost() {
+        let (_d, node, _chain, _o) = paying_node(crate::paychan::svm::NETWORK_MAINNET, (50_000_000, 50_000_000), (50_000_000, 50_000_000));
+        let hi = vec![ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }];
+        // "hi" may be charged for 2,070 input tokens; at 50 USDC per million in and out, 0.50 USDC
+        // leaves room for 7,930 output tokens.
+        let p = priced_provider();
+        assert_eq!(node.channel_output_limit(&p, &hi, &[], Some(32_000)), Some(7_930));
+        assert_eq!(node.channel_output_limit(&p, &hi, &[], None), Some(7_930), "no limit asked: the cap's");
+        assert_eq!(node.channel_output_limit(&p, &hi, &[], Some(100)), Some(100), "within it: as asked");
+        assert_eq!(node.serve_request_for(&p, &hi, Some(32_000), None, &[], None).max_tokens, Some(7_930), "every request is built so");
+        let huge = vec![ChatMessage { role: "user".into(), content: "x".repeat(20_000), ..Default::default() }];
+        assert_eq!(node.channel_output_limit(&p, &huge, &[], Some(64)), Some(64), "a prompt over the cap alone: left to the provider, which refuses it");
+        let (_d, dev, _chain, _o) = paying_node(crate::paychan::svm::NETWORK_DEVNET, (50_000_000, 50_000_000), (50_000_000, 50_000_000));
+        assert_eq!(dev.channel_output_limit(&p, &hi, &[], Some(32_000)), Some(32_000), "devnet: no cap");
+        assert_eq!(node.channel_output_limit(&selected("Q"), &hi, &[], Some(32_000)), Some(32_000), "not paid from a channel");
+        // The unpaid limit is cleared by paying: not held against the provider.
+        let limit = AdapterError::Provider(format!("{}{}4 priced answers from this provider are still unpaid or running", crate::serve::PAYMENT_REFUSAL, crate::serve::UNPAID_LIMIT));
+        assert!(crate::serve::is_payment_refusal(&limit) && !puts_provider_last(&limit));
+        assert!(puts_provider_last(&AdapterError::Provider(format!("{}open a payment channel with this provider to be served its priced models", crate::serve::PAYMENT_REFUSAL))));
+    }
+
+    /// Fix round 11 (R9-1, review 9): a request that names no `max_tokens` is filled in with what
+    /// fits the per-answer cap, but never more than the 8,192 its provider asks its engine for when
+    /// none is given. At cheap prices what fits 0.50 USDC is over a million tokens, and an engine
+    /// (vLLM, SGLang) refuses a prompt plus `max_tokens` over its context. A limit the request
+    /// names itself is still only ever lowered to the cap's.
+    #[test]
+    fn r9_1_a_filled_in_output_limit_is_at_most_what_the_provider_asks_for_without_one() {
+        let (_d, node, _chain, _o) = paying_node(crate::paychan::svm::NETWORK_MAINNET, (100_000, 400_000), (100_000, 400_000));
+        let hi = vec![ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }];
+        let p = priced_provider();
+        // 0.50 USDC at 0.10 in, 0.40 out leaves room for 1,249,482 output tokens.
+        assert_eq!(node.channel_output_limit(&p, &hi, &[], Some(u32::MAX)), Some(1_249_482), "a limit asked: lowered to the cap's, as before");
+        assert_eq!(node.channel_output_limit(&p, &hi, &[], None), Some(8_192), "no limit asked: at most 8,192");
+        assert_eq!(node.serve_request_for(&p, &hi, None, None, &[], None).max_tokens, Some(8_192), "every request is built so");
+        assert_eq!(node.channel_output_limit(&p, &hi, &[], Some(32_000)), Some(32_000), "a limit asked within the cap: as asked");
+        // Dear enough that the cap's figure is under 8,192: the cap's (N4, unchanged).
+        let (_d, dear, _chain, _o) = paying_node(crate::paychan::svm::NETWORK_MAINNET, (50_000_000, 50_000_000), (50_000_000, 50_000_000));
+        assert_eq!(dear.channel_output_limit(&p, &hi, &[], None), Some(7_930));
+        // Devnet (no cap): left unset; the provider asks its engine for 8,192.
+        let (_d, dev, _chain, _o) = paying_node(crate::paychan::svm::NETWORK_DEVNET, (100_000, 400_000), (100_000, 400_000));
+        assert_eq!(dev.channel_output_limit(&p, &hi, &[], None), None);
+    }
+
+    /// N13 (review 24 Dec): after the buyer's state file went back (a lost write: it no longer
+    /// knows it signed 70), an honest provider's catch-up with that older voucher is still taken:
+    /// the voucher's signature is this buyer's own, and it isn't the one signed for this answer.
+    #[test]
+    fn an_honest_catch_up_past_a_lost_write_is_taken() {
+        let (_d, node, _chain, _o) = paying_node(crate::paychan::svm::NETWORK_DEVNET, (100_000, 400_000), (100_000, 400_000));
+        let sign_voucher = |m: &[u8]| -> Result<[u8; 64], String> { node.net.sign(m)?.try_into().map_err(|_| "size".to_string()) };
+        let channel = crate::paychan::svm::Address::parse(&node.channels().unwrap()[0].channel).unwrap();
+        // Signed before the state file went back; the file doesn't know it.
+        let earlier: [u8; 64] = sign_voucher(&crate::paychan::svm::voucher_message(&channel, 70, 0)).unwrap();
+        assert_eq!(node.buyer().unwrap().signed_of("P"), Some(0));
+        let mut calls = Vec::new();
+        let mut honest = |c: [u8; 32], total: u64, _voucher: [u8; 64]| {
+            calls.push(total);
+            if total == 100 { Ok(()) } else { Err(behind(c, 70, earlier)) }
+        };
+        assert_eq!(node.pay_answer("P", 30, &sign_voucher, &mut honest), Ok(100));
+        assert_eq!(calls, vec![30, 100], "caught up once, then paid on top");
+    }
+
+    /// Rig re-run 2 (24 Dec), N13 with equal charges: answer 2 (125) is paid with a voucher for 250 and
+    /// its reply is lost. Answer 3 costs 125 too. Built on all this buyer accepted, its voucher is for
+    /// 375, not a second 250 the provider would show back as its own count (and the buyer then refuse
+    /// as an echo of this answer's voucher, H1). Each voucher stays at most the largest earlier one
+    /// plus this answer's charge.
+    #[test]
+    fn a_lost_reply_before_an_answer_of_the_same_charge_is_paid_by_the_next_voucher() {
+        let (_d, node, _chain, _o) = paying_node(crate::paychan::svm::NETWORK_DEVNET, (100_000, 400_000), (100_000, 400_000));
+        let sign_voucher = |m: &[u8]| -> Result<[u8; 64], String> { node.net.sign(m)?.try_into().map_err(|_| "size".to_string()) };
+        // The provider's count: what it took, and the voucher it holds for it.
+        let held: std::cell::RefCell<Option<(u64, [u8; 64])>> = Default::default();
+        let mut calls = Vec::new();
+        let mut provider = |c: [u8; 32], total: u64, voucher: [u8; 64], lose_reply: bool| -> Result<(), crate::receipt::ReceiptFailure> {
+            calls.push(total);
+            let have = held.borrow().map_or(0, |h| h.0);
+            if total <= have {
+                let (t, v) = held.borrow().unwrap();
+                return Err(behind(c, t, v));
+            }
+            *held.borrow_mut() = Some((total, voucher));
+            if lose_reply { Err(crate::receipt::ReceiptFailure::Failed(AdapterError::Http("the reply was lost".into()))) } else { Ok(()) }
+        };
+        assert_eq!(node.pay_answer("P", 125, &sign_voucher, &mut |c, t, v| provider(c, t, v, false)), Ok(125));
+        assert!(node.pay_answer("P", 125, &sign_voucher, &mut |c, t, v| provider(c, t, v, true)).is_err(), "answer 2's reply lost");
+        assert_eq!(node.pay_answer("P", 125, &sign_voucher, &mut |c, t, v| provider(c, t, v, false)), Ok(375), "answer 3 pays all three");
+        assert_eq!(calls, vec![125, 250, 375]);
+        let view = &node.channels().unwrap()[0];
+        assert_eq!((view.spent, view.at_risk), (375, 0));
+    }
+
+    /// M4 (review 23 Dec), concurrently: two top-ups of one channel asked at once (a double click,
+    /// two clients of the gateway) can't both pass the 10 USDC cap while the provider answers: the
+    /// one asked second is refused at once, before signing.
+    #[test]
+    fn two_top_ups_asked_at_once_cant_both_pass_the_channel_cap() {
+        let (_d, node, chain, _o) = paying_node(crate::paychan::svm::NETWORK_MAINNET, (100_000, 400_000), (100_000, 400_000));
+        node.deposit_reply_wait_ms.store(200, std::sync::atomic::Ordering::SeqCst);
+        let sent = chain.sent().len();
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let asks: Vec<_> = (0..2)
+            .map(|_| {
+                let (node, start) = (Arc::clone(&node), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    crate::paychan::pin::testing::allow_fake_mainnet_on_this_thread();
+                    start.wait();
+                    node.open_channel("P", 4_000_000)
+                })
+            })
+            .collect();
+        let answers: Vec<_> = asks.into_iter().map(|t| t.join().unwrap()).collect();
+        let held: Vec<_> = answers.iter().filter(|a| a.as_ref().is_err_and(|e| e.before_signing && e.message.contains("still being confirmed"))).collect();
+        assert_eq!(held.len(), 1, "{answers:?}");
+        assert_eq!(chain.sent().len(), sent, "nothing landed here (the provider isn't there)");
+    }
+
+    /// B4 at the consumer: an open over the beta's cap is refused before anything is signed (the
+    /// gateway answers it 400, not 502), and an open pins the prices quoted now.
+    #[test]
+    fn an_open_over_the_cap_is_refused_before_signing_and_an_open_pins_the_quotes() {
+        let (_d, node, chain, _o) = paying_node(crate::paychan::svm::NETWORK_MAINNET, (1, 1), (100_000, 400_000));
+        let sent = chain.sent().len();
+        let refused = node.open_channel("P", 5_000_001).unwrap_err();
+        assert!(refused.before_signing && refused.message.contains("at most 10.00 USDC"), "{refused:?}");
+        assert_eq!(chain.sent().len(), sent);
+        assert_eq!(node.quoted_pins("P")["m"], crate::paychan::buyer::PinnedPrice { input_micros: 100_000, output_micros: 400_000 });
+        let refused = node.open_channel("Q", 1_000_000).unwrap_err();
+        assert!(refused.before_signing && refused.message.contains("offers no payment channels"), "{refused:?}");
+    }
+
+    /// The answer to a price request of a provider asking `price` for "m", offering channels `o`.
+    fn price_answer_of(provider: &str, price: (u64, u64), o: &crate::paychan::wire::Requirements) -> Vec<u8> {
+        let mut q = crate::prices::payment_required(provider, "m", crate::prices::Price { in_micros: price.0, out_micros: price.1 }, None);
+        crate::prices::offer_channels(&mut q, o);
+        serde_json::to_vec(&serde_json::json!({ "quotes": { "m": q } })).unwrap()
+    }
+
+    /// P4-3 (devnet run, 24 Dec): an open asks the provider's prices again first, so a channel pins
+    /// what it asks now. After a drop (30 / 40 held from the last round, 20 / 20 asked now): the
+    /// lower price. After a rise: nothing signed, refused (`price_rose`) with the new price, which is
+    /// the quote from then on. A provider that doesn't answer leaves the quote held, as before.
+    #[test]
+    fn p4_3_an_open_asks_the_price_again_and_pins_a_drop_and_refuses_a_rise() {
+        use crate::paychan::buyer::PinnedPrice;
+        use crate::paychan::wire::SettlementResponse;
+        let (_d, node, chain, o) = paying_node(crate::paychan::svm::NETWORK_DEVNET, (100_000, 400_000), (100_000, 400_000));
+        let hold = |p: &str, price: (u64, u64)| {
+            let q = crate::prices::Quoted { price: crate::prices::Price { in_micros: price.0, out_micros: price.1 }, settlement_live: true, channel_offer: Some(o.clone()), cumulative_vouchers: true };
+            node.prices.lock().unwrap().insert(p.into(), (now_unix_ms(), std::collections::BTreeMap::from([("m".to_string(), q)])));
+        };
+        let landed = SettlementResponse { success: true, error_reason: None, payer: None, transaction: String::new(), network: String::new(), amount: None, extra: None };
+        let pin = |i, o| PinnedPrice { input_micros: i, output_micros: o };
+        // A drop: pinned at what it asks now.
+        hold("Q", (30_000_000, 40_000_000));
+        node.price_answers.lock().unwrap().insert("Q".into(), price_answer_of("Q", (20_000_000, 20_000_000), &o));
+        let r = node.open_channel_via("Q", 1_000_000, &|p, _| {
+            chain.land_payload(p);
+            Ok(landed.clone())
+        });
+        let Ok(ChannelOpen::Open(view)) = r else { panic!("opened: {r:?}") };
+        assert_eq!(view.pinned_prices["m"], pin(20_000_000, 20_000_000), "the price it asks now, not the one held");
+        assert_eq!(node.quote_of("Q", "m").unwrap().price.out_micros, 20_000_000);
+        // A rise: refused before signing, its quote the new price.
+        hold("R", (20_000_000, 20_000_000));
+        node.price_answers.lock().unwrap().insert("R".into(), price_answer_of("R", (30_000_000, 40_000_000), &o));
+        let sent = chain.sent().len();
+        let err = node.open_channel_via("R", 1_000_000, &|_, _| panic!("nothing is sent")).unwrap_err();
+        assert!(err.before_signing && err.reason.as_deref() == Some(PRICE_ROSE), "{err:?}");
+        assert_eq!(err.message, "that provider's price for m rose to 30.00 in, 40.00 out USDC per million tokens since this device last read it (20.00 in, 20.00 out); nothing was signed: look at the new price and open the channel again");
+        assert_eq!((chain.sent().len(), node.quote_of("R", "m").unwrap().price.in_micros), (sent, 30_000_000));
+        // Asked again at that price: opened, pinned at it.
+        let r = node.open_channel_via("R", 1_000_000, &|p, _| {
+            chain.land_payload(p);
+            Ok(landed.clone())
+        });
+        let Ok(ChannelOpen::Open(view)) = r else { panic!("opened: {r:?}") };
+        assert_eq!(view.pinned_prices["m"], pin(30_000_000, 40_000_000));
+        // No answer: the quote held, as before.
+        hold("S", (20_000_000, 20_000_000));
+        let r = node.open_channel_via("S", 1_000_000, &|p, _| {
+            chain.land_payload(p);
+            Ok(landed.clone())
+        });
+        let Ok(ChannelOpen::Open(view)) = r else { panic!("opened: {r:?}") };
+        assert_eq!(view.pinned_prices["m"], pin(20_000_000, 20_000_000));
+        // A top-up pins nothing new, so it doesn't ask.
+        node.price_answers.lock().unwrap().insert("S".into(), price_answer_of("S", (90_000_000, 90_000_000), &o));
+        let r = node.open_channel_via("S", 1_000_000, &|p, _| {
+            chain.land_payload(p);
+            Ok(landed.clone())
+        });
+        assert!(matches!(r, Ok(ChannelOpen::Open(ref v)) if v.deposit == 2_000_000), "{r:?}");
+        assert_eq!(node.quote_of("S", "m").unwrap().price.in_micros, 20_000_000, "not asked for a top-up");
+    }
+
+    /// Fix round 11 (R9-2, review 9): with the prices the buyer was shown, an open is refused
+    /// (`price_rose`, nothing signed) when the provider's price now is above them, though this
+    /// device's quote had already moved up to it before the click (a price round, or the requote
+    /// after a "price changed" refusal); with no answer from the provider, the quote held is its
+    /// price now. At or below what was shown it opens, pinned at the price now. Without the shown
+    /// prices, the quote held at the call is the measure, as before. A top-up is never refused for it.
+    #[test]
+    fn r9_2_an_open_is_refused_when_the_price_now_is_above_the_one_shown() {
+        use crate::paychan::buyer::PinnedPrice;
+        use crate::paychan::wire::SettlementResponse;
+        let (_d, node, chain, o) = paying_node(crate::paychan::svm::NETWORK_DEVNET, (100_000, 400_000), (100_000, 400_000));
+        let hold = |p: &str, price: (u64, u64)| {
+            let q = crate::prices::Quoted { price: crate::prices::Price { in_micros: price.0, out_micros: price.1 }, settlement_live: true, channel_offer: Some(o.clone()), cumulative_vouchers: true };
+            node.prices.lock().unwrap().insert(p.into(), (now_unix_ms(), std::collections::BTreeMap::from([("m".to_string(), q)])));
+        };
+        let landed = SettlementResponse { success: true, error_reason: None, payer: None, transaction: String::new(), network: String::new(), amount: None, extra: None };
+        let land = |p: &crate::paychan::wire::PaymentPayload, _: std::time::Duration| -> Result<SettlementResponse, String> {
+            chain.land_payload(p);
+            Ok(landed.clone())
+        };
+        let pin = |i, o| PinnedPrice { input_micros: i, output_micros: o };
+        let shown = |i, o| std::collections::BTreeMap::from([("m".to_string(), pin(i, o))]);
+        let words = "that provider's price for m rose to 30.00 in, 40.00 out USDC per million tokens since it was shown (20.00 in, 20.00 out); nothing was signed: look at the new price and open the channel again";
+        // Shown 20 / 20; the quote held moved up to 30 / 40 since, and the provider doesn't answer now.
+        hold("Q", (30_000_000, 40_000_000));
+        let sent = chain.sent().len();
+        let err = node.open_channel_shown_via("Q", 1_000_000, Some(&shown(20_000_000, 20_000_000)), &|_, _| panic!("nothing is sent")).unwrap_err();
+        assert!(err.before_signing && err.reason.as_deref() == Some(PRICE_ROSE), "{err:?}");
+        assert_eq!(err.message, words);
+        // The same, the provider answering 30 / 40.
+        node.price_answers.lock().unwrap().insert("Q".into(), price_answer_of("Q", (30_000_000, 40_000_000), &o));
+        let err = node.open_channel_shown_via("Q", 1_000_000, Some(&shown(20_000_000, 20_000_000)), &|_, _| panic!("nothing is sent")).unwrap_err();
+        assert_eq!((err.reason.as_deref(), err.message.as_str()), (Some(PRICE_ROSE), words));
+        assert_eq!(chain.sent().len(), sent, "nothing signed or sent");
+        // Shown 30 / 40 (the dialog drawn again): opened, pinned at it.
+        let r = node.open_channel_shown_via("Q", 1_000_000, Some(&shown(30_000_000, 40_000_000)), &land);
+        let Ok(ChannelOpen::Open(view)) = r else { panic!("opened: {r:?}") };
+        assert_eq!(view.pinned_prices["m"], pin(30_000_000, 40_000_000));
+        // A top-up of it with a lower shown price: not refused (it pins nothing new).
+        let r = node.open_channel_shown_via("Q", 1_000_000, Some(&shown(1, 1)), &land);
+        assert!(matches!(r, Ok(ChannelOpen::Open(ref v)) if v.deposit == 2_000_000), "{r:?}");
+        // A drop below what was shown: opened at the price now.
+        hold("R", (30_000_000, 40_000_000));
+        node.price_answers.lock().unwrap().insert("R".into(), price_answer_of("R", (20_000_000, 20_000_000), &o));
+        let r = node.open_channel_shown_via("R", 1_000_000, Some(&shown(30_000_000, 40_000_000)), &land);
+        let Ok(ChannelOpen::Open(view)) = r else { panic!("opened: {r:?}") };
+        assert_eq!(view.pinned_prices["m"], pin(20_000_000, 20_000_000));
+        // A model shown that the provider no longer quotes: nothing to compare.
+        hold("S", (30_000_000, 40_000_000));
+        let other = std::collections::BTreeMap::from([("gone".to_string(), pin(1, 1))]);
+        assert!(matches!(node.open_channel_shown_via("S", 1_000_000, Some(&other), &land), Ok(ChannelOpen::Open(_))));
+        // No shown prices (an older app, another client): as before, the quote held at the call is
+        // the measure, so a rise that reached it before the call isn't caught.
+        hold("T", (30_000_000, 40_000_000));
+        node.price_answers.lock().unwrap().insert("T".into(), price_answer_of("T", (30_000_000, 40_000_000), &o));
+        let r = node.open_channel_via("T", 1_000_000, &land);
+        let Ok(ChannelOpen::Open(view)) = r else { panic!("opened: {r:?}") };
+        assert_eq!(view.pinned_prices["m"], pin(30_000_000, 40_000_000));
+    }
+
+    /// P4-3: the new price a buyer accepts is what the provider asks now: asked again first, so a
+    /// price that changed again since the banner was shown is refused, with what it is now.
+    #[test]
+    fn p4_3_accepting_a_new_price_asks_it_again_first() {
+        use crate::paychan::buyer::PinnedPrice;
+        let (_d, node, _chain, o) = paying_node(crate::paychan::svm::NETWORK_DEVNET, (100_000, 400_000), (200_000, 800_000));
+        // Shown 0.20 / 0.80; the provider asks 0.15 / 0.60 now.
+        node.price_answers.lock().unwrap().insert("P".into(), price_answer_of("P", (150_000, 600_000), &o));
+        let err = node.accept_price("P", "m", PinnedPrice { input_micros: 200_000, output_micros: 800_000 }).unwrap_err();
+        assert!(err.contains("is now 0.15 in, 0.60 out"), "{err}");
+        assert!(node.accept_price("P", "m", PinnedPrice { input_micros: 150_000, output_micros: 600_000 }).is_ok());
+    }
+
+    /// Fix round 10 (PHASE4-RIG-RESULTS-6): a close its seller answers "still confirming that
+    /// channel's open" is asked again until it answers anything else, for a while at most; any other
+    /// answer (a success, another refusal, an error) is returned at once.
+    #[test]
+    fn a_close_is_asked_again_while_its_seller_is_still_confirming_the_open() {
+        use crate::paychan::wire::{code, SettlementResponse};
+        let answer = |reason: Option<String>| SettlementResponse { success: reason.is_none(), error_reason: reason, payer: None, transaction: String::new(), network: String::new(), amount: None, extra: None };
+        let confirming = || answer(Some(format!("{}: this seller is still confirming that channel's open; ask again shortly", code::CHANNEL_CONFIRMING)));
+        let every = std::time::Duration::from_millis(10);
+        // Confirming twice, then closed.
+        let mut asked = 0;
+        let got = ask_again_while_confirming(every, std::time::Duration::from_secs(5), CLOSE_CONFIRMING_MIN_TRY, &mut |_| {
+            asked += 1;
+            Ok(if asked < 3 { confirming() } else { answer(None) })
+        });
+        assert!(got.unwrap().success && asked == 3, "asked {asked} times");
+        // Another refusal, or an error: at once.
+        let mut asked = 0;
+        let got = ask_again_while_confirming(every, std::time::Duration::from_secs(5), CLOSE_CONFIRMING_MIN_TRY, &mut |_| {
+            asked += 1;
+            Ok(answer(Some(format!("{}: only the channel's buyer can close it", code::VOUCHER_SIGNATURE))))
+        });
+        assert!(!got.unwrap().success && asked == 1);
+        assert_eq!(ask_again_while_confirming(every, std::time::Duration::from_secs(5), CLOSE_CONFIRMING_MIN_TRY, &mut |_| Err("the provider didn't answer".into())).unwrap_err(), "the provider didn't answer");
+        // Still confirming after the time allowed: its last answer.
+        let started = std::time::Instant::now();
+        let got = ask_again_while_confirming(every, std::time::Duration::from_millis(100), CLOSE_CONFIRMING_MIN_TRY, &mut |_| Ok(confirming())).unwrap();
+        assert!(!got.success && started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(provider_reason_code(got.error_reason.as_deref().unwrap()).1, Some(code::CHANNEL_CONFIRMING));
+    }
+
+    /// Fix round 11 (R9-5, review 9): the time a close is asked again for bounds the whole close,
+    /// each try's wait for its answer included. A seller that answers "still confirming" only at the
+    /// end of each wait (or a reply that never comes, each try waiting its whole time out) can't hold
+    /// the call past it: each try is given what is left, at most an open's reply wait (90 s), and no
+    /// try is started with too little left. Before, each try waited 90 s whatever was left, so the
+    /// close could run about 180 s, past the app's 120 s for the call.
+    #[test]
+    fn r9_5_a_close_asked_again_while_confirming_ends_within_its_time_each_try_included() {
+        use crate::paychan::wire::{code, SettlementResponse};
+        let confirming = || SettlementResponse { success: false, error_reason: Some(format!("{}: this seller is still confirming that channel's open; ask again shortly", code::CHANNEL_CONFIRMING)), payer: None, transaction: String::new(), network: String::new(), amount: None, extra: None };
+        let ms = std::time::Duration::from_millis;
+        let started = std::time::Instant::now();
+        let mut waits = Vec::new();
+        // A seller that holds each reply 150 ms (or the whole wait, when less is left).
+        let got = ask_again_while_confirming(ms(10), ms(400), ms(50), &mut |wait| {
+            waits.push(wait);
+            std::thread::sleep(wait.min(ms(150)));
+            Ok(confirming())
+        })
+        .unwrap();
+        let took = started.elapsed();
+        assert_eq!(provider_reason_code(got.error_reason.as_deref().unwrap()).1, Some(code::CHANNEL_CONFIRMING), "its last answer");
+        assert!(took < ms(400 + 100), "the whole close within its time: {took:?} ({waits:?})");
+        assert!(waits[0] > ms(390) && waits[0] <= ms(400), "the first try may wait all of it: {waits:?}");
+        assert!(waits.windows(2).all(|w| w[1] < w[0]) && waits.iter().all(|w| *w >= ms(50)), "each try only what is left, and enough to answer in: {waits:?}");
+        assert!(waits.len() >= 2, "{waits:?}");
+        // No try waits longer than an open's reply is waited for, however long the close may take.
+        let mut first = None;
+        let _ = ask_again_while_confirming(ms(10), std::time::Duration::from_secs(600), CLOSE_CONFIRMING_MIN_TRY, &mut |wait| {
+            first.get_or_insert(wait);
+            Err("the provider didn't answer".into())
+        });
+        assert_eq!(first, Some(DEPOSIT_REPLY_WAIT));
+        // The close as the gateway runs it: 90 s in all, so with the chain read after it (up to 5 s
+        // to confirm, and a read) it answers inside the app's 120 s.
+        assert!(CLOSE_CONFIRMING_FOR + std::time::Duration::from_secs(5) + std::time::Duration::from_secs(20) <= std::time::Duration::from_secs(120));
+    }
+
+    /// P4-1 (fix round 9), the buyer: an answer its provider cut short at a lowered output limit is
+    /// paid for what was served: the tokens this node received, at the price its request offered,
+    /// its input cut to the request's bound, within this node's per-answer cap. The request this node
+    /// sends is unchanged (the app's 4,096 on devnet, which has no cap; on mainnet the cap's limit).
+    #[test]
+    fn p4_1_an_answer_cut_short_by_its_provider_is_paid_for_what_was_served() {
+        for network in [crate::paychan::svm::NETWORK_DEVNET, crate::paychan::svm::NETWORK_MAINNET] {
+            let (_d, node, _chain, _o) = paying_node(network, (30_000_000, 40_000_000), (30_000_000, 40_000_000));
+            let p = priced_provider();
+            let price = crate::prices::Price { in_micros: 30_000_000, out_micros: 40_000_000 };
+            let ceiling = input_token_ceiling(&user("hi"), &[]);
+            let mut r = node.serve_request_for(&p, &user("hi"), Some(4_096), None, &[], None);
+            // On mainnet the cap (0.50) leaves 10,947 tokens at this price, more than asked.
+            assert_eq!(r.max_tokens, Some(4_096), "{network}: as the app asked");
+            r.nonce = [1; 16];
+            node.note_request(&r, false);
+            node.note_input([1; 16], Some(39), Some(ceiling));
+            let PaidOutcome::Paid(c) = node.settle_paid(&p, 947, [1; 16]) else { panic!("{network}: paid") };
+            assert_eq!((c.input_tokens, c.output_tokens, c.charge_micros), (39, 947, price.charge(39, 947).unwrap()), "{network}");
+            // An inflated input count is still cut to the bound.
+            let mut r = node.serve_request_for(&p, &user("hi"), Some(4_096), None, &[], None);
+            r.nonce = [2; 16];
+            node.note_request(&r, false);
+            node.note_input([2; 16], Some(1_000_000), Some(ceiling));
+            let PaidOutcome::Paid(c) = node.settle_paid(&p, 947, [2; 16]) else { panic!("{network}: paid") };
+            assert_eq!(c.charge_micros, price.charge(ceiling, 947).unwrap(), "{network}");
+        }
+    }
+
+    /// Phase 4, final run (rig run 5, §5.1): an open the provider's dry run refuses for compute (its
+    /// address derivations took more tries than its limit allows) is asked again once, with a new
+    /// salt, once the chain shows the first can't land any more: its record is never dropped on the
+    /// provider's word alone, so an open the provider sent anyway is the buyer's channel. Any other
+    /// refusal, or a second one for compute, is said as before.
+    #[test]
+    fn fin_1_an_open_refused_for_compute_is_tried_again_once_with_a_new_salt() {
+        use crate::paychan::wire::{PaymentPayload, Payload, SettlementResponse};
+        let (_d, node, chain, o) = paying_node(crate::paychan::svm::NETWORK_DEVNET, (100_000, 400_000), (100_000, 400_000));
+        for p in ["Q", "R", "S", "T"] {
+            let q = crate::prices::Quoted { price: crate::prices::Price { in_micros: 100_000, out_micros: 400_000 }, settlement_live: true, channel_offer: Some(o.clone()), cumulative_vouchers: true };
+            node.prices.lock().unwrap().insert(p.into(), (now_unix_ms(), std::collections::BTreeMap::from([("m".to_string(), q)])));
+        }
+        let answer = |reason: Option<&str>| SettlementResponse { success: reason.is_none(), error_reason: reason.map(str::to_string), payer: None, transaction: String::new(), network: String::new(), amount: None, extra: None };
+        // The provider's words for a dry run out of compute (the program's log, its last 3 lines).
+        let sim = crate::paychan::wire::code::SETTLEMENT_SIMULATION;
+        let out_of_compute = &format!(r#"{sim}: the chain would refuse it: {{"InstructionError":[1,"ProgramFailedToComplete"]}} [Program ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL consumed 28518 of 30164 compute units | Program ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL failed: exceeded CUs meter at BPF instruction | Program BatchSettle failed: exceeded CUs meter at BPF instruction]"#);
+        let id_of = |p: &PaymentPayload| {
+            let Payload::Deposit { channel_config, .. } = &p.payload else { panic!("a deposit") };
+            channel_config.check(&p.accepted.check().unwrap()).unwrap().id
+        };
+        let asked = std::cell::RefCell::new(Vec::new());
+        // 1. Refused for compute, then taken: two opens, the second with a new salt, kept.
+        let r = node.open_channel_via("Q", 1_000_000, &|p, _| {
+            asked.borrow_mut().push(id_of(p));
+            if asked.borrow().len() == 1 {
+                chain.advance(400, 160); // the first's blockhash can no longer land
+                Ok(answer(Some(out_of_compute)))
+            } else {
+                chain.land_payload(p);
+                Ok(answer(None))
+            }
+        });
+        let Ok(ChannelOpen::Open(view)) = r else { panic!("opened at the second try: {r:?}") };
+        let ids = asked.take();
+        assert_eq!(ids.len(), 2, "asked twice");
+        assert_ne!(ids[0], ids[1], "a new salt, so a new channel and new derivations");
+        assert_eq!(view.channel, ids[1].to_string());
+        assert!(chain.decoded(&ids[0]).is_none() && chain.decoded(&ids[1]).is_some_and(|c| c.deposit == 1_000_000));
+        assert_eq!(node.channels().unwrap().iter().filter(|v| v.seller == "Q").count(), 1, "no record of the first left");
+        // 2. Refused for compute twice: asked twice only, the provider's words said, the second's record kept.
+        let r = node.open_channel_via("R", 1_000_000, &|p, _| {
+            asked.borrow_mut().push(id_of(p));
+            chain.advance(400, 160);
+            Ok(answer(Some(out_of_compute)))
+        });
+        let err = r.unwrap_err();
+        assert_eq!(asked.take().len(), 2, "tried again once only");
+        assert!(err.message.contains("exceeded CUs meter") && err.message.contains("the open's record is kept"), "{}", err.message);
+        // 3. Refused in the dry run for anything else: not tried again.
+        let r = node.open_channel_via("S", 1_000_000, &|p, _| {
+            asked.borrow_mut().push(id_of(p));
+            Ok(answer(Some(&format!(r#"{sim}: the chain would refuse it: {{"InstructionError":[1,{{"Custom":1}}]}} [Program log: Error: insufficient funds]"#))))
+        });
+        assert!(r.is_err());
+        assert_eq!(asked.take().len(), 1, "not tried again");
+        // 4. "Out of compute", but the provider sent it and it landed: that channel is the buyer's,
+        // and no second open is made.
+        let r = node.open_channel_via("T", 1_000_000, &|p, _| {
+            asked.borrow_mut().push(id_of(p));
+            chain.land_payload(p);
+            Ok(answer(Some(out_of_compute)))
+        });
+        let ids = asked.take();
+        let Ok(ChannelOpen::Open(view)) = r else { panic!("the landed open adopted: {r:?}") };
+        assert_eq!((ids.len(), view.channel.clone()), (1, ids[0].to_string()));
+    }
+
+    /// U10 (devnet test 23 Dec, finding 5): a request a provider refuses over payment reaches it once,
+    /// not twice (it used to be asked again by the cache-bypass retry, 0.5 s later).
+    #[test]
+    fn a_request_refused_over_payment_reaches_the_provider_once() {
+        use crate::adapter::{DetectedModel, EngineAdapter, InferenceRequest, ServeOutcome};
+        struct Never;
+        impl EngineAdapter for Never {
+            fn engine_name(&self) -> &'static str {
+                "stub"
+            }
+            fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
+                Ok(vec![DetectedModel { engine_ref: "u10".into(), canonical_id: String::new(), family: String::new(), params: String::new(), quant: String::new(), size_bytes: 0, weight_digest: String::new(), tool_calling: Default::default(), decision: Default::default() }])
+            }
+            fn serve_stream(&self, _req: &InferenceRequest, _on_delta: &mut dyn FnMut(&str)) -> Result<ServeOutcome, AdapterError> {
+                panic!("a refused request is never served");
+            }
+        }
+        openhydra_network::node::disable_mdns();
+        let net = |dir: &std::path::Path, bootstrap: Vec<String>| {
+            openhydra_network::handle::NetworkHandle::start(openhydra_network::node::NodeConfig {
+                identity_path: dir.join("id.key"),
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".into()],
+                bootstrap_peers: bootstrap,
+                enable_peer_relay: false,
+                enable_connection_reversal: false,
+                pcp_gateway: None,
+                public_relays: openhydra_network::relay::PublicRelays::Off,
+                reserve_relays: openhydra_network::relay::ReservePolicy::AllRelays,
+                consumer_connection: openhydra_network::on_demand::ConsumerConnection::Held,
+                provides: false,
+            })
+            .unwrap()
+        };
+        let pdir = tempfile::tempdir().unwrap();
+        // A provider that charges at a settlement peg this consumer doesn't offer: it refuses every
+        // request over payment, before serving.
+        let provider = Arc::new(crate::provider::Provider::new(Never, net(pdir.path(), vec![])).with_shared_models(["u10"]).with_settlement_peg(7));
+        let provider_id = provider.net().libp2p_peer_id().to_string();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let addr = loop {
+            if let Some(a) = provider.net().status().unwrap().listen_addrs.into_iter().find(|a: &String| a.starts_with("/ip4/127.0.0.1/tcp/")) {
+                break a;
+            }
+            assert!(std::time::Instant::now() < deadline, "no listen address");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        {
+            let p = Arc::clone(&provider);
+            std::thread::spawn(move || p.run_inbound(Duration::from_millis(20), Duration::from_secs(3600), 4));
+        }
+        let cdir = tempfile::tempdir().unwrap();
+        let cnet = net(cdir.path(), vec![format!("{addr}/p2p/{provider_id}")]);
+        cnet.pin_peer_addrs(&provider_id, std::slice::from_ref(&addr)).unwrap();
+        let node = Arc::new(ConsumerNode::new(cnet));
+        // Wait until the network lists it, so the first pass finds it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            provider.announce_models().unwrap();
+            if node.net.discover("u10").is_ok_and(|p| p.iter().any(|p| p.libp2p_peer_id == provider_id)) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the provider was never listed");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let r = node.complete("u10", user("hi"), Some(8), None, Vec::new(), None, None, None, None, false, &|| false, &mut |_| {});
+        match r {
+            Err(e) => assert!(crate::serve::is_payment_refusal(&e), "{e:?}"),
+            Ok(_) => panic!("served"),
+        }
+        // Refused once, and never asked again after it (an attempt before the refusal that couldn't
+        // reach it, on a busy machine, is the usual retry and not counted against the fix).
+        let (attempts, refused) = (node.serve_attempts.load(std::sync::atomic::Ordering::SeqCst), node.payment_refused_attempts.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(refused, 1, "refused once ({attempts} attempts in all)");
+    }
+
+    /// B2 test 4, at network level: the co-signed answer to an open never arrives in time (the
+    /// buyer's wait is cut short); the channel is still found on chain, listed, and closed by the
+    /// buyer with everything back.
+    #[test]
+    #[ignore = "needs a test Solana node: set OPENHYDRA_SVM_TEST_RPC"]
+    fn an_open_whose_reply_never_arrives_is_still_closed_by_the_buyer() {
+        let Ok(url) = std::env::var("OPENHYDRA_SVM_TEST_RPC") else { return println!("OPENHYDRA_SVM_TEST_RPC isn't set: nothing run") };
+        let pair = chain_pair::start(&url, ("0.10", "0.40"), Duration::from_secs(3600));
+        pair.set_deposit_reply_wait(Duration::from_millis(300));
+        let opened = pair.consumer.open_channel(&pair.provider_id, 100_000).expect("found on chain");
+        let view = match opened {
+            ChannelOpen::Open(v) | ChannelOpen::Pending(v) => v,
+        };
+        println!("B2 | the open's answer was lost; the channel was found: {} ({})", view.channel, view.state);
+        // If the round hadn't decided yet, the gateway's round does.
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while pair.consumer.channels().unwrap()[0].state != "open" {
+            pair.consumer.look_after_buyer_channels();
+            assert!(std::time::Instant::now() < deadline, "{:?}", pair.consumer.channels());
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        assert_eq!(pair.consumer.channels().unwrap()[0].deposit, 100_000);
+        // Rig run 7: whether this run's close met the race of rig run 6 (§4): the seller still
+        // confirming the open, the channel not on its desk yet. Reported, not asserted (the timing is
+        // the machine's); the deterministic case is `r10_a_close_sent_while_…`.
+        let channel = crate::paychan::svm::Address::parse(&view.channel).unwrap();
+        let seller = pair.provider.as_ref().unwrap().channel_seller().unwrap();
+        let (on_desk, opening) = (seller.voucher_signer(&channel).is_some(), seller.opening_signer(&channel).is_some());
+        let t = std::time::Instant::now();
+        pair.consumer.close_channel(&pair.provider_id).unwrap();
+        println!("B2 | at the close: on the seller's desk {on_desk}, its open still being confirmed {opening}; closed in {} ms", t.elapsed().as_millis());
+        assert_eq!(pair.consumer.channels().unwrap(), vec![]);
+        assert_eq!(pair.tokens(&crate::paychan::chain_test::addr(&pair.w.buyer)), 1_000_000, "every micro back");
+    }
+
+    /// Fix round 10, §7, on the rig (rig run 7): rig run 6's race made certain. The seller's desk
+    /// reaches the chain through [`chain_pair::slow_status_proxy`], which holds each confirmation
+    /// poll's answer for 3 s, so the seller is still confirming the buyer's open for seconds after it
+    /// landed. The buyer's answer to its open is lost (its wait cut to 300 ms, as B2's); it finds the
+    /// channel open on chain and closes at once, while the channel is not on the seller's desk yet
+    /// (asserted). The seller answers `channel_confirming`, the buyer asks again (so the close takes
+    /// a second at least), and the close goes through with everything back.
+    #[test]
+    #[ignore = "needs a test Solana node: set OPENHYDRA_SVM_TEST_RPC"]
+    fn r10_a_close_sent_while_the_seller_is_still_confirming_the_open_is_asked_again_and_closes() {
+        let Ok(url) = std::env::var("OPENHYDRA_SVM_TEST_RPC") else { return println!("OPENHYDRA_SVM_TEST_RPC isn't set: nothing run") };
+        let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).with_test_writer().try_init();
+        let slow = chain_pair::slow_status_proxy(&url, Duration::from_secs(3));
+        let pair = chain_pair::start_tuned_rpc(&url, &slow, ("0.10", "0.40"), Duration::from_secs(3600), false, |p| p);
+        pair.set_deposit_reply_wait(Duration::from_millis(300));
+        let t = std::time::Instant::now();
+        let opened = pair.consumer.open_channel(&pair.provider_id, 100_000).expect("found on chain");
+        let view = match opened {
+            ChannelOpen::Open(v) | ChannelOpen::Pending(v) => v,
+        };
+        let channel = crate::paychan::svm::Address::parse(&view.channel).unwrap();
+        let seller = pair.provider.as_ref().unwrap().channel_seller().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while pair.consumer.channels().unwrap()[0].state != "open" {
+            assert!(seller.voucher_signer(&channel).is_none(), "the seller confirmed the open before the buyer found it: no race to test");
+            pair.consumer.look_after_buyer_channels();
+            assert!(std::time::Instant::now() < deadline, "{:?}", pair.consumer.channels());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let found = t.elapsed();
+        assert_eq!((seller.voucher_signer(&channel), seller.opening_signer(&channel)), (None, Some(pair.me())), "the close is sent while the seller is still confirming the open ({} ms after it was asked)", found.as_millis());
+        let t = std::time::Instant::now();
+        pair.consumer.close_channel(&pair.provider_id).expect("closed after asking again");
+        let took = t.elapsed();
+        assert!(took >= Duration::from_secs(1), "the buyer was told to ask again, and did: closed in {} ms", took.as_millis());
+        assert_eq!(pair.consumer.channels().unwrap(), vec![]);
+        assert_eq!(pair.tokens(&crate::paychan::chain_test::addr(&pair.w.buyer)), 1_000_000, "every micro back");
+        assert_eq!(pair.tokens(&pair.pay_to), 0);
+        println!("R10 | open found {} ms after it was asked, the seller still confirming it; the close asked again and closed in {} ms; buyer {} | payTo {}", found.as_millis(), took.as_millis(), pair.tokens(&crate::paychan::chain_test::addr(&pair.w.buyer)), pair.tokens(&pair.pay_to));
+    }
+
+    /// B6 at network level: a price rise without consent, an inflated input count and an answer over
+    /// the ceiling; the seller gets exactly the allowed charges. Fix round 3 (rig run 3): a request
+    /// names the price it pays, so a rise the buyer hasn't seen is refused by the provider before
+    /// serving, carrying the new price; once seen, the rise is refused by the buyer's pin with
+    /// nothing signed; an inflated count is charged at the request's input bound on both sides
+    /// (`Price::answer_charge`), not refused.
+    #[test]
+    #[ignore = "needs a test Solana node: set OPENHYDRA_SVM_TEST_RPC"]
+    fn a_buyer_signs_no_charge_past_the_pinned_price_its_own_count_or_the_answer_ceiling() {
+        use crate::prices::Price;
+        let Ok(url) = std::env::var("OPENHYDRA_SVM_TEST_RPC") else { return println!("OPENHYDRA_SVM_TEST_RPC isn't set: nothing run") };
+        let pair = chain_pair::start(&url, ("0.10", "0.40"), Duration::from_secs(3600));
+        let buyer = crate::paychan::chain_test::addr(&pair.w.buyer);
+        let refused = |o: PaidOutcome, what: &str| match o {
+            PaidOutcome::Refused(why) => {
+                println!("REFUSAL | {what} | {why}");
+                why
+            }
+            other => panic!("{what}: {other:?}"),
+        };
+        let pinned = Price { in_micros: 100_000, out_micros: 400_000 };
+        // 1. Opened at 0.10 / 0.40 a million tokens (pinned); one normal answer paid.
+        assert!(matches!(pair.consumer.open_channel(&pair.provider_id, 1_000_000), Ok(ChannelOpen::Open(_))));
+        let first = pinned.charge(1_234, 4).unwrap();
+        assert!(matches!(pair.answer(80, "hi", 64), PaidOutcome::Paid(_)));
+        pair.wait_spent(first);
+        // 2. The seller doubles its prices. The buyer's quote is still the old one, so its request
+        // offers 0.10 / 0.40: the provider refuses it before serving and says its new price...
+        std::thread::sleep(Duration::from_millis(1_100));
+        chain_pair::write_prices(&pair.prices, ("0.20", "0.80"));
+        let why = refused(pair.answer(81, "hi", 64), "a price risen since the buyer's quote");
+        assert!(why.contains("price changed: this provider now asks 0.20 in, 0.80 out"), "{why}");
+        // ...and once the buyer has the new quote, its pin refuses the rise with nothing signed.
+        pair.requote();
+        assert!(refused(pair.answer(86, "hi", 64), "a price risen since the open").contains("rose to 0.20 in, 0.80 out"));
+        assert_eq!(pair.consumer.channels().unwrap()[0].at_risk, 0, "nothing signed");
+        assert_eq!(pair.consumer.channels().unwrap()[0].spent, first);
+        // 3. Back to the pinned price; the engine claims a million input tokens for "hi": both sides
+        // charge the request's input bound, and the answer is paid at that.
+        std::thread::sleep(Duration::from_millis(1_100));
+        chain_pair::write_prices(&pair.prices, ("0.10", "0.40"));
+        pair.requote();
+        pair.prompt.store(1_000_000, std::sync::atomic::Ordering::SeqCst);
+        let bound = input_token_ceiling(&user("hi"), &[]);
+        let inflated = pinned.answer_charge(Some(1_000_000), bound, 4).unwrap();
+        assert_eq!(inflated, pinned.charge(bound, 4).unwrap());
+        assert!(matches!(pair.answer(82, "hi", 64), PaidOutcome::Paid(c) if c.charge_micros == inflated && c.input_tokens == bound), "an inflated count is charged at the bound");
+        pair.wait_spent(first + inflated);
+        println!("B6 | an inflated count (1000000) charged at the bound {bound}: {inflated}");
+        // The next answer is served and paid as usual.
+        pair.prompt.store(1_234, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(pair.answer(85, "hi", 64), PaidOutcome::Paid(_)), "served after it");
+        pair.wait_spent(first * 2 + inflated);
+        let first = first * 2 + inflated;
+        // 4. At the cap's price (accepted): a request whose worst case is over 0.50 USDC isn't served
+        // at all (N4: the provider refuses it before serving, so no answer goes unpaid); one whose
+        // worst case is within it is served and paid.
+        std::thread::sleep(Duration::from_millis(1_100));
+        chain_pair::write_prices(&pair.prices, ("50", "50"));
+        pair.requote();
+        pair.consumer.accept_price(&pair.provider_id, "priced", crate::paychan::buyer::PinnedPrice { input_micros: 50_000_000, output_micros: 50_000_000 }).unwrap();
+        let long = "word ".repeat(2_400);
+        assert!(refused(pair.answer(83, &long, 64), "a request whose worst case is over the ceiling").contains("more than one answer may cost during the beta"));
+        assert_eq!(pair.consumer.channels().unwrap()[0].spent, first, "the spent figure didn't move");
+        let shorter = "word ".repeat(1_500);
+        pair.prompt.store(9_000, std::sync::atomic::Ordering::SeqCst);
+        let under = Price { in_micros: 50_000_000, out_micros: 50_000_000 }.charge(9_000, 4).unwrap();
+        assert!(matches!(pair.answer(84, &shorter, 64), PaidOutcome::Paid(_)));
+        pair.wait_spent(first + under);
+        // 5. Closed (nothing is owed: the refused answer isn't): the seller has exactly the allowed
+        // charges.
+        pair.consumer.close_channel(&pair.provider_id).unwrap();
+        assert_eq!(pair.tokens(&pair.pay_to), first + under);
+        assert_eq!(pair.tokens(&buyer), 1_000_000 - first - under);
+        println!("B6 | allowed {first} + {under}; refused a raised price (by the provider, then by the pin), charged an inflated count at the bound, refused a request over 0.50");
+    }
+
+    // ── Fix round 3 on the rig (run 3, 24 Dec): the new model end to end ──
+
+    /// An honest buyer at equal charges loses two receipts: the provider's co-signed reply to one
+    /// (the provider holds its voucher, the buyer doesn't know) and the request of the next (the
+    /// provider never gets its voucher). The next answer, of the same charge, is paid with a voucher
+    /// for everything the buyer accepted (`pay_after`), so the provider is paid in full; the
+    /// cooperative close is taken and the balances are exact. (Rig run 2's equal-charge defect.)
+    #[test]
+    #[ignore = "needs a test Solana node: set OPENHYDRA_SVM_TEST_RPC"]
+    fn an_honest_buyer_whose_receipts_are_lost_at_equal_charges_is_paid_in_full_and_closes() {
+        use crate::prices::Price;
+        let Ok(url) = std::env::var("OPENHYDRA_SVM_TEST_RPC") else { return println!("OPENHYDRA_SVM_TEST_RPC isn't set: nothing run") };
+        let pair = chain_pair::start(&url, ("0.10", "0.40"), Duration::from_secs(3600));
+        let buyer = crate::paychan::chain_test::addr(&pair.w.buyer);
+        let Ok(ChannelOpen::Open(view)) = pair.consumer.open_channel(&pair.provider_id, 100_000) else { panic!("opened") };
+        let channel = crate::paychan::svm::Address::parse(&view.channel).unwrap();
+        let charge = Price { in_micros: 100_000, out_micros: 400_000 }.charge(1_234, 4).unwrap();
+        let claimable = || pair.provider.as_ref().unwrap().channel_claim(&channel).map_or(0, |c| c.max_claimable);
+        let counts = || {
+            let v = &pair.consumer.channels().unwrap()[0];
+            (v.spent, v.at_risk)
+        };
+        // 1. Paid as usual.
+        assert!(matches!(pair.answer(60, "hi", 64), PaidOutcome::Paid(c) if c.charge_micros == charge));
+        pair.wait_spent(charge);
+        assert_eq!(claimable(), charge);
+        // An answer served now, and its paid receipt signed by hand: (its total, the receipt).
+        let selected = pair.selected();
+        let sign_voucher = |m: &[u8]| -> Result<[u8; 64], String> { pair.consumer.net.sign(m)?.try_into().map_err(|_| "size".to_string()) };
+        let sign = |m: &[u8]| pair.consumer.net.sign(m).unwrap_or_default();
+        let served_and_signed = |n: u8| {
+            let request = pair.request(n, "hi", 64);
+            let out = pair.consumer.exchange(&pair.provider_id, &request, &|| false, &mut |_| {});
+            let tokens = out.result.expect("served").tokens;
+            pair.consumer.serve_inputs.lock().unwrap().remove(&out.nonce);
+            let (ch, total, voucher) = pair.consumer.buyer().unwrap().pay(&pair.provider_id, charge, &sign_voucher).unwrap();
+            let priced = openhydra_protocol::receipts::PricedCharge { in_per_mtok: 100_000, out_per_mtok: 400_000, charge, channel: ch, voucher };
+            let receipt = crate::receipt::sign_receipt_request(&sign, &hex::decode(&selected.public_key).unwrap(), &pair.consumer.net.public_key_bytes().unwrap(), "priced", 1_234 + tokens, out.nonce, now_unix_ms(), "", Some(total), None, None, Some(crate::receipt::PaidAnswer { completion_tokens: tokens, priced }), None).unwrap();
+            (total, receipt)
+        };
+        // 2. The provider co-signs the receipt; its reply never reaches the buyer.
+        let (total, receipt) = served_and_signed(61);
+        assert_eq!(total, 2 * charge);
+        let reply = pair.consumer.net.proxy_forward_timeout(pair.provider_id.clone(), receipt.framed, Duration::from_secs(20)).unwrap();
+        assert_eq!(reply[0], 0x00, "the provider co-signed it");
+        assert_eq!(claimable(), 2 * charge, "the provider holds the voucher");
+        // 3. The next receipt never reaches the provider at all.
+        let (total, _never_sent) = served_and_signed(62);
+        assert_eq!(total, 3 * charge);
+        assert_eq!(claimable(), 2 * charge, "the provider never got that voucher");
+        assert_eq!(counts(), (charge, 2 * charge), "the buyer has two answers at risk");
+        println!("LOST | two receipts lost at {charge} each: the buyer counts {:?}, the provider holds {}", counts(), claimable());
+        // 4. The next answer costs the same: its voucher is for all four, and it is taken.
+        assert!(matches!(pair.answer(63, "hi", 64), PaidOutcome::Paid(c) if c.charge_micros == charge));
+        pair.wait_spent(4 * charge);
+        assert_eq!(counts(), (4 * charge, 0));
+        assert_eq!(claimable(), 4 * charge, "paid in full");
+        // 5. The cooperative close is taken: exact balances.
+        pair.consumer.close_channel(&pair.provider_id).unwrap();
+        assert_eq!(pair.consumer.channels().unwrap(), vec![]);
+        assert_eq!(pair.tokens(&pair.pay_to), 4 * charge);
+        assert_eq!(pair.tokens(&buyer), 1_000_000 - 4 * charge);
+        println!("LOST | paid in full and closed: buyer {} | payTo {}", pair.tokens(&buyer), pair.tokens(&pair.pay_to));
+    }
+
+    /// A buyer that stops paying: after two paid answers it never pays again. The provider serves it
+    /// while what the channel owes plus the next request's worst case is within the allowance
+    /// (fix round 5: `--channel-max-unpaid-new` plus what it paid, at most `--channel-max-unpaid`),
+    /// then refuses before serving; the buyer's cooperative
+    /// close is still taken, and the seller's loss (billed beyond the newest voucher) is at most the
+    /// allowance.
+    #[test]
+    #[ignore = "needs a test Solana node: set OPENHYDRA_SVM_TEST_RPC"]
+    fn a_buyer_that_stops_paying_is_served_up_to_the_allowance_then_refused_and_its_close_is_taken() {
+        use crate::prices::Price;
+        use std::sync::atomic::Ordering::SeqCst;
+        let Ok(url) = std::env::var("OPENHYDRA_SVM_TEST_RPC") else { return println!("OPENHYDRA_SVM_TEST_RPC isn't set: nothing run") };
+        // The seller's own warnings (its loss at the close is logged) to this test's output.
+        let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).with_test_writer().try_init();
+        let pair = chain_pair::start(&url, ("50", "50"), Duration::from_secs(3600));
+        let buyer = crate::paychan::chain_test::addr(&pair.w.buyer);
+        pair.mint_to_buyer(2_000_000);
+        assert_eq!(pair.tokens(&buyer), 3_000_000);
+        let Ok(ChannelOpen::Open(view)) = pair.consumer.open_channel(&pair.provider_id, 3_000_000) else { panic!("opened") };
+        let channel = crate::paychan::svm::Address::parse(&view.channel).unwrap();
+        let price = Price { in_micros: 50_000_000, out_micros: 50_000_000 };
+        let charge = price.charge(1_234, 4).unwrap();
+        let worst = price.charge(input_token_ceiling(&user("hi"), &[]), 64).unwrap();
+        // 1. Two answers paid. Fix round 5: what may be left unpaid grows with what was paid
+        // (`--channel-max-unpaid-new` plus it, at most `--channel-max-unpaid`).
+        for n in [40, 41] {
+            assert!(matches!(pair.answer(n, "hi", 64), PaidOutcome::Paid(c) if c.charge_micros == charge));
+        }
+        pair.wait_spent(2 * charge);
+        let allowance = crate::paychan::seller::earned_allowance(crate::paychan::seller::DEFAULT_MAX_UNPAID, chain_pair::MAX_UNPAID_NEW, 2 * charge);
+        // 2. Then nothing more is paid. Served while unpaid × charge + worst ≤ the allowance.
+        let expected = (allowance - worst) / charge + 1;
+        let mut unpaid = 0u64;
+        let refusal = loop {
+            let before = pair.served.load(SeqCst);
+            let request = pair.request(42 + unpaid as u8, "hi", 64);
+            let out = pair.consumer.exchange(&pair.provider_id, &request, &|| false, &mut |_| {});
+            match out.result {
+                Ok(_) => {
+                    unpaid += 1;
+                    pair.consumer.serve_inputs.lock().unwrap().remove(&out.nonce);
+                }
+                Err(e) => {
+                    assert!(crate::serve::is_payment_refusal(&e), "{e:?}");
+                    assert_eq!(pair.served.load(SeqCst), before, "refused before serving");
+                    break e.to_string();
+                }
+            }
+            assert!(unpaid <= expected + 1, "served {unpaid} unpaid answers");
+        };
+        println!("REFUSAL | a buyer that stopped paying, after {unpaid} unpaid answers of {charge} (worst case {worst}) | {refusal}");
+        assert!(refusal.contains("unpaid limit"), "{refusal}");
+        assert_eq!(unpaid, expected, "served up to the allowance and no further");
+        let loss = unpaid * charge;
+        assert!(loss <= allowance && loss + worst > allowance, "{loss}");
+        // Asked again: refused again, nothing served.
+        let before = pair.served.load(SeqCst);
+        let again = pair.consumer.exchange(&pair.provider_id, &pair.request(99, "hi", 64), &|| false, &mut |_| {});
+        assert!(again.result.as_ref().is_err_and(crate::serve::is_payment_refusal), "{:?}", again.result.map(|s| s.tokens));
+        assert_eq!(pair.served.load(SeqCst), before);
+        assert_eq!(pair.provider.as_ref().unwrap().channel_claim(&channel).map_or(0, |c| c.max_claimable), 2 * charge);
+        // 3. Its cooperative close is taken: the seller has the two paid answers, the buyer the rest.
+        pair.consumer.close_channel(&pair.provider_id).unwrap();
+        assert_eq!(pair.consumer.channels().unwrap(), vec![]);
+        assert_eq!(pair.tokens(&pair.pay_to), 2 * charge);
+        assert_eq!(pair.tokens(&buyer), 3_000_000 - 2 * charge);
+        println!("ALLOWANCE | served {unpaid} unpaid answers of {charge}, then refused; closed: buyer {} | payTo {} | the seller's loss {loss} of the {allowance} allowed", pair.tokens(&buyer), pair.tokens(&pair.pay_to));
+    }
+
+    /// A provider raises its price mid-channel, through the gateway's own serve path
+    /// ([`ConsumerNode::complete`]): the request (offering the old price) is refused by the provider
+    /// before serving, carrying the new price, which becomes the quote at once (P3-1); the next is
+    /// refused by the buyer's pin with nothing sent (B6). After accept-price, answers are paid at the
+    /// new price; nothing refused is paid or billed, and the close is exact.
+    #[test]
+    #[ignore = "needs a test Solana node: set OPENHYDRA_SVM_TEST_RPC"]
+    fn a_price_raise_mid_channel_is_refused_before_serving_then_paid_at_the_new_price_once_accepted() {
+        use crate::prices::Price;
+        use std::sync::atomic::Ordering::SeqCst;
+        let Ok(url) = std::env::var("OPENHYDRA_SVM_TEST_RPC") else { return println!("OPENHYDRA_SVM_TEST_RPC isn't set: nothing run") };
+        let pair = chain_pair::start_with(&url, ("0.10", "0.40"), Duration::from_secs(20), true);
+        let buyer = crate::paychan::chain_test::addr(&pair.w.buyer);
+        let Ok(ChannelOpen::Open(view)) = pair.consumer.open_channel(&pair.provider_id, 500_000) else { panic!("opened") };
+        let channel = crate::paychan::svm::Address::parse(&view.channel).unwrap();
+        let claimable = || pair.provider.as_ref().unwrap().channel_claim(&channel).map_or(0, |c| c.max_claimable);
+        let counts = || {
+            let v = &pair.consumer.channels().unwrap()[0];
+            (v.spent, v.at_risk)
+        };
+        pair.wait_listed();
+        let ask = || pair.consumer.complete("priced", user("hi"), Some(64), None, Vec::new(), None, None, None, None, false, &|| false, &mut |_| {});
+        let (old, new) = (Price { in_micros: 100_000, out_micros: 400_000 }, Price { in_micros: 200_000, out_micros: 800_000 });
+        let first = old.charge(1_234, 4).unwrap();
+        // 1. Served and paid at the old price.
+        ask().expect("served");
+        pair.wait_spent(first);
+        assert_eq!(claimable(), first);
+        // 2. The provider doubles its price; the buyer's quote is the old one.
+        std::thread::sleep(Duration::from_millis(1_100));
+        chain_pair::write_prices(&pair.prices, ("0.20", "0.80"));
+        let (served, refused) = (pair.served.load(SeqCst), pair.consumer.payment_refused_attempts.load(SeqCst));
+        let e = ask().expect_err("refused");
+        println!("REFUSAL | a request at the old price after the raise | {e}");
+        assert!(crate::serve::is_payment_refusal(&e), "{e:?}");
+        assert_eq!(pair.served.load(SeqCst), served, "refused before serving");
+        assert_eq!(pair.consumer.payment_refused_attempts.load(SeqCst), refused + 1, "the provider refused it once");
+        assert_eq!(pair.consumer.quote_of(&pair.provider_id, "priced").map(|q| q.price), Some(new), "the refusal's new price is the quote now");
+        assert_eq!(counts(), (first, 0), "nothing signed");
+        // 3. Asked again: refused here, by the pin, with nothing sent.
+        let e = ask().expect_err("refused");
+        println!("REFUSAL | a request after the raise, the quote updated | {e}");
+        assert!(e.to_string().contains("rose to 0.20 in, 0.80 out"), "{e}");
+        assert_eq!(pair.served.load(SeqCst), served);
+        assert_eq!(pair.consumer.payment_refused_attempts.load(SeqCst), refused + 1, "not sent to the provider");
+        assert_eq!((counts(), claimable()), ((first, 0), first));
+        // 4. The buyer accepts the new price: served and paid at it.
+        pair.consumer.accept_price(&pair.provider_id, "priced", crate::paychan::buyer::PinnedPrice { input_micros: new.in_micros, output_micros: new.out_micros }).unwrap();
+        ask().expect("served at the new price");
+        let second = new.charge(1_234, 4).unwrap();
+        pair.wait_spent(first + second);
+        assert_eq!((counts(), claimable()), ((first + second, 0), first + second), "paid at the new price, and nothing else");
+        assert_eq!(pair.served.load(SeqCst), served + 1);
+        // 5. Closed: exact balances.
+        pair.consumer.close_channel(&pair.provider_id).unwrap();
+        assert_eq!(pair.consumer.channels().unwrap(), vec![]);
+        assert_eq!(pair.tokens(&pair.pay_to), first + second);
+        assert_eq!(pair.tokens(&buyer), 1_000_000 - first - second);
+        println!("RAISE | paid {first} at 0.10/0.40, refused twice, then {second} at 0.20/0.80; closed: buyer {} | payTo {}", pair.tokens(&buyer), pair.tokens(&pair.pay_to));
+    }
+
+    /// Review 4, N1 (24 Dec), on the rig: a buyer that never pays, on an input-priced model, mixing
+    /// tool-call-only answers (no text: a push stream's first poll returns the `ToolCalls` frame
+    /// alone, 0 billable tokens) with text answers. The allowance (1.00 USDC) should still bound
+    /// what it is served unpaid: at most the allowance, the last request's worst case aside. Fails
+    /// if the tool-call answers un-bill the channel. The channel is closed before the verdict.
+    /// Fix round 4: its first answer is paid; then nothing more is paid. Fix round 5: the allowance is
+    /// `--channel-max-unpaid-new` plus what it paid.
+    #[test]
+    #[ignore = "needs a test Solana node: set OPENHYDRA_SVM_TEST_RPC"]
+    fn n1_tool_call_only_answers_dont_take_a_non_paying_buyer_past_the_allowance() {
+        use crate::prices::Price;
+        use std::sync::atomic::Ordering::SeqCst;
+        let Ok(url) = std::env::var("OPENHYDRA_SVM_TEST_RPC") else { return println!("OPENHYDRA_SVM_TEST_RPC isn't set: nothing run") };
+        let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).with_test_writer().try_init();
+        let pair = chain_pair::start(&url, ("50", "50"), Duration::from_secs(3600));
+        let buyer = crate::paychan::chain_test::addr(&pair.w.buyer);
+        pair.mint_to_buyer(9_000_000);
+        let Ok(ChannelOpen::Open(_)) = pair.consumer.open_channel(&pair.provider_id, 10_000_000) else { panic!("opened") };
+        let price = Price { in_micros: 50_000_000, out_micros: 50_000_000 };
+        let charge = price.charge(1_234, 4).unwrap();
+        let worst = price.charge(input_token_ceiling(&user("hi"), &[]), 64).unwrap();
+        // Fix round 4: one answer paid. Fix round 5: the allowance is the new buyer's plus what it paid.
+        assert!(matches!(pair.answer(100, "hi", 64), PaidOutcome::Paid(c) if c.charge_micros == charge));
+        pair.wait_spent(charge);
+        let allowance = crate::paychan::seller::earned_allowance(crate::paychan::seller::DEFAULT_MAX_UNPAID, chain_pair::MAX_UNPAID_NEW, charge);
+        // Then nothing is paid. Tool-call and text answers in turn, until refused (or 60 served).
+        let (mut tools, mut texts) = (0u64, 0u64);
+        let mut refusal = None;
+        for n in 0..60u8 {
+            let tool = n % 2 == 0;
+            pair.tool_calls.store(u64::from(tool), SeqCst);
+            let before = pair.served.load(SeqCst);
+            let out = pair.consumer.exchange(&pair.provider_id, &pair.request(n, "hi", 64), &|| false, &mut |_| {});
+            pair.consumer.serve_inputs.lock().unwrap().remove(&out.nonce);
+            match out.result {
+                Ok(s) => {
+                    if n < 2 {
+                        println!("N1 | answer {n} (tool call asked: {tool}): {} tool calls, {} output tokens", s.tool_calls.len(), s.tokens);
+                    }
+                    if tool {
+                        tools += 1
+                    } else {
+                        texts += 1
+                    }
+                }
+                Err(e) => {
+                    assert!(crate::serve::is_payment_refusal(&e), "{e:?}");
+                    assert_eq!(pair.served.load(SeqCst), before);
+                    refusal = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        let value = (tools + texts) * charge;
+        println!("N1 | served unpaid: {tools} tool-call answers and {texts} text answers, {charge} each = {value} (allowance {allowance}, worst case {worst}); refused: {refusal:?}");
+        pair.consumer.close_channel(&pair.provider_id).unwrap();
+        println!("N1 | closed: buyer {} | payTo {}", pair.tokens(&buyer), pair.tokens(&pair.pay_to));
+        assert_eq!(pair.tokens(&buyer), 10_000_000 - charge, "nothing but the first answer was paid");
+        assert_eq!(pair.tokens(&pair.pay_to), charge);
+        assert!(refusal.is_some_and(|r| r.contains("unpaid limit")), "never refused for the unpaid limit");
+        assert!(value <= allowance, "served {value} unpaid, past the {allowance} allowance");
+        assert!(value + worst > allowance, "refused only once the next one could pass it: {value}");
+    }
+
+    // ── Fix round 4 on the rig (run 4, 24 Dec); round 5's rules (rig run 5, 24 Dec) ──
+
+    /// Fix round 5 (R5-2), `--channel-max-unpaid-new` N: what a key may owe is its earned allowance
+    /// `min(--channel-max-unpaid, N + what it paid)` (round 4's "one priced answer at a time" is
+    /// gone). Part 1 at the pair's N (0.50) and the default 1.00: a key that never paid is served
+    /// unpaid answers side by side up to N; once those are paid the room grows by what was paid;
+    /// once it has paid 0.50 or more, the whole 1.00. Part 2 with N at 0.12: a first request over it
+    /// is served with its output limit lowered to fit (fix round 9, P4-1); a key that paid 0.0619
+    /// gets 0.1819, so a 0.1235 request is served as asked, a 0.2035 one cut to fit, and one that
+    /// can't fit even cut short is refused before serving. Every answer is paid in the end; the
+    /// closes are exact.
+    #[test]
+    #[ignore = "needs a test Solana node: set OPENHYDRA_SVM_TEST_RPC"]
+    fn round5_a_keys_allowance_grows_with_what_it_pays_up_to_the_full_allowance() {
+        use crate::paychan::seller::{earned_allowance, DEFAULT_MAX_UNPAID};
+        use crate::prices::{format_usdc, Price};
+        use std::sync::atomic::Ordering::SeqCst;
+        let Ok(url) = std::env::var("OPENHYDRA_SVM_TEST_RPC") else { return println!("OPENHYDRA_SVM_TEST_RPC isn't set: nothing run") };
+        let price = Price { in_micros: 50_000_000, out_micros: 50_000_000 };
+        let charge = price.charge(1_234, 4).unwrap();
+        let ceiling = input_token_ceiling(&user("hi"), &[]);
+        // Served and not paid yet; Err: the provider's refusal, the engine not run.
+        let serve = |pair: &chain_pair::Pair, n: u8, max_tokens: u32| -> Result<(ServeSummary, [u8; 16]), String> {
+            let before = pair.served.load(SeqCst);
+            let out = pair.consumer.exchange(&pair.provider_id, &pair.request(n, "hi", max_tokens), &|| false, &mut |_| {});
+            match out.result {
+                Ok(s) => Ok((s, out.nonce)),
+                Err(e) => {
+                    assert!(crate::serve::is_payment_refusal(&e), "{e:?}");
+                    assert_eq!(pair.served.load(SeqCst), before, "refused before serving");
+                    Err(e.to_string())
+                }
+            }
+        };
+        // Paid now, as the gateway pays an answer.
+        let pay = |pair: &chain_pair::Pair, (s, nonce): (ServeSummary, [u8; 16])| {
+            pair.consumer.note_input(nonce, crate::serve::input_tokens(&s.metrics), Some(ceiling));
+            let paid = pair.consumer.settle_paid(&pair.selected(), s.tokens, nonce);
+            assert!(matches!(&paid, PaidOutcome::Paid(c) if c.charge_micros == charge), "{paid:?}");
+        };
+
+        // Part 1: N 0.50 (the pair's), the allowance 1.00 (the default).
+        let pair = chain_pair::start(&url, ("50", "50"), Duration::from_secs(3600));
+        let buyer = crate::paychan::chain_test::addr(&pair.w.buyer);
+        let me = pair.me();
+        let seller = pair.provider.as_ref().unwrap().channel_seller().unwrap();
+        pair.mint_to_buyer(2_000_000);
+        let Ok(ChannelOpen::Open(view)) = pair.consumer.open_channel(&pair.provider_id, 3_000_000) else { panic!("opened") };
+        let channel = crate::paychan::svm::Address::parse(&view.channel).unwrap();
+        let worst = price.charge(ceiling, 64).unwrap();
+        let new = chain_pair::MAX_UNPAID_NEW;
+        assert!(worst <= new, "{worst}");
+        let (mut nonce, mut paid) = (1u8, 0u64);
+        let mut stages = Vec::new();
+        for stage in 0..3 {
+            let standing = seller.standing(&me);
+            assert_eq!(standing, paid, "standing is what vouchers paid of answers billed");
+            let allowance = earned_allowance(DEFAULT_MAX_UNPAID, new, standing);
+            // Served unpaid side by side while what is owed plus the next worst case fits.
+            let expected = (allowance - worst) / charge + 1;
+            let mut unpaid = Vec::new();
+            let refusal = loop {
+                nonce += 1;
+                match serve(&pair, nonce, 64) {
+                    Ok(a) => unpaid.push(a),
+                    Err(e) => break e,
+                }
+                assert!(unpaid.len() as u64 <= expected + 1, "stage {stage}: served {} unpaid", unpaid.len());
+            };
+            let n = unpaid.len() as u64;
+            println!("REFUSAL | stage {stage}: standing {standing}, allowance {allowance}, {n} answers served unpaid | {refusal}");
+            assert_eq!(n, expected, "stage {stage}: served up to the earned allowance and no further");
+            assert!(refusal.contains("unpaid limit") && refusal.contains(&format!("past the {} USDC this provider leaves unpaid", format_usdc(allowance))), "{refusal}");
+            match stage {
+                0 => assert!(refusal.contains("for a buyer that hasn't paid it yet (it leaves more as more is paid); let the answers before it be paid first"), "{refusal}"),
+                1 => assert!(refusal.contains(&format!("for a buyer that has paid it {} USDC so far", format_usdc(standing))), "{refusal}"),
+                _ => assert!(allowance == DEFAULT_MAX_UNPAID && refusal.contains("leaves unpaid; pay for them before asking for more") && !refusal.contains("paid it"), "{refusal}"),
+            }
+            if stage == 1 {
+                assert!(standing < DEFAULT_MAX_UNPAID - new && allowance < DEFAULT_MAX_UNPAID, "{standing}");
+            }
+            for a in unpaid {
+                pay(&pair, a);
+                paid += charge;
+                pair.wait_spent(paid);
+            }
+            stages.push((standing, allowance, n));
+        }
+        assert_eq!(seller.standing(&me), paid);
+        assert_eq!(pair.provider.as_ref().unwrap().channel_claim(&channel).map_or(0, |c| c.max_claimable), paid);
+        pair.consumer.close_channel(&pair.provider_id).unwrap();
+        assert_eq!(pair.consumer.channels().unwrap(), vec![]);
+        assert_eq!(pair.tokens(&pair.pay_to), paid);
+        assert_eq!(pair.tokens(&buyer), 3_000_000 - paid);
+        println!("EARNED | N {new}: (standing, allowance, served unpaid) by stage {stages:?} (charge {charge}, worst case {worst}); closed: buyer {} | payTo {}", pair.tokens(&buyer), pair.tokens(&pair.pay_to));
+        drop(pair);
+
+        // Part 2: `--channel-max-unpaid-new 0.12`.
+        let cap = 120_000;
+        let pair = chain_pair::start_tuned(&url, ("50", "50"), Duration::from_secs(3600), false, |p| p.with_channel_max_unpaid_new(Some(cap)));
+        let buyer = crate::paychan::chain_test::addr(&pair.w.buyer);
+        let me = pair.me();
+        let seller = pair.provider.as_ref().unwrap().channel_seller().unwrap();
+        let Ok(ChannelOpen::Open(view)) = pair.consumer.open_channel(&pair.provider_id, 1_000_000) else { panic!("opened") };
+        let channel = crate::paychan::svm::Address::parse(&view.channel).unwrap();
+        let (big, bigger) = (400u32, 2_000u32);
+        let (worst_big, worst_bigger) = (price.charge(ceiling, u64::from(big)).unwrap(), price.charge(ceiling, u64::from(bigger)).unwrap());
+        let after_one = earned_allowance(DEFAULT_MAX_UNPAID, cap, charge);
+        assert!(worst <= cap && worst_big > cap && worst_big <= after_one && worst_bigger > after_one && worst_bigger <= crate::paychan::buyer::MAINNET_MAX_ANSWER_CHARGE, "{worst} {worst_big} {worst_bigger} {after_one}");
+        // The most output tokens that fit `room` with "hi" at its bound, at 50 a million each way.
+        let fits = |room: u64| u32::try_from((room * 1_000_000 - ceiling * 50_000_000) / 50_000_000).unwrap();
+        // 1. Over N, never paid: served with its output limit lowered to fit (fix round 9, P4-1:
+        // 330 tokens), not refused; then paid.
+        let a = serve(&pair, 1, big).expect("cut to fit, not refused");
+        println!("CUT | a key that never paid, a request of worst case {worst_big}: served with its output limit at {:?}", a.0.metrics.output_limit);
+        assert_eq!(a.0.metrics.output_limit, Some(fits(cap)));
+        pay(&pair, a);
+        pair.wait_spent(charge);
+        assert_eq!(seller.standing(&me), charge);
+        // 2. A request that doesn't fit its allowance even cut to 256 tokens (its prompt counted at
+        // its bound): refused before serving, in the words of the earned allowance.
+        let long = "x".repeat(1_500);
+        let before = pair.served.load(SeqCst);
+        let out = pair.consumer.exchange(&pair.provider_id, &pair.request(2, &long, big), &|| false, &mut |_| {});
+        let why = out.result.map(|s| s.tokens).expect_err("over the earned allowance even cut short").to_string();
+        assert_eq!(pair.served.load(SeqCst), before, "refused before serving");
+        println!("REFUSAL | the same key after paying {charge}, a request that can't fit cut short | {why}");
+        assert!(why.ends_with(&format!("more than this provider leaves unpaid for a buyer that has paid it {} USDC so far ({} USDC): lower max_tokens, or shorten the prompt", format_usdc(charge), format_usdc(after_one))), "{why}");
+        // 3. Its allowance is now 0.12 + 0.0619: a request of 0.2035 is cut to it (1,568 tokens)...
+        let a = serve(&pair, 3, bigger).expect("cut to the earned allowance");
+        assert_eq!(a.0.metrics.output_limit, Some(fits(after_one)));
+        pay(&pair, a);
+        pair.wait_spent(2 * charge);
+        // 4. ...and the 0.1235 one served as asked, then paid.
+        let a = serve(&pair, 4, big).expect("within the earned allowance");
+        assert_eq!(a.0.metrics.output_limit, None);
+        pay(&pair, a);
+        pair.wait_spent(3 * charge);
+        assert_eq!(pair.provider.as_ref().unwrap().channel_claim(&channel).map_or(0, |c| c.max_claimable), 3 * charge);
+        pair.consumer.close_channel(&pair.provider_id).unwrap();
+        assert_eq!(pair.tokens(&pair.pay_to), 3 * charge);
+        assert_eq!(pair.tokens(&buyer), 1_000_000 - 3 * charge);
+        println!("EARNED | N 0.12: {worst_big} cut to fit before paying; after paying {charge}, {worst_bigger} cut to fit (allowance {after_one}), a request past it even cut short refused, and {worst_big} served as asked; closed: buyer {} | payTo {}", pair.tokens(&buyer), pair.tokens(&pair.pay_to));
+    }
+
+    /// Fix round 9, P4-1, on the rig (rig run 6): a fresh key at 30 in / 40 out USDC per million
+    /// tokens, with the default rule for buyers that haven't paid (0.10), asks what the app asks
+    /// ("hi", `max_tokens` 4,096: 0.22594 at its worst). It is served, not refused, with its output
+    /// limit lowered to what fits; the engine runs to the limit it is asked for, and the answer is
+    /// billed and paid for what was served (its output at the lowered limit, its input as the engine
+    /// counted it). As it pays, the limit grows, up to the full 4,096 served as asked. What it owes
+    /// is never past its allowance. The close is exact.
+    #[test]
+    #[ignore = "needs a test Solana node: set OPENHYDRA_SVM_TEST_RPC"]
+    fn p4_1_a_fresh_key_at_30_40_is_served_cut_short_and_the_limit_grows_as_it_pays() {
+        use crate::paychan::seller::{earned_allowance, DEFAULT_MAX_UNPAID, DEFAULT_MAX_UNPAID_NEW};
+        use crate::prices::Price;
+        use std::sync::atomic::Ordering::SeqCst;
+        let Ok(url) = std::env::var("OPENHYDRA_SVM_TEST_RPC") else { return println!("OPENHYDRA_SVM_TEST_RPC isn't set: nothing run") };
+        let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).with_test_writer().try_init();
+        let price = Price { in_micros: 30_000_000, out_micros: 40_000_000 };
+        let pair = chain_pair::start_tuned(&url, ("30", "40"), Duration::from_secs(3600), false, |p| p.with_channel_max_unpaid_new(Some(DEFAULT_MAX_UNPAID_NEW)));
+        // The engine counts "hi" at 39 input tokens (as the devnet run's did) and runs to its limit.
+        pair.prompt.store(39, SeqCst);
+        pair.to_limit.store(1, SeqCst);
+        let buyer = crate::paychan::chain_test::addr(&pair.w.buyer);
+        let me = pair.me();
+        let seller = pair.provider.as_ref().unwrap().channel_seller().unwrap();
+        let Ok(ChannelOpen::Open(view)) = pair.consumer.open_channel(&pair.provider_id, 1_000_000) else { panic!("opened") };
+        let channel = crate::paychan::svm::Address::parse(&view.channel).unwrap();
+        let ceiling = input_token_ceiling(&user("hi"), &[]);
+        assert_eq!((ceiling, price.charge(ceiling, 4_096)), (2_070, Some(225_940)), "the app's request at its worst");
+        // The most output tokens that fit `room`, "hi" counted at its bound.
+        let fits = |room: u64| u32::try_from((room * 1_000_000 - ceiling * price.in_micros) / price.out_micros).unwrap();
+        let (mut paid, mut steps) = (0u64, Vec::new());
+        for n in 1..=8u8 {
+            let standing = seller.standing(&me);
+            assert_eq!(standing, paid, "standing is what was paid");
+            let allowance = earned_allowance(DEFAULT_MAX_UNPAID, DEFAULT_MAX_UNPAID_NEW, standing);
+            let expected = (price.charge(ceiling, 4_096).unwrap() > allowance).then(|| fits(allowance));
+            let before = pair.served.load(SeqCst);
+            let out = pair.consumer.exchange(&pair.provider_id, &pair.request(n, "hi", 4_096), &|| false, &mut |_| {});
+            let s = out.result.unwrap_or_else(|e| panic!("answer {n}: served, not refused, after {paid} paid: {e}"));
+            assert_eq!(pair.served.load(SeqCst), before + 1);
+            let limit = s.metrics.output_limit;
+            assert_eq!(limit, expected, "answer {n}: the limit lowered to the most that fits {allowance}, or none");
+            let served = u64::from(limit.unwrap_or(4_096));
+            assert_eq!(s.tokens, served, "answer {n}: the engine ran to the limit it was asked for");
+            let charge = price.charge(39, served).unwrap();
+            // Billed for what was served, within the allowance, with nothing else owed.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while seller.outstanding(&me) == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let owed = seller.outstanding(&me);
+            assert_eq!(owed, charge, "answer {n}: billed for {served} out and 39 in");
+            assert!(owed <= allowance, "answer {n}: owes {owed}, past its allowance {allowance}");
+            pair.consumer.note_input(out.nonce, crate::serve::input_tokens(&s.metrics), Some(ceiling));
+            let paid_now = pair.consumer.settle_paid(&pair.selected(), s.tokens, out.nonce);
+            assert!(matches!(&paid_now, PaidOutcome::Paid(c) if (c.input_tokens, c.output_tokens, c.charge_micros) == (39, served, charge)), "answer {n}: {paid_now:?}");
+            paid += charge;
+            pair.wait_spent(paid);
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while seller.standing(&me) != paid || seller.outstanding(&me) != 0 {
+                assert!(std::time::Instant::now() < deadline, "answer {n}: the seller never counted the voucher: standing {}, owed {}", seller.standing(&me), seller.outstanding(&me));
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            println!("STEP | answer {n}: standing {standing}, allowance {allowance}, output limit {limit:?}, served {served} out, charged and paid {charge}");
+            steps.push((limit, charge));
+            if limit.is_none() {
+                break;
+            }
+        }
+        assert_eq!(steps.iter().map(|s| s.0).collect::<Vec<_>>(), vec![Some(947), Some(1_923), Some(3_876), None], "the limit grows as it pays, then 4,096 is served as asked");
+        assert_eq!(steps.iter().map(|s| s.1).collect::<Vec<_>>(), vec![39_050, 78_090, 156_210, 165_010]);
+        assert_eq!(pair.provider.as_ref().unwrap().channel_claim(&channel).map_or(0, |c| c.max_claimable), paid);
+        pair.consumer.close_channel(&pair.provider_id).unwrap();
+        assert_eq!(pair.consumer.channels().unwrap(), vec![]);
+        assert_eq!(pair.tokens(&pair.pay_to), paid);
+        assert_eq!(pair.tokens(&buyer), 1_000_000 - paid);
+        println!("P4-1 | a fresh key at 30/40 asking 4,096: limits and charges {steps:?}; paid {paid}; closed: buyer {} | payTo {}", pair.tokens(&buyer), pair.tokens(&pair.pay_to));
+    }
+
+    /// Fix round 10, P5-1, on the rig (rig run 7): an answer that runs to its output limit is billed
+    /// its prompt at the engine's count, not the input bound. The seller's engine is the real Ollama
+    /// adapter over [`chain_pair::FakeOllama`]: it stops at the `num_predict` it is asked for and
+    /// sends the prompt's count (50) in its final chunk only, so the count reaches the answer only if
+    /// the provider reads on past the limit to that chunk (on the fix-9 tree it dropped the stream one
+    /// line early, and both sides billed the prompt at its bound, 2,070). A fresh key at 30 / 40 asks
+    /// the app's request ("hi", 4,096) over the network, streamed, as P4-1's chain test does: each
+    /// answer is cut to its lowered limit and the engine asked for exactly that; it is billed, paid
+    /// and counted at 50 in; the limit grows as it pays, to 4,096 served as asked (also stopped at
+    /// its limit, also counted). The close is exact.
+    #[test]
+    #[ignore = "needs a test Solana node: set OPENHYDRA_SVM_TEST_RPC"]
+    fn p5_1_an_answer_that_reaches_its_limit_is_billed_its_prompt_at_the_engines_count_on_chain() {
+        use crate::paychan::seller::{earned_allowance, DEFAULT_MAX_UNPAID, DEFAULT_MAX_UNPAID_NEW};
+        use crate::prices::Price;
+        use std::sync::atomic::Ordering::SeqCst;
+        let Ok(url) = std::env::var("OPENHYDRA_SVM_TEST_RPC") else { return println!("OPENHYDRA_SVM_TEST_RPC isn't set: nothing run") };
+        let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).with_test_writer().try_init();
+        const PROMPT: u64 = 50;
+        let price = Price { in_micros: 30_000_000, out_micros: 40_000_000 };
+        let pair = chain_pair::start_tuned(&url, ("30", "40"), Duration::from_secs(3600), false, |p| p.with_channel_max_unpaid_new(Some(DEFAULT_MAX_UNPAID_NEW)));
+        pair.prompt.store(PROMPT, SeqCst);
+        pair.ollama.store(1, SeqCst);
+        let buyer = crate::paychan::chain_test::addr(&pair.w.buyer);
+        let me = pair.me();
+        let seller = pair.provider.as_ref().unwrap().channel_seller().unwrap();
+        let Ok(ChannelOpen::Open(view)) = pair.consumer.open_channel(&pair.provider_id, 1_000_000) else { panic!("opened") };
+        let channel = crate::paychan::svm::Address::parse(&view.channel).unwrap();
+        let ceiling = input_token_ceiling(&user("hi"), &[]);
+        assert_eq!(ceiling, 2_070);
+        assert_eq!((price.charge(PROMPT, 947), price.charge(ceiling, 947)), (Some(39_380), Some(99_980)), "the first answer at the engine's count, and at the bound");
+        let fits = |room: u64| u32::try_from((room * 1_000_000 - ceiling * price.in_micros) / price.out_micros).unwrap();
+        let (mut paid, mut steps) = (0u64, Vec::new());
+        for n in 1..=8u8 {
+            let standing = seller.standing(&me);
+            assert_eq!(standing, paid, "standing is what was paid");
+            let allowance = earned_allowance(DEFAULT_MAX_UNPAID, DEFAULT_MAX_UNPAID_NEW, standing);
+            let expected = (price.charge(ceiling, 4_096).unwrap() > allowance).then(|| fits(allowance));
+            let out = pair.consumer.exchange(&pair.provider_id, &pair.request(n, "hi", 4_096), &|| false, &mut |_| {});
+            let s = out.result.unwrap_or_else(|e| panic!("answer {n}: served, not refused, after {paid} paid: {e}"));
+            let limit = s.metrics.output_limit;
+            assert_eq!(limit, expected, "answer {n}: the limit lowered to the most that fits {allowance}, or none");
+            let served = u64::from(limit.unwrap_or(4_096));
+            assert_eq!(pair.ollama_asked.load(SeqCst), served, "answer {n}: the engine was asked for exactly the limit");
+            assert_eq!(s.tokens, served, "answer {n}: served to the limit, nothing past it");
+            assert_eq!(s.metrics.engine.prompt_eval_count, PROMPT, "answer {n}: the engine's count, from its final chunk, reached the Done");
+            let charge = price.charge(PROMPT, served).unwrap();
+            assert!(charge < price.charge(ceiling, served).unwrap());
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while seller.outstanding(&me) == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let owed = seller.outstanding(&me);
+            assert_eq!(owed, charge, "answer {n}: the seller billed {served} out and {PROMPT} in (at the bound it would be {})", price.charge(ceiling, served).unwrap());
+            assert!(owed <= allowance, "answer {n}: owes {owed}, past its allowance {allowance}");
+            pair.consumer.note_input(out.nonce, crate::serve::input_tokens(&s.metrics), Some(ceiling));
+            let paid_now = pair.consumer.settle_paid(&pair.selected(), s.tokens, out.nonce);
+            assert!(matches!(&paid_now, PaidOutcome::Paid(c) if (c.input_tokens, c.output_tokens, c.charge_micros) == (PROMPT, served, charge)), "answer {n}: the buyer pays the same: {paid_now:?}");
+            paid += charge;
+            pair.wait_spent(paid);
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while seller.standing(&me) != paid || seller.outstanding(&me) != 0 {
+                assert!(std::time::Instant::now() < deadline, "answer {n}: the seller never counted the voucher: standing {}, owed {}", seller.standing(&me), seller.outstanding(&me));
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            println!("STEP | answer {n}: standing {standing}, allowance {allowance}, output limit {limit:?}, engine asked {served}, served {served} out, engine's prompt count {}, charged and paid {charge} (at the bound: {})", s.metrics.engine.prompt_eval_count, price.charge(ceiling, served).unwrap());
+            steps.push((limit, charge));
+            if limit.is_none() {
+                break;
+            }
+        }
+        assert_eq!(steps.first(), Some(&(Some(947), 39_380)), "the first answer: lowered to 947, billed 50 in");
+        assert_eq!(steps.last().map(|s| s.0), Some(None), "4,096 served as asked in the end");
+        assert_eq!(pair.provider.as_ref().unwrap().channel_claim(&channel).map_or(0, |c| c.max_claimable), paid);
+        pair.consumer.close_channel(&pair.provider_id).unwrap();
+        assert_eq!(pair.consumer.channels().unwrap(), vec![]);
+        assert_eq!(pair.tokens(&pair.pay_to), paid);
+        assert_eq!(pair.tokens(&buyer), 1_000_000 - paid);
+        println!("P5-1 | a fresh key at 30/40 through the Ollama adapter (count in the final chunk only): limits and charges {steps:?}; paid {paid}; closed: buyer {} | payTo {}", pair.tokens(&buyer), pair.tokens(&pair.pay_to));
+    }
+
+    /// Review 5, R5-1 and R5-2 (fix round 5), on the rig: a buyer sends a voucher of 1 micro-USDC on
+    /// its own before any answer, takes answers it never pays, and asks again under the same nonces
+    /// once the provider has forgotten them (its 10-minute memory; here the test hook
+    /// `Provider::forget_serves`, twice). It is served no more than a new buyer's allowance (never
+    /// the whole of `--channel-max-unpaid`, as round 4's 1-micro-USDC "has paid" gave it); what its
+    /// channel owes never goes down; a reused nonce is refused before serving; and its cooperative
+    /// close pays the seller only the 1 micro-USDC it signed. The channel is closed before the verdict.
+    #[test]
+    #[ignore = "needs a test Solana node: set OPENHYDRA_SVM_TEST_RPC"]
+    fn r5_a_micro_voucher_then_reused_nonces_take_no_more_than_a_new_buyers_allowance() {
+        use crate::prices::Price;
+        use std::sync::atomic::Ordering::SeqCst;
+        let Ok(url) = std::env::var("OPENHYDRA_SVM_TEST_RPC") else { return println!("OPENHYDRA_SVM_TEST_RPC isn't set: nothing run") };
+        let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).with_test_writer().try_init();
+        let pair = chain_pair::start(&url, ("50", "50"), Duration::from_secs(3600));
+        let buyer = crate::paychan::chain_test::addr(&pair.w.buyer);
+        pair.mint_to_buyer(9_000_000);
+        let Ok(ChannelOpen::Open(view)) = pair.consumer.open_channel(&pair.provider_id, 10_000_000) else { panic!("opened") };
+        let channel = crate::paychan::svm::Address::parse(&view.channel).unwrap();
+        let provider = Arc::clone(pair.provider.as_ref().unwrap());
+        let seller = provider.channel_seller().unwrap();
+        let me = pair.me();
+        // 1. A voucher of 1 micro-USDC, nothing billed: no standing.
+        let sig: [u8; 64] = pair.consumer.net.sign(&crate::paychan::svm::voucher_message(&channel, 1, 0)).unwrap().try_into().unwrap();
+        let taken = seller.take_voucher(&channel, &me, 1, &sig, now_unix_ms());
+        assert!(taken.success, "{:?}", taken.error_reason);
+        assert_eq!((seller.standing(&me), seller.has_paid(&me)), (0, false), "1 micro-USDC on nothing billed earns nothing");
+        let price = Price { in_micros: 50_000_000, out_micros: 50_000_000 };
+        let charge = price.charge(1_234, 4).unwrap();
+        let worst = price.charge(input_token_ceiling(&user("hi"), &[]), 64).unwrap();
+        // 2. Unpaid answers under nonces 0..10, three times, the provider forgetting them in between.
+        let (mut served, mut last, mut refusals) = (0u64, 0u64, Vec::new());
+        for round in 0..3 {
+            for n in 0..10u8 {
+                let before = pair.served.load(SeqCst);
+                let out = pair.consumer.exchange(&pair.provider_id, &pair.request(n, "hi", 64), &|| false, &mut |_| {});
+                pair.consumer.serve_inputs.lock().unwrap().remove(&out.nonce);
+                match out.result {
+                    Ok(_) => served += 1,
+                    Err(e) => {
+                        assert_eq!(pair.served.load(SeqCst), before, "refused before serving: {e:?}");
+                        refusals.push(format!("round {round}, nonce {n}: {e}"));
+                    }
+                }
+                let owed = seller.outstanding(&me);
+                assert!(owed >= last, "round {round}: what the channel owes went down, {last} to {owed}");
+                last = owed;
+            }
+            provider.forget_serves();
+        }
+        let allowance = crate::paychan::seller::earned_allowance(crate::paychan::seller::DEFAULT_MAX_UNPAID, chain_pair::MAX_UNPAID_NEW, seller.standing(&me));
+        let value = served * charge;
+        println!("R5 | 1 micro-USDC voucher, then {served} answers of {charge} served unpaid = {value} (allowance {allowance}, worst case {worst}); owed {last}; first refusals: {:?}", refusals.iter().take(3).collect::<Vec<_>>());
+        pair.consumer.close_channel(&pair.provider_id).unwrap();
+        println!("R5 | closed: buyer {} | payTo {}", pair.tokens(&buyer), pair.tokens(&pair.pay_to));
+        assert_eq!(pair.tokens(&buyer), 10_000_000 - 1, "only the 1 micro-USDC voucher was paid");
+        assert_eq!(pair.tokens(&pair.pay_to), 1);
+        assert_eq!(last, value - 1, "every answer served stays billed (less the 1 micro-USDC paid)");
+        assert!(allowance < crate::paychan::seller::DEFAULT_MAX_UNPAID, "a new buyer's allowance, not the whole: {allowance}");
+        assert!(value <= allowance && value + worst > allowance, "served {value} unpaid against the {allowance} allowance");
+        assert!(refusals.iter().any(|r| r.contains("nonce was already used")), "a reused nonce with an unpaid bill refused: {refusals:?}");
+    }
+
+    /// Review 6, R6-1, on the rig (left in as the check; expected to FAIL until R6-1 is fixed): an
+    /// answer billed after its channel's close is counted nowhere. A key that never paid opens a
+    /// channel and asks for a priced answer; while the engine runs it, the buyer's close (a refund
+    /// with no voucher, as its own client may send) is taken: nothing billed yet, so nothing is
+    /// written off, and the whole deposit comes back. The answer then finishes and is billed on the
+    /// closed channel. The seller's books should count that bill: as a write-off of the day, or as
+    /// what the key still owes. The channel is closed on chain before the verdict.
+    #[test]
+    #[ignore = "needs a test Solana node: set OPENHYDRA_SVM_TEST_RPC"]
+    fn r6_1_an_answer_billed_after_its_channels_close_is_counted_by_the_seller() {
+        use crate::prices::Price;
+        use std::sync::atomic::Ordering::SeqCst;
+        let Ok(url) = std::env::var("OPENHYDRA_SVM_TEST_RPC") else { return println!("OPENHYDRA_SVM_TEST_RPC isn't set: nothing run") };
+        let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).with_test_writer().try_init();
+        let pair = chain_pair::start(&url, ("50", "50"), Duration::from_secs(3600));
+        let buyer = crate::paychan::chain_test::addr(&pair.w.buyer);
+        let me = pair.me();
+        let Ok(ChannelOpen::Open(view)) = pair.consumer.open_channel(&pair.provider_id, 1_000_000) else { panic!("opened") };
+        let channel = crate::paychan::svm::Address::parse(&view.channel).unwrap();
+        let provider = Arc::clone(pair.provider.as_ref().unwrap());
+        let seller = provider.channel_seller().unwrap();
+        let charge = Price { in_micros: 50_000_000, out_micros: 50_000_000 }.charge(1_234, 4).unwrap();
+        // 1. A priced answer, the engine taking 25 s: longer than the close (its seal and pay-out
+        // land before its write-off is counted), shorter than the buyer's wait for an answer.
+        pair.slow_ms.store(25_000, SeqCst);
+        let request = pair.request(1, "hi", 64);
+        let asked = {
+            let (consumer, provider_id) = (Arc::clone(&pair.consumer), pair.provider_id.clone());
+            std::thread::spawn(move || consumer.exchange(&provider_id, &request, &|| false, &mut |_| {}))
+        };
+        let served = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while pair.served.load(SeqCst) == 0 {
+                assert!(std::time::Instant::now() < deadline, "the answer never started");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // 2. While it runs: the close, with no voucher.
+            assert_eq!(seller.billed_and_paid(&channel), (0, 0), "nothing billed yet");
+            let closed = seller.refund(&channel, &me, None, now_unix_ms());
+            assert!(closed.success, "{:?}", closed.error_reason);
+            println!("R6-1 | closed while the answer ran: written off in the day {}, owed {}, buyer {}", seller.written_off_today(now_unix_ms()), seller.outstanding(&me), pair.tokens(&buyer));
+            // 3. The answer finishes and is handed over.
+            asked.join().unwrap()
+        };
+        pair.slow_ms.store(0, SeqCst);
+        let handed = served.result.is_ok();
+        let (billed, paid) = seller.billed_and_paid(&channel);
+        let now = now_unix_ms();
+        let (lost, owed) = (seller.written_off_today(now), seller.outstanding(&me));
+        let status = pair.w.rpc.channel(&channel).unwrap().map(|c| c.status);
+        println!("R6-1 | after the answer: handed over {handed} ({:?}); the closed channel billed {billed}, paid {paid}; written off in the day {lost}; the key owes {owed}; standing {}; the channel {status:?}; buyer {} | payTo {}", served.result.as_ref().err(), seller.standing(&me), pair.tokens(&buyer), pair.tokens(&pair.pay_to));
+        assert_eq!(status, Some(crate::paychan::svm::ChannelStatus::Distributed), "closed on chain");
+        assert_eq!(pair.tokens(&buyer), 1_000_000, "the whole deposit back");
+        assert!(handed && billed == charge, "the answer was served and billed after the close: handed over {handed}, billed {billed}");
+        assert!(lost + owed >= billed, "R6-1: a bill after the close is counted nowhere: written off {lost}, owed {owed}, billed {billed}");
+    }
+
+    /// R7-1 (review 7), on chain: past the program's open-slot window (1,500 slots) a close's pay-out
+    /// deletes the channel account. A key that never paid opens naming a slot 1,390 back, so its
+    /// channel is past the window within a minute; it asks a priced answer and, while the engine runs
+    /// it, closes with no voucher. The account is gone, the deposit all back, and the answer, billed
+    /// after the close, is written off in full (no standing to take it from).
+    #[test]
+    #[ignore = "needs a test Solana node: set OPENHYDRA_SVM_TEST_RPC"]
+    fn r7_1_an_answer_billed_after_a_close_that_deletes_the_channel_is_written_off() {
+        use crate::prices::Price;
+        use std::sync::atomic::Ordering::SeqCst;
+        let Ok(url) = std::env::var("OPENHYDRA_SVM_TEST_RPC") else { return println!("OPENHYDRA_SVM_TEST_RPC isn't set: nothing run") };
+        let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).with_test_writer().try_init();
+        let pair = chain_pair::start(&url, ("50", "50"), Duration::from_secs(3600));
+        let buyer = crate::paychan::chain_test::addr(&pair.w.buyer);
+        let me = pair.me();
+        pair.consumer.buyer().unwrap().next_open_slot_back = 1_390;
+        let Ok(ChannelOpen::Open(view)) = pair.consumer.open_channel(&pair.provider_id, 1_000_000) else { panic!("opened") };
+        let channel = crate::paychan::svm::Address::parse(&view.channel).unwrap();
+        let open_slot = pair.w.rpc.channel(&channel).unwrap().expect("on chain").open_slot;
+        let provider = Arc::clone(pair.provider.as_ref().unwrap());
+        let seller = provider.channel_seller().unwrap();
+        let charge = Price { in_micros: 50_000_000, out_micros: 50_000_000 }.charge(1_234, 4).unwrap();
+        // Past the window before the close: the pay-out will delete the account.
+        let deadline = std::time::Instant::now() + Duration::from_secs(180);
+        while pair.w.rpc.slot().unwrap() <= open_slot + crate::paychan::svm::OPEN_SLOT_WINDOW + 5 {
+            assert!(std::time::Instant::now() < deadline, "the slot never passed the window");
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        pair.slow_ms.store(25_000, SeqCst);
+        let request = pair.request(1, "hi", 64);
+        let asked = {
+            let (consumer, provider_id) = (Arc::clone(&pair.consumer), pair.provider_id.clone());
+            std::thread::spawn(move || consumer.exchange(&provider_id, &request, &|| false, &mut |_| {}))
+        };
+        let served = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while pair.served.load(SeqCst) == 0 {
+                assert!(std::time::Instant::now() < deadline, "the answer never started");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let closed = seller.refund(&channel, &me, None, now_unix_ms());
+            assert!(closed.success, "{:?}", closed.error_reason);
+            let gone = pair.w.rpc.channel(&channel).unwrap().is_none();
+            println!("R7-1 | closed while the answer ran, {} slots after the open: account deleted {gone}; written off in the day {}, buyer {}", pair.w.rpc.slot().unwrap() - open_slot, seller.written_off_today(now_unix_ms()), pair.tokens(&buyer));
+            assert!(gone, "past the window, the pay-out deletes the channel account");
+            asked.join().unwrap()
+        };
+        pair.slow_ms.store(0, SeqCst);
+        let handed = served.result.is_ok();
+        let (billed, paid) = seller.billed_and_paid(&channel);
+        let now = now_unix_ms();
+        let (lost, owed, standing) = (seller.written_off_today(now), seller.outstanding(&me), seller.standing(&me));
+        println!("R7-1 | after the answer: handed over {handed}; billed {billed} (charge {charge}), paid {paid}; written off in the day {lost}; the key owes {owed}; standing {standing}; buyer {} | payTo {}", pair.tokens(&buyer), pair.tokens(&pair.pay_to));
+        assert_eq!(pair.tokens(&buyer), 1_000_000, "the whole deposit back");
+        assert_eq!(pair.tokens(&pair.pay_to), 0);
+        assert!(handed && billed == charge, "served and billed on the deleted channel: handed over {handed}, billed {billed}");
+        assert_eq!((lost, owed, standing), (charge, 0, 0), "written off in full, once");
+    }
+
+    /// Phase 4, final run (fix 1), on chain: an open the provider's dry run refuses for compute (its
+    /// limit set to 60,000 here, under any open's 70,136) is asked again once with a new salt, once
+    /// the chain shows the first can't land (about a minute), at this code's own limit: it lands, and
+    /// the first never did.
+    #[test]
+    #[ignore = "needs a test Solana node: set OPENHYDRA_SVM_TEST_RPC"]
+    fn fin_1_an_open_refused_for_compute_on_chain_is_asked_again_with_a_new_salt() {
+        let Ok(url) = std::env::var("OPENHYDRA_SVM_TEST_RPC") else { return println!("OPENHYDRA_SVM_TEST_RPC isn't set: nothing run") };
+        let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).with_test_writer().try_init();
+        let pair = chain_pair::start(&url, ("1", "1"), Duration::from_secs(3600));
+        let buyer = crate::paychan::chain_test::addr(&pair.w.buyer);
+        let start = pair.tokens(&buyer);
+        pair.consumer.buyer().unwrap().next_open_units = Some(60_000);
+        let t = std::time::Instant::now();
+        let opened = pair.consumer.open_channel(&pair.provider_id, 1_000_000);
+        let built = pair.consumer.buyer().unwrap().built_opens.clone();
+        println!("COMPUTE | the open asked {} times ({built:?}) in {} s: {opened:?}", built.len(), t.elapsed().as_secs());
+        let Ok(ChannelOpen::Open(view)) = opened else { panic!("opened at the second try: {opened:?}") };
+        assert_eq!(built.len(), 2);
+        assert_eq!((built[0].1, built[1].1), (60_000, crate::paychan::program::OPEN_COMPUTE_UNITS));
+        assert_eq!(view.channel, built[1].0.to_string());
+        assert!(pair.w.rpc.channel(&built[0].0).unwrap().is_none(), "the first never landed");
+        assert_eq!(pair.w.rpc.channel(&built[1].0).unwrap().unwrap().deposit, 1_000_000);
+        assert_eq!(pair.tokens(&buyer), start - 1_000_000, "one deposit, once");
+        assert!(pair.consumer.close_channel(&pair.provider_id).is_ok());
+        assert_eq!(pair.tokens(&buyer), start, "all of it back");
     }
 }

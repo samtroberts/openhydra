@@ -130,6 +130,16 @@ struct ChatStreamChunk {
     total_duration: Option<u64>,
     #[serde(default)]
     load_duration: Option<u64>,
+    /// The prompt's tokens, which a priced channel answer's input is billed by (fix round 10). Fix
+    /// round 11 (R9-6, read in Ollama's source at v0.1.48, v0.2.0, v0.3.14, v0.4.0, v0.12.0 and
+    /// v0.40.25): since v0.2.0 it is the whole prompt, whatever came from Ollama's prompt cache
+    /// (v0.40.25: its llama-server's `cache_n + prompt_n`, `llm/llama_server.go`, or the MLX runner's
+    /// `len(request.Tokens)`; v0.4 to v0.12: the Go runner's `len(inputs)`; v0.2 and v0.3: its C++
+    /// server's `n_prompt_tokens`), with the cached part in `prompt_eval_cached_count` (v0.40; not
+    /// needed here). Up to v0.1.48 it counted only the tokens not in the cache, so a repeated prompt
+    /// read low (as little as 1): a provider on such an Ollama is paid less than the prompt, never
+    /// more. Absent (Ollama leaves out a 0) or 0 is no count: billed at the input bound
+    /// (`crate::serve::input_tokens`).
     #[serde(default)]
     prompt_eval_count: Option<u64>,
     #[serde(default)]
@@ -409,6 +419,28 @@ impl<H: HttpClient> EngineAdapter for OllamaAdapter<H> {
             .collect())
     }
 
+    /// Fix round 12 (P7-1): the prompt's count for an answer stopped before Ollama's final chunk, the
+    /// only one that carries it (Ollama 0.40.25, `llm/llama_server.go`: a token's response holds only
+    /// its text; `PromptEvalCount` is set on the `Stop` one). A closed request is cancelled, so its
+    /// count never comes. So the same request is sent again for one token, not streamed, and its
+    /// reply (one final chunk) read: the prompt was just evaluated, so it comes from the prompt cache
+    /// (`cache_prompt: true`), and its `prompt_eval_count` is the whole prompt, cached part included.
+    /// The thinking switch goes as in [`Self::serve_stream`], so the template builds the same prompt.
+    fn count_prompt(&self, request: &InferenceRequest) -> Option<u64> {
+        let think = match request.think {
+            Some(v) if self.supports_thinking(&request.model_ref) => Some(v),
+            _ => None,
+        };
+        let mut body: serde_json::Value = serde_json::from_str(&build_chat_body(&request.one_token(), think)).ok()?;
+        body["stream"] = serde_json::Value::Bool(false);
+        let reply = self
+            .http
+            .post_json_within(&format!("{}/api/chat", self.base_url), &body.to_string(), crate::adapter::PROMPT_RECOUNT_TIMEOUT)
+            .map_err(|e| tracing::debug!(model = %request.model_ref, error = %e, "couldn't count a stopped answer's prompt"))
+            .ok()?;
+        parse_chat_chunk(&reply).ok()?.prompt_eval_count.filter(|n| *n > 0)
+    }
+
     fn serve_stream(
         &self,
         request: &InferenceRequest,
@@ -441,10 +473,13 @@ impl<H: HttpClient> EngineAdapter for OllamaAdapter<H> {
         // symmetric — reasoning that would otherwise be silently dropped is surfaced, and the
         // decode-TPS timer anchors on the first REAL generated token (reasoning included).
         let mut reasoning_open = false;
+        // Past the answer's output limit, read on to the final chunk (its counts), sending nothing.
+        let mut past = crate::adapter::PastLimit::default();
         for line in lines {
             // The caller asked to stop (out of budget, or the consumer left): drop the stream, which
-            // makes the engine stop generating, and return what was sent.
-            if request.stop.is_set() {
+            // makes the engine stop generating, and return what was sent. At the answer's limit (the
+            // `num_predict` it was asked for), only once the final chunk is overdue (fix round 10).
+            if past.stop_reading(&request.stop) {
                 break;
             }
             let line = line?;
@@ -461,24 +496,28 @@ impl<H: HttpClient> EngineAdapter for OllamaAdapter<H> {
                 if first_token_at.is_none() {
                     first_token_at = Some(std::time::Instant::now());
                 }
-                if !reasoning_open {
-                    on_delta("<think>");
-                    reasoning_open = true;
+                if past.may_send(&request.stop) {
+                    if !reasoning_open {
+                        on_delta("<think>");
+                        reasoning_open = true;
+                    }
+                    on_delta(reasoning);
+                    chunk_tokens += 1;
                 }
-                on_delta(reasoning);
-                chunk_tokens += 1;
             }
             if !chunk.message.content.is_empty() {
                 if first_token_at.is_none() {
                     first_token_at = Some(std::time::Instant::now());
                 }
-                // Close the reasoning block before the first answer token.
-                if reasoning_open {
-                    on_delta("</think>\n\n");
-                    reasoning_open = false;
+                if past.may_send(&request.stop) {
+                    // Close the reasoning block before the first answer token.
+                    if reasoning_open {
+                        on_delta("</think>\n\n");
+                        reasoning_open = false;
+                    }
+                    on_delta(&chunk.message.content);
+                    chunk_tokens += 1;
                 }
-                on_delta(&chunk.message.content);
-                chunk_tokens += 1;
             }
             // Tool calls can ride any chunk (usually the last). Normalise Ollama's shape to
             // OpenAI's: synthesise a stable `id` (Ollama omits it — coding agents match tool
@@ -1167,6 +1206,59 @@ mod tests {
         assert_eq!(out, "x", "nothing after the done chunk is emitted");
     }
 
+    /// Fix round 10 (P5-1): stopped at the answer's output limit, the adapter reads on to Ollama's final
+    /// chunk, whose `prompt_eval_count` the answer is billed by, and sends nothing past the limit (here
+    /// an engine a token over). Stopped now, it drops the stream before the next line, as before.
+    #[test]
+    fn at_its_limit_the_final_chunks_counts_are_read_and_nothing_more_is_sent() {
+        let lines = [
+            r#"{"message":{"content":"a"},"done":false}"#,
+            r#"{"message":{"content":"b"},"done":false}"#,
+            r#"{"message":{"content":"c"},"done":false}"#,
+            r#"{"message":{"content":""},"done":true,"done_reason":"length","prompt_eval_count":50,"eval_count":3}"#,
+        ];
+        for at_limit in [true, false] {
+            let req = user_req("hi");
+            let stop = req.stop.clone();
+            let mut out = String::new();
+            let o = serve_adapter(&lines)
+                .serve_stream(&req, &mut |d| {
+                    out.push_str(d);
+                    if out.len() == 2 {
+                        if at_limit { stop.set_at_limit() } else { stop.set() }
+                    }
+                })
+                .unwrap();
+            assert_eq!(out, "ab", "nothing past the limit is sent");
+            if at_limit {
+                assert_eq!((o.engine.prompt_eval_count, o.done, o.hit_token_limit), (50, true, true));
+            } else {
+                assert_eq!((o.engine.prompt_eval_count, o.done), (0, false), "dropped before its final chunk");
+            }
+        }
+    }
+
+    /// Fix round 10 (P5-1): an engine that runs on past the limit it was asked for is dropped once
+    /// LIMIT_OVERRUN_PIECES pieces past it have come (none of them sent), so its count never comes.
+    #[test]
+    fn an_engine_that_runs_on_past_its_limit_is_dropped() {
+        let mut lines = vec![r#"{"message":{"content":"x"},"done":false}"#; 200];
+        lines.push(r#"{"message":{"content":""},"done":true,"prompt_eval_count":50,"eval_count":201}"#);
+        let req = user_req("hi");
+        let stop = req.stop.clone();
+        let mut out = String::new();
+        let o = serve_adapter(&lines)
+            .serve_stream(&req, &mut |d| {
+                out.push_str(d);
+                if out.len() == 4 {
+                    stop.set_at_limit();
+                }
+            })
+            .unwrap();
+        assert_eq!(out, "xxxx");
+        assert_eq!((o.engine.prompt_eval_count, o.done), (0, false));
+    }
+
     #[test]
     fn serve_stream_surfaces_engine_error_chunk() {
         let lines = [r#"{"error":"model 'ghost' not found"}"#];
@@ -1235,6 +1327,68 @@ mod tests {
         for answer in [Err(AdapterError::Http("timed out".into())), Ok("nope".into()), Ok(r#"{"models":"x"}"#.into())] {
             let adapter = OllamaAdapter::new(DEFAULT_OLLAMA_URL, crate::engine_memory::OneAnswer::new("/api/ps", answer));
             assert_eq!(adapter.memory_report(), None);
+        }
+    }
+
+    /// Fix round 12 (P7-1): a stopped answer's prompt is counted by sending Ollama the same request
+    /// for one token, not streamed (never `num_predict` 0: Ollama 0.40.25 leaves a 0 out, and its
+    /// llama-server then has no limit), and reading its final chunk's `prompt_eval_count`. The
+    /// thinking switch goes only to a model that has it, as for the serve, so the prompt is the same.
+    /// No count (refused, a 0, an error in the reply) is None.
+    #[test]
+    fn a_stopped_answers_prompt_is_counted_with_one_token_of_the_same_request() {
+        struct Recount {
+            answer: Result<String, AdapterError>,
+            thinking: bool,
+            asked: std::cell::RefCell<Vec<(String, serde_json::Value)>>,
+        }
+        impl HttpClient for Recount {
+            fn get(&self, url: &str) -> Result<String, AdapterError> {
+                Err(AdapterError::Http(format!("unexpected GET {url}")))
+            }
+            fn post_json(&self, url: &str, body: &str) -> Result<String, AdapterError> {
+                if url.ends_with("/api/show") {
+                    return Ok(if self.thinking { r#"{"capabilities":["completion","thinking"]}"# } else { r#"{"capabilities":["completion"]}"# }.into());
+                }
+                self.asked.borrow_mut().push((url.to_string(), serde_json::from_str(body).unwrap()));
+                self.answer.clone()
+            }
+            fn post_stream(&self, url: &str, _: &str) -> Result<Box<dyn Iterator<Item = Result<String, AdapterError>>>, AdapterError> {
+                Err(AdapterError::Http(format!("unexpected stream {url}")))
+            }
+        }
+        let request = InferenceRequest {
+            model_ref: "qwen3:8b".into(),
+            messages: vec![crate::adapter::ChatMessage { role: "user".into(), content: "Count to 1000".into(), ..Default::default() }],
+            max_tokens: Some(947),
+            temperature: Some(0.7),
+            tools: vec![serde_json::json!({ "type": "function", "function": { "name": "f", "parameters": {} } })],
+            think: Some(false),
+            ..Default::default()
+        };
+        request.stop.set();
+        let final_chunk = r#"{"model":"qwen3:8b","message":{"role":"assistant","content":"1"},"done":true,"done_reason":"length","prompt_eval_count":50,"prompt_eval_cached_count":49,"eval_count":1}"#;
+        for thinking in [true, false] {
+            let http = Recount { answer: Ok(final_chunk.into()), thinking, asked: Default::default() };
+            let adapter = OllamaAdapter::new(DEFAULT_OLLAMA_URL, http);
+            assert_eq!(adapter.count_prompt(&request), Some(50), "the whole prompt, its cached part included");
+            let asked = adapter.http.asked.borrow();
+            assert_eq!(asked.len(), 1);
+            let (url, body) = &asked[0];
+            assert!(url.ends_with("/api/chat"), "{url}");
+            let served: serde_json::Value = serde_json::from_str(&build_chat_body(&request, thinking.then_some(false))).unwrap();
+            assert_eq!((&body["messages"], &body["tools"], &body["think"]), (&served["messages"], &served["tools"], &served["think"]), "the same prompt as the serve");
+            assert_eq!((body["stream"].as_bool(), body["options"]["num_predict"].as_u64()), (Some(false), Some(1)));
+        }
+        for (answer, why) in [
+            (Err(AdapterError::Http("timed out".into())), "refused or too slow"),
+            (Ok(r#"{"message":{"content":""},"done":true,"prompt_eval_count":0}"#.to_string()), "a 0"),
+            (Ok(r#"{"message":{"content":""},"done":true}"#.to_string()), "none"),
+            (Ok(r#"{"error":"model is loading"}"#.to_string()), "an error"),
+            (Ok("not json".to_string()), "unreadable"),
+        ] {
+            let adapter = OllamaAdapter::new(DEFAULT_OLLAMA_URL, Recount { answer, thinking: false, asked: Default::default() });
+            assert_eq!(adapter.count_prompt(&request), None, "{why}");
         }
     }
 }

@@ -38,6 +38,8 @@ struct Seen {
     status: ChannelStatus,
     closure_started_at: i64,
     at_ms: u64,
+    /// Read from the chain since this book was made (not only restored from a file).
+    read: bool,
 }
 
 /// One channel in the seller's book.
@@ -122,7 +124,7 @@ impl SellerBook {
         if account.settled > account.deposit {
             return Err(Refusal::new(code::CHANNEL_STATE, "the channel has settled more than its deposit"));
         }
-        let seen = Seen { deposit: account.deposit, settled: account.settled, status: account.status, closure_started_at: account.closure_started_at, at_ms: now_ms };
+        let seen = Seen { deposit: account.deposit, settled: account.settled, status: account.status, closure_started_at: account.closure_started_at, at_ms: now_ms, read: true };
         match self.channels.get_mut(&config.id) {
             Some(kept) => {
                 kept.seen = seen;
@@ -197,19 +199,36 @@ impl SellerBook {
     }
 
     /// Check a voucher that pays for an answer already given (post-pay): `amount` is what the
-    /// answer cost (its receipt's charge), `max_claimable` the total the voucher is for, and
-    /// `signature` the buyer's over it. Nothing is counted yet; hand the result to
+    /// answer cost (its receipt's charge, for the reply), `max_claimable` the total the voucher is
+    /// for, and `signature` the buyer's over it. Nothing is counted yet; hand the result to
     /// [`Self::count_paid`] once the answer's receipt is co-signed.
     ///
+    /// Fix round 3: vouchers are cumulative, so any voucher above what this seller holds pays (it
+    /// covers this answer and any earlier one whose receipt was lost); it needn't be exactly "charged
+    /// so far plus this amount". What it pays against what was billed is the provider's to count.
     /// Refused (with the specification's code) when the amount is nothing, the channel is unknown,
-    /// stale or closed, a pre-paid request on it is still running, the voucher is not for exactly
-    /// "charged so far plus this amount" or exceeds the deposit, or isn't signed by the channel's
-    /// voucher key. A channel the buyer has asked to close still takes payment for answers given:
-    /// the seller can claim it inside the grace period.
+    /// stale or closed, a pre-paid request on it is still running, the voucher isn't above the one
+    /// held (`cumulative_amount_mismatch`: the buyer is behind) or exceeds the deposit, or isn't
+    /// signed by the channel's voucher key. A channel the buyer has asked to close still takes
+    /// payment for answers given: the seller can claim it inside the grace period.
     pub fn check_paid(&self, channel: &Address, amount: u64, max_claimable: u64, signature: &[u8; 64], now_ms: u64) -> Result<Paid, Refusal> {
         if amount == 0 {
             return Err(Refusal::new(code::INVALID_PAYLOAD, "an answer that cost nothing takes no voucher"));
         }
+        let signature = self.check_raise(channel, max_claimable, signature, now_ms)?;
+        Ok(Paid { channel: *channel, max_claimable, amount, signature })
+    }
+
+    /// A voucher sent on its own (fix round 3: the buyer's newest, sent again until acknowledged):
+    /// checked as [`Self::check_paid`] checks one, for no answer in particular.
+    pub fn check_voucher(&self, channel: &Address, max_claimable: u64, signature: &[u8; 64], now_ms: u64) -> Result<Paid, Refusal> {
+        let signature = self.check_raise(channel, max_claimable, signature, now_ms)?;
+        let amount = max_claimable.saturating_sub(self.channels.get(channel).map_or(0, |k| k.charged));
+        Ok(Paid { channel: *channel, max_claimable, amount, signature })
+    }
+
+    /// The checks of [`Self::check_paid`] but the amount's; the signature in base58 when it passes.
+    fn check_raise(&self, channel: &Address, max_claimable: u64, signature: &[u8; 64], now_ms: u64) -> Result<String, Refusal> {
         let Some(kept) = self.channels.get(channel) else {
             return Err(Refusal::new(code::CHANNEL_STATE, "this seller doesn't know that channel yet"));
         };
@@ -222,9 +241,8 @@ impl SellerBook {
         if kept.held.is_some() {
             return Err(Refusal::new(code::DUPLICATE, "another request on this channel is still running"));
         }
-        let expected = kept.charged.checked_add(amount).ok_or_else(|| Refusal::new(code::CUMULATIVE_EXCEEDS_DEPOSIT, "the total would overflow"))?;
-        if max_claimable != expected {
-            return Err(Refusal::new(code::CUMULATIVE_AMOUNT_MISMATCH, format!("the voucher is for {max_claimable} in all; this seller has charged {} and this answer cost {amount}", kept.charged)));
+        if max_claimable <= kept.charged {
+            return Err(Refusal::new(code::CUMULATIVE_AMOUNT_MISMATCH, format!("the voucher is for {max_claimable} in all; this seller holds one for {} already", kept.charged)));
         }
         if max_claimable > kept.seen.deposit {
             return Err(Refusal::new(code::CUMULATIVE_EXCEEDS_DEPOSIT, format!("the voucher is for {max_claimable} in all; the channel holds {}", kept.seen.deposit)));
@@ -233,7 +251,7 @@ impl SellerBook {
         if !svm::verify_voucher(&signature, &kept.signer, channel, max_claimable, 0) {
             return Err(Refusal::new(code::VOUCHER_SIGNATURE, "the voucher isn't signed by the channel's voucher key"));
         }
-        Ok(Paid { channel: *channel, max_claimable, amount, signature })
+        Ok(signature)
     }
 
     /// The answer's receipt is co-signed: count its voucher (see [`Self::check_paid`]). Never lowers
@@ -290,13 +308,19 @@ impl SellerBook {
         let signer = config.seeds.payer_authorizer;
         let signature = signature.filter(|s| svm::verify_voucher(s, &signer, &config.id, charged, 0));
         let charged = if signature.is_some() { charged } else { 0 };
-        let seen = Seen { deposit: 0, settled: 0, status: ChannelStatus::Open, closure_started_at: 0, at_ms: 0 };
+        let seen = Seen { deposit: 0, settled: 0, status: ChannelStatus::Open, closure_started_at: 0, at_ms: 0, read: false };
         self.channels.insert(config.id, Kept { seen, charged, signature, held: None, signer });
     }
 
     /// The chain's status of a channel, as last read, and its deposit and settled total.
     pub fn seen(&self, channel: &Address) -> Option<(ChannelStatus, u64, u64)> {
         self.channels.get(channel).map(|k| (k.seen.status, k.seen.deposit, k.seen.settled))
+    }
+
+    /// Whether `channel`'s state was read from the chain since this book was made: a channel only
+    /// restored from a file shows the `Open` it was given until then.
+    pub fn read_since_restore(&self, channel: &Address) -> bool {
+        self.channels.get(channel).is_some_and(|k| k.seen.read)
     }
 
     /// Every channel in the book.
@@ -377,14 +401,49 @@ impl BuyerChannel {
         Ok(BatchVoucher { channel_id: self.id.to_string(), max_claimable_amount: total.to_string(), expires_at: 0, signature })
     }
 
-    /// The seller co-signed the receipt of an answer that cost `amount`, which carried the voucher
-    /// for `total`: that total is now confirmed. It must be the next step from what was confirmed,
-    /// and one this buyer signed.
-    pub fn confirm_paid(&mut self, total: u64, amount: u64) -> Result<(), String> {
-        if total != self.confirmed.saturating_add(amount) || total > self.signed {
-            return Err("that isn't the voucher this channel is waiting on".into());
+    /// Sign the voucher paying for an answer after it was given (fix round 3): `base`, the total
+    /// this buyer had accepted before it, plus `amount`, the answer's charge. Vouchers are
+    /// cumulative, so it also pays any earlier answer whose receipt was lost. `base` is never above
+    /// what this buyer has signed (no answer is paid twice, and nothing is signed that no answer
+    /// accepted); the new total is within the deposit. Refused otherwise, or when `sign` isn't the
+    /// channel's voucher key.
+    pub fn pay_after(&mut self, sign: super::buyer::VoucherSigner<'_>, base: u64, amount: u64) -> Result<BatchVoucher, String> {
+        if amount == 0 {
+            return Err("an answer that cost nothing takes no voucher".into());
         }
-        self.confirmed = total;
+        if base > self.signed {
+            return Err("that total isn't one this buyer signed".into());
+        }
+        let total = base.checked_add(amount).filter(|t| *t <= self.deposit).ok_or_else(|| format!("the channel has {} left; this answer costs {amount}", self.deposit.saturating_sub(base)))?;
+        let signature = bs58::encode(sign(&svm::voucher_message(&self.id, total, 0))?).into_string();
+        if !svm::verify_voucher(&signature, &self.voucher_signer, &self.id, total, 0) {
+            return Err("that key doesn't sign vouchers for this channel".into());
+        }
+        self.signed = self.signed.max(total);
+        Ok(BatchVoucher { channel_id: self.id.to_string(), max_claimable_amount: total.to_string(), expires_at: 0, signature })
+    }
+
+    /// The newest voucher this buyer signed, signed again (Ed25519 gives the same signature), when
+    /// the seller hasn't acknowledged it yet: what the buyer sends until it has (fix round 3).
+    pub fn unacknowledged(&self, sign: super::buyer::VoucherSigner<'_>) -> Result<Option<BatchVoucher>, String> {
+        if self.signed <= self.confirmed {
+            return Ok(None);
+        }
+        let signature = bs58::encode(sign(&svm::voucher_message(&self.id, self.signed, 0))?).into_string();
+        if !svm::verify_voucher(&signature, &self.voucher_signer, &self.id, self.signed, 0) {
+            return Err("that key doesn't sign vouchers for this channel".into());
+        }
+        Ok(Some(BatchVoucher { channel_id: self.id.to_string(), max_claimable_amount: self.signed.to_string(), expires_at: 0, signature }))
+    }
+
+    /// The seller co-signed a receipt carrying the voucher for `total`, or acknowledged it on its
+    /// own: that total is now confirmed. It must be one this buyer signed (never more than its
+    /// newest); a confirmation older than the one held changes nothing.
+    pub fn confirm_paid(&mut self, total: u64) -> Result<(), String> {
+        if total > self.signed {
+            return Err("that isn't a voucher this channel signed".into());
+        }
+        self.confirmed = self.confirmed.max(total);
         Ok(())
     }
 
@@ -739,18 +798,25 @@ mod tests {
         assert_eq!(book.claim(&c.id).unwrap().max_claimable, 3_152);
     }
 
+    /// Fix round 3: vouchers after the fact are cumulative. Any voucher above the one held pays (it
+    /// may cover an earlier answer whose receipt was lost); one at or below it is the buyer behind.
     #[test]
-    fn a_voucher_after_the_fact_must_be_exactly_the_next_one_and_the_buyers() {
+    fn a_voucher_after_the_fact_must_raise_the_total_within_the_deposit_and_be_the_buyers() {
         let (terms, buyer, mut book, c) = setup(1_000);
         let paid = book.check_paid(&c.id, 500, 500, &sig(500, &c.id, 2), NOW).unwrap();
         let _ = book.count_paid(paid);
-        // A replay, less than owed, more than owed, more than the deposit, or nothing at all.
-        for (amount, total) in [(500u64, 500u64), (400, 800), (400, 1_000), (99_501, 100_001)] {
+        // A replay, one below what is held, more than the deposit.
+        for (amount, total) in [(500u64, 500u64), (400, 400), (99_501, 100_001)] {
             let code = book.check_paid(&c.id, amount, total, &sig(total, &c.id, 2), NOW).unwrap_err().code;
             assert!(code == code::CUMULATIVE_AMOUNT_MISMATCH || code == code::CUMULATIVE_EXCEEDS_DEPOSIT, "{amount} {total}: {code}");
         }
         assert_eq!(book.check_paid(&c.id, 99_501, 100_001, &sig(100_001, &c.id, 2), NOW).unwrap_err().code, code::CUMULATIVE_EXCEEDS_DEPOSIT);
-        assert_eq!(book.check_paid(&c.id, 0, 500, &sig(500, &c.id, 2), NOW).unwrap_err().code, code::INVALID_PAYLOAD);
+        assert_eq!(book.check_paid(&c.id, 0, 600, &sig(600, &c.id, 2), NOW).unwrap_err().code, code::INVALID_PAYLOAD);
+        // Above what is held, whatever this answer cost: it covers earlier ones too.
+        assert!(book.check_paid(&c.id, 100, 800, &sig(800, &c.id, 2), NOW).is_ok());
+        // On its own, for no answer: the same checks.
+        assert_eq!(book.check_voucher(&c.id, 800, &sig(800, &c.id, 2), NOW).unwrap().amount, 300);
+        assert_eq!(book.check_voucher(&c.id, 500, &sig(500, &c.id, 2), NOW).unwrap_err().code, code::CUMULATIVE_AMOUNT_MISMATCH);
         // Signed by another key, or over another total.
         assert_eq!(book.check_paid(&c.id, 100, 600, &sig(600, &c.id, 1), NOW).unwrap_err().code, code::VOUCHER_SIGNATURE);
         assert_eq!(book.check_paid(&c.id, 100, 600, &sig(700, &c.id, 2), NOW).unwrap_err().code, code::VOUCHER_SIGNATURE);
@@ -772,5 +838,28 @@ mod tests {
         closing.status = ChannelStatus::Sealed;
         book.observe(&terms, &c, &closing, NOW).unwrap();
         assert_eq!(book.check_paid(&c.id, 100, 600, &sig(600, &c.id, 2), NOW).unwrap_err().code, code::CHANNEL_STATE);
+    }
+
+    /// Fix round 3 (F3 b): a buyer signs each answer on top of everything it accepted, so an answer
+    /// whose receipt was lost is paid by the next voucher; it never signs a base above its own
+    /// newest voucher, and it resends that voucher until the seller acknowledges it.
+    #[test]
+    fn a_buyer_pays_on_top_of_every_answer_it_accepted_and_resends_until_acknowledged() {
+        let (_, mut buyer, _, _) = setup(1_000);
+        let k = key(2);
+        let sign = |m: &[u8]| -> Result<[u8; 64], String> { Ok(ed25519_dalek::Signer::sign(&k, m).to_bytes()) };
+        let first = buyer.pay_after(&sign, 0, 300).unwrap();
+        assert_eq!(first.max_claimable_amount, "300");
+        // Its receipt is lost: the next answer's voucher covers both.
+        let second = buyer.pay_after(&sign, buyer.counts().1, 200).unwrap();
+        assert_eq!(second.max_claimable_amount, "500");
+        assert_eq!(buyer.unacknowledged(&sign).unwrap().unwrap().max_claimable_amount, "500", "sent again until acknowledged");
+        assert!(buyer.pay_after(&sign, 600, 1).is_err(), "never on a base it didn't sign");
+        assert!(buyer.pay_after(&sign, 500, 99_600).is_err(), "within the deposit");
+        assert!(buyer.confirm_paid(501).is_err(), "never past what it signed");
+        buyer.confirm_paid(500).unwrap();
+        buyer.confirm_paid(300).unwrap();
+        assert_eq!(buyer.counts(), (500, 500), "an older confirmation changes nothing");
+        assert_eq!(buyer.unacknowledged(&sign).unwrap(), None);
     }
 }

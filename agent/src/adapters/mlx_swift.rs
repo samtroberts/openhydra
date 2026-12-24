@@ -550,6 +550,9 @@ impl EngineAdapter for MlxSwiftAdapter {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
+                // Stopped either way, at the answer's limit too (fix round 10): this engine counts the
+                // prompt before it generates and returns that count from a cancelled generation as well
+                // (`OHMLX.swift`, `outcome.promptTokens`), so there is no final chunk to wait for.
                 if !cancelled && request.stop.is_set() {
                     cancelled = true;
                     self.engine.cancel();

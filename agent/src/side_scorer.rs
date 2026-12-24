@@ -654,6 +654,9 @@ impl<A: EngineAdapter> EngineAdapter for SideScored<A> {
     fn serve_stream(&self, request: &InferenceRequest, on_delta: &mut dyn FnMut(&str)) -> Result<ServeOutcome, AdapterError> {
         self.inner.serve_stream(request, on_delta)
     }
+    fn count_prompt(&self, request: &InferenceRequest) -> Option<u64> {
+        self.inner.count_prompt(request)
+    }
     fn score_prompt(&self, model_ref: &str, token_ids: &[u32]) -> Result<Vec<f32>, AdapterError> {
         match self.inner.score_prompt(model_ref, token_ids) {
             Err(AdapterError::Unsupported(why)) => match (&self.scorer, self.inner.weights_path(model_ref)) {

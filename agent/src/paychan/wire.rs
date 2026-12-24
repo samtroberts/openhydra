@@ -68,6 +68,20 @@ pub mod code {
     pub const REFUND_TRANSACTION: &str = "invalid_batch_settlement_svm_refund_transaction";
     pub const SETTLEMENT_SIMULATION: &str = "invalid_batch_settlement_svm_settlement_simulation";
     pub const TRANSACTION_VERSION: &str = "unsupported_transaction_version";
+    /// OpenHydra's own, not the specification's: the seller's program pin or OpenHydra's signed
+    /// list refuses new deposits for now (`paychan::pin`); nothing was signed or sent.
+    pub const DEPOSITS_PAUSED: &str = "deposits_paused";
+    /// OpenHydra's own (N5, review 24 Dec): a deposit under the seller's smallest open or top-up;
+    /// the smallest amount is in the response's `amount`.
+    pub const BELOW_MIN_DEPOSIT: &str = "below_min_deposit";
+    pub const BELOW_MIN_TOP_UP: &str = "below_min_top_up";
+    /// OpenHydra's own (N6): the seller sent the deposit and it landed or may have, but it can't
+    /// confirm it now. Not a refusal: the buyer looks for it on chain (a retry would deposit twice).
+    pub const DEPOSIT_SENT_UNCONFIRMED: &str = "deposit_sent_unconfirmed";
+    /// OpenHydra's own (fix round 10): the seller is still confirming its open of that channel, so it
+    /// can't act on it yet (a close right after the open whose reply was lost). Nothing was done:
+    /// ask again shortly ([`crate::consumer::ConsumerNode::close_channel`] does).
+    pub const CHANNEL_CONFIRMING: &str = "channel_confirming";
 }
 
 /// An amount as it travels: a whole number of the token's smallest unit, in decimal text.

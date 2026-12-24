@@ -233,7 +233,16 @@ enum GatewayEvent {
     /// `openhydra/auto`'s choice failed before answering and its next choice, this model, is being
     /// tried: what the reply reports as its model from here on. Sent before any text.
     Rerouted(String),
+    /// Fix round 12 (P7-1): the answer is paid from a payment channel, under this receipt number
+    /// ([`crate::consumer::paid_answer_now`]). Sent before its first text. A streamed chat says it as
+    /// an SSE comment ([`PAID_ANSWER_COMMENT`]), which clients ignore; the app reads it, so that an
+    /// answer its person stops still shows what it was charged, from its receipt.
+    PaidAnswer([u8; 16]),
 }
+
+/// The SSE comment a streamed chat completion paid from a payment channel carries before its first
+/// text (fix round 12, P7-1): `: openhydra-paid-answer <receipt number, 32 hex>`.
+pub const PAID_ANSWER_COMMENT: &str = "openhydra-paid-answer";
 
 /// An error's HTTP status and OpenAI error `type`.
 type ErrorClass = (StatusCode, &'static str);
@@ -1109,7 +1118,9 @@ fn price_entry(offers: &[(String, crate::prices::Quoted)]) -> Value {
             "pay_to": Value::Null,
             // It takes payment from channels (x402 batch-settlement on Solana): the network, the
             // token and the smallest deposit a channel opens with.
-            "channels": q.channel_offer.as_ref().map(|o| json!({ "network": o.network, "asset": o.asset, "min_deposit": o.extra.min_deposit, "pay_to": o.pay_to })),
+            // `grace_secs`: how long a buyer waits to leave on its own (G7; over 48 hours on mainnet
+            // during the beta, an open is refused).
+            "channels": q.channel_offer.as_ref().map(|o| json!({ "network": o.network, "asset": o.asset, "min_deposit": o.extra.min_deposit, "pay_to": o.pay_to, "grace_secs": o.extra.withdraw_delay })),
         })
     };
     json!({ "from": offers.first().map(offer), "offers": offers.iter().take(32).map(offer).collect::<Vec<_>>(), "priced_providers": offers.len() })
@@ -1134,10 +1145,27 @@ async fn list_prices(State(state): State<AppState>) -> Response {
         tokio::task::spawn_blocking(move || asker.refresh_prices(crate::swarms::now_unix_ms()));
     }
     let models: serde_json::Map<String, Value> = node.price_list().iter().map(|(m, offers)| (m.clone(), price_entry(offers))).collect();
-    let live = node.channels().is_some();
     // Still learning of providers just after start (with channels on): not "this is all" yet.
     let refreshing = due || node.prices_refreshing() || node.prices_learning(crate::swarms::now_unix_ms());
-    Json(json!({ "unit": "usdc_per_mtok", "asset": "USDC", "network": Value::Null, "settlement": if live { "live" } else { "not-live" }, "refreshing": refreshing, "models": models })).into_response()
+    Json(json!({ "unit": "usdc_per_mtok", "asset": "USDC", "network": Value::Null, "settlement": settlement_word(&node), "refreshing": refreshing, "models": models })).into_response()
+}
+
+/// Whether this gateway pays stated prices (`"settlement"` in `/v1/openhydra/prices` and in each
+/// priced model of `/v1/models`, P4-6): "live" with payment channels on, else "not-live" (nothing
+/// is charged, answers are settled in credit).
+fn settlement_word(node: &ConsumerNode) -> &'static str {
+    if node.pays_from_channels() {
+        "live"
+    } else {
+        "not-live"
+    }
+}
+
+/// A priced model's `pricing` in `/v1/models`: its lowest stated price, per token in USDC as text
+/// (as API catalogues write it), and `settlement` as [`settlement_word`] says it.
+fn model_pricing(price: crate::prices::Price, settlement: &str) -> Value {
+    let per_token = |micros_per_mtok: u64| format!("{:.12}", micros_per_mtok as f64 / 1e12).trim_end_matches('0').trim_end_matches('.').to_string();
+    json!({ "prompt": per_token(price.in_micros), "completion": per_token(price.out_micros), "currency": "USDC", "settlement": settlement })
 }
 
 /// How often a gateway with payment channels looks for providers it hasn't asked for prices yet.
@@ -1162,13 +1190,21 @@ fn watch_new_prices(node: Arc<ConsumerNode>) {
 /// `GET /v1/openhydra/channels`: this node's payment channels (x402 `batch-settlement` on Solana),
 /// one per provider it pays from one: deposit, spent, remaining and what is at risk (signed but not
 /// yet confirmed). With `?claimed=1`, also what each provider has claimed so far (`claimed`, read
-/// from the chain; null when it couldn't be read), for the close question. 404 when this node has
-/// no wallet for channels.
+/// from the chain; null when it couldn't be read), for the close question; `network`, the network
+/// they are on. 404 when this node has no wallet for channels.
 async fn list_channels(State(state): State<AppState>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
     let node = state.node.clone();
     let claimed = q.get("claimed").is_some_and(|v| v == "1" || v == "true");
-    match tokio::task::spawn_blocking(move || if claimed { node.channels_with_claims() } else { node.channels() }).await.ok().flatten() {
-        Some(channels) => Json(json!({ "channels": channels })).into_response(),
+    let listed = tokio::task::spawn_blocking(move || {
+        let channels = if claimed { node.channels_with_claims() } else { node.channels() }?;
+        let aside = node.channel_records_set_aside();
+        // Read from the chain only with `?claimed=1` (the plain list asks the chain nothing).
+        let sol = if claimed { node.sol_to_leave() } else { None };
+        Some((channels, aside, sol, node.channel_network()))
+    });
+    match listed.await.ok().flatten() {
+        // `network`: the network this gateway's channels are on (`mainnet`, `devnet`), N8.
+        Some((channels, aside, sol, network)) => Json(json!({ "channels": channels, "other_network_records": aside, "sol_to_leave_lamports": sol, "network": network })).into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!({ "error": "this node has no wallet for payment channels" }))).into_response(),
     }
 }
@@ -1182,7 +1218,19 @@ fn money_needs_a_key(state: &AppState) -> Option<Response> {
 /// `POST /v1/openhydra/channels` `{"provider": "<libp2p id>", "amount": "5.00"}`: open a payment
 /// channel with that provider holding `amount` USDC from this node's wallet, or top up the one
 /// there is. The provider's quote must offer channels (see `/v1/openhydra/prices`). Answers with
-/// the channel once the deposit is on chain.
+/// the channel once the deposit is on chain. A refusal is `{"error", "code", "paused", "refusal",
+/// "reason", "min_amount"}`, with `"code": "refused"` (400) when nothing was signed, and
+/// `"provider_refused"` or `"failed"` (502) after; `reason` is its stable code (see below), which an
+/// app goes by rather than the words; `paused` is true when new deposits are paused
+/// (the program changed, or OpenHydra's signed list says no), here or at the provider, and
+/// `refusal` is then its stable code (null otherwise): channels already open can still be paid,
+/// closed and left.
+///
+/// Fix round 11 (R9-2): optional `"shown_prices": {"<model>": {"input_micros": N, "output_micros":
+/// M}}`, the prices the buyer was shown (micro-USDC per million tokens, as `/v1/openhydra/prices`
+/// gives them). An open is then refused before signing, `reason` `price_rose`, when the provider's
+/// price now is above them for any of those models. Without it, the quote this gateway held at the
+/// call is the measure, as before. A top-up pins no price and ignores it.
 async fn open_channel(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     if let Some(refused) = money_needs_a_key(&state) {
         return refused;
@@ -1192,12 +1240,166 @@ async fn open_channel(State(state): State<AppState>, Json(body): Json<Value>) ->
         Some(Ok(a)) if a > 0 => a,
         _ => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "amount must be plain USDC text, such as \"5.00\", above 0 and at most 1,000" }))).into_response(),
     };
+    let shown = match body.get("shown_prices").filter(|v| !v.is_null()).map(shown_prices_of) {
+        None => None,
+        Some(Some(shown)) => Some(shown),
+        Some(None) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "shown_prices must give each model the price the dialog showed: input_micros and output_micros, micro-USDC per million tokens" }))).into_response(),
+    };
     let node = state.node.clone();
-    match tokio::task::spawn_blocking(move || node.open_channel(&provider, amount)).await {
-        Ok(Ok(channel)) => Json(json!({ "channel": channel })).into_response(),
-        Ok(Err(e)) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    match tokio::task::spawn_blocking(move || node.open_channel_shown(&provider, amount, shown.as_ref())).await {
+        Ok(Ok(crate::consumer::ChannelOpen::Open(channel))) => Json(json!({ "channel": channel })).into_response(),
+        // B2: sent, not confirmed yet: it is kept as "opening" and settled from the chain.
+        Ok(Ok(crate::consumer::ChannelOpen::Pending(channel))) => (StatusCode::ACCEPTED, Json(json!({ "channel": channel, "pending": true, "note": "the deposit was sent but isn't confirmed yet: it is looked for on chain and listed as opening until it is" }))).into_response(),
+        // Refused before anything was signed (a beta cap, the offer, the wallet, or new deposits
+        // paused by the program pin or the signed list: `paused`): nothing moved.
+        // `refusal`: the pause's stable code (`program_changed:…`, `list_…`, `deposits_stopped`).
+        // N5 (review 24 Dec): `reason` says why as a stable code (`paused`, `below_min_deposit`,
+        // `over_cap`), with the smallest amount (micro-units, `min_amount`) for the minimum.
+        Ok(Err(e)) if e.before_signing => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.message, "code": "refused", "paused": e.paused, "refusal": e.code, "reason": e.reason, "min_amount": e.min_amount.map(|a| a.to_string()) }))).into_response(),
+        // The provider refused (`paused`, `refusal` `deposits_paused`: its own pin or list check)
+        // or the chain did. `code` "provider_refused" when the provider answered; `reason` its
+        // stable code (`below_min_deposit`, `below_min_top_up`, `deposits_paused`,
+        // or the x402 specification's), with `min_amount` for a minimum.
+        Ok(Err(e)) => {
+            let code = if e.reason.is_some() { "provider_refused" } else { "failed" };
+            (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.message, "code": code, "paused": e.paused, "refusal": e.code, "reason": e.reason, "min_amount": e.min_amount.map(|a| a.to_string()) }))).into_response()
+        }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "opening the channel stopped" }))).into_response(),
     }
+}
+
+/// An open's `shown_prices` (R9-2): model → the price shown, or None when it isn't an object of
+/// `{"input_micros": N, "output_micros": M}` (whole numbers).
+fn shown_prices_of(v: &Value) -> Option<std::collections::BTreeMap<String, crate::paychan::buyer::PinnedPrice>> {
+    v.as_object()?
+        .iter()
+        .map(|(model, p)| {
+            let input = p.get("input_micros")?.as_u64()?;
+            let output = p.get("output_micros")?.as_u64()?;
+            Some((model.clone(), crate::paychan::buyer::PinnedPrice { input_micros: input, output_micros: output }))
+        })
+        .collect()
+}
+
+/// The `provider` of a channel call's body or query, or the 400 for its absence.
+fn provider_of(v: Option<&str>) -> Result<String, Response> {
+    match v.filter(|p| !p.is_empty()) {
+        Some(p) => Ok(p.to_string()),
+        None => Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "name the provider (its libp2p id)" }))).into_response()),
+    }
+}
+
+/// A leave's refusal: 409 with the leave's figures when it is the wallet's SOL or the grace period
+/// (`code` `needs_sol` or `grace_period`), else 502.
+fn leave_refusal(node: &ConsumerNode, provider: &str, e: String) -> Response {
+    let code = if e.starts_with(crate::paychan::buyer::NEEDS_SOL) {
+        Some("needs_sol")
+    } else if e.starts_with("the grace period ends") {
+        Some("grace_period")
+    } else {
+        None
+    };
+    match code {
+        Some(code) => (StatusCode::CONFLICT, Json(json!({ "error": e, "code": code, "leaving": node.leave_state(provider).ok() }))).into_response(),
+        None => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+/// `POST /v1/openhydra/channels/leave` `{"provider": "<libp2p id>"}` (B1): leave that provider's
+/// channel without it, for a provider that is gone or won't close. Asks to close on chain (the
+/// wallet pays a little SOL); the rest comes back after the channel's grace period, by the
+/// gateway's own round (or `/leave/finish`). Answers `{"leaving": <leave state>}`; 409 `needs_sol`
+/// with the figures when the wallet lacks SOL.
+async fn leave_channel(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    if let Some(refused) = money_needs_a_key(&state) {
+        return refused;
+    }
+    let provider = match provider_of(body.get("provider").and_then(Value::as_str)) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let node = state.node.clone();
+    tokio::task::spawn_blocking(move || match node.leave_channel(&provider) {
+        Ok(leaving) => Json(json!({ "leaving": leaving })).into_response(),
+        Err(e) => leave_refusal(&node, &provider, e),
+    })
+    .await
+    .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "leaving the channel stopped" }))).into_response())
+}
+
+/// `GET /v1/openhydra/channels/leave?provider=<libp2p id>`: where leaving that channel stands,
+/// read from the chain now: its phase, the grace period's end (chain clock) and the SOL needed.
+async fn leave_status(State(state): State<AppState>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let provider = match provider_of(q.get("provider").map(String::as_str)) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let node = state.node.clone();
+    match tokio::task::spawn_blocking(move || node.leave_state(&provider)).await {
+        Ok(Ok(leaving)) => Json(json!({ "leaving": leaving })).into_response(),
+        Ok(Err(e)) if e.contains("no wallet") || e.contains("no channel") => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "reading the channel stopped" }))).into_response(),
+    }
+}
+
+/// `POST /v1/openhydra/channels/leave/finish` `{"provider": "<libp2p id>"}`: take the rest of a
+/// channel being left back now (the gateway's round does it too, unasked). 409 `grace_period`
+/// with the figures while the grace period runs, `needs_sol` when the wallet lacks SOL.
+async fn finish_leaving(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    if let Some(refused) = money_needs_a_key(&state) {
+        return refused;
+    }
+    let provider = match provider_of(body.get("provider").and_then(Value::as_str)) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let node = state.node.clone();
+    tokio::task::spawn_blocking(move || match node.finish_leaving(&provider) {
+        Ok(()) => Json(json!({ "closed": true })).into_response(),
+        Err(e) => leave_refusal(&node, &provider, e),
+    })
+    .await
+    .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "leaving the channel stopped" }))).into_response())
+}
+
+/// `POST /v1/openhydra/channels/accept-price`
+/// `{"provider": "<libp2p id>", "model": "<model>", "input_micros": N, "output_micros": M}` (B6): the
+/// buyer accepts the provider's price for that model, which must be its quote now (as
+/// `/v1/openhydra/prices` shows it). Until then a channel pays only the price it opened at, and a
+/// request to a provider whose price rose is answered 402 `payment_required`. 409 when the quote
+/// is no longer that price (with the price it is now in the message).
+async fn accept_price(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    if let Some(refused) = money_needs_a_key(&state) {
+        return refused;
+    }
+    let provider = match provider_of(body.get("provider").and_then(Value::as_str)) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let model = body.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+    let (Some(input), Some(output)) = (body.get("input_micros").and_then(Value::as_u64), body.get("output_micros").and_then(Value::as_u64)) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "give the model and the price accepted: input_micros and output_micros, micro-USDC per million tokens" }))).into_response();
+    };
+    if model.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "name the model" }))).into_response();
+    }
+    let node = state.node.clone();
+    let price = crate::paychan::buyer::PinnedPrice { input_micros: input, output_micros: output };
+    match tokio::task::spawn_blocking(move || node.accept_price(&provider, &model, price)).await {
+        Ok(Ok(channel)) => Json(json!({ "channel": channel })).into_response(),
+        Ok(Err(e)) => (StatusCode::CONFLICT, Json(json!({ "error": e }))).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "accepting the price stopped" }))).into_response(),
+    }
+}
+
+/// A gateway with payment channels looks after them from the chain at start (B1: leaves in
+/// progress carry on; B2: opens left pending are settled) and every [`crate::consumer::BUYER_ROUND_EVERY`].
+fn watch_buyer_channels(node: Arc<ConsumerNode>) {
+    std::thread::spawn(move || loop {
+        node.look_after_buyer_channels();
+        std::thread::sleep(crate::consumer::BUYER_ROUND_EVERY);
+    });
 }
 
 /// `POST /v1/openhydra/channels/close` `{"provider": "<libp2p id>"}`: ask that provider to close
@@ -1535,6 +1737,9 @@ fn openhydra_block(summary: &ServeSummary, wall: std::time::Duration, ttft: std:
         "measured_tps": summary.facts.measured_tps_tenths.map(|t| t as f64 / 10.0),
         // What a paid answer cost from the payment channel with its provider; null when unpaid.
         "payment": payment_value(summary),
+        // P4-1: the output limit its provider lowered the request's to (what its buyer may still owe
+        // there), when the answer stopped at it; else null.
+        "output_limit": output_limit_value(summary),
         "engine": {
             "native_tps": rate(e.eval_count, e.eval_duration_ns),
             "prefill_tps": rate(e.prompt_eval_count, e.prompt_eval_duration_ns),
@@ -1718,9 +1923,15 @@ fn spawn_worker(
         // there. A named model, a pin or a card has no next choice.
         let mut skipped: Vec<(String, String)> = Vec::new();
         let mut choices = std::iter::once(first).chain(next).peekable();
+        // P7-1: the receipt number of a paid answer, said once before its text.
+        let said = std::cell::Cell::new(None);
         while let Some((model, only, own_machine)) = choices.next() {
             let delivered = std::cell::Cell::new(false);
             let mut track = |d: &str| {
+                if let Some(n) = crate::consumer::paid_answer_now().filter(|n| said.get() != Some(*n)) {
+                    said.set(Some(n));
+                    let _ = tx.blocking_send(GatewayEvent::PaidAnswer(n));
+                }
                 delivered.set(true);
                 on_delta(d)
             };
@@ -2227,6 +2438,7 @@ fn spawn_byok_worker(
                         hit_token_limit: outcome.hit_token_limit,
                         load: None,
                         statement: None,
+                        output_limit: None,
                     },
                     discover_ns: 0,
                     proxy_roundtrip_ns: 0,
@@ -2289,6 +2501,10 @@ fn stream_response(
             GatewayEvent::Rerouted(m) => {
                 model_s = m;
                 return Ok::<Event, std::convert::Infallible>(Event::default().comment("openhydra/auto: next choice"));
+            }
+            // P7-1: a comment too, ahead of the text.
+            GatewayEvent::PaidAnswer(n) => {
+                return Ok::<Event, std::convert::Infallible>(Event::default().comment(format!("{PAID_ANSWER_COMMENT} {}", hex::encode(n))));
             }
             GatewayEvent::Delta(t) => {
                 ttft.get_or_insert_with(|| started.elapsed());
@@ -2379,6 +2595,8 @@ async fn buffered_response(
                 model = m;
                 rerouted = true;
             }
+            // A whole reply carries its payment in its `openhydra` block.
+            GatewayEvent::PaidAnswer(_) => {}
         }
     }
     match outcome {
@@ -2835,9 +3053,20 @@ fn anthropic_openhydra(summary: &ServeSummary) -> Value {
         // As on the OpenAI surface: a fallback is never silent, whichever API asked.
         "card": card_fallback_value(summary),
         "auto_fallback": auto_fallback_value(summary),
-        // As on the OpenAI surface: what a paid answer cost.
+        // As on the OpenAI surface: what a paid answer cost, and the limit it was cut short at.
         "payment": payment_value(summary),
+        "output_limit": output_limit_value(summary),
     })
+}
+
+/// Fix round 9 (P4-1): the output limit the provider lowered a priced answer's to, so its worst case
+/// fits what its buyer may still owe there, when the answer stopped at it (`finish_reason` "length");
+/// null otherwise, and for an answer that ended on its own before it. Only said, never billed by.
+fn output_limit_value(summary: &ServeSummary) -> Value {
+    match summary.metrics.output_limit {
+        Some(limit) if summary.tool_calls.is_empty() && finish_reason(summary) == "length" => json!(limit),
+        _ => Value::Null,
+    }
 }
 
 /// A paid answer's charge (U1, devnet test 23 Dec: the charge counted the input, which in a chat
@@ -2847,16 +3076,23 @@ fn anthropic_openhydra(summary: &ServeSummary) -> Value {
 /// null for an answer settled in credit.
 fn payment_value(summary: &ServeSummary) -> Value {
     match &summary.facts.payment {
-        Some(p) => json!({
-            "state": "charged",
-            "asset": "USDC",
-            "charge_micros": p.charge_micros,
-            "input_tokens": p.input_tokens,
-            "output_tokens": p.output_tokens,
-            "price": { "unit": "usdc_micros_per_mtok", "input": p.in_per_mtok_micros, "output": p.out_per_mtok_micros },
-            "provider": p.provider,
-            "channel": (!p.channel.is_empty()).then(|| p.channel.clone()),
-        }),
+        Some(p) => {
+            let mut v = json!({
+                "state": "charged",
+                "asset": "USDC",
+                "charge_micros": p.charge_micros,
+                "input_tokens": p.input_tokens,
+                "output_tokens": p.output_tokens,
+                "price": { "unit": "usdc_micros_per_mtok", "input": p.in_per_mtok_micros, "output": p.out_per_mtok_micros },
+                "provider": p.provider,
+                "channel": (!p.channel.is_empty()).then(|| p.channel.clone()),
+            });
+            // P7-1: its prompt charged at its bound (no count of the engine's came): said, when so.
+            if p.input_at_bound {
+                v["input_at_bound"] = json!(true);
+            }
+            v
+        }
         None if summary.facts.payment_pending => json!({ "state": "pending", "asset": "USDC" }),
         None => Value::Null,
     }
@@ -2979,6 +3215,8 @@ async fn anthropic_buffered_response(
                 model = m;
                 rerouted = true;
             }
+            // A whole reply carries its payment in its `openhydra` block.
+            GatewayEvent::PaidAnswer(_) => {}
         }
     }
     match outcome {
@@ -3067,6 +3305,8 @@ async fn anthropic_stream_worker(
         };
         match f {
             Some(GatewayEvent::Rerouted(m)) => model = m,
+            // Anthropic's stream has no place for it: its last event carries the payment.
+            Some(GatewayEvent::PaidAnswer(_)) => {}
             other => break other,
         }
     };
@@ -3106,8 +3346,8 @@ async fn anthropic_stream_worker(
     let mut ttft: Option<std::time::Duration> = None;
     'drain: loop {
         match ev {
-            // Only ever sent before the first frame (handled above).
-            GatewayEvent::Rerouted(_) => {}
+            // Only ever sent before the first frame (handled above); the receipt number has no place.
+            GatewayEvent::Rerouted(_) | GatewayEvent::PaidAnswer(_) => {}
             GatewayEvent::Delta(t) => {
                 ttft.get_or_insert_with(|| started.elapsed());
                 if out.send((
@@ -3206,11 +3446,12 @@ async fn list_models(State(state): State<AppState>) -> Response {
     // A model some provider states a price for carries the lowest one (per token, in USDC, as text,
     // the way API catalogues write it). Only what is already known: listing models asks nobody.
     let prices = state.node.price_list();
-    let per_token = |micros_per_mtok: u64| format!("{:.12}", micros_per_mtok as f64 / 1e12).trim_end_matches('0').trim_end_matches('.').to_string();
+    // P4-6 (devnet run, 24 Dec): as `/v1/openhydra/prices` says it, not "not-live" always.
+    let settlement = settlement_word(&state.node);
     data.extend(models.iter().map(|m| {
         let mut entry = json!({ "id": m, "object": "model", "created": 0, "owned_by": "openhydra" });
         if let Some((_, q)) = prices.get(m).and_then(|o| o.first()) {
-            entry["pricing"] = json!({ "prompt": per_token(q.price.in_micros), "completion": per_token(q.price.out_micros), "currency": "USDC", "settlement": "not-live" });
+            entry["pricing"] = model_pricing(q.price, settlement);
         }
         entry
     }));
@@ -3579,6 +3820,7 @@ pub fn router(
     let node = Arc::new(node);
     if node.channels().is_some() {
         watch_new_prices(Arc::clone(&node));
+        watch_buyer_channels(Arc::clone(&node));
     }
     // SL1: a new user's model list and first "Best available" shouldn't wait ~30–60 s for provider
     // announcements: ask the bootstraps for the seed models every few seconds for the first two
@@ -3652,6 +3894,9 @@ pub fn router(
         .route("/v1/openhydra/pins/clear", post(clear_pin))
         .route("/v1/openhydra/channels", get(list_channels).post(open_channel))
         .route("/v1/openhydra/channels/close", post(close_channel))
+        .route("/v1/openhydra/channels/leave", get(leave_status).post(leave_channel))
+        .route("/v1/openhydra/channels/leave/finish", post(finish_leaving))
+        .route("/v1/openhydra/channels/accept-price", post(accept_price))
         .route_layer(middleware::from_fn_with_state(state.clone(), rate_limit))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_api_key));
     let metrics = Router::new()
@@ -3907,6 +4152,7 @@ mod tests {
                 hit_token_limit: false,
                 load: None,
                 statement: None,
+                output_limit: None,
             },
             proxy_roundtrip_ns: 600_000_000,
             discover_ns: 1_000_000,
@@ -3976,6 +4222,10 @@ mod tests {
     }
 
     async fn serve_test_gateway_limited(api_key: Option<&str>, limits: RateLimitConfig) -> (u16, tempfile::TempDir) {
+        serve_test_gateway_with(api_key, limits, None).await
+    }
+
+    async fn serve_test_gateway_with(api_key: Option<&str>, limits: RateLimitConfig, buyer: Option<crate::paychan::buyer::Buyer<crate::http::ReqwestClient>>) -> (u16, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         // A test node stays off the developer's LAN (mDNS dials what it finds).
         openhydra_network::node::disable_mdns();
@@ -4014,7 +4264,7 @@ mod tests {
             None,
             false,
             openhydra_protocol::trust::AssurancePolicy::OPEN,
-            None,
+            buyer,
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -4088,12 +4338,347 @@ mod tests {
         let bad = send(port, "POST", "/v1/openhydra/channels", &[&auth], r#"{"provider":"p","amount":"lots"}"#).await;
         assert!(bad.contains(" 400 "), "{bad}");
         let open = send(port, "POST", "/v1/openhydra/channels", &[&auth], r#"{"provider":"p","amount":"5.00"}"#).await;
-        assert!(open.contains(" 502 ") && open.contains("no wallet"), "{open}");
+        assert!(open.contains(" 400 ") && open.contains("no wallet") && open.contains("refused"), "refused before signing: {open}");
         // Open (no key at all): listing is fine, moving money isn't.
         let (open_port, _dir2) = serve_test_gateway(None).await;
         let refused = send(open_port, "POST", "/v1/openhydra/channels", &[], r#"{"provider":"p","amount":"5.00"}"#).await;
         assert!(refused.contains(" 403 ") && refused.contains("set an API key"), "{refused}");
         assert!(send(open_port, "POST", "/v1/openhydra/channels/close", &[], r#"{"provider":"p"}"#).await.contains(" 403 "));
+    }
+
+    async fn send_http(port: u16, method: &str, path: &str, headers: &[&str], body: &str) -> (u16, Value) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let extra: String = headers.iter().map(|h| format!("{h}\r\n")).collect();
+        s.write_all(format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        let status = out.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let json = out.split("\r\n\r\n").nth(1).and_then(|b| serde_json::from_str(b).ok()).unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    /// B1: the leave route, end to end through the gateway against a pretend chain: refused with the
+    /// figures while the wallet has no SOL, then started, read, refused while the grace period runs,
+    /// and finished; the channel is gone from the list. The routes that move money need the key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_leave_route_starts_reads_and_finishes_a_leave() {
+        use crate::paychan::buyer::{fake_chain::FakeChain, Buyer};
+        use crate::paychan::{rpc::Rpc, svm, wallet::Wallet, wire::tests::{key, offer, who}};
+        let chain = FakeChain::new(400_000_000, 1_800_000_000);
+        chain.set_network(svm::NETWORK_DEVNET);
+        let mint = svm::Address::parse(svm::USDC_DEVNET).unwrap();
+        chain.mint(&mint);
+        chain.tokens_to(&who(1), &mint, 10_000_000);
+        let url = chain.serve_http();
+        let (buyer, chain) = tokio::task::spawn_blocking(move || {
+            let mut buyer = Buyer::new(Wallet::from_key(key(1)), who(2), Rpc::new(url, crate::http::ReqwestClient::new().unwrap()), None, svm::NETWORK_DEVNET.into(), mint).unwrap();
+            let mut o = offer(0);
+            o.extra.pricing = Some(crate::paychan::wire::PRICING_PER_TOKEN.into());
+            let pending = buyer.deposit("S", &o, 1_000_000).unwrap();
+            chain.land(&pending);
+            buyer.deposited(pending, &crate::paychan::wire::SettlementResponse { success: true, error_reason: None, payer: None, transaction: String::new(), network: String::new(), amount: None, extra: None }).unwrap();
+            (buyer, chain)
+        })
+        .await
+        .unwrap();
+        let key_text = format!("oh-{}", "ef".repeat(32));
+        let (port, _dir) = serve_test_gateway_with(Some(&key_text), RateLimitConfig::disabled(), Some(buyer)).await;
+        let auth = format!("Authorization: Bearer {key_text}");
+        let leave = r#"{"provider":"S"}"#;
+        assert_eq!(send_http(port, "POST", "/v1/openhydra/channels/leave", &[], leave).await.0, 401, "behind the key");
+        let (status, v) = send_http(port, "GET", "/v1/openhydra/channels", &[&auth], "").await;
+        assert_eq!((status, v["channels"][0]["state"].as_str(), v["channels"][0]["graceSecs"].as_u64()), (200, Some("open"), Some(3_600)), "{v}");
+        // No SOL: 409 with what it needs.
+        let (status, v) = send_http(port, "POST", "/v1/openhydra/channels/leave", &[&auth], leave).await;
+        assert_eq!((status, v["code"].as_str()), (409, Some("needs_sol")), "{v}");
+        assert!(v["error"].as_str().unwrap().contains("needs a little SOL"), "{v}");
+        let needed = v["leaving"]["sol_needed_lamports"].as_u64().unwrap();
+        assert_eq!(needed, v["leaving"]["wallet_minimum_lamports"].as_u64().unwrap() + v["leaving"]["fees_lamports"].as_u64().unwrap());
+        assert_eq!(v["leaving"]["account_rent_lamports"], 754_475);
+        chain.fund(&who(1), 1_000_000);
+        let (status, v) = send_http(port, "POST", "/v1/openhydra/channels/leave", &[&auth], leave).await;
+        assert_eq!((status, v["leaving"]["phase"].as_str(), v["leaving"]["ends_at"].as_i64()), (200, Some("waiting"), Some(1_800_003_600)), "{v}");
+        let (status, v) = send_http(port, "GET", "/v1/openhydra/channels/leave?provider=S", &[&auth], "").await;
+        assert_eq!((status, v["leaving"]["seconds_left"].as_i64(), v["leaving"]["refund_at_least_micros"].as_u64()), (200, Some(3_600), Some(1_000_000)), "{v}");
+        let (status, v) = send_http(port, "GET", "/v1/openhydra/channels", &[&auth], "").await;
+        assert_eq!((status, v["channels"][0]["state"].as_str(), v["channels"][0]["leaveEndsAt"].as_i64()), (200, Some("leaving"), Some(1_800_003_600)));
+        let finish = "/v1/openhydra/channels/leave/finish";
+        let (status, v) = send_http(port, "POST", finish, &[&auth], leave).await;
+        assert_eq!((status, v["code"].as_str()), (409, Some("grace_period")), "{v}");
+        chain.advance(9_000, 3_601);
+        let (status, v) = send_http(port, "POST", finish, &[&auth], leave).await;
+        assert_eq!((status, v["closed"].as_bool()), (200, Some(true)), "{v}");
+        assert_eq!(chain.tokens_of(&who(1), &mint), Some(10_000_000), "all of it back");
+        let (_, v) = send_http(port, "GET", "/v1/openhydra/channels", &[&auth], "").await;
+        assert_eq!(v["channels"], serde_json::json!([]));
+        // Unknown and unnamed providers.
+        assert_eq!(send_http(port, "GET", "/v1/openhydra/channels/leave?provider=X", &[&auth], "").await.0, 404);
+        assert_eq!(send_http(port, "GET", "/v1/openhydra/channels/leave", &[&auth], "").await.0, 400);
+        // Accepting a price needs a quote for it.
+        let (status, v) = send_http(port, "POST", "/v1/openhydra/channels/accept-price", &[&auth], r#"{"provider":"S","model":"m","input_micros":1,"output_micros":2}"#).await;
+        assert_eq!(status, 409, "{v}");
+        assert_eq!(send_http(port, "POST", "/v1/openhydra/channels/accept-price", &[&auth], r#"{"provider":"S","model":"m"}"#).await.0, 400);
+        // Without a key, no money moves through any of them.
+        let (open_port, _d2) = serve_test_gateway(None).await;
+        for path in ["/v1/openhydra/channels/leave", finish, "/v1/openhydra/channels/accept-price"] {
+            assert_eq!(send_http(open_port, "POST", path, &[], leave).await.0, 403, "{path}");
+        }
+    }
+
+    /// The gateway's state around `node` (the routes are called directly, as axum would).
+    fn state_around(node: Arc<ConsumerNode>, api_key: &str) -> AppState {
+        AppState {
+            node,
+            api_key: Some(Arc::new(api_key.to_string())),
+            metrics: Arc::new(Metrics::new()),
+            aup: Arc::new(AupPolicy::default()),
+            rate_limiter: Arc::new(RateLimiter::new(RateLimitConfig::disabled())),
+            gen_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_GENERATIONS)),
+            trusted_proxy: false,
+            byok: Arc::new(ByokConfig::empty()),
+            embeddings: Arc::new(EmbeddingConfig::empty()),
+            sessions: Arc::new(SessionModels::new(slash::DEFAULT_SESSION_TTL)),
+            last_auto: Arc::new(SessionModels::new(slash::DEFAULT_SESSION_TTL)),
+            model_cache: Arc::new(ModelStickyCache::new(MODEL_STICKY_TTL)),
+        }
+    }
+
+    async fn answer(r: Response) -> (u16, Value) {
+        let status = r.status().as_u16();
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    /// G4 and the stop switch through the gateway: with the program pin saying no (its upgrade key
+    /// changed) or the signed list saying no (this device doesn't fetch it, as on a private
+    /// network), an open or top-up is answered 400 `refused` with `paused` and a plain sentence,
+    /// nothing signed; the channel already open is still left through the leave routes, all of it
+    /// back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deposit_through_the_gateway_is_refused_when_the_pin_or_the_list_says_no_and_leaving_still_works() {
+        use crate::bootstrap_list::{testing::set_verdict_on_this_thread, ListRefusal};
+        use crate::paychan::buyer::{fake_chain::FakeChain, Buyer};
+        use crate::paychan::pin::testing::{allow_fake_mainnet_on_this_thread, fake_program_data_with_authority};
+        use crate::paychan::{rpc::Rpc, svm, wallet::Wallet, wire::tests::{key, offer, who}};
+        let key_text = format!("oh-{}", "ab".repeat(32));
+        for case in ["pin", "list"] {
+            let chain = FakeChain::new(400_000_000, 1_800_000_000);
+            chain.set_network(svm::NETWORK_MAINNET);
+            chain.put_fake_program();
+            let mint = svm::Address::parse(svm::USDC_MAINNET).unwrap();
+            chain.mint(&mint);
+            chain.tokens_to(&who(1), &mint, 20_000_000);
+            let url = chain.serve_http();
+            let mut o = offer(0);
+            o.extra.pricing = Some(crate::paychan::wire::PRICING_PER_TOKEN.into());
+            o.network = svm::NETWORK_MAINNET.into();
+            o.asset = mint.to_string();
+            let (buyer, o, chain) = tokio::task::spawn_blocking(move || {
+                // The desk keeps the hooks of the thread it is made on, for the gateway's threads:
+                // for "list", the list's refusal (this thread lets the first open through).
+                allow_fake_mainnet_on_this_thread();
+                if case == "list" {
+                    set_verdict_on_this_thread(Some(Err(ListRefusal::NotWatched)));
+                }
+                let mut buyer = Buyer::new(Wallet::from_key(key(1)), who(2), Rpc::new(url, crate::http::ReqwestClient::new().unwrap()), None, svm::NETWORK_MAINNET.into(), mint).unwrap();
+                set_verdict_on_this_thread(Some(Ok(())));
+                let pending = buyer.deposit("S", &o, 2_000_000).unwrap();
+                chain.land(&pending);
+                buyer.deposited(pending, &crate::paychan::wire::SettlementResponse { success: true, error_reason: None, payer: None, transaction: String::new(), network: String::new(), amount: None, extra: None }).unwrap();
+                set_verdict_on_this_thread(None);
+                crate::paychan::pin::testing::use_pin_on_this_thread(None);
+                (buyer, o, chain)
+            })
+            .await
+            .unwrap();
+            if case == "pin" {
+                let (program_data, owner, data) = fake_program_data_with_authority(&who(99));
+                chain.put(&program_data, &owner.to_string(), 1_000_000, data);
+            }
+            let dir = tempfile::tempdir().unwrap();
+            openhydra_network::node::disable_mdns();
+            let node = Arc::new(ConsumerNode::new(crate::consumer::chain_pair::net(dir.path())).with_payment_channels(buyer));
+            let quoted = crate::prices::Quoted { price: crate::prices::Price { in_micros: 100_000, out_micros: 400_000 }, settlement_live: true, channel_offer: Some(o), cumulative_vouchers: true };
+            node.hold_quote_for_tests("S", "m", quoted.clone());
+            node.hold_quote_for_tests("T", "m", quoted);
+            let state = state_around(node, &key_text);
+            let sent = chain.sent().len();
+            for provider in ["S", "T"] {
+                let (status, v) = answer(open_channel(State(state.clone()), Json(json!({ "provider": provider, "amount": "1.00" }))).await).await;
+                assert_eq!((status, v["code"].as_str(), v["paused"].as_bool()), (400, Some("refused"), Some(true)), "{case} {provider}: {v}");
+                assert_eq!(v["refusal"].as_str(), Some(if case == "pin" { "program_changed:authority" } else { "list_not_watched" }), "{v}");
+                let error = v["error"].as_str().unwrap();
+                let words = if case == "pin" { "the key that may change it is different" } else { "this device doesn't fetch OpenHydra's signed network list (a private network never does)" };
+                assert!(error.starts_with("New deposits are paused: ") && error.contains(words) && error.ends_with("Channels you already have can still be paid out, closed and left."), "{case}: {error}");
+                assert!(!error.contains("://") && !error.contains(crate::paychan::pin::MAINNET_AUTHORITY), "{error}");
+            }
+            assert_eq!(chain.sent().len(), sent, "{case}: nothing signed or sent");
+            // Leaving the channel there is: asked, then finished after the grace period.
+            chain.fund(&who(1), 2_000_000);
+            let (status, v) = answer(leave_channel(State(state.clone()), Json(json!({ "provider": "S" }))).await).await;
+            assert_eq!((status, v["leaving"]["phase"].as_str()), (200, Some("waiting")), "{case}: {v}");
+            chain.advance(9_000, 3_601);
+            let (status, v) = answer(finish_leaving(State(state.clone()), Json(json!({ "provider": "S" }))).await).await;
+            assert_eq!((status, v["closed"].as_bool()), (200, Some(true)), "{case}: {v}");
+            assert_eq!(chain.tokens_of(&who(1), &mint), Some(20_000_000), "{case}: all of it back");
+        }
+    }
+
+    /// Fix round 11 (R9-2, review 9): an open names the prices its dialog showed (`shown_prices`), and
+    /// is refused before signing (`price_rose`) when the provider's price now is above them, though
+    /// this device's own quote moved up to that price before the click (a price round, or the
+    /// requote after a "price changed" refusal). A malformed `shown_prices` is a 400.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r9_2_an_open_is_refused_when_the_price_is_above_the_one_its_dialog_showed() {
+        use crate::paychan::buyer::{fake_chain::FakeChain, Buyer};
+        use crate::paychan::{rpc::Rpc, svm, wallet::Wallet, wire::tests::{key, offer, who}};
+        let chain = FakeChain::new(400_000_000, 1_800_000_000);
+        chain.set_network(svm::NETWORK_DEVNET);
+        let mint = svm::Address::parse(svm::USDC_DEVNET).unwrap();
+        chain.mint(&mint);
+        chain.tokens_to(&who(1), &mint, 10_000_000);
+        let url = chain.serve_http();
+        let buyer = tokio::task::spawn_blocking(move || Buyer::new(Wallet::from_key(key(1)), who(2), Rpc::new(url, crate::http::ReqwestClient::new().unwrap()), None, svm::NETWORK_DEVNET.into(), mint).unwrap()).await.unwrap();
+        let mut o = offer(0);
+        o.extra.pricing = Some(crate::paychan::wire::PRICING_PER_TOKEN.into());
+        let dir = tempfile::tempdir().unwrap();
+        openhydra_network::node::disable_mdns();
+        let node = Arc::new(ConsumerNode::new(crate::consumer::chain_pair::net(dir.path())).with_payment_channels(buyer));
+        // The quote this device holds now: 0.10 in, 0.40 out. The dialog showed 0.10 in, 0.30 out.
+        node.hold_quote_for_tests("S", "m", crate::prices::Quoted { price: crate::prices::Price { in_micros: 100_000, out_micros: 400_000 }, settlement_live: true, channel_offer: Some(o), cumulative_vouchers: true });
+        let key_text = format!("oh-{}", "ab".repeat(32));
+        let state = state_around(node, &key_text);
+        let sent = chain.sent().len();
+        let shown = json!({ "provider": "S", "amount": "1.00", "shown_prices": { "m": { "input_micros": 100_000, "output_micros": 300_000 } } });
+        let (status, v) = answer(open_channel(State(state.clone()), Json(shown)).await).await;
+        assert_eq!((status, v["code"].as_str(), v["reason"].as_str(), v["paused"].as_bool()), (400, Some("refused"), Some("price_rose"), Some(false)), "{v}");
+        assert_eq!(v["error"], "that provider's price for m rose to 0.10 in, 0.40 out USDC per million tokens since it was shown (0.10 in, 0.30 out); nothing was signed: look at the new price and open the channel again");
+        assert_eq!(chain.sent().len(), sent, "nothing signed or sent");
+        for bad in [json!({ "m": { "input_micros": "lots", "output_micros": 1 } }), json!({ "m": 5 }), json!(["m"])] {
+            let (status, v) = answer(open_channel(State(state.clone()), Json(json!({ "provider": "S", "amount": "1.00", "shown_prices": bad }))).await).await;
+            assert_eq!(status, 400, "{v}");
+            assert_eq!(v["error"], "shown_prices must give each model the price the dialog showed: input_micros and output_micros, micro-USDC per million tokens", "{v}");
+        }
+        assert_eq!(chain.sent().len(), sent);
+    }
+
+    /// B1 at network level: a buyer pays two answers; its provider claims the first and is then
+    /// stopped. Through the gateway's leave route the buyer leaves alone (refused first for want of
+    /// SOL), the countdown is in its state file (a restart reads it back), and the gateway's own
+    /// round finishes it after the grace period with `withdraw_payer`. Exact balances.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a test Solana node and about 17 minutes: set OPENHYDRA_SVM_TEST_RPC"]
+    async fn a_buyer_leaves_alone_through_the_gateway_when_the_provider_is_stopped() {
+        use crate::paychan::{buyer::Buyer, chain_test, program, svm, wallet::Wallet};
+        let Ok(url) = std::env::var("OPENHYDRA_SVM_TEST_RPC") else { return println!("OPENHYDRA_SVM_TEST_RPC isn't set: nothing run") };
+        // The pair runs on a thread of its own (the test chain's hooks are per thread).
+        let (buyer, file, w, pay_to, first) = tokio::task::spawn_blocking(move || {
+            let mut pair = crate::consumer::chain_pair::start(&url, ("0.10", "0.40"), Duration::from_secs(45));
+            assert!(matches!(pair.consumer.open_channel(&pair.provider_id, 100_000), Ok(crate::consumer::ChannelOpen::Open(_))));
+            let charge = crate::prices::Price { in_micros: 100_000, out_micros: 400_000 }.charge(1_234, 4).unwrap();
+            pair.answer(90, "hi", 64);
+            pair.wait_spent(charge);
+            // The provider claims the first answer, not the second.
+            pair.provider.as_ref().unwrap().look_after_channels();
+            pair.answer(91, "hi", 64);
+            pair.wait_spent(2 * charge);
+            pair.stop_provider();
+            let rpc = crate::paychan::rpc::Rpc::new(pair.url.clone(), crate::http::ReqwestClient::new().unwrap());
+            let me = pair.me();
+            let file = pair.buyer_file.clone();
+            let buyer = Buyer::new(Wallet::from_key(pair.w.buyer.clone()), me, rpc, Some(file.clone()), svm::NETWORK_MAINNET.into(), pair.w.mint).unwrap();
+            let pay_to = pair.pay_to;
+            std::mem::forget(pair.cdir); // the state file outlives the pair
+            (buyer, file, pair.w, pay_to, charge)
+        })
+        .await
+        .unwrap();
+        // The chain client is a blocking one: every call to it (and its drop) runs under
+        // `block_in_place`, outside this async context (rig run 24 Dec: "Cannot drop a runtime in a
+        // context where blocking is not allowed" at the first read here).
+        let rpc = w.rpc;
+        let me = chain_test::addr(&w.buyer);
+        let token = svm::Address::parse(svm::TOKEN_PROGRAM).unwrap();
+        let treasury = svm::associated_token_account(&svm::Address::parse(program::TREASURY_OWNER_MAINNET).unwrap(), &w.mint, &token);
+        let treasury_before = tokio::task::block_in_place(|| rpc.token_account(&treasury).unwrap().map_or(0, |t| t.2));
+        let key_text = format!("oh-{}", "ab".repeat(32));
+        let (port, _dir) = serve_test_gateway_with(Some(&key_text), RateLimitConfig::disabled(), Some(buyer)).await;
+        let auth = format!("Authorization: Bearer {key_text}");
+        let leave = r#"{"provider":"PROVIDER"}"#.replace("PROVIDER", &serde_json::from_str::<Value>(&std::fs::read_to_string(&file).unwrap()).unwrap()["channels"][0]["seller"].as_str().unwrap().to_string());
+        // No SOL yet: refused, saying how much.
+        let (status, v) = send_http(port, "POST", "/v1/openhydra/channels/leave", &[&auth], &leave).await;
+        assert_eq!((status, v["code"].as_str()), (409, Some("needs_sol")), "{v}");
+        println!("REFUSAL | leaving with no SOL | {}", v["error"]);
+        tokio::task::block_in_place(|| {
+            let id = rpc.airdrop(&me, 1_000_000).unwrap();
+            rpc.confirm(&id, Duration::from_secs(60)).unwrap();
+        });
+        let (status, v) = send_http(port, "POST", "/v1/openhydra/channels/leave", &[&auth], &leave).await;
+        assert_eq!((status, v["leaving"]["phase"].as_str()), (200, Some("waiting")), "{v}");
+        let ends = v["leaving"]["ends_at"].as_i64().unwrap();
+        // A restart reads the countdown back from the file.
+        tokio::task::block_in_place(|| {
+            crate::paychan::rpc::test_hooks::accept_genesis(svm::NETWORK_MAINNET, &rpc.genesis_hash().unwrap());
+            let again = Buyer::new(Wallet::from_key(w.buyer.clone()), svm::Address([0; 32]), crate::paychan::rpc::Rpc::new(rpc.endpoint_urls().join(","), crate::http::ReqwestClient::new().unwrap()), Some(file.clone()), svm::NETWORK_MAINNET.into(), w.mint).unwrap();
+            assert_eq!(again.views()[0].leave_ends_at, Some(ends), "the countdown survives a restart");
+            drop(again);
+        });
+        // The gateway's round finishes it after the grace period, unasked.
+        let started = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let (_, v) = send_http(port, "GET", "/v1/openhydra/channels", &[&auth], "").await;
+            if v["channels"] == serde_json::json!([]) {
+                break;
+            }
+            assert!(started.elapsed().as_secs() < 1_500, "not finished: {v}");
+        }
+        println!("B1 | left alone after {} s", started.elapsed().as_secs());
+        let mint = w.mint;
+        tokio::task::block_in_place(move || {
+            let usdc = |owner: &svm::Address| rpc.token_account(&svm::associated_token_account(owner, &mint, &token)).unwrap().map_or(0, |t| t.2);
+            assert_eq!(usdc(&me), 1_000_000 - first, "everything but the claimed answer back");
+            assert_eq!(usdc(&pay_to), first, "the seller has the first answer only");
+            assert_eq!(rpc.token_account(&treasury).unwrap().map_or(0, |t| t.2), treasury_before, "nothing to the treasury");
+            assert_eq!(rpc.balance(&me).unwrap(), 1_000_000 - 2 * crate::paychan::rpc::LAMPORTS_PER_SIGNATURE, "two transactions' fees, nothing else");
+            println!("B1 | buyer {} | payTo {} | treasury {treasury_before} unchanged | buyer SOL {}", usdc(&me), usdc(&pay_to), rpc.balance(&me).unwrap());
+            drop(rpc); // the blocking client is dropped here too
+        });
+    }
+
+    /// B6: this gateway's own refusal of a provider's price (risen since the channel opened, or over
+    /// the beta's cap) is a payment refusal like a provider's: 402 `payment_required` on every
+    /// surface, OpenAI and Anthropic, buffered and streamed.
+    #[tokio::test]
+    async fn a_refused_price_is_answered_402_on_every_surface() {
+        let metrics = || Arc::new(Metrics::new());
+        let now = std::time::Instant::now;
+        let why = "m's price rose to 0.20 in, 0.80 out USDC per million tokens since the channel opened at 0.10 in, 0.40 out: accept the new price first";
+        let refused = || {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let e = crate::adapter::AdapterError::Provider(format!("{}{why}", crate::serve::PAYMENT_REFUSAL));
+            tx.try_send(GatewayEvent::Error(e.to_string(), error_class(&e), error_details(&e))).unwrap();
+            drop(tx);
+            rx
+        };
+        let read = |r: Response| async move {
+            let status = r.status();
+            (status, serde_json::from_slice::<Value>(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap())
+        };
+        for (status, v) in [
+            read(buffered_response("id".into(), "m".into(), 0, refused(), now(), metrics()).await).await,
+            read(openai_stream("id".into(), "m".into(), 0, true, Some(STREAM_REFUSAL_WAIT), refused(), now(), metrics()).await).await,
+        ] {
+            assert_eq!((status, v["error"]["type"].as_str()), (StatusCode::PAYMENT_REQUIRED, Some("payment_required")));
+            assert!(v["error"]["message"].as_str().unwrap().contains("accept the new price"), "{v}");
+        }
+        for (status, v) in [
+            read(anthropic_buffered_response("id".into(), "m".into(), refused(), now(), metrics()).await).await,
+            read(anthropic_stream("id".into(), "m".into(), Some(STREAM_REFUSAL_WAIT), refused(), now(), metrics()).await).await,
+        ] {
+            assert_eq!((status, v["type"].as_str(), v["error"]["type"].as_str()), (StatusCode::PAYMENT_REQUIRED, Some("error"), Some("payment_required")));
+        }
     }
 
     /// Review 26 Nov: with our key in `x-api-key`, any Bearer at all gets in, and the rate limiter
@@ -5435,6 +6020,7 @@ mod tests {
             out_per_mtok_micros: 20_000_000,
             provider: "12D3KooWseller".into(),
             channel: "Hkynfmko9Ufwez3x2cvWXSb7m3Z77AgD4rJKPLPi68uY".into(),
+            input_at_bound: false,
         }
     }
 
@@ -5487,6 +6073,49 @@ mod tests {
         let mut pending = summary(3, 39);
         pending.facts.payment_pending = true;
         assert_eq!(openhydra_block(&pending, one, one)["payment"], json!({ "state": "pending", "asset": "USDC" }));
+    }
+
+    /// P4-1 (fix round 9): an answer its provider cut short at a lowered output limit says so, on
+    /// both surfaces (`output_limit`, beside the tokens it was paid for); one that ended on its own
+    /// before it, or that wasn't lowered, says nothing of it.
+    #[tokio::test]
+    async fn an_answer_cut_short_at_a_lowered_limit_says_so() {
+        let one = Duration::from_millis(1);
+        let mut s = summary(947, 39);
+        s.facts.payment = Some(paid(39, 947));
+        s.metrics.output_limit = Some(947);
+        s.metrics.stopped = true;
+        let v = completion_object("id", "m", 0, "…", &s, one, one);
+        assert_eq!((v["choices"][0]["finish_reason"].as_str(), v["openhydra"]["output_limit"].as_u64(), v["openhydra"]["payment"]["output_tokens"].as_u64()), (Some("length"), Some(947), Some(947)));
+        assert_eq!(anthropic_openhydra(&s)["output_limit"], 947);
+        // A stream: on its last chunk.
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.try_send(GatewayEvent::Delta("…".into())).unwrap();
+        tx.try_send(GatewayEvent::Done(Box::new(s.clone()))).unwrap();
+        drop(tx);
+        let resp = openai_stream("id".into(), "m".into(), 0, true, Some(STREAM_REFUSAL_WAIT), rx, std::time::Instant::now(), Arc::new(Metrics::new())).await;
+        let text = String::from_utf8(axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        let last: Value = text.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]").last().map(|d| serde_json::from_str(d).unwrap()).unwrap();
+        assert_eq!((last["choices"][0]["finish_reason"].as_str(), last["openhydra"]["output_limit"].as_u64()), (Some("length"), Some(947)), "{text}");
+        // It ended on its own, before the limit: nothing to say.
+        s.metrics.stopped = false;
+        assert!(openhydra_block(&s, one, one)["output_limit"].is_null());
+        // Cut at its own max_tokens, not lowered: nothing to say.
+        let mut own = summary(4_096, 39);
+        own.metrics.hit_token_limit = true;
+        assert!(openhydra_block(&own, one, one)["output_limit"].is_null());
+    }
+
+    /// P4-6 (devnet run, 24 Dec): a priced model in `/v1/models` says whether this gateway pays its
+    /// price as `/v1/openhydra/prices` does: "live" with payment channels on, not "not-live" always.
+    #[test]
+    fn a_priced_models_settlement_is_said_as_the_price_list_says_it() {
+        let price = crate::prices::Price { in_micros: 30_000_000, out_micros: 40_000_000 };
+        assert_eq!(model_pricing(price, "live"), json!({ "prompt": "0.00003", "completion": "0.00004", "currency": "USDC", "settlement": "live" }));
+        let dir = tempfile::tempdir().unwrap();
+        openhydra_network::node::disable_mdns();
+        let node = ConsumerNode::new(crate::consumer::chain_pair::net(dir.path()));
+        assert_eq!(settlement_word(&node), "not-live", "no payment channels: nothing is charged");
     }
 
     // ── U6: payment refusals are 402 `payment_required` ──
@@ -5582,6 +6211,40 @@ mod tests {
         anthropic_stream_worker("id".into(), "m".into(), Vec::new(), refused(), std::time::Instant::now(), Arc::new(Metrics::new()), otx).await;
         let (name, v) = orx.try_recv().unwrap();
         assert_eq!((name, v["error"]["type"].as_str()), ("error", Some("payment_required")));
+    }
+
+    /// Fix round 12 (P7-1): a streamed chat paid from a payment channel says its receipt number ahead
+    /// of its text, as an SSE comment (which OpenAI clients skip), so the app can show the charge of
+    /// an answer its person stops; the other surfaces, and a whole reply, carry nothing new. A charge
+    /// whose prompt was counted at its bound says so in the payment block.
+    #[tokio::test]
+    async fn a_paid_stream_says_its_receipt_number_ahead_of_its_text() {
+        let n = [0xab; 16];
+        let events = || {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            tx.try_send(GatewayEvent::PaidAnswer(n)).unwrap();
+            tx.try_send(GatewayEvent::Delta("Paris.".into())).unwrap();
+            tx.try_send(GatewayEvent::Done(Box::new(summary(3, 39)))).unwrap();
+            rx
+        };
+        let resp = openai_stream("id".into(), "m".into(), 0, true, Some(STREAM_REFUSAL_WAIT), events(), std::time::Instant::now(), Arc::new(Metrics::new())).await;
+        let text = String::from_utf8(axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        let said = text.lines().position(|l| l.strip_prefix(':').map(str::trim) == Some(&format!("{PAID_ANSWER_COMMENT} {}", "ab".repeat(16))));
+        let content = text.lines().position(|l| l.contains("\"content\":\"Paris.\""));
+        assert!(matches!((said, content), (Some(s), Some(c)) if s < c), "{text}");
+        // The whole reply: unchanged.
+        let v = buffered_response("id".into(), "m".into(), 0, events(), std::time::Instant::now(), Arc::new(Metrics::new())).await;
+        assert_eq!(v.status(), StatusCode::OK);
+        // The Anthropic stream: its message starts with the text, as before.
+        let (otx, mut orx) = tokio::sync::mpsc::channel(64);
+        anthropic_stream_worker("msg".into(), "m".into(), Vec::new(), events(), std::time::Instant::now(), Arc::new(Metrics::new()), otx).await;
+        assert_eq!(orx.try_recv().map(|(name, _)| name), Ok("message_start"));
+        // A charge with its prompt at its bound says so; one with the engine's count says nothing.
+        let mut s = summary(3, 39);
+        s.facts.payment = Some(crate::serve::PaidCharge { input_at_bound: true, ..paid(2_070, 3) });
+        assert_eq!(payment_value(&s)["input_at_bound"], true);
+        s.facts.payment = Some(paid(39, 3));
+        assert!(payment_value(&s).get("input_at_bound").is_none());
     }
 
     /// D5: with no wait (a free model, or a gateway without payment channels), a stream starts at

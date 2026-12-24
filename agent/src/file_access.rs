@@ -33,11 +33,23 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(0o600);
     }
+    // Windows (fix round 4, N13): the new file is opened shared with no one (`share_mode(0)`), so
+    // no other handle can be opened on it before its access list is cut down through this handle
+    // (`WRITE_DAC`); once it is closed, only this user may open it.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const WRITE_DAC: u32 = 0x0004_0000;
+        o.share_mode(0).access_mode(GENERIC_READ | GENERIC_WRITE | WRITE_DAC);
+    }
     let written = (|| {
         let mut f = o.open(&tmp)?;
-        // Windows: the access list is cut down before any byte goes in.
+        // Windows: the access list is cut down before any byte goes in, on the handle only this
+        // process holds.
         #[cfg(windows)]
-        restrict_to_user(&tmp).map_err(std::io::Error::other)?;
+        windows_acl::current_user_only_handle(&f, &tmp).map_err(std::io::Error::other)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
@@ -74,48 +86,56 @@ mod windows_acl {
     use std::path::Path;
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, GENERIC_ALL, HANDLE};
     use windows_sys::Win32::Security::Authorization::{
-        SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+        SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo, EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
         GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    pub fn current_user_only(path: &Path) -> Result<(), String> {
+    /// The access list "the current user, full access", built for `path` (named in errors). The
+    /// caller frees it with `LocalFree`.
+    unsafe fn user_only_acl(path: &Path) -> Result<*mut ACL, String> {
         let fail = |what: &str, code: u32| format!("restrict {} to this user ({what}: error {code})", path.display());
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(fail("open the process token", windows_sys::Win32::Foundation::GetLastError()));
+        }
+        let mut len = 0u32;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+        let mut buf = vec![0u8; len as usize];
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
+        CloseHandle(token);
+        if ok == 0 {
+            return Err(fail("read the current user", windows_sys::Win32::Foundation::GetLastError()));
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let ea = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: GENERIC_ALL,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: user.User.Sid as *mut u16,
+            },
+        };
+        let mut acl: *mut ACL = std::ptr::null_mut();
+        // The SID is copied into the new list, so `buf` may go after this.
+        let r = SetEntriesInAclW(1, &ea, std::ptr::null(), &mut acl);
+        if r != 0 {
+            return Err(fail("build the access list", r));
+        }
+        Ok(acl)
+    }
+
+    pub fn current_user_only(path: &Path) -> Result<(), String> {
         // SAFETY: plain Win32 calls on buffers and handles this function owns; each is checked, and
         // everything allocated is freed before returning.
         unsafe {
-            let mut token: HANDLE = std::ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                return Err(fail("open the process token", windows_sys::Win32::Foundation::GetLastError()));
-            }
-            let mut len = 0u32;
-            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
-            let mut buf = vec![0u8; len as usize];
-            let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
-            CloseHandle(token);
-            if ok == 0 {
-                return Err(fail("read the current user", windows_sys::Win32::Foundation::GetLastError()));
-            }
-            let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            let ea = EXPLICIT_ACCESS_W {
-                grfAccessPermissions: GENERIC_ALL,
-                grfAccessMode: SET_ACCESS,
-                grfInheritance: NO_INHERITANCE,
-                Trustee: TRUSTEE_W {
-                    pMultipleTrustee: std::ptr::null_mut(),
-                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-                    TrusteeForm: TRUSTEE_IS_SID,
-                    TrusteeType: TRUSTEE_IS_USER,
-                    ptstrName: user.User.Sid as *mut u16,
-                },
-            };
-            let mut acl: *mut ACL = std::ptr::null_mut();
-            let r = SetEntriesInAclW(1, &ea, std::ptr::null(), &mut acl);
-            if r != 0 {
-                return Err(fail("build the access list", r));
-            }
+            let acl = user_only_acl(path)?;
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
             let r = SetNamedSecurityInfoW(
                 wide.as_ptr(),
@@ -128,7 +148,31 @@ mod windows_acl {
             );
             LocalFree(acl.cast());
             if r != 0 {
-                return Err(fail("set the access list", r));
+                return Err(format!("restrict {} to this user (set the access list: error {r})", path.display()));
+            }
+            Ok(())
+        }
+    }
+
+    /// [`current_user_only`] through an open handle on the file (opened with `WRITE_DAC`), so a file
+    /// opened shared with no one is cut down before anyone else can open it (fix round 4, N13).
+    pub fn current_user_only_handle(file: &std::fs::File, path: &Path) -> Result<(), String> {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: as in `current_user_only`; the handle is the open file's, valid for the call.
+        unsafe {
+            let acl = user_only_acl(path)?;
+            let r = SetSecurityInfo(
+                file.as_raw_handle() as HANDLE,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                acl,
+                std::ptr::null(),
+            );
+            LocalFree(acl.cast());
+            if r != 0 {
+                return Err(format!("restrict {} to this user (set the access list: error {r})", path.display()));
             }
             Ok(())
         }
@@ -166,6 +210,19 @@ mod tests {
         for f in [cards.clone(), crate::cards::prefs_path(&cards), found, policy, plain] {
             assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600, "{}", f.display());
         }
+    }
+
+    /// N13 (fix round 4): on Windows a private file is made through a handle shared with no one and
+    /// cut down to this user on that handle before its first byte; written again, it is replaced
+    /// whole, and its owner can read it.
+    #[test]
+    fn a_private_file_is_written_and_written_again() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("channel-rpc.txt");
+        write_private(&f, b"https://one.example").unwrap();
+        write_private(&f, b"https://two.example").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "https://two.example");
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1, "no temporary file left");
     }
 
     /// Fix plan I (D10): the file ends up readable by this user only (Unix: no group or other bits;

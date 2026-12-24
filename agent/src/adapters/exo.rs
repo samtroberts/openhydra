@@ -220,6 +220,12 @@ impl<H: HttpClient> EngineAdapter for ExoAdapter<H> {
         }
         unreachable!("loop returns on the last attempt")
     }
+
+    /// Fix round 12 (P7-1): a stopped answer's prompt, counted over the same OpenAI route
+    /// ([`super::openai::count_prompt_chat_completions`]).
+    fn count_prompt(&self, request: &InferenceRequest) -> Option<u64> {
+        super::openai::count_prompt_chat_completions(&self.http, &format!("{}/v1/chat/completions", self.base_url), request)
+    }
 }
 
 /// #6: does this error look like Exo's cold-start "model not placed/ready yet" (a transient we

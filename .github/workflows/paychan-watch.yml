@@ -1,0 +1,52 @@
+name: Payment-channels watch
+
+# N7 (payment-channels Mainnet Beta, Phase 3): every hour, read the payment-channels program on Solana
+# mainnet by public RPC and compare it with the pin in agent/src/paychan/pin.rs (programData's header:
+# state, last-deploy slot, upgrade authority; and the code hash by solana-verify's rule). Any change fails
+# the run, so GitHub notifies. The same run reads the signed bootstrap list from
+# https://dl.openhydra.co/bootstraps/index.json: nothing published is said plainly (not a failure); no
+# expiry or an expired list fails; 2 days or less left fails at the 09:00 UTC run (a daily reminder to
+# re-sign; the beta's lists are signed with `--valid-days 7`) and warns at the others; the stop switch
+# is reported.
+#
+# Read-only: public endpoints only, no secrets, no write token. The offline test of the script is
+# ops/paychan-watch/test_watch.py.
+#
+# GitHub notifies the person who last changed the `cron` line below when a scheduled run fails, and
+# turns scheduled workflows off in a public repository after 60 days with no activity: a push re-enables
+# it.
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paychan-watch
+  cancel-in-progress: true
+
+jobs:
+  watch:
+    name: Program pin and bootstrap-list expiry
+    # The public repository only: the CI mirror would alert twice.
+    if: github.repository == 'samtroberts/openhydra'
+    # Pinned: Python 3 and OpenSSL 3 (for the list's signature) are on this image.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            ops/paychan-watch
+            agent/src/paychan
+            agent/src/tokenizer_index.rs
+            network/src/bootstrap_list.rs
+          sparse-checkout-cone-mode: false
+      - name: Offline test of the watch
+        run: python3 -I ops/paychan-watch/test_watch.py > /dev/null
+      - name: Watch
+        run: python3 -I ops/paychan-watch/watch.py --source .

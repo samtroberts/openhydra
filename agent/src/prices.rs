@@ -111,6 +111,46 @@ impl Price {
     pub fn is_zero(&self) -> bool {
         self.in_micros == 0 && self.out_micros == 0
     }
+
+    /// The input tokens a priced channel answer is charged for (fix round 3), computed the same way
+    /// by its provider and its buyer: the engine's count (`count`), but never more than the request's
+    /// input bound (`bound`, [`crate::consumer::input_token_ceiling`], which both sides compute from
+    /// the same request); with no count, the bound itself. A count over the bound is cut to it, not
+    /// refused, so the two sides never disagree over it. With no price on input, the count as far
+    /// as the bound (it changes nothing).
+    ///
+    /// The bound with no count is what an honest buyer pays when its engine's count never comes (fix
+    /// round 10, P5-1): an answer stopped before the engine's final chunk (its consumer gone, its
+    /// credit window out, an engine that ran far past the limit it was asked for, a stream closed
+    /// before its `Done`), or an engine that counts no prompt tokens. An answer stopped at its own
+    /// output limit is not among them: its provider reads on to that chunk
+    /// ([`crate::adapter::StopSignal::set_at_limit`]). The bound is the one figure both sides can
+    /// reach from the request alone, with no count in the frames.
+    pub fn charged_input(&self, count: Option<u64>, bound: u64) -> u64 {
+        match count {
+            Some(c) => c.min(bound),
+            None if self.in_micros == 0 => 0,
+            None => bound,
+        }
+    }
+
+    /// What a priced channel answer of `output` tokens is charged, its input taken as
+    /// [`Self::charged_input`] takes it. The one function both sides bill with.
+    pub fn answer_charge(&self, input: Option<u64>, bound: u64, output: u64) -> Option<u64> {
+        self.charge(self.charged_input(input, bound), output)
+    }
+
+    /// How far below its provider's bill a buyer may pay for one answer and have the difference
+    /// forgiven (fix round 3): what [`crate::serve::BILLABLE_TOKEN_SLACK`] output tokens cost at this
+    /// price, plus 2 micro-USDC. Honest pairs differ by about this much at most: each side rounds its
+    /// charge up once (1 micro-USDC), and an engine's count can sit a few tokens off the text both
+    /// sides measure (an end-of-turn marker, a `num_predict` edge), which the slack covers. A larger
+    /// shortfall is a real disagreement (a recount that finds the bill more than 10% over the text,
+    /// or a buyer that pays less): it stays owed, within the channel's allowance. Kept this small
+    /// because a buyer could short every answer by it, without limit.
+    pub fn forgiven(&self) -> u64 {
+        openhydra_protocol::receipts::charge_for(0, self.out_micros, 0, crate::serve::BILLABLE_TOKEN_SLACK).unwrap_or(0).saturating_add(2)
+    }
 }
 
 /// "0.10" → 100,000 micro-USDC. Plain decimals only: digits, at most one point, at most six places
@@ -296,42 +336,6 @@ fn urlencode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-/// The seller's check of a priced receipt (v6) before it co-signs: the price in it must be the one
-/// it asks for that model now (`ours`, from its price book), and its token counts must be exactly
-/// the seller's own for the serve (`served`: output, and input when the engine counted it). Input
-/// tokens with a price on them can't be charged unless the engine counted them. A receipt without
-/// a price passes; with no serve on record (`served` None) only the price is checked (the serve
-/// check refuses it then). Its charge already follows from its price and tokens
-/// ([`openhydra_protocol::receipts::ReceiptPayload::check_pricing`]).
-pub fn check_priced_receipt(ours: Option<Price>, receipt: &openhydra_protocol::receipts::ReceiptPayload, served: Option<(u64, Option<u64>)>) -> Result<(), String> {
-    let Some(p) = &receipt.priced else { return Ok(()) };
-    let ours = ours.ok_or_else(|| format!("the receipt is priced, but {} has no price here", receipt.model_id))?;
-    if (p.in_per_mtok, p.out_per_mtok) != (ours.in_micros, ours.out_micros) {
-        return Err(format!(
-            "the receipt's price ({} in, {} out per million tokens) isn't this seller's price for {} ({} in, {} out)",
-            format_usdc(p.in_per_mtok),
-            format_usdc(p.out_per_mtok),
-            receipt.model_id,
-            format_usdc(ours.in_micros),
-            format_usdc(ours.out_micros)
-        ));
-    }
-    let Some((output, input)) = served else { return Ok(()) };
-    let counted_output = receipt.completion_tokens.unwrap_or(0);
-    if counted_output != output {
-        return Err(format!("the receipt counts {counted_output} output tokens; {output} were served"));
-    }
-    if p.in_per_mtok > 0 {
-        let counted_input = receipt.tokens.saturating_sub(counted_output);
-        match input {
-            None => return Err("the engine didn't count that answer's input tokens, so they can't be charged".into()),
-            Some(input) if input != counted_input => return Err(format!("the receipt counts {counted_input} input tokens; the engine counted {input}")),
-            Some(_) => {}
-        }
-    }
-    Ok(())
-}
-
 /// What a buyer's node keeps of a quote, once checked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Quoted {
@@ -342,7 +346,17 @@ pub struct Quoted {
     /// what a buyer opens a channel with it under. Checked to be one this build takes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_offer: Option<crate::paychan::wire::Requirements>,
+    /// N2 (fix round 4): the seller says it takes cumulative vouchers ([`VOUCHERS_CUMULATIVE`]): any
+    /// voucher above the one it holds, so each pays every answer its buyer accepted. A seller that
+    /// doesn't (v0.4.0) takes exactly "what it counted + this charge".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cumulative_vouchers: bool,
 }
+
+/// The value of the quote's `vouchers` field (in [`PRICING_EXTENSION`]'s `info`, outside the offer's
+/// requirements, which a v0.4.0 seller compares exactly) by which a seller says it takes cumulative
+/// vouchers (fix round 4, N2).
+pub const VOUCHERS_CUMULATIVE: &str = "cumulative";
 
 /// Add a seller's payment-channel offer to its quote (from [`payment_required`]): a
 /// `batch-settlement` entry in `accepts`, and the price marked as settled (`"live"`).
@@ -352,6 +366,7 @@ pub fn offer_channels(quote: &mut Value, requirements: &crate::paychan::wire::Re
     }
     if let Some(info) = quote.pointer_mut(&format!("/extensions/{PRICING_EXTENSION}/info")) {
         info["settlement"] = "live".into();
+        info["vouchers"] = VOUCHERS_CUMULATIVE.into();
     }
     quote["error"] = "This model has a price: answers are paid after each one from a payment channel (x402 batch-settlement on Solana).".into();
 }
@@ -379,7 +394,7 @@ pub fn read_quote(quote: &Value, model: &str) -> Option<Quoted> {
             Some(offer)
         })
     });
-    Some(Quoted { price, settlement_live: info.get("settlement").and_then(Value::as_str) == Some("live"), channel_offer })
+    Some(Quoted { price, settlement_live: info.get("settlement").and_then(Value::as_str) == Some("live"), channel_offer, cumulative_vouchers: info.get("vouchers").and_then(Value::as_str) == Some(VOUCHERS_CUMULATIVE) })
 }
 
 #[cfg(test)]
@@ -492,19 +507,19 @@ mod tests {
         assert!(ext["info"].is_object() && ext["schema"].is_object(), "an extension has info and schema");
         assert_eq!(ext["info"]["settlement"], "not-live", "this build settles nothing, and says so");
         assert_eq!(ext["info"]["amountFor"], serde_json::json!({ "inputTokens": 1_000_000, "outputTokens": 1_000_000 }));
-        assert_eq!(read_quote(&q, "qwen2.5:7b"), Some(Quoted { price, settlement_live: false, channel_offer: None }));
+        assert_eq!(read_quote(&q, "qwen2.5:7b"), Some(Quoted { price, settlement_live: false, channel_offer: None, cumulative_vouchers: false }));
         assert_eq!(payment_required("p", "m", price, Some((2_000, 1_000)))["extensions"][PRICING_EXTENSION]["info"]["amountFor"]["inputTokens"], 2_000);
         let q = payment_required("p", "m", price, None);
-        assert_eq!(read_quote(&q, "m"), Some(Quoted { price, settlement_live: false, channel_offer: None }));
+        assert_eq!(read_quote(&q, "m"), Some(Quoted { price, settlement_live: false, channel_offer: None, cumulative_vouchers: false }));
         // An older seller's quote, with an x402 `upto` entry on Base naming its address (as this
         // module wrote one until 19 Dec 2026), still reads: the price is kept, the entry ignored.
         let mut older = q.clone();
         older["accepts"] = serde_json::json!([{ "scheme": "upto", "network": "eip155:8453", "amount": "500000", "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "payTo": "0x209693Bc6afc0C5328bA36FaF03C514EF312287C", "maxTimeoutSeconds": 3600, "extra": { "name": "USD Coin", "version": "2" } }]);
-        assert_eq!(read_quote(&older, "m"), Some(Quoted { price, settlement_live: false, channel_offer: None }));
+        assert_eq!(read_quote(&older, "m"), Some(Quoted { price, settlement_live: false, channel_offer: None, cumulative_vouchers: false }));
         // ... and beside a channel offer, the channel offer is what is kept.
         let offer = crate::paychan::wire::tests::offer(0);
         offer_channels(&mut older, &offer);
-        assert_eq!(read_quote(&older, "m"), Some(Quoted { price, settlement_live: true, channel_offer: Some(offer) }));
+        assert_eq!(read_quote(&older, "m"), Some(Quoted { price, settlement_live: true, channel_offer: Some(offer), cumulative_vouchers: true }));
         // What a buyer refuses to read: another version, another model, a silly price, free.
         let mut bad = q.clone();
         bad["x402Version"] = 1.into();
@@ -543,30 +558,21 @@ mod tests {
         assert_eq!(Price::default().charge(1, 1), None, "a free model has no priced receipt");
     }
 
+    /// Fix round 3: the one charge both sides bill a priced channel answer with: its input as the
+    /// engine counted it, cut to the request's bound, or the bound without a count (a price on
+    /// input); and what a buyer may pay below the bill and have forgiven.
     #[test]
-    fn a_seller_co_signs_only_at_its_own_price_and_its_own_count() {
-        let ours = Price { in_micros: 100_000, out_micros: 400_000 };
-        let priced = receipt("qwen3:8b", 1_801, 567, Some(ours));
-        assert_eq!(check_priced_receipt(Some(ours), &priced, Some((567, Some(1_234)))), Ok(()));
-        assert_eq!(check_priced_receipt(Some(ours), &priced, None), Ok(()), "no serve on record: the price is still checked");
-        // A price that isn't ours, either way, or none at all.
-        let lower = Price { in_micros: 100_000, out_micros: 300_000 };
-        let err = check_priced_receipt(Some(ours), &receipt("qwen3:8b", 1_801, 567, Some(lower)), Some((567, Some(1_234)))).unwrap_err();
-        assert!(err.contains("0.30 out") && err.contains("0.40 out") && err.contains("qwen3:8b"), "{err}");
-        let higher = Price { in_micros: 200_000, out_micros: 400_000 };
-        assert!(check_priced_receipt(Some(ours), &receipt("qwen3:8b", 1_801, 567, Some(higher)), None).is_err());
-        assert!(check_priced_receipt(None, &priced, None).unwrap_err().contains("has no price here"));
-        // Output counted other than served, either way.
-        assert!(check_priced_receipt(Some(ours), &priced, Some((568, Some(1_234)))).unwrap_err().contains("567 output tokens; 568 were served"));
-        assert!(check_priced_receipt(Some(ours), &priced, Some((566, Some(1_234)))).is_err());
-        // Input counted other than the engine counted, or not counted by the engine at all.
-        assert!(check_priced_receipt(Some(ours), &priced, Some((567, Some(1_300)))).unwrap_err().contains("1234 input tokens; the engine counted 1300"));
-        assert!(check_priced_receipt(Some(ours), &priced, Some((567, None))).unwrap_err().contains("didn't count"));
-        // Input that costs nothing needn't be counted.
-        let output_only = Price { in_micros: 0, out_micros: 400_000 };
-        assert_eq!(check_priced_receipt(Some(output_only), &receipt("m", 1_801, 567, Some(output_only)), Some((567, None))), Ok(()));
-        // A receipt without a price isn't this check's business.
-        assert_eq!(check_priced_receipt(None, &receipt("m", 10, 5, None), Some((99, None))), Ok(()));
+    fn both_sides_charge_an_answer_alike_and_forgive_only_a_few_tokens() {
+        let price = Price { in_micros: 1_000_000, out_micros: 2_000_000 };
+        assert_eq!(price.answer_charge(Some(2), 2_070, 50), Some(102));
+        assert_eq!(price.answer_charge(Some(1_000_000), 2_070, 50), Some(2_170), "a count over the bound is cut to it");
+        assert_eq!(price.answer_charge(None, 2_070, 50), Some(2_170), "no count: the bound");
+        let output_only = Price { in_micros: 0, out_micros: 2_000_000 };
+        assert_eq!(output_only.charged_input(None, 2_070), 0);
+        assert_eq!(output_only.answer_charge(None, 2_070, 50), Some(100));
+        // 16 output tokens at 2.00 a million (32) and 2 for rounding.
+        assert_eq!(price.forgiven(), 34);
+        assert_eq!(Price { in_micros: 100_000, out_micros: 400_000 }.forgiven(), 9);
     }
 
     #[test]
@@ -579,6 +585,14 @@ mod tests {
         let read = read_quote(&q, "m").unwrap();
         assert!(read.settlement_live);
         assert_eq!(read.channel_offer, Some(offer.clone()));
+        // N2 (fix round 4): it says it takes cumulative vouchers, outside the offer itself (which a
+        // v0.4.0 buyer sends back to be compared exactly); a v0.4.0 seller's quote doesn't.
+        assert!(read.cumulative_vouchers);
+        assert_eq!(q["extensions"][PRICING_EXTENSION]["info"]["vouchers"], VOUCHERS_CUMULATIVE);
+        let mut old = q.clone();
+        old["extensions"][PRICING_EXTENSION]["info"].as_object_mut().unwrap().remove("vouchers");
+        assert!(!read_quote(&old, "m").unwrap().cumulative_vouchers);
+        assert_eq!(read_quote(&old, "m").unwrap().channel_offer, Some(offer.clone()), "an older seller's offer is still read");
         // An offer this build doesn't take (the seller signing vouchers, another scheme) isn't kept.
         let mut server = offer.clone();
         server.extra.voucher_signer = Some("server".into());

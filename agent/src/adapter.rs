@@ -167,6 +167,13 @@ pub trait HttpClient {
     }
     /// `POST {url}` with a JSON `body` → response body as a string.
     fn post_json(&self, url: &str, body: &str) -> Result<String, AdapterError>;
+    /// [`Self::post_json`], given up after `total` (fix round 12: the prompt count of a stopped
+    /// answer, [`PROMPT_RECOUNT_TIMEOUT`]). The default ignores the bound (test transports answer at
+    /// once); the live transport applies it.
+    fn post_json_within(&self, url: &str, body: &str, total: std::time::Duration) -> Result<String, AdapterError> {
+        let _ = total;
+        self.post_json(url, body)
+    }
     /// `POST {url}` with a JSON `body`, streaming the response as a **lazy** iterator of
     /// raw chunk lines (e.g. Ollama's newline-delimited JSON). The iterator owns its
     /// reader so it can be pulled as tokens arrive — the point of streaming, not a
@@ -326,16 +333,109 @@ fn tool_call_type_function() -> String {
 }
 
 /// A flag a serve's caller sets to stop it early (see [`InferenceRequest::stop`]). Clones share it.
+///
+/// Two kinds of stop (fix round 10, P5-1):
+/// * [`Self::set`]: stop now. The adapter drops the engine's stream before its next line.
+/// * [`Self::set_at_limit`]: the answer has reached its output limit, the `max_tokens` the engine
+///   was asked for. The engine stops there by itself, and its final chunk carries its counts (the
+///   prompt's tokens, which a priced answer is billed by). So an adapter reads on to the end of the
+///   stream, sending nothing more of the answer, for at most [`LIMIT_GRACE`] and
+///   [`LIMIT_OVERRUN_PIECES`] pieces past the limit ([`PastLimit`]); an engine that runs on past
+///   either is dropped as for [`Self::set`]. Before this, the stream was dropped one line before
+///   that chunk, and the prompt was billed at its bound.
+///
+/// An adapter that only asks [`Self::is_set`] treats both as "stop now", as before.
 #[derive(Debug, Clone, Default)]
-pub struct StopSignal(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub struct StopSignal(std::sync::Arc<StopState>);
+
+#[derive(Debug, Default)]
+struct StopState {
+    now: std::sync::atomic::AtomicBool,
+    /// When the answer reached its output limit.
+    limit: std::sync::OnceLock<std::time::Instant>,
+}
+
+/// How long an adapter reads on past an answer's output limit for the engine's final chunk (its
+/// counts) before it drops the stream ([`StopSignal::set_at_limit`]). An engine asked for the limit
+/// sends that chunk at once (one line, or a few for the OpenAI route: the finish, the `usage`,
+/// `[DONE]`); this only bounds one that doesn't. Checked between lines: an engine that sends no line
+/// at all is waited for as a stop now is (until the transport's read gives up).
+pub const LIMIT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The pieces of text an engine may send past an answer's output limit before its stream is dropped
+/// ([`PastLimit`]). None of them is sent on or billed. A few are normal: the provider counts the
+/// `<think>` markers it wraps reasoning in as pieces, and some engines split a token across two.
+pub const LIMIT_OVERRUN_PIECES: u32 = 16;
 
 impl StopSignal {
+    /// Stop now: the adapter drops the engine's stream.
     pub fn set(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.0.now.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The answer has reached its output limit: read on to the engine's own end (see the type).
+    pub fn set_at_limit(&self) {
+        self.0.limit.get_or_init(std::time::Instant::now);
+    }
+
+    /// Stopped either way: now, or at the limit. The answer gets no more text.
     pub fn is_set(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+        self.stopped_now() || self.at_limit()
+    }
+
+    /// Stopped now ([`Self::set`]), not only at the limit.
+    pub fn stopped_now(&self) -> bool {
+        self.0.now.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The answer has reached its output limit ([`Self::set_at_limit`]).
+    pub fn at_limit(&self) -> bool {
+        self.0.limit.get().is_some()
+    }
+
+    /// Whether an adapter should drop the engine's stream before reading its next line: stopped now,
+    /// or [`LIMIT_GRACE`] past the limit.
+    pub fn must_stop(&self) -> bool {
+        self.stopped_now() || self.0.limit.get().is_some_and(|t| t.elapsed() >= LIMIT_GRACE)
+    }
+}
+
+/// An adapter's reading of its engine's stream past the answer's output limit (fix round 10, P5-1;
+/// see [`StopSignal::set_at_limit`]): it reads on for the engine's final chunk, and sends none of the
+/// answer's text past the limit.
+#[derive(Debug, Default)]
+pub struct PastLimit {
+    /// Pieces of text the engine sent past the limit (not sent on).
+    pieces: u32,
+    warned: bool,
+}
+
+impl PastLimit {
+    /// Before the next line: whether to drop the stream now. Stopped now, [`LIMIT_GRACE`] past the
+    /// limit, or more than [`LIMIT_OVERRUN_PIECES`] pieces past it (an engine that ignores the limit
+    /// it was asked for: the answer is billed for the limit at most, its prompt at its bound).
+    pub fn stop_reading(&mut self, stop: &StopSignal) -> bool {
+        if stop.must_stop() {
+            return true;
+        }
+        if self.pieces > LIMIT_OVERRUN_PIECES {
+            if !self.warned {
+                self.warned = true;
+                tracing::warn!(pieces = self.pieces, "the engine ran on past the output limit it was asked for: its stream is dropped");
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Whether a piece of the answer may be sent: not once the answer is at its limit. A piece that
+    /// may not is counted as the engine's overrun, and dropped.
+    pub fn may_send(&mut self, stop: &StopSignal) -> bool {
+        if stop.at_limit() {
+            self.pieces = self.pieces.saturating_add(1);
+            return false;
+        }
+        true
     }
 }
 
@@ -372,8 +472,30 @@ pub struct InferenceRequest {
     /// (Ollama `options.seed`, OpenAI-family `seed`); adapters with no seed control ignore it.
     pub seed: Option<u64>,
     /// Set by the caller to stop the serve early: the adapter stops reading the engine's stream
-    /// (dropping it, so the engine stops generating) and returns what was sent so far.
+    /// (dropping it, so the engine stops generating) and returns what was sent so far. At the
+    /// answer's output limit ([`StopSignal::set_at_limit`]) it reads on to the engine's final chunk
+    /// for its counts, sending nothing more ([`PastLimit`]).
     pub stop: StopSignal,
+}
+
+/// The most a provider waits for its engine to count the prompt of a priced answer that was stopped
+/// before its final chunk ([`EngineAdapter::count_prompt`], fix round 12, P7-1). The engine has just
+/// read that prompt, so it is in its prompt cache and counted in about a tenth of a second (Ollama
+/// 0.40.25 on a 2-vCPU box: 97–104 ms for a cached prompt against 1.3–1.4 s uncached, devnet run 24
+/// Dec, part 6). An engine busy with other requests may take longer: past this, no count, and the
+/// prompt is billed at its bound as before.
+pub const PROMPT_RECOUNT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+impl InferenceRequest {
+    /// The same request for one token, with a stop signal of its own: what an adapter asks its engine
+    /// to count a stopped answer's prompt with ([`EngineAdapter::count_prompt`]). The same model,
+    /// messages, tools and thinking switch, so the engine builds the same prompt from its template.
+    /// One token, never 0: Ollama 0.40.25 leaves a 0 `num_predict` out of its llama-server request
+    /// (`n_predict,omitempty`), whose default is -1, no limit; vLLM refuses it ("max_tokens must be at
+    /// least 1").
+    pub fn one_token(&self) -> InferenceRequest {
+        InferenceRequest { max_tokens: Some(1), stop: StopSignal::default(), ..self.clone() }
+    }
 }
 
 /// Raw counters/timings the engine itself reports for one request — Ollama's
@@ -605,6 +727,21 @@ pub trait EngineAdapter {
         false
     }
 
+    /// Fix round 12 (P7-1, devnet run 24 Dec, part 7): the prompt's tokens as the engine counts them,
+    /// for a priced answer stopped before its final chunk (its buyer pressed Stop), which is what
+    /// carries the count on every engine here. Given the answer's own request once it has stopped,
+    /// the adapter asks its engine for the same request for one token
+    /// ([`InferenceRequest::one_token`]), not streamed, within [`PROMPT_RECOUNT_TIMEOUT`]. `None`: no count (the engine refused, timed out, or reports none),
+    /// and the prompt is billed at its bound, as before. The default has no way to count.
+    ///
+    /// The count is the whole prompt, the part from the engine's prompt cache included (Ollama since
+    /// v0.2.0, fix round 11; llama.cpp's server, vLLM and SGLang report `usage.prompt_tokens` the same
+    /// way), so a cached recount reads the same as the answer's own count would have.
+    fn count_prompt(&self, request: &InferenceRequest) -> Option<u64> {
+        let _ = request;
+        None
+    }
+
     /// What the engine says about memory, for the desktop's Engines screen only (18 Dec 2026): at most
     /// one cheap, bounded request (none where detection already read it). `None`: not reported (an
     /// engine that says nothing, a failed request, an older engine, an unreadable answer). Never asked
@@ -632,6 +769,75 @@ pub trait EmbeddingAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fix round 12 (P7-1): the request a stopped answer's prompt is counted with is the answer's
+    /// own, for one token, with a stop signal of its own (the answer's is set); an adapter with no
+    /// way to count says None.
+    #[test]
+    fn a_stopped_answers_prompt_is_counted_with_its_own_request_for_one_token() {
+        let r = InferenceRequest {
+            model_ref: "m".into(),
+            messages: vec![ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }],
+            max_tokens: Some(947),
+            temperature: Some(0.7),
+            tools: vec![serde_json::json!({ "type": "function" })],
+            think: Some(false),
+            seed: Some(7),
+            stop: Default::default(),
+        };
+        r.stop.set();
+        let one = r.one_token();
+        assert_eq!((one.max_tokens, one.stop.is_set()), (Some(1), false));
+        assert_eq!(InferenceRequest { max_tokens: Some(947), ..one.clone() }, r, "otherwise the same request");
+        assert!(r.stop.is_set(), "the answer's own stop is left as it was");
+        struct Silent;
+        impl EngineAdapter for Silent {
+            fn engine_name(&self) -> &'static str {
+                "silent"
+            }
+            fn detect_models(&self) -> Result<Vec<DetectedModel>, AdapterError> {
+                Ok(vec![])
+            }
+            fn serve_stream(&self, _: &InferenceRequest, _: &mut dyn FnMut(&str)) -> Result<ServeOutcome, AdapterError> {
+                Ok(ServeOutcome::default())
+            }
+        }
+        assert_eq!(Silent.count_prompt(&r), None);
+        assert!(PROMPT_RECOUNT_TIMEOUT <= std::time::Duration::from_secs(4));
+    }
+
+    /// Fix round 10 (P5-1): past an answer's output limit an adapter reads on for the engine's final
+    /// chunk, sending nothing, for LIMIT_OVERRUN_PIECES pieces and LIMIT_GRACE at most; stopped now,
+    /// it stops reading at once. Clones share the signal.
+    #[test]
+    fn past_the_limit_an_adapter_reads_on_for_the_margin_and_the_grace_only() {
+        let stop = StopSignal::default();
+        let theirs = stop.clone();
+        let mut past = PastLimit::default();
+        assert!(!past.stop_reading(&theirs) && past.may_send(&theirs) && !theirs.is_set());
+        stop.set_at_limit();
+        assert!(theirs.is_set() && theirs.at_limit() && !theirs.stopped_now() && !theirs.must_stop());
+        assert!(!past.stop_reading(&theirs), "reads on for the final chunk");
+        for _ in 0..LIMIT_OVERRUN_PIECES {
+            assert!(!past.may_send(&theirs), "nothing past the limit is sent");
+        }
+        assert!(!past.stop_reading(&theirs), "up to the margin");
+        assert!(!past.may_send(&theirs));
+        assert!(past.stop_reading(&theirs), "past it: dropped");
+
+        let stop = StopSignal::default();
+        stop.set_at_limit();
+        let mut past = PastLimit::default();
+        assert!(!past.stop_reading(&stop));
+        std::thread::sleep(LIMIT_GRACE + std::time::Duration::from_millis(50));
+        assert!(stop.must_stop() && past.stop_reading(&stop), "the final chunk is overdue: dropped");
+
+        let stop = StopSignal::default();
+        stop.set();
+        assert!(stop.is_set() && stop.stopped_now() && !stop.at_limit() && PastLimit::default().stop_reading(&stop));
+        stop.set_at_limit();
+        assert!(stop.must_stop(), "a stop now stays one");
+    }
 
     /// 18 Dec 2026 (E1 on Linux and Windows): an engine that was stopped answers nothing at its
     /// address. Through the real transport, each kind of engine's serve then fails as "gone", which

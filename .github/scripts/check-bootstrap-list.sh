@@ -2,6 +2,11 @@
 # Check a signed bootstrap list before it is published (Phase 3): its signature against the key the source
 # pins (with OpenSSL 3, as nodes check it: Ed25519 over the bootstrap-list domain prefix + the list
 # bytes), and its sequence against the one published now (nodes only move forward).
+# Since 23 Dec it also checks the payment-channel deposit fields nodes read from the same signed bytes:
+# an expiry (expires_ms) after issued_ms, at most MAX_VALIDITY_MS (30 days, read from LIST_SOURCE) after
+# it and not yet passed; issued_ms not in the future; the stop flags (stop_mainnet_deposits,
+# stop_devnet_deposits), when present, true or false. It prints whether new deposits are allowed or
+# stopped and when the signature lapses, so the run's log says what was published.
 #
 # usage: check-bootstrap-list.sh LIST_JSON LIST_SOURCE PINNING_SOURCE PUBLISHED
 #   PUBLISHED: a file holding the list published now, read straight from the bucket (the workflow does
@@ -17,7 +22,7 @@ set -euo pipefail
 LIST=$1; LIST_SRC=$2; PIN_SRC=$3; PUBLISHED=$4
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 python3 -I - "$LIST" "$LIST_SRC" "$PIN_SRC" "$W" <<'PY'
-import base64, json, sys
+import base64, json, re, sys, time
 list_path, list_src, pin_src, w = sys.argv[1:5]
 env = json.load(open(list_path))
 assert set(env) == {"list", "signature", "key"}, sorted(env)
@@ -31,6 +36,31 @@ assert lst["bootstraps"], "names no bootstrap"
 for b in lst["bootstraps"]:
     assert b["peer_id"].startswith("12D3KooW") and b["region"] and b["addrs"], b
     assert all(a.endswith("/p2p/" + b["peer_id"]) for a in b["addrs"]), b
+# The deposit fields (payment-channels Mainnet Beta, Phase 3).
+m = re.search(r"pub const MAX_VALIDITY_MS: u64 = ([0-9_ *]+);", open(list_src).read())
+assert m, "LIST_SOURCE has no MAX_VALIDITY_MS"
+max_validity = 1
+for f in m.group(1).replace("_", "").split("*"):
+    max_validity *= int(f)
+now_ms = int(time.time() * 1000)
+issued, expires = lst.get("issued_ms"), lst.get("expires_ms")
+assert isinstance(issued, int) and not isinstance(issued, bool), "issued_ms isn't a number"
+assert isinstance(expires, int) and not isinstance(expires, bool), "the list carries no expiry (expires_ms): sign it with `registry bootstraps sign` from a release that has the deposit gate"
+assert expires > issued, "expires_ms isn't after issued_ms"
+assert expires - issued <= max_validity, f"expires_ms is more than {max_validity // 86_400_000} days after issued_ms"
+assert issued <= now_ms + 3_600_000, "issued_ms is in the future (the signing machine's clock?)"
+assert expires > now_ms, "the list has already expired: sign it again"
+flags = {}
+for k in ("stop_mainnet_deposits", "stop_devnet_deposits"):
+    v = lst.get(k, False)
+    assert isinstance(v, bool), f"{k} isn't true or false"
+    flags[k] = v
+days_left = (expires - now_ms) / 86_400_000
+word = lambda stop: "STOPPED" if stop else "allowed"
+print(f"new mainnet deposits {word(flags['stop_mainnet_deposits'])}, new devnet deposits {word(flags['stop_devnet_deposits'])}; "
+      f"the signature counts for deposits for {days_left:.1f} more days (until {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(expires / 1000))})")
+if days_left < 7:
+    print(f"warning: the list lapses in under 7 days: re-sign it soon", file=sys.stderr)
 open(f"{w}/msg", "wb").write(domain + body)
 open(f"{w}/sig", "wb").write(bytes.fromhex(env["signature"]))
 # Ed25519 SubjectPublicKeyInfo (DER): fixed header + the 32-byte key.

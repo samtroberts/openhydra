@@ -75,7 +75,7 @@ test("Wallet › Payment channels: set up, open, top up and close a channel", as
   assert.match(dlg, /at least 1\.00 USDC/);
   S.chOpenForm.amount = "0.50";
   await UI.acts.chOpen();
-  assert.match(S.chOpenForm.err, /at least 1000000/);
+  assert.equal(S.chOpenForm.err, "This provider opens channels with at least 1.00 USDC.", "the provider's minimum, in USDC");
   S.chOpenForm.amount = "5";
   await UI.acts.chOpen();
   assert.equal(S.chOpenForm.err, "", "opened");

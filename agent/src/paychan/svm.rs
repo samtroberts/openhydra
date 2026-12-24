@@ -26,6 +26,34 @@ pub const NETWORK_DEVNET: &str = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
 /// USDC's mint.
 pub const USDC_MAINNET: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 pub const USDC_DEVNET: &str = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
+/// The longest grace period (a buyer's wait to leave on its own) a provider may offer on mainnet
+/// during the beta: 48 hours (G7).
+pub const MAINNET_BETA_MAX_GRACE_SECS: u64 = 172_800;
+
+/// The short name of a CAIP-2 network id, for messages and file names: "mainnet", "devnet", or
+/// the id itself.
+pub fn network_name(network: &str) -> &str {
+    match network {
+        NETWORK_MAINNET => "mainnet",
+        NETWORK_DEVNET => "devnet",
+        other => other,
+    }
+}
+
+/// Which known network a genesis hash is (`getGenesisHash`): a CAIP-2 id is `solana:` and the
+/// first 32 characters of its network's genesis hash.
+pub fn network_of_genesis(genesis: &str) -> Option<&'static str> {
+    [NETWORK_MAINNET, NETWORK_DEVNET].into_iter().find(|n| n.strip_prefix("solana:").is_some_and(|p| genesis.len() >= 32 && genesis.starts_with(p)))
+}
+
+/// The USDC mint of a known network.
+pub fn usdc_of(network: &str) -> Option<&'static str> {
+    match network {
+        NETWORK_MAINNET => Some(USDC_MAINNET),
+        NETWORK_DEVNET => Some(USDC_DEVNET),
+        _ => None,
+    }
+}
 
 /// How many slots after `open_slot` a channel's address stays reserved (the program's
 /// `OPEN_SLOT_WINDOW`): an `open` must name a slot no older than this.
@@ -381,6 +409,32 @@ impl Channel {
     pub fn seeds(&self) -> ChannelSeeds {
         ChannelSeeds { payer: self.payer, fee_payer: self.payee, mint: self.mint, payer_authorizer: self.authorized_signer, salt: self.salt, open_slot: self.open_slot }
     }
+
+    /// The account's bytes as the chain would hold them ([`Self::decode`] read back): for test nodes.
+    #[cfg(test)]
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut data = vec![0u8; CHANNEL_ACCOUNT_LEN];
+        data[0] = ACCOUNT_CHANNEL;
+        data[3] = match self.status {
+            ChannelStatus::Open => 0,
+            ChannelStatus::Sealed => 1,
+            ChannelStatus::Closing => 2,
+            ChannelStatus::Distributed => 3,
+        };
+        data[4..12].copy_from_slice(&self.salt.to_le_bytes());
+        data[12..20].copy_from_slice(&self.deposit.to_le_bytes());
+        data[20..28].copy_from_slice(&self.settled.to_le_bytes());
+        data[28..36].copy_from_slice(&self.payout_watermark.to_le_bytes());
+        data[36..44].copy_from_slice(&self.closure_started_at.to_le_bytes());
+        data[44..52].copy_from_slice(&self.payer_withdrawn_at.to_le_bytes());
+        data[52..56].copy_from_slice(&self.grace_period.to_le_bytes());
+        data[56..88].copy_from_slice(&self.distribution_hash);
+        for (at, key) in [(88, self.payer), (120, self.payee), (152, self.authorized_signer), (184, self.mint), (216, self.rent_payer)] {
+            data[at..at + 32].copy_from_slice(&key.0);
+        }
+        data[248..256].copy_from_slice(&self.open_slot.to_le_bytes());
+        data
+    }
 }
 
 #[cfg(test)]
@@ -616,5 +670,25 @@ mod tests {
         let mut odd = data;
         odd[3] = 4;
         assert!(Channel::decode(&odd).is_err());
+    }
+
+    /// G1: a CAIP-2 id names its network's genesis hash by its first 32 characters (both read by
+    /// RPC on 23 Dec 2026); anything else is no known network.
+    #[test]
+    fn a_genesis_hash_names_its_network() {
+        assert_eq!(network_of_genesis("5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"), Some(NETWORK_MAINNET));
+        assert_eq!(network_of_genesis("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"), Some(NETWORK_DEVNET));
+        for other in ["", "5eykt4Us", "F9K7UijTq9b8Gq3FDZPVpBBUnN2oN4GWuXNZhuUoK3Wg", "4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY"] {
+            assert_eq!(network_of_genesis(other), None, "{other}");
+        }
+        assert_eq!((network_name(NETWORK_MAINNET), network_name(NETWORK_DEVNET), network_name("solana:x")), ("mainnet", "devnet", "solana:x"));
+        assert_eq!((usdc_of(NETWORK_MAINNET), usdc_of(NETWORK_DEVNET), usdc_of("x")), (Some(USDC_MAINNET), Some(USDC_DEVNET), None));
+    }
+
+    #[test]
+    fn a_channel_account_encodes_as_it_decodes() {
+        let k = |n: u8| Address([n; 32]);
+        let c = Channel { status: ChannelStatus::Closing, salt: 9, deposit: 5, settled: 4, payout_watermark: 3, closure_started_at: 2, payer_withdrawn_at: 1, grace_period: 900, distribution_hash: [7; 32], payer: k(1), payee: k(2), authorized_signer: k(3), mint: k(4), rent_payer: k(5), open_slot: 77 };
+        assert_eq!(Channel::decode(&c.encode()).unwrap(), c);
     }
 }

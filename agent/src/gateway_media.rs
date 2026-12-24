@@ -215,6 +215,8 @@ async fn collect(mut rx: EventRx, mut model: String, started: std::time::Instant
                 model = m;
                 rerouted = true;
             }
+            // A whole reply carries its payment in its `openhydra` block.
+            GatewayEvent::PaidAnswer(_) => {}
         }
     }
     match outcome {

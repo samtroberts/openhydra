@@ -4,7 +4,10 @@
 //             (24 hours, 7 days, 30 days) from the hourly buckets in ../stats.js; how credits work.
 //   History   the node's recent transactions (snap.transfers.recent): one row per co-signed receipt,
 //             or per answer paid in USDC from a payment channel ("paid", with the USDC and the tokens
-//             each way), with filters, search, and the visible rows as CSV on the clipboard.
+//             each way), with filters, search, and the visible rows as CSV on the clipboard. An
+//             answer this device refused to pay (its receipt `payment_refused`, B6: over the
+//             per-answer ceiling, more input than the question holds, a price not agreed) is a
+//             "Not paid" row, from the answers' receipts the local API keeps while it runs.
 //   Payment channels  paying for priced answers, and being paid for this computer's (./s-channels.js).
 //   Buy credits, Payouts, the spending limit   not built: drawn as designed, inert, example values.
 //
@@ -23,7 +26,7 @@ import { S, UI, defaults, render, toast, failToast } from "./core.js";
 import { fmtUsdc } from "./prices.js";
 import { ic, tech, planned, plannedInline, plannedScreen, plannedTag, pill, swAct, optAct, inp, fld, setrow, note, empty, code, copyIc, copyBtn, tabs, segAct, barChart, mlogo, fmtN, plural, tabItems, moreP, moreNote, hidePlanned } from "./kit.js";
 import { wallet } from "./live.js";
-import { walletChannels } from "./s-channels.js";
+import { walletChannels, channelSettingsNow } from "./s-channels.js";
 
 // The chart's ranges: S.range value -> [the key ../stats.js takes, the words in the heading].
 const RANGES = { d: ["24h", "last 24 hours"], w: ["7d", "last 7 days"], m: ["30d", "last 30 days"] };
@@ -142,7 +145,8 @@ function walletSummary() {
 }
 
 // ── history ──
-const LK = { served: ["Served", "ok"], used: ["Used", ""], check: ["Check", "info"], paid: ["Paid", "br"], topup: ["Credits bought", "br"], payout: ["Paid out", "plan"] };
+const LK = { served: ["Served", "ok"], used: ["Used", ""], check: ["Check", "info"], paid: ["Paid", "br"], unpaid: ["Not paid", "warn"], topup: ["Credits bought", "br"], payout: ["Paid out", "plan"] };
+const UNPAID_NOTE = "This device signed nothing for this answer, so the peer can't claim it, and no credits were counted";
 const PAID_NOTE = "An answer paid in USDC from a payment channel, for its tokens in and out at the peer's price";
 const PAID_TEST_NOTE = "An answer paid in test USDC from a payment channel on the test network, for its tokens in and out at the peer's price. Test USDC isn't real money";
 const CHECK_NOTE = "A request your app made on its own to check a provider";
@@ -151,8 +155,22 @@ const DEVNET = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", MAINNET = "solana:5eyk
 /** A paid row's network as the CSV writes it: "devnet", "mainnet", the name as recorded, or "" (rows from before it was recorded). */
 const netName = (n) => (n === DEVNET ? "devnet" : n === MAINNET ? "mainnet" : n || "");
 /** What a row is, as its pill, its details and the search read it: a paid row on the test network is "Paid (test)". */
-const kindLabel = (r) => (r.paid?.test ? "Paid (test)" : LK[r.kind][0]);
-const kindPill = (r) => (r.kind === "check" ? html`<span class="pill info" title="${CHECK_NOTE}">Check</span>` : r.kind === "paid" ? html`<span class="pill br" title="${r.paid?.test ? PAID_TEST_NOTE : PAID_NOTE}">${kindLabel(r)}</span>` : pill(LK[r.kind][0], LK[r.kind][1]));
+const kindLabel = (r) => (r.paid?.test ? "Paid (test)" : r.unpaid?.test ? "Not paid (test)" : LK[r.kind][0]);
+const kindPill = (r) => (r.kind === "check" ? html`<span class="pill info" title="${CHECK_NOTE}">Check</span>` : r.kind === "paid" ? html`<span class="pill br" title="${r.paid?.test ? PAID_TEST_NOTE : PAID_NOTE}">${kindLabel(r)}</span>` : r.kind === "unpaid" ? html`<span class="pill warn" title="${r.unpaid.reason || UNPAID_NOTE}">${kindLabel(r)}</span>` : pill(LK[r.kind][0], LK[r.kind][1]));
+/** An answer's refusal reason as a sentence (the agent's words: a capital first, a full stop last). */
+const asSentence = (t) => { const x = String(t || "").trim(); if (!x) return ""; const y = x[0].toUpperCase() + x.slice(1); return /[.!?]$/.test(y) ? y : y + "."; };
+/**
+ * Answers this device refused to pay (B6), from the receipts the local API keeps while it runs: one
+ * "Not paid" row each, newest first. Their network is the one the local API runs on now (it restarts
+ * when the network changes, and forgets them then).
+ */
+function unpaidRows() {
+  const test = (channelSettingsNow()?.network || "devnet") !== "mainnet";
+  return (snap?.transfers?.answers || []).filter((a) => a?.state === "payment_refused").map((a) => ({
+    ts: Number(a.at_ms) || 0, kind: "unpaid", model: a.model || "", peer: a.provider || "", tokens: Number(a.tokens) || 0, credits: null, paid: null,
+    unpaid: { reason: asSentence(a.reason), test }, key: "unpaid-" + a.nonce,
+  }));
+}
 /** The node's recent transactions, newest first, each with a key that stays the same between reads. */
 function ledgerRows() {
   const seen = {};
@@ -162,11 +180,11 @@ function ledgerRows() {
     const paid = kind === "paid" && Number.isFinite(r.usdc_micros) ? { usdc: r.usdc_micros, tin: Number(r.input_tokens) || 0, tout: Number(r.tokens) || 0, network: typeof r.network === "string" ? r.network : "", test: r.network === DEVNET } : null;
     // A paid row's tokens are what it was charged for, in and out together.
     return { ts: r.ts_ms, kind, model: r.model || "", peer: r.counterparty || "", tokens: paid ? paid.tin + paid.tout : Number(r.tokens) || 0, credits: r.credits == null ? null : Number(r.credits) || 0, paid, key: `${r.ts_ms}-${n}` };
-  });
+  }).concat(unpaidRows()).sort((a, b) => b.ts - a.ts);
 }
 /** A row's credits: earned for a served row, spent otherwise; rows from older versions have none. */
 function creditsOf(r) {
-  if (r.kind === "paid") return { text: "—", cls: "sub", n: null };   // paid in USDC, not credits
+  if (r.kind === "paid" || r.kind === "unpaid") return { text: "—", cls: "sub", n: null };   // paid in USDC, not credits (or not paid at all)
   if (r.credits == null) return { text: "—", cls: "sub", n: null };
   if (!r.credits) return { text: "0", cls: "sub", n: 0 };   // never "−0"
   const up = r.kind === "served";
@@ -180,7 +198,7 @@ function usdcOf(r) {
 /** The rows the filter chips and the search box leave. */
 function filteredRows(names) {
   const all = ledgerRows(), f = S.lf, q = (S.lq || "").trim().toLowerCase();
-  const rows = all.filter((r) => (f === "all" || r.kind === f) && (!q || [displayModelName(r.model), r.peer, names[r.peer]?.name || "", kindLabel(r)].join(" ").toLowerCase().includes(q)));
+  const rows = all.filter((r) => (f === "all" || r.kind === f || (f === "paid" && r.kind === "unpaid")) && (!q || [displayModelName(r.model), r.peer, names[r.peer]?.name || "", kindLabel(r)].join(" ").toLowerCase().includes(q)));
   return { all, rows };
 }
 /** One history row: a click opens its details. */
@@ -201,7 +219,7 @@ function walletHistory() {
     : all.length ? empty("search", "Nothing matches", "No transaction matches the filter or the search.", html`<button class="btn sm out" data-act="set" data-arg="lf=all|lq=">Show everything</button>`)
     : empty("chart", "No transactions yet", "Serve a model or have a chat, and signed receipts appear here.")}</div>
   ${rows.length > shown.length ? html`<div class="row sm sub">Showing ${shown.length} of ${rows.length}. <button class="lnk" data-act="set" data-arg="lmore=true">Show all</button></div>` : ""}
-  ${moreNote("wallet.history-note", "Each row is backed by a receipt signed by this device and the peer. “Paid” rows are answers paid in USDC from a payment channel; their tokens are the question with the chat before it, and the answer. “Paid (test)” rows were paid on the test network, whose USDC isn't real money. “Check” rows are your app re-asking a question elsewhere to test a provider. They are paid for like any request, but are not counted as your own use. The list holds the 250 most recent transactions.", { name: "the history list" })}`;
+  ${moreNote("wallet.history-note", "Each row is backed by a receipt signed by this device and the peer. “Paid” rows are answers paid in USDC from a payment channel; their tokens are the question with the chat before it, and the answer. “Paid (test)” rows were paid on the test network, whose USDC isn't real money. “Not paid” rows are answers this device refused to pay, for example one that would cost more than one answer may; they are listed while the local API runs. “Check” rows are your app re-asking a question elsewhere to test a provider. They are paid for like any request, but are not counted as your own use. The list holds the 250 most recent transactions.", { name: "the history list" })}`;
 }
 
 // ── buy credits, payouts (not built: the design, with example values) ──
@@ -246,12 +264,13 @@ UI.drawers.receipt = (key) => {
   if (!r) return key ? { t: "Receipt", b: note("", "info", "This transaction is no longer in the recent history. The list holds the 250 most recent.") } : null;
   const names = memberNames(), who = names[r.peer], c = creditsOf(r), u = usdcOf(r);
   const role = r.kind === "served" ? "Asked by" : "Answered by";
+  const why = r.unpaid?.reason || "";
   const tokens = r.paid ? `${r.paid.tin.toLocaleString()} in, ${r.paid.tout.toLocaleString()} out` : r.tokens.toLocaleString();
-  const text = [`When: ${whenFull(r.ts)}`, `What: ${kindLabel(r)}`, `Model: ${displayModelName(r.model)}`, `${role}: ${who ? who.name + " · " : ""}${r.peer}`, `Tokens: ${tokens}`, r.paid ? `${r.paid.test ? "Paid (test)" : "Paid"}: ${fmtUsdc(r.paid.usdc)} USDC` : `Credits: ${c.text}`].join("\n");
+  const text = [`When: ${whenFull(r.ts)}`, `What: ${kindLabel(r)}`, `Model: ${displayModelName(r.model)}`, `${role}: ${who ? who.name + " · " : ""}${r.peer}`, `Tokens: ${tokens}`, r.paid ? `${r.paid.test ? "Paid (test)" : "Paid"}: ${fmtUsdc(r.paid.usdc)} USDC` : r.unpaid ? `Not paid: ${why || UNPAID_NOTE}` : `Credits: ${c.text}`].join("\n");
   return {
     t: "Receipt",
-    b: html`<dl class="kv"><dt>When</dt><dd>${whenFull(r.ts)} <span class="dim">· ${relTime(r.ts)}</span></dd><dt>What</dt><dd>${kindPill(r)}</dd><dt>Model</dt><dd class="mname">${displayModelName(r.model)}</dd><dt>${role}</dt><dd>${who ? html`${ic("lock", "sm")} ${who.name}${who.group ? html` <span class="dim">· ${who.group}</span>` : ""}<br>` : ""}<span class="mono">${r.peer || "—"}</span> ${r.peer ? copyIc(r.peer) : ""}</dd><dt>Tokens</dt><dd class="num">${tokens}</dd>${r.paid ? html`<dt>${r.paid.test ? "Paid (test)" : "Paid"}</dt><dd class="num ${u.cls}">${fmtUsdc(r.paid.usdc)} USDC</dd>` : html`<dt>Credits</dt><dd class="num ${c.cls}" title="${CREDITS_NOTE}">${c.text}</dd>`}</dl>
- ${r.kind === "check" ? moreP("wallet.receipt-check", `${CHECK_NOTE}.`, "It is paid for like any request, but is not counted as your own use.", { cls: "sm sub", name: "check rows" }) : ""}${r.kind === "paid" ? moreP("wallet.receipt-paid", `${r.paid?.test ? PAID_TEST_NOTE : PAID_NOTE}.`, "Tokens in are the question and the chat before it, which is sent again with each question. No credits are counted for it.", { cls: "sm sub", name: "paid rows" }) : r.credits == null ? html`<p class="sm sub">This row was recorded by an older version, which didn't keep the credits.</p>` : ""}
+    b: html`<dl class="kv"><dt>When</dt><dd>${whenFull(r.ts)} <span class="dim">· ${relTime(r.ts)}</span></dd><dt>What</dt><dd>${kindPill(r)}</dd><dt>Model</dt><dd class="mname">${displayModelName(r.model)}</dd><dt>${role}</dt><dd>${who ? html`${ic("lock", "sm")} ${who.name}${who.group ? html` <span class="dim">· ${who.group}</span>` : ""}<br>` : ""}<span class="mono">${r.peer || "—"}</span> ${r.peer ? copyIc(r.peer) : ""}</dd><dt>Tokens</dt><dd class="num">${tokens}</dd>${r.paid ? html`<dt>${r.paid.test ? "Paid (test)" : "Paid"}</dt><dd class="num ${u.cls}">${fmtUsdc(r.paid.usdc)} USDC</dd>` : r.unpaid ? html`<dt>Why</dt><dd>${why || "—"}</dd>` : html`<dt>Credits</dt><dd class="num ${c.cls}" title="${CREDITS_NOTE}">${c.text}</dd>`}</dl>
+ ${r.kind === "check" ? moreP("wallet.receipt-check", `${CHECK_NOTE}.`, "It is paid for like any request, but is not counted as your own use.", { cls: "sm sub", name: "check rows" }) : ""}${r.kind === "paid" ? moreP("wallet.receipt-paid", `${r.paid?.test ? PAID_TEST_NOTE : PAID_NOTE}.`, "Tokens in are the question and the chat before it, which is sent again with each question. No credits are counted for it.", { cls: "sm sub", name: "paid rows" }) : r.kind === "unpaid" ? moreP("wallet.receipt-unpaid", `${UNPAID_NOTE}.`, "The local API keeps these while it runs, and forgets them when it restarts.", { cls: "sm sub", name: "not paid rows" }) : r.credits == null ? html`<p class="sm sub">This row was recorded by an older version, which didn't keep the credits.</p>` : ""}
  ${planned(html`<div class="col tight"><dl class="kv"><dt>Network</dt><dd>Public network</dd></dl><h4>Signed receipt</h4>${code(EX_RECEIPT)}<span class="xs dim">Example values. The app can't show a row's signed receipt, or which network it went over, yet.</span></div>`, "Showing the signed receipt itself is planned. The app currently reads only the history row above.")}
  <span class="sm sub">Receipts are kept on this device. They are not sent anywhere.</span>`,
     f: html`${copyBtn(text, "Copy")}${plannedInline(html`<button class="btn sm out">${ic("dl")}Save</button>`, "Saving a receipt as a file is planned")}<span class="grow"></span>${plannedInline(html`<button class="btn sm gh">Dispute this</button>`, "Disputing a transaction is an idea, not built")}`,
@@ -286,7 +305,7 @@ Object.assign(UI.acts, {
     const lines = [["when", "what", "model", "with", "name", "tokens", "credits", "usdc", "network"].join(",")];
     for (const r of rows) {
       const c = creditsOf(r);
-      lines.push([new Date(r.ts).toISOString(), r.kind, csvCell(displayModelName(r.model), true), csvCell(r.peer, true), csvCell(names[r.peer]?.name || "", true), r.tokens, c.n == null ? "" : c.n, r.paid ? "-" + fmtUsdc(r.paid.usdc) : "", r.paid ? csvCell(netName(r.paid.network), true) : ""].join(","));
+      lines.push([new Date(r.ts).toISOString(), r.kind === "unpaid" ? "not paid" : r.kind, csvCell(displayModelName(r.model), true), csvCell(r.peer, true), csvCell(names[r.peer]?.name || "", true), r.tokens, c.n == null ? "" : c.n, r.paid ? "-" + fmtUsdc(r.paid.usdc) : "", r.paid ? csvCell(netName(r.paid.network), true) : r.unpaid ? (r.unpaid.test ? "devnet" : "mainnet") : ""].join(","));
     }
     try { await navigator.clipboard.writeText(lines.join("\n")); toast(`Copied ${plural(rows.length, "row")} as CSV`); } catch (e) { failToast("Couldn't copy the history", e); }
   },

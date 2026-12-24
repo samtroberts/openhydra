@@ -48,7 +48,7 @@ pub struct Wake {
     pub woke: bool,
     /// The 15 s retry's dials to the home after the wake.
     pub retry_dials: usize,
-    /// Connections from the node the bootstrap saw come up after the wake (its own dial-backs left out).
+    /// Connections from the node the bootstrap accepted after the wake ([`wake_connections`]).
     pub connections: usize,
     pub node_log: String,
     pub boot_log: String,
@@ -91,22 +91,31 @@ pub fn sleep_then_wake() -> Wake {
     }
 }
 
-/// The connections from the node the bootstrap saw come up after the wake, until the node's next idle
-/// close (22 Dec). Left out:
-/// - the bootstrap's own dial-back: it dials a peer that isn't in its routing table, once an hour, and
-///   whether that falls after the wake depends on when the node first came (Linux, 1 run in 4);
-/// - anything after the node's idle close: with 3 s of idleness that close can fall inside the 6 s
-///   watched, and a dial at the idle close is not the wake's (Linux, 1 run in 5).
+/// The connections the node opened to the bootstrap after the wake, as the bootstrap saw them: the
+/// TCP connections its listener accepted, until it logs the node's first connection close (the node's
+/// next idle close). Only the node dials this bootstrap (one bootstrap, no peers, one node), so every
+/// connection accepted is the node's. Left out, because the bootstrap opens them itself (outbound:
+/// no "incoming connection" line):
+/// - its dial-back to a peer that isn't in its routing table, once an hour; whether that falls after
+///   the wake depends on when the node first came (22 Dec, Linux, 1 run in 4);
+/// - its AutoNAT v2 dial-back (23 Dec: CI on Linux and Windows; 3 runs in 72 on the Linux build
+///   machine with extra logging). The node's address test ticks every 10 s and its heal tick, which
+///   runs the idle close, every 5 s, both counted from its start, so in this test a probe goes out a
+///   few milliseconds before the idle close, about 4.7 s after the wake. When the bootstrap's
+///   dial-back connected before the node's close reached it, the count before 23 Dec ("connection
+///   established" lines less "dial-back connected" ones) made it a second connection.
+///
+/// Anything after the idle close is left out too: a connection then is not the wake's (22 Dec, Linux,
+/// 1 run in 5). The race this test guards (the wake's dial and the retry's, within milliseconds of the
+/// wake) is two accepted connections well before it.
 fn wake_connections(boot_log: &str, me: &str) -> usize {
     let mut n = 0usize;
-    for l in boot_log.lines().filter(|l| l.contains(me)) {
-        if l.contains("connection closed") {
+    for l in boot_log.lines() {
+        if l.contains(me) && l.contains("connection closed") {
             break;
         }
-        if l.contains("connection established") {
+        if l.contains("openhydra_bootstrap: incoming connection local_addr=") {
             n += 1;
-        } else if l.contains("dial-back connected") {
-            n = n.saturating_sub(1);
         }
     }
     n

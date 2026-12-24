@@ -504,24 +504,233 @@ impl Default for ChannelSettings {
     }
 }
 
-/// Where a role keeps what it has counted on its channels.
-fn channel_state_path(provider: bool) -> PathBuf {
-    openhydra_dir().join(if provider { "channels-provider.json" } else { "channels-gateway.json" })
+/// The CAIP-2 id of a settings network (`mainnet`, else devnet).
+fn channel_network_id(network: &str) -> &'static str {
+    use openhydra_agent::paychan::svm;
+    if network == "mainnet" {
+        svm::NETWORK_MAINNET
+    } else {
+        svm::NETWORK_DEVNET
+    }
+}
+
+/// The settings name of a network: `mainnet` or `devnet` (B3: each has its own state files).
+fn channel_network_name(network: &str) -> &'static str {
+    if network == "mainnet" {
+        "mainnet"
+    } else {
+        "devnet"
+    }
+}
+
+/// The file a role kept its channels in before each network had its own (v0.4.0 and earlier).
+fn legacy_channel_state_path(dir: &std::path::Path, provider: bool) -> PathBuf {
+    dir.join(if provider { "channels-provider.json" } else { "channels-gateway.json" })
+}
+
+/// Where a role keeps what it has counted on its channels on `network` (B3, audit 23 Dec 2026): one
+/// file per role and network, named for the network, so a devnet node never reads (or forgets) a
+/// mainnet channel. The agent refuses a file named for the other network.
+fn channel_state_path_in(dir: &std::path::Path, provider: bool, network: &str) -> PathBuf {
+    dir.join(format!("channels-{}-{}.json", if provider { "provider" } else { "gateway" }, channel_network_name(network)))
+}
+
+/// [`channel_state_path_in`] in `~/.openhydra`, after taking over the role's older single file.
+fn channel_state_path(provider: bool, network: &str) -> PathBuf {
+    let dir = openhydra_dir();
+    if let Err(e) = split_legacy_channel_state(&dir, provider) {
+        eprintln!("[desktop] the older payment-channel file couldn't be split by network: {e}");
+    }
+    channel_state_path_in(&dir, provider, network)
+}
+
+/// The records of a state file (`channels`, and a buyer's `pending`) that are `network_id`'s, or
+/// that can't be read, or that are of a network this app doesn't know (kept with each network, as
+/// the agent keeps them: never dropped, N7). The file's own `network` label isn't copied: the agent
+/// writes it for the file it reads.
+fn channel_records_of(v: &serde_json::Value, network_id: &str) -> serde_json::Value {
+    let known = [channel_network_id("devnet"), channel_network_id("mainnet")];
+    let mut out = v.clone();
+    if let Some(o) = out.as_object_mut() {
+        o.remove("network");
+    }
+    for key in ["channels", "pending"] {
+        if let Some(list) = v.get(key).and_then(|l| l.as_array()) {
+            let kept: Vec<serde_json::Value> = list
+                .iter()
+                .filter(|r| r.pointer("/requirements/network").and_then(|n| n.as_str()).is_none_or(|n| n == network_id || !known.contains(&n)))
+                .cloned()
+                .collect();
+            out[key] = serde_json::Value::Array(kept);
+        }
+    }
+    out
+}
+
+/// What tells one channel record from another: its seller (a buyer's record) and its channel's
+/// description; a record with neither (unreadable) is its own whole self.
+fn channel_record_key(r: &serde_json::Value) -> serde_json::Value {
+    match (r.get("seller"), r.get("channelConfig")) {
+        (None, None) => r.clone(),
+        (seller, config) => serde_json::json!([seller, config]),
+    }
+}
+
+/// How far a record's count has gone: the most a buyer signed, or what a seller has counted.
+fn channel_record_count_of(r: &serde_json::Value) -> u64 {
+    ["signed", "charged"].iter().filter_map(|k| r.get(*k).and_then(|v| v.as_str()).and_then(|t| t.parse::<u64>().ok())).max().unwrap_or(0)
+}
+
+/// `part`'s records merged into `into` (N7): a record not there is added; one there is replaced only
+/// by one counted further (a buyer's larger signed total, a seller's larger charged one), so neither
+/// file's counts go back.
+fn merge_channel_records(into: &mut serde_json::Value, part: &serde_json::Value) {
+    for key in ["channels", "pending"] {
+        let Some(adding) = part.get(key).and_then(|l| l.as_array()) else { continue };
+        if into.get(key).and_then(|l| l.as_array()).is_none() {
+            into[key] = serde_json::Value::Array(Vec::new());
+        }
+        let list = into[key].as_array_mut().expect("an array");
+        for r in adding {
+            let k = channel_record_key(r);
+            match list.iter().position(|x| channel_record_key(x) == k) {
+                None => list.push(r.clone()),
+                Some(i) if channel_record_count_of(r) > channel_record_count_of(&list[i]) => list[i] = r.clone(),
+                Some(_) => {}
+            }
+        }
+    }
+}
+
+/// How many channel records (opens being confirmed included) a state file holds; 0 with none.
+fn channel_record_count(v: &serde_json::Value) -> usize {
+    ["channels", "pending"].iter().map(|k| v.get(*k).and_then(|l| l.as_array()).map_or(0, |l| l.len())).sum()
+}
+
+/// Write `text` to `path` as the agent writes its own state files (L5): through a flushed temporary
+/// file, renamed durably (the folder flushed on Unix, a write-through rename on Windows).
+fn write_state_synced(path: &std::path::Path, text: &str) -> Result<(), String> {
+    openhydra_agent::paychan::write_state_file(path, text).map_err(|e| format!("can't write {}: {e}", path.display()))
+}
+
+/// Where the role's older file is kept once split: `….before-networks`, or, when that name is
+/// taken (an earlier split), `….before-networks-2`, `-3`, …: an earlier backup is never replaced (N7).
+fn legacy_backup_path(legacy: &std::path::Path) -> PathBuf {
+    let first = legacy.with_extension("json.before-networks");
+    if !first.exists() {
+        return first;
+    }
+    (2..).map(|n| legacy.with_extension(format!("json.before-networks-{n}"))).find(|p| !p.exists()).expect("a free name")
+}
+
+/// Split the role's older single state file into one per network (B3): each network's file gets
+/// that network's records (and any it can't read, or of a network it doesn't know). A network
+/// file there already (an earlier split, then an older build wrote the older file again: N7) has
+/// them merged in by channel, never overwritten and never losing a record. The older file is then
+/// kept beside them as `….before-networks` (a later one under a name of its own). A file that isn't
+/// JSON is left as it is (the agent refused it anyway).
+fn split_legacy_channel_state(dir: &std::path::Path, provider: bool) -> Result<(), String> {
+    let legacy = legacy_channel_state_path(dir, provider);
+    let text = match std::fs::read_to_string(&legacy) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("can't read {}: {e}", legacy.display())),
+    };
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{} isn't JSON: {e}", legacy.display()))?;
+    for network in ["devnet", "mainnet"] {
+        let path = channel_state_path_in(dir, provider, network);
+        let part = channel_records_of(&v, channel_network_id(network));
+        if channel_record_count(&part) == 0 {
+            continue;
+        }
+        let merged = match std::fs::read_to_string(&path) {
+            Ok(existing) => {
+                let mut into: serde_json::Value = serde_json::from_str(&existing).map_err(|e| format!("{} isn't JSON, so the older file's records can't be added to it: {e}", path.display()))?;
+                merge_channel_records(&mut into, &part);
+                into
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => part,
+            Err(e) => return Err(format!("can't read {}: {e}", path.display())),
+        };
+        write_state_synced(&path, &serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?)?;
+    }
+    let kept = legacy_backup_path(&legacy);
+    std::fs::rename(&legacy, &kept).map_err(|e| format!("can't keep {} as {}: {e}", legacy.display(), kept.display()))
+}
+
+/// How many channels (opens being confirmed included) the role's state file on `network` holds:
+/// records that name that network (one it can't read isn't counted). Review 8 (R8-8): not a channel
+/// the provider closed itself (`writtenOff`) that the chain no longer shows (`missingSinceMs`): it
+/// is kept on the desk for 6 hours only so a late bill on it is counted, and holds no money.
+fn open_channel_records(dir: &std::path::Path, provider: bool, network: &str) -> usize {
+    let path = channel_state_path_in(dir, provider, network);
+    let Ok(text) = std::fs::read_to_string(&path) else { return 0 };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return 0 };
+    let id = channel_network_id(network);
+    ["channels", "pending"]
+        .iter()
+        .filter_map(|k| v.get(*k).and_then(|l| l.as_array()))
+        .flatten()
+        .filter(|r| r.pointer("/requirements/network").and_then(|n| n.as_str()) == Some(id))
+        .filter(|r| !(r.get("writtenOff").and_then(|w| w.as_bool()) == Some(true) && r.get("missingSinceMs").is_some_and(|m| !m.is_null())))
+        .count()
+}
+
+/// The environment variable the agent can read its Solana endpoint list from (review M3, 23 Dec
+/// 2026). The app no longer uses it (fix round 3): on macOS `ps eww` shows a process's starting
+/// environment to the same user even after the agent removes the variable. Every role's agent has it
+/// cleared, so one inherited from the app's own environment never reaches it.
+const CHANNEL_RPC_ENV: &str = "OPENHYDRA_CHANNEL_RPC";
+
+/// The file the agents read their Solana endpoint list from (`--channel-rpc-file`), in the app's
+/// data folder, readable by its owner only (an endpoint can carry an API key).
+const CHANNEL_RPC_FILE: &str = "channel-rpc.txt";
+
+/// The Solana endpoint list a role's agent is given ([`write_channel_rpc_file`]): `Some` exactly
+/// when [`channel_args`] gives it channel flags.
+fn channel_rpc_list(c: &ChannelSettings) -> Option<String> {
+    (c.enabled && !c.wallet.trim().is_empty()).then(|| c.rpc.trim().to_string())
+}
+
+/// Write the endpoint list to [`CHANNEL_RPC_FILE`] in `dir`, owner-only from its first byte (0600 on
+/// Unix; this user alone on Windows), and return its path, for `--channel-rpc-file`: neither the
+/// command line nor the environment carries an endpoint (fix round 3; review M3).
+fn write_channel_rpc_file(dir: &std::path::Path, list: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(CHANNEL_RPC_FILE);
+    openhydra_agent::file_access::write_private(&path, list.as_bytes()).map_err(|e| format!("can't write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Fix round 4 (N13): the endpoint file in `dir` as `c` says now: written (owner-only) when channels
+/// are on, and its path returned; deleted when they are off, so an old endpoint (and any API key in
+/// it) doesn't stay on disk.
+fn sync_channel_rpc_file(dir: &std::path::Path, c: &ChannelSettings) -> Result<Option<PathBuf>, String> {
+    match channel_rpc_list(c) {
+        Some(list) => write_channel_rpc_file(dir, &list).map(Some),
+        None => {
+            let path = dir.join(CHANNEL_RPC_FILE);
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(format!("can't delete {}: {e}", path.display())),
+            }
+        }
+    }
 }
 
 /// The agent's flags for payment channels (none when they are off): the gateway pays from them, the
-/// provider (`provider`) is paid through them.
+/// provider (`provider`) is paid through them. The endpoints aren't among them: the agent reads them
+/// from a file only its user can read ([`write_channel_rpc_file`], `--channel-rpc-file`).
 fn channel_args(c: &ChannelSettings, provider: bool) -> Vec<String> {
-    if !c.enabled || c.wallet.trim().is_empty() {
+    if channel_rpc_list(c).is_none() {
         return Vec::new();
     }
     let mut out: Vec<String> = vec![
-        "--channel-rpc".into(),
-        c.rpc.trim().into(),
         "--channel-wallet".into(),
         c.wallet.trim().into(),
         "--channel-state".into(),
-        channel_state_path(provider).to_string_lossy().into_owned(),
+        channel_state_path(provider, &c.network).to_string_lossy().into_owned(),
         "--channel-network".into(),
         c.network.clone(),
     ];
@@ -549,9 +758,21 @@ fn validate_channel_settings(c: &ChannelSettings) -> Result<(), String> {
     if c.network != "devnet" && c.network != "mainnet" {
         return Err("the network is devnet or mainnet".into());
     }
-    let rpc = c.rpc.trim();
-    if !(rpc.starts_with("https://") || rpc.starts_with("http://127.0.0.1") || rpc.starts_with("http://localhost")) {
-        return Err("the Solana endpoint must be an https:// address (or a local one)".into());
+    // G3: a list of endpoints, tried in turn (comma- or space-separated), each https or local.
+    let endpoints = openhydra_agent::paychan::rpc::endpoint_list(&c.rpc);
+    if endpoints.is_empty() {
+        return Err("give at least one Solana endpoint".into());
+    }
+    // N11 (review 24 Dec): the host itself is checked, as the agent does (`http://localhost.evil.com` isn't local).
+    if let Some(bad) = endpoints.iter().find(|u| !openhydra_agent::paychan::rpc::is_https_or_local(u)) {
+        return Err(format!("each Solana endpoint must be an https:// address (or a local one): {} isn't", openhydra_agent::paychan::rpc::shown_url(bad)));
+    }
+    if !(900..=2_592_000).contains(&c.grace_secs) {
+        return Err("the grace period is 900 seconds to 30 days".into());
+    }
+    // G7: during the Mainnet Beta a provider asking more than 48 hours of grace is refused at start.
+    if c.network == "mainnet" && c.grace_secs > openhydra_agent::paychan::svm::MAINNET_BETA_MAX_GRACE_SECS {
+        return Err("on mainnet the grace period is at most 48 hours during the beta".into());
     }
     openhydra_agent::paychan::wallet::Wallet::load(std::path::Path::new(c.wallet.trim())).map_err(|e| format!("the wallet file: {e}"))?;
     if !c.pay_to.trim().is_empty() {
@@ -559,9 +780,6 @@ fn validate_channel_settings(c: &ChannelSettings) -> Result<(), String> {
     }
     openhydra_agent::prices::parse_usdc(&c.min_deposit).map_err(|e| format!("the smallest deposit: {e}"))?;
     openhydra_agent::prices::parse_usdc(&c.claim_at).map_err(|e| format!("the amount claimed: {e}"))?;
-    if !(900..=2_592_000).contains(&c.grace_secs) {
-        return Err("the grace period is 900 seconds to 30 days".into());
-    }
     Ok(())
 }
 
@@ -4186,6 +4404,42 @@ fn native_confirm(app: &tauri::AppHandle, title: &str, message: &str, ok: &str) 
     native_choice(app, title, message, ok, "Cancel")
 }
 
+/// P4-4 (devnet run, 24 Dec): [`native_confirm`] with Cancel as the default button, for a question
+/// whose "yes" leaves money unattended (the three channel questions: a network switch, another
+/// wallet, channels off with channels open), so Return doesn't confirm it. True only when `ok` was
+/// pressed.
+///
+/// On macOS a dialog's default button (Return) is its first, and the one titled "Cancel" also takes
+/// Escape: Cancel goes first there. Elsewhere it doesn't: the dialog library reports a dialog closed
+/// by Escape or its close box as its second button, so Cancel must stay second, and the first (the
+/// action) stays the default on Windows and Linux.
+fn native_confirm_cancel_default(app: &tauri::AppHandle, title: &str, message: &str, ok: &str) -> bool {
+    if !CANCEL_FIRST {
+        return native_confirm(app, title, message, ok);
+    }
+    let (first, second) = cancel_default_buttons(ok);
+    let mut d = app.dialog().message(message).title(title).kind(MessageDialogKind::Warning).buttons(MessageDialogButtons::OkCancelCustom(first, second));
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_focus();
+        d = d.parent(&w);
+    }
+    confirmed_by(&d.blocking_show_with_result(), ok)
+}
+
+/// Whether a dialog's first button is its default and Escape picks the button titled "Cancel" (macOS),
+/// so Cancel can go first ([`native_confirm_cancel_default`]).
+const CANCEL_FIRST: bool = cfg!(target_os = "macos");
+
+/// The buttons of [`native_confirm_cancel_default`] on macOS: Cancel first (the default), then `ok`.
+fn cancel_default_buttons(ok: &str) -> (String, String) {
+    ("Cancel".to_string(), ok.to_string())
+}
+
+/// Whether a dialog's answer is the button `ok` (not Cancel, and not closed some other way).
+fn confirmed_by(result: &tauri_plugin_dialog::MessageDialogResult, ok: &str) -> bool {
+    matches!(result, tauri_plugin_dialog::MessageDialogResult::Custom(pressed) if pressed == ok && ok != "Cancel")
+}
+
 /// [`native_confirm`] with its own label for the other button (when it isn't "cancel the change").
 fn native_choice(app: &tauri::AppHandle, title: &str, message: &str, ok: &str, other: &str) -> bool {
     let mut d = app
@@ -4517,6 +4771,7 @@ fn spawn_role(role: &Arc<Mutex<Role>>, helper: Helper, settings: &Settings, subc
             // was killed): no helper lives on holding the ports (live run 11 Dec).
             .env("OPENHYDRA_EXIT_WITH_PARENT", std::process::id().to_string())
             .env_remove("OPENHYDRA_API_KEY")
+            .env_remove(CHANNEL_RPC_ENV)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -4527,6 +4782,20 @@ fn spawn_role(role: &Arc<Mutex<Role>>, helper: Helper, settings: &Settings, subc
             if let Some(key) = gateway_api_key() {
                 cmd.env("OPENHYDRA_API_KEY", key);
             }
+        }
+        // Payment channels' Solana endpoints, which can carry an API key: in an owner-only file the
+        // agent reads, never on its command line (review M3) nor in its environment (fix round 3:
+        // macOS shows a process's starting environment to the same user), and only to a role given
+        // channel flags.
+        // N13 (fix round 4): with channels off the file is deleted (best effort for a role that
+        // needs no endpoint).
+        let needs_rpc = subcommand.iter().any(|a| a == "--channel-wallet");
+        match sync_channel_rpc_file(&openhydra_dir(), &settings.channels) {
+            Ok(Some(file)) if needs_rpc => {
+                cmd.arg("--channel-rpc-file").arg(file);
+            }
+            Err(e) if needs_rpc => return Err(e),
+            _ => {}
         }
         let child = cmd.spawn().map_err(|e| format!("spawn {}: {e}", bin.display()))?;
         // Windows: the agent ends with the app however the app ends (see `winjob`).
@@ -7195,6 +7464,19 @@ const PLAIN_GATEWAY_CODES: &[&str] = &["card_provider_unavailable", "provider_un
 /// `payment_required`): where to fix it, then the peer's own reason.
 fn payment_words(msg: &str) -> String {
     let reason = msg.split_once("payment required: ").map_or(msg, |(_, r)| r).trim();
+    // B6: this device's own refusal before asking the peer: its price rose since the channel opened
+    // (or the model had none then), or it is over the beta's cap.
+    if reason.contains("accept the new price first") || reason.contains("had no price when the channel opened") {
+        return format!("The peer's price for this model has changed since your payment channel with it opened, so this device didn't ask it. Accept the new price in Wallet › Payment channels to use it. Details: {}", app_text::for_app_remote(reason));
+    }
+    // P4-2 (devnet run, 24 Dec): the peer's own refusal for a changed price (the first a buyer sees
+    // after a rise): the same path as this device's own, accepting the new price.
+    if reason.starts_with("price changed: ") {
+        return format!("The peer's price for this model has changed, so it didn't answer. Accept the new price in Wallet › Payment channels to use it. Details: {}", app_text::for_app_remote(reason));
+    }
+    if reason.contains("above the beta's cap") {
+        return format!("The peer asks more for this model than payment channels allow during the beta, so this device doesn't pay it. Details: {}", app_text::for_app_remote(reason));
+    }
     let lead = "The peer that shares this model asks a price for it. Open a payment channel with it, or top up yours, in Wallet › Payment channels.";
     if reason.is_empty() { lead.to_string() } else { format!("{lead} The peer said: {}", app_text::for_app_remote(reason)) }
 }
@@ -9188,6 +9470,12 @@ async fn chat_completion_stream(
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             };
+            // P7-1: a paid answer's receipt number, said ahead of its text (an SSE comment): the page
+            // reads the charge of an answer its person stops from that receipt.
+            if let Some(nonce) = paid_answer_of(&line) {
+                let _ = on_event.send(serde_json::json!({ "kind": "paid", "nonce": nonce }));
+                continue;
+            }
             let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
             // More than the chat view can hold: stop reading (the generation stops with it) and say
             // why, rather than freeze the window (ADVERSARIAL item 11).
@@ -9217,6 +9505,14 @@ async fn chat_completion_stream(
         m.remove(&id);
     }
     joined.map_err(|e| e.to_string())?
+}
+
+/// Fix round 12 (P7-1): the receipt number a streamed chat paid from a payment channel says ahead of
+/// its text, in the gateway's SSE comment (`: openhydra-paid-answer <32 hex>`,
+/// [`openhydra_agent::gateway::PAID_ANSWER_COMMENT`]); None for any other line.
+fn paid_answer_of(line: &str) -> Option<String> {
+    let rest = line.strip_prefix(':')?.trim().strip_prefix(openhydra_agent::gateway::PAID_ANSWER_COMMENT)?.strip_prefix(' ')?.trim();
+    (rest.len() == 32 && rest.bytes().all(|b| b.is_ascii_hexdigit())).then(|| rest.to_ascii_lowercase())
 }
 
 /// The UI events for one SSE chunk of `/v1/chat/completions`: the text delta, and, on the final
@@ -10903,9 +11199,18 @@ fn save_channel_settings(app: tauri::AppHandle, state: tauri::State<'_, AppState
         if !native_confirm(
             &app,
             "Pay and be paid in real USDC?",
-            &format!("Payment channels on Solana mainnet move real money from and to the wallet {address}.\n\nOnly continue if you made this change."),
+            &format!("Payment channels on Solana mainnet move real money from and to the wallet {address}.\n\n{}\n\nOnly continue if you made this change.", limits_words("mainnet")),
             "Switch on",
         ) {
+            return Err(CANCELLED.into());
+        }
+    }
+    // B3: channels stay in their own network's files, but while this device is on the other network
+    // nothing claims, pays out or finishes leaving them. Said before the switch. N8: the same for
+    // turning channels off, or changing the wallet, while channels are on record.
+    if let Some((title, words, yes)) = channel_change_words(&prev, &channels, &openhydra_dir()) {
+        // P4-4: Cancel is the default (Return doesn't switch, turn off or change the wallet).
+        if !native_confirm_cancel_default(&app, title, &words, yes) {
             return Err(CANCELLED.into());
         }
     }
@@ -10917,8 +11222,149 @@ fn save_channel_settings(app: tauri::AppHandle, state: tauri::State<'_, AppState
     Ok(channels)
 }
 
+/// The question before a settings change that leaves this network's channels unattended (N8, review
+/// 24 Dec), with its title and button: a network switch ([`network_switch_words`]), turning channels
+/// off, or another wallet on the same network. `None` when nothing is on record or nothing changes.
+fn channel_change_words(prev: &ChannelSettings, next: &ChannelSettings, dir: &std::path::Path) -> Option<(&'static str, String, &'static str)> {
+    if let Some(words) = network_switch_words(prev, next, dir) {
+        return Some(("Switch network with channels open?", words, "Switch anyway"));
+    }
+    if !prev.enabled {
+        return None;
+    }
+    let off = !next.enabled;
+    let other_wallet = !off && prev.wallet.trim() != next.wallet.trim();
+    if !off && !other_wallet {
+        return None;
+    }
+    let held = held_words(dir, &prev.network)?;
+    let from = if prev.network == "mainnet" { "Solana mainnet" } else { "Solana devnet" };
+    Some(if off {
+        (
+            "Turn payment channels off with channels open?",
+            format!("This device still has {held} on {from}. While payment channels are off it doesn't claim, pay out, or take back their money.\n\nClose them first, or turn payment channels on again before their grace period runs out."),
+            "Turn off anyway",
+        )
+    } else {
+        (
+            "Change the wallet with channels open?",
+            format!("This device still has {held} on {from}, opened with the wallet in use now. Another wallet can't close them, take their money back, or claim what they owe: only that wallet can.\n\nClose them first, or keep this wallet until they are closed."),
+            "Change anyway",
+        )
+    })
+}
+
+/// "2 channels this device pays from and 1 channel paying this device", for `network`'s files;
+/// `None` when they hold none.
+fn held_words(dir: &std::path::Path, network: &str) -> Option<String> {
+    let (paying, paid) = (open_channel_records(dir, false, network), open_channel_records(dir, true, network));
+    if paying + paid == 0 {
+        return None;
+    }
+    let mut held = Vec::new();
+    if paying > 0 {
+        held.push(if paying == 1 { "1 channel this device pays from".to_string() } else { format!("{paying} channels this device pays from") });
+    }
+    if paid > 0 {
+        held.push(if paid == 1 { "1 channel paying this device".to_string() } else { format!("{paid} channels paying this device") });
+    }
+    Some(held.join(" and "))
+}
+
+/// The question before switching network while the network left still has channels on record
+/// (either role's file); `None` when there is nothing to say.
+fn network_switch_words(prev: &ChannelSettings, next: &ChannelSettings, dir: &std::path::Path) -> Option<String> {
+    if !prev.enabled || channel_network_name(&prev.network) == channel_network_name(&next.network) {
+        return None;
+    }
+    let (paying, paid) = (open_channel_records(dir, false, &prev.network), open_channel_records(dir, true, &prev.network));
+    if paying + paid == 0 {
+        return None;
+    }
+    let from = if prev.network == "mainnet" { "Solana mainnet" } else { "Solana devnet" };
+    let mut held = Vec::new();
+    if paying > 0 {
+        held.push(if paying == 1 { "1 channel this device pays from".to_string() } else { format!("{paying} channels this device pays from") });
+    }
+    if paid > 0 {
+        held.push(if paid == 1 { "1 channel paying this device".to_string() } else { format!("{paid} channels paying this device") });
+    }
+    Some(format!(
+        "This device still has {} on {from}. They are kept, but while this device is on the other network it doesn't claim, pay out, or take back their money.\n\nClose them first, or switch back before their grace period runs out.",
+        held.join(" and ")
+    ))
+}
+
+/// The SOL a wallet needs to leave a channel on its own (B1, U8): the least a wallet account may
+/// hold, two transactions' fees at the shared priority-fee ceiling and, only when its USDC account is
+/// gone (`has_usdc_account` false), that account's rent to make it again, as `Buyer::sol_to_leave`
+/// and a leave count it (P3-4, devnet run 24 Dec). Read from the chain; the most it can be when the
+/// chain can't be asked ([`sol_to_leave_fallback`]).
+fn sol_to_leave_of(rpc: &openhydra_agent::paychan::rpc::Rpc<openhydra_agent::ReqwestClient>, has_usdc_account: bool) -> Result<u64, String> {
+    let rent = if has_usdc_account { 0 } else { rpc.token_account_rent()? };
+    Ok(rpc.rent_for(0)? + rent + sol_to_leave_fees())
+}
+
+fn sol_to_leave_fees() -> u64 {
+    use openhydra_agent::paychan::{buyer::LEAVE_COMPUTE_UNITS, program::PRIORITY_FEE_CEILING_MICRO_LAMPORTS, rpc::fee_allowance};
+    fee_allowance(2, LEAVE_COMPUTE_UNITS, PRIORITY_FEE_CEILING_MICRO_LAMPORTS)
+}
+
+/// [`sol_to_leave_of`] when the chain can't be asked, at its most: an empty account's rent (128 bytes)
+/// and a token account's (165 + 128 bytes, should the wallet's USDC account have to be made again) at
+/// today's 2,575 lamports a byte on devnet and mainnet, and the fees.
+fn sol_to_leave_fallback() -> u64 {
+    128 * 2_575 + (165 + 128) * 2_575 + sol_to_leave_fees()
+}
+
+/// The last SOL-to-leave figure the wallet read found (0 before one), for the deposit question.
+static SOL_TO_LEAVE_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn sol_to_leave_now() -> u64 {
+    match SOL_TO_LEAVE_SEEN.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => sol_to_leave_fallback(),
+        n => n,
+    }
+}
+
+/// "0.0011 SOL".
+fn sol_words(lamports: u64) -> String {
+    format!("{:.4} SOL", lamports as f64 / 1e9)
+}
+
+/// A grace period in words: "15 minutes", "24 hours", "3 days".
+fn grace_words(secs: u64) -> String {
+    let plural = |n: u64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    if secs < 3600 {
+        plural(secs.div_ceil(60).max(1), "minute")
+    } else if secs > 48 * 3600 && secs % 86_400 == 0 {
+        plural(secs / 86_400, "day")
+    } else if secs % 3600 == 0 {
+        plural(secs / 3600, "hour")
+    } else {
+        format!("{:.1} hours", secs as f64 / 3600.0)
+    }
+}
+
+/// The Mainnet Beta's caps as the app's gateway applies them (its defaults: the app passes no cap
+/// flags), for the deposit question and the Payment channels tab.
+fn channel_limits(network: &str) -> openhydra_agent::paychan::buyer::Limits {
+    openhydra_agent::paychan::buyer::Limits::for_network(channel_network_id(network))
+}
+
+/// "Beta limits on mainnet: …" for the deposit question; "" on devnet (no caps by default).
+fn limits_words(network: &str) -> String {
+    let l = channel_limits(network);
+    let f = openhydra_agent::prices::format_usdc;
+    match (l.max_channel_deposit, l.max_wallet_deposit, l.max_answer_charge) {
+        (Some(ch), Some(w), Some(a)) => format!("Payment channels on mainnet are a beta with low limits: at most {} USDC in one channel, {} USDC across all your channels, and {} USDC for one answer.", f(ch), f(w), f(a)),
+        _ => String::new(),
+    }
+}
+
 /// The channel wallet: its address and what it holds (lamports of SOL, and the network's USDC in
-/// micro-USDC), read from the chain. `None` when payment channels are off.
+/// micro-USDC), read from the chain; the SOL leaving a channel on one's own takes, and the beta's
+/// caps. `None` when payment channels are off.
 #[tauri::command]
 async fn channel_wallet(state: tauri::State<'_, AppState>) -> Result<Option<serde_json::Value>, String> {
     let c = state.settings.lock().map_err(|e| e.to_string())?.channels.clone();
@@ -10930,21 +11376,40 @@ async fn channel_wallet(state: tauri::State<'_, AppState>) -> Result<Option<serd
         let wallet = Wallet::load(std::path::Path::new(&c.wallet))?;
         let me = wallet.address();
         let rpc = Rpc::new(c.rpc.clone(), openhydra_agent::ReqwestClient::new().map_err(|e| e.to_string())?);
+        // G1: the endpoints must be on the chosen network (an unreachable one is asked later).
+        let wrong_network = rpc.pin_network(channel_network_id(&c.network)).err();
         let usdc = svm::Address::parse(if c.network == "mainnet" { svm::USDC_MAINNET } else { svm::USDC_DEVNET }).expect("a constant address");
         let token = svm::Address::parse(svm::TOKEN_PROGRAM).expect("a constant address");
-        let sol = rpc.balance(&me);
-        let tokens = rpc.token_account(&svm::associated_token_account(&me, &usdc, &token)).map(|t| t.map_or(0, |t| t.2));
-        // The rent an open locks (paid by the provider; it comes back when the channel closes), as
-        // this network charges it now, or today's figure when it can't be asked (U5).
-        let rent = rpc.open_rent();
+        let (sol, tokens, rent, leave) = if wrong_network.is_some() {
+            (Err(String::new()), Err(String::new()), Err(String::new()), Err(String::new()))
+        } else {
+            let account = rpc.token_account(&svm::associated_token_account(&me, &usdc, &token));
+            let leave = match &account {
+                Ok(a) => sol_to_leave_of(&rpc, a.is_some()),
+                Err(e) => Err(e.clone()),
+            };
+            (rpc.balance(&me), account.map(|t| t.map_or(0, |t| t.2)), rpc.open_rent(), leave)
+        };
+        if let Ok(n) = leave {
+            SOL_TO_LEAVE_SEEN.store(n, std::sync::atomic::Ordering::Relaxed);
+        }
+        let error = match &wrong_network {
+            Some(e) => Some(format!("the Solana endpoint isn't on {}: {e}", if c.network == "mainnet" { "Solana mainnet" } else { "Solana devnet" })),
+            None => sol.as_ref().err().or(tokens.as_ref().err()).cloned(),
+        };
         Ok(Some(serde_json::json!({
             "address": me.to_string(),
             "network": c.network,
             "lamports": sol.as_ref().ok(),
             "usdc_micros": tokens.as_ref().ok(),
+            // The rent an open locks (paid by the provider; it comes back when the channel closes),
+            // as this network charges it now, or today's figure when it can't be asked (U5).
             "open_rent_lamports": rent.as_ref().copied().unwrap_or(svm::OPEN_RENT_FALLBACK_LAMPORTS),
             "open_rent_live": rent.is_ok(),
-            "error": sol.err().or(tokens.err()),
+            "sol_to_leave_lamports": leave.as_ref().copied().unwrap_or_else(|_| sol_to_leave_fallback()),
+            "sol_to_leave_live": leave.is_ok(),
+            "limits": channel_limits(&c.network),
+            "error": error,
         })))
     })
     .await
@@ -10967,6 +11432,7 @@ fn gateway_json(port: u16, call: Option<(String, serde_json::Value)>) -> Result<
     use openhydra_agent::HttpClient;
     let client = gateway_client()?;
     // The gateway answers a refusal with {"error": ...} (whatever its status): pass its words on.
+    // An open that was sent but isn't confirmed yet is a 202 {"channel", "pending": true} (B2).
     let text = match call {
         None => client.get(&format!("http://127.0.0.1:{port}/v1/openhydra/channels")).map_err(|e| e.to_string())?,
         Some((path, body)) => client.post_json_any_status(&format!("http://127.0.0.1:{port}{path}"), &body.to_string()).map_err(|e| e.to_string())?.1,
@@ -10978,8 +11444,50 @@ fn gateway_json(port: u16, call: Option<(String, serde_json::Value)>) -> Result<
     }
 }
 
-/// This computer's channels as a buyer (through its gateway): deposit, spent, remaining, at risk;
-/// with `claimed`, also what each provider has claimed on chain so far (for the close question).
+/// A leave call's answer (B1): its body when it worked, or when it is a 409 with a `code` (a state
+/// to show with its figures, `needs_sol` or `grace_period`, not a failure); the gateway's words as
+/// the error otherwise.
+fn leave_answer(status: u16, v: serde_json::Value) -> Result<serde_json::Value, String> {
+    let error = v.get("error").and_then(|e| e.as_str()).map(str::to_string);
+    match error {
+        Some(_) if status == 409 && v.get("code").and_then(|c| c.as_str()).is_some() => Ok(v),
+        Some(e) => Err(e),
+        None => Ok(v),
+    }
+}
+
+/// POST to the gateway's `path` and answer as [`leave_answer`] does.
+fn gateway_leave_post(port: u16, path: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
+    let (status, text) = gateway_client()?.post_json_any_status(&format!("http://127.0.0.1:{port}{path}"), &body.to_string()).map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("the local API answered {status}: {e}"))?;
+    leave_answer(status, v)
+}
+
+/// A provider named by the page, checked to be a peer id (letters and digits only) before it goes
+/// into a gateway address.
+fn provider_id(provider: &str) -> Result<&str, String> {
+    let p = provider.trim();
+    if p.is_empty() || p.len() > 128 || !p.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("that isn't a peer id".into());
+    }
+    Ok(p)
+}
+
+/// Where leaving `provider`'s channel on one's own stands, read from the chain by the gateway.
+fn gateway_leave_state(port: u16, provider: &str) -> Result<serde_json::Value, String> {
+    use openhydra_agent::HttpClient;
+    let text = gateway_client()?.get(&format!("http://127.0.0.1:{port}/v1/openhydra/channels/leave?provider={provider}")).map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    match v.get("error").and_then(|e| e.as_str()) {
+        Some(e) => Err(e.to_string()),
+        None => Ok(v.get("leaving").cloned().unwrap_or(serde_json::Value::Null)),
+    }
+}
+
+/// This computer's channels as a buyer (through its gateway): deposit, spent, remaining, at risk,
+/// their state (`opening`, `open`, `leaving`, `closing`), grace period and pinned prices; how many
+/// records of another network the file keeps; with `claimed`, also what each provider has claimed
+/// on chain so far (for the close question) and the SOL leaving on one's own takes.
 #[tauri::command]
 async fn payment_channels(state: tauri::State<'_, AppState>, claimed: Option<bool>) -> Result<Option<serde_json::Value>, String> {
     let Some((port, _)) = gateway_channels_call(&state, None)? else { return Ok(None) };
@@ -10998,25 +11506,101 @@ fn gateway_channels_claimed(port: u16) -> Result<serde_json::Value, String> {
     }
 }
 
-/// Open a channel with `provider` holding `amount` USDC from the wallet, or top up the one there
-/// is. Confirmed first: it moves money.
-#[tauri::command]
-async fn open_payment_channel(app: tauri::AppHandle, state: tauri::State<'_, AppState>, provider: String, amount: String) -> Result<serde_json::Value, String> {
-    let micros = openhydra_agent::prices::parse_usdc(&amount)?;
-    let network = state.settings.lock().map_err(|e| e.to_string())?.channels.network.clone();
-    let words = format!(
-        "Move {} USDC{} from your wallet into a payment channel with the provider {}?\n\nIt is spent only on that provider's answers, and what is left comes back when the channel closes.",
+/// What `provider`'s current price offer says about its channels: the grace period (seconds), from
+/// the gateway's price list. `None` when it doesn't say or can't be read.
+fn offer_grace_secs(port: u16, provider: &str) -> Option<u64> {
+    use openhydra_agent::HttpClient;
+    let body = gateway_client().ok()?.get(&format!("http://127.0.0.1:{port}/v1/openhydra/prices")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    v.get("models")?.as_object()?.values().flat_map(|m| m.get("offers").and_then(|o| o.as_array()).into_iter().flatten()).find(|o| o.get("provider").and_then(|p| p.as_str()) == Some(provider))?.pointer("/channels/grace_secs")?.as_u64()
+}
+
+/// The deposit question (B4, G7, U8): the amount and the provider; what happens to the money; how
+/// leaving on one's own works and what it takes (the grace period and the SOL); on mainnet, the beta's caps.
+fn deposit_words(micros: u64, network: &str, provider: &str, grace_secs: Option<u64>, sol_to_leave: u64, top_up: bool) -> String {
+    let mut words = format!(
+        "{} {} USDC{} from your wallet {} the provider {}?\n\nIt is spent only on that provider's answers, and what is left comes back when the channel closes.\n\nIf the provider stops answering, you can leave on your own: it takes {} and about {} from this wallet.",
+        // N6 (review 24 Dec): a deposit into a channel there already is a top-up, and says so.
+        if top_up { "Add" } else { "Move" },
         openhydra_agent::prices::format_usdc(micros),
-        if network == "mainnet" { "" } else { " (devnet, no real money)" },
-        dialog_text(&provider, 60)
+        if network == "mainnet" { " (real money)" } else { " (devnet, no real money)" },
+        if top_up { "to your payment channel with" } else { "into a payment channel with" },
+        dialog_text(provider, 60),
+        grace_secs.map_or_else(|| "the channel's grace period".to_string(), |g| format!("the channel's grace period of {}", grace_words(g))),
+        sol_words(sol_to_leave),
     );
-    if !native_confirm(&app, "Deposit into a payment channel?", &words, "Deposit") {
-        return Err(CANCELLED.into());
+    let limits = limits_words(network);
+    if !limits.is_empty() {
+        words.push_str("\n\n");
+        words.push_str(&limits);
     }
-    let Some((port, call)) = gateway_channels_call(&state, Some(("/v1/openhydra/channels", serde_json::json!({ "provider": provider, "amount": amount }))))? else {
+    words
+}
+
+/// Open a channel with `provider` holding `amount` USDC from the wallet, or top up the one there
+/// is. Confirmed first: it moves money. An open sent but not confirmed yet answers with `pending`
+/// (B2: the gateway keeps it as `opening` and settles it from the chain).
+///
+/// N8 (review 24 Dec): the network the question names is the running gateway's (it moves the
+/// money), and a gateway on another network than Settings say (a restart that didn't happen) is
+/// refused before anything is asked. N5: a refusal comes back as the gateway's body with
+/// `"refused": true` (its `reason`, `paused`, `refusal` and `min_amount`), for the page to go by
+/// the codes rather than the words.
+///
+/// R9-2 (fix round 11): `shown_prices`, the prices the page's dialog showed for this provider
+/// (model → `{input_micros, output_micros}`), go with an open, so the gateway refuses it
+/// (`price_rose`) when the provider asks more now than what was shown.
+#[tauri::command]
+async fn open_payment_channel(app: tauri::AppHandle, state: tauri::State<'_, AppState>, provider: String, amount: String, shown_prices: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    let micros = openhydra_agent::prices::parse_usdc(&amount)?;
+    let set = state.settings.lock().map_err(|e| e.to_string())?.channels.network.clone();
+    let Some((port, call)) = gateway_channels_call(&state, Some(("/v1/openhydra/channels", deposit_body(&provider, &amount, shown_prices))))? else {
         return Err("the local API isn't running".into());
     };
-    tauri::async_runtime::spawn_blocking(move || gateway_json(port, call)).await.map_err(|e| e.to_string())?
+    let asked = provider.clone();
+    let (grace, listed) = tauri::async_runtime::spawn_blocking(move || (offer_grace_secs(port, &asked), gateway_json(port, None))).await.map_err(|e| e.to_string())?;
+    let listed = listed?;
+    let (network, top_up) = deposit_context(&listed, &provider, &set)?;
+    let title = if top_up { "Top up this payment channel?" } else { "Deposit into a payment channel?" };
+    if !native_confirm(&app, title, &deposit_words(micros, &network, &provider, grace, sol_to_leave_now(), top_up), if top_up { "Top up" } else { "Deposit" }) {
+        return Err(CANCELLED.into());
+    }
+    tauri::async_runtime::spawn_blocking(move || gateway_deposit_json(port, call)).await.map_err(|e| e.to_string())?
+}
+
+/// The gateway's open body for a deposit of `amount` USDC (as text) with `provider`; with the
+/// prices the dialog showed (`shown_prices`, R9-2) when the page sent them.
+fn deposit_body(provider: &str, amount: &str, shown_prices: Option<serde_json::Value>) -> serde_json::Value {
+    let mut body = serde_json::json!({ "provider": provider, "amount": amount });
+    if let Some(shown) = shown_prices.filter(|v| !v.is_null()) {
+        body["shown_prices"] = shown;
+    }
+    body
+}
+
+/// From the running gateway's channel list: the network its channels are on, and whether this
+/// deposit tops up a channel with `provider` there already (N6, N8). Refused when the gateway is on
+/// another network than Settings say (`set`): its question would name the wrong one.
+fn deposit_context(listed: &serde_json::Value, provider: &str, set: &str) -> Result<(String, bool), String> {
+    let network = listed.get("network").and_then(|n| n.as_str()).map(channel_network_name).unwrap_or_else(|| channel_network_name(set)).to_string();
+    if network != channel_network_name(set) {
+        let name = |n: &str| if n == "mainnet" { "Solana mainnet" } else { "Solana devnet" };
+        return Err(format!("The local API still runs on {}, while Settings say {}: restart it (or save Settings again) before moving money.", name(&network), name(channel_network_name(set))));
+    }
+    let top_up = listed.get("channels").and_then(|c| c.as_array()).is_some_and(|c| c.iter().any(|v| v.get("seller").and_then(|s| s.as_str()) == Some(provider)));
+    Ok((network, top_up))
+}
+
+/// [`gateway_json`] for a deposit (N5): a refusal is passed on as the gateway's body (its codes),
+/// marked `"refused": true`, instead of its words alone.
+fn gateway_deposit_json(port: u16, call: Option<(String, serde_json::Value)>) -> Result<serde_json::Value, String> {
+    let Some((path, body)) = call else { return gateway_json(port, None) };
+    let (_, text) = gateway_client()?.post_json_any_status(&format!("http://127.0.0.1:{port}{path}"), &body.to_string()).map_err(|e| e.to_string())?;
+    let mut v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    if v.get("error").and_then(|e| e.as_str()).is_some() {
+        v["refused"] = serde_json::Value::Bool(true);
+    }
+    Ok(v)
 }
 
 /// Ask `provider` to close the channel now and return what is left to the wallet.
@@ -11028,14 +11612,109 @@ async fn close_payment_channel(state: tauri::State<'_, AppState>, provider: Stri
     tauri::async_runtime::spawn_blocking(move || gateway_json(port, call)).await.map_err(|e| e.to_string())?
 }
 
+/// Where leaving `provider`'s channel on one's own stands (B1): its phase, the grace period's end on
+/// the chain's clock, the time left, the refund, and the SOL needed, held and short.
+#[tauri::command]
+async fn payment_channel_leave_state(state: tauri::State<'_, AppState>, provider: String) -> Result<serde_json::Value, String> {
+    let provider = provider_id(&provider)?.to_string();
+    let Some((port, _)) = gateway_channels_call(&state, None)? else {
+        return Err("the local API isn't running".into());
+    };
+    tauri::async_runtime::spawn_blocking(move || gateway_leave_state(port, &provider)).await.map_err(|e| e.to_string())?
+}
+
+/// The question before leaving on one's own, from where it stands now.
+fn leave_words(provider: &str, leaving: &serde_json::Value) -> String {
+    let u = |k: &str| leaving.get(k).and_then(|v| v.as_u64());
+    let refund = u("refund_at_least_micros").map_or_else(|| "what is left".to_string(), |m| format!("at least {} USDC", openhydra_agent::prices::format_usdc(m)));
+    let grace = u("grace_secs").map_or_else(|| "the channel's grace period".to_string(), |g| format!("the channel's grace period ({})", grace_words(g)));
+    let sol = u("sol_needed_lamports").map_or_else(String::new, |n| format!("\n\nThis wallet needs about {} for it: the network fees, and a small amount it must keep.", sol_words(n)));
+    format!(
+        "Ask the Solana network to close your channel with the provider {}, without the provider?\n\nAfter {grace}, {refund} comes back to your wallet. The app takes it back by itself while the local API runs. The provider can still claim what you've signed for until then.{sol}",
+        dialog_text(provider, 60)
+    )
+}
+
+/// Leave `provider`'s channel on one's own (B1, for a provider that is gone or won't close): asks the
+/// chain to close it, after a question with the figures. Answers `{"leaving"}`, or `{"code":
+/// "needs_sol", "error", "leaving"}` when the wallet lacks SOL.
+#[tauri::command]
+async fn leave_payment_channel(app: tauri::AppHandle, state: tauri::State<'_, AppState>, provider: String) -> Result<serde_json::Value, String> {
+    let provider = provider_id(&provider)?.to_string();
+    let Some((port, _)) = gateway_channels_call(&state, None)? else {
+        return Err("the local API isn't running".into());
+    };
+    let p = provider.clone();
+    let now = tauri::async_runtime::spawn_blocking(move || gateway_leave_state(port, &p)).await.map_err(|e| e.to_string())?.unwrap_or(serde_json::Value::Null);
+    if !native_confirm(&app, "Leave this channel on your own?", &leave_words(&provider, &now), "Leave the channel") {
+        return Err(CANCELLED.into());
+    }
+    tauri::async_runtime::spawn_blocking(move || gateway_leave_post(port, "/v1/openhydra/channels/leave", serde_json::json!({ "provider": provider }))).await.map_err(|e| e.to_string())?
+}
+
+/// Take the rest of a channel being left back now (the gateway's round does it by itself once the
+/// grace period is over). Answers `{"closed": true}`, or `{"code": "grace_period" | "needs_sol", ...}`.
+#[tauri::command]
+async fn finish_leaving_payment_channel(state: tauri::State<'_, AppState>, provider: String) -> Result<serde_json::Value, String> {
+    let provider = provider_id(&provider)?.to_string();
+    let Some((port, _)) = gateway_channels_call(&state, None)? else {
+        return Err("the local API isn't running".into());
+    };
+    tauri::async_runtime::spawn_blocking(move || gateway_leave_post(port, "/v1/openhydra/channels/leave/finish", serde_json::json!({ "provider": provider }))).await.map_err(|e| e.to_string())?
+}
+
+/// The question before paying a provider's raised price for a model (B6).
+fn accept_price_words(provider: &str, model: &str, input_micros: u64, output_micros: u64) -> String {
+    let f = openhydra_agent::prices::format_usdc;
+    format!(
+        "Pay the provider {} its new price for {}?\n\nYour channel with it then pays {} in / {} out USDC per 1M tokens for that model.",
+        dialog_text(provider, 60),
+        dialog_text(model, 80),
+        f(input_micros),
+        f(output_micros)
+    )
+}
+
+/// Accept `provider`'s price for `model` (B6): until then the channel pays only the price it opened
+/// at. Asked first. Answers `{"channel"}`; `{"quote_changed": true, "error"}` when the provider's
+/// quote is no longer that price (the gateway's 409).
+#[tauri::command]
+async fn accept_channel_price(app: tauri::AppHandle, state: tauri::State<'_, AppState>, provider: String, model: String, input_micros: u64, output_micros: u64) -> Result<serde_json::Value, String> {
+    let provider = provider_id(&provider)?.to_string();
+    let Some((port, _)) = gateway_channels_call(&state, None)? else {
+        return Err("the local API isn't running".into());
+    };
+    if !native_confirm(&app, "Pay the new price?", &accept_price_words(&provider, &model, input_micros, output_micros), "Pay the new price") {
+        return Err(CANCELLED.into());
+    }
+    let body = serde_json::json!({ "provider": provider, "model": model, "input_micros": input_micros, "output_micros": output_micros });
+    tauri::async_runtime::spawn_blocking(move || {
+        let (status, text) = gateway_client()?.post_json_any_status(&format!("http://127.0.0.1:{port}/v1/openhydra/channels/accept-price"), &body.to_string()).map_err(|e| e.to_string())?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("the local API answered {status}: {e}"))?;
+        accept_price_answer(status, v)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The accept-price call's answer: a 409 is "the quote has changed", not a failure.
+fn accept_price_answer(status: u16, v: serde_json::Value) -> Result<serde_json::Value, String> {
+    match v.get("error").and_then(|e| e.as_str()) {
+        Some(e) if status == 409 => Ok(serde_json::json!({ "quote_changed": true, "error": e })),
+        Some(e) => Err(e.to_string()),
+        None => Ok(v),
+    }
+}
+
 /// The channels paying this computer's provider: what it has counted on each (from its saved
 /// state) and, from the chain, what is deposited, what is claimed and the channel's state.
 #[tauri::command]
 async fn seller_channels(state: tauri::State<'_, AppState>) -> Result<Vec<serde_json::Value>, String> {
     let c = state.settings.lock().map_err(|e| e.to_string())?.channels.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        use openhydra_agent::paychan::{rpc::Rpc, seller::read_saved, svm::Address};
-        let saved = read_saved(&channel_state_path(true))?;
+        use openhydra_agent::paychan::{rpc::Rpc, seller::read_saved_on, svm::Address};
+        // B3: this network's file, and only this network's channels in it.
+        let saved = read_saved_on(&channel_state_path(true, &c.network), channel_network_id(&c.network))?;
         let rpc = (c.enabled && !saved.is_empty()).then(|| openhydra_agent::ReqwestClient::new().ok().map(|h| Rpc::new(c.rpc.clone(), h))).flatten();
         Ok(saved
             .into_iter()
@@ -11390,6 +12069,10 @@ fn main() {
             payment_channels,
             open_payment_channel,
             close_payment_channel,
+            payment_channel_leave_state,
+            leave_payment_channel,
+            finish_leaving_payment_channel,
+            accept_channel_price,
             seller_channels,
             ip_places,
             blocked_peers,
@@ -13526,6 +14209,354 @@ mod tests {
         assert_eq!(payment_words(""), "The peer that shares this model asks a price for it. Open a payment channel with it, or top up yours, in Wallet › Payment channels.");
     }
 
+    /// B6: this device's own refusal of a raised price (or one over the beta's cap) says what to do,
+    /// not "the peer said".
+    #[test]
+    fn a_price_this_device_refused_says_to_accept_it_in_payment_channels() {
+        let rose = r#"{"error":{"message":"provider: payment required: qwen2.5:7b's price rose to 0.20 in, 0.80 out USDC per million tokens since the channel opened at 0.15 in, 0.60 out: accept the new price first","type":"payment_required","code":null}}"#;
+        let words = gateway_error(402, rose);
+        assert!(words.starts_with("The peer's price for this model has changed since your payment channel with it opened, so this device didn't ask it. Accept the new price in Wallet › Payment channels to use it. Details: qwen2.5:7b's price rose to 0.20 in"), "{words}");
+        assert!(!words.contains("The peer said"), "{words}");
+        let none = payment_words("payment required: m had no price when the channel opened: accept its price (0.10 in, 0.10 out USDC per million tokens) first");
+        assert!(none.starts_with("The peer's price for this model has changed"), "{none}");
+        let cap = payment_words("payment required: m's price (60.00 in, 60.00 out USDC per million tokens) is above the beta's cap of 50.00 USDC");
+        assert!(cap.starts_with("The peer asks more for this model than payment channels allow during the beta, so this device doesn't pay it. Details: m's price (60.00 in"), "{cap}");
+    }
+
+    /// P4-4 (devnet run, 24 Dec): the three channel questions (network switch, another wallet,
+    /// channels off) have Cancel as their default on macOS (first, so Return picks it), and confirm
+    /// only on their own button: not on Cancel, nor on a dialog closed another way.
+    #[test]
+    fn the_channel_questions_default_to_cancel() {
+        use tauri_plugin_dialog::MessageDialogResult as R;
+        assert_eq!(CANCEL_FIRST, cfg!(target_os = "macos"));
+        for yes in ["Switch anyway", "Change anyway", "Turn off anyway"] {
+            assert_eq!(cancel_default_buttons(yes), ("Cancel".to_string(), yes.to_string()), "Cancel first: the default");
+            assert!(confirmed_by(&R::Custom(yes.into()), yes));
+            for no in [R::Custom("Cancel".into()), R::Cancel, R::Ok, R::Yes, R::No] {
+                assert!(!confirmed_by(&no, yes), "{yes}: {no:?}");
+            }
+        }
+        // The three questions, each with its own button (asked through the function above).
+        let dir = tempfile::tempdir().unwrap();
+        let on = |network: &str, wallet: &str| ChannelSettings { enabled: true, network: network.into(), wallet: wallet.into(), ..ChannelSettings::default() };
+        std::fs::write(channel_state_path_in(dir.path(), false, "devnet"), serde_json::json!({ "version": 2, "channels": [{ "requirements": { "network": openhydra_agent::paychan::svm::NETWORK_DEVNET } }] }).to_string()).unwrap();
+        let asked = |next: &ChannelSettings| channel_change_words(&on("devnet", "/a.json"), next, dir.path()).map(|(_, _, yes)| yes);
+        assert_eq!(asked(&on("mainnet", "/a.json")), Some("Switch anyway"));
+        assert_eq!(asked(&on("devnet", "/b.json")), Some("Change anyway"));
+        assert_eq!(asked(&ChannelSettings { enabled: false, ..on("devnet", "/a.json") }), Some("Turn off anyway"));
+    }
+
+    /// P4-2 (devnet run, 24 Dec): the peer's own refusal for a changed price (the first a buyer sees
+    /// after a rise, before this device knows of it) offers the same path as this device's refusal:
+    /// accept the new price in Wallet › Payment channels, not "open or top up a channel".
+    #[test]
+    fn a_peers_price_changed_refusal_says_to_accept_the_new_price() {
+        let refused = r#"{"error":{"message":"provider: payment required: price changed: this provider now asks 30.00 in, 40.00 out USDC per million tokens for qwen2.5:0.5b; the request offers 20.00 in, 20.00 out: ask its prices again","type":"payment_required","code":null}}"#;
+        let words = gateway_error(402, refused);
+        assert!(words.starts_with("The peer's price for this model has changed, so it didn't answer. Accept the new price in Wallet › Payment channels to use it. Details: "), "{words}");
+        assert!(words.contains("now asks 30.00 in, 40.00 out USDC per million tokens for qwen2.5:0.5b") && !words.contains("Open a payment channel") && !words.contains("top up"), "{words}");
+        let streamed = serde_json::json!({ "type": "payment_required", "message": "provider: payment required: price changed: this provider now asks 30.00 in, 40.00 out USDC per million tokens for m; the request offers 20.00 in, 20.00 out: ask its prices again" });
+        assert!(error_event(502, &streamed)["message"].as_str().unwrap().starts_with("The peer's price for this model has changed, so it didn't answer."));
+    }
+
+    /// Review M3: the Solana endpoints (which can carry an API key) are never on an agent's command
+    /// line, where `ps` shows them; they go in its environment, to a role with channel flags only.
+    #[test]
+    fn the_spawned_agents_argv_holds_no_rpc_url() {
+        let mut settings = Settings::default();
+        settings.channels = ChannelSettings { enabled: true, network: "mainnet".into(), rpc: "https://rpc.example/?api-key=SECRET,https://b.example/SECRET2".into(), wallet: "/w.json".into(), ..ChannelSettings::default() };
+        let argv: Vec<String> = role_args(Helper::Gateway, std::path::Path::new("/id.key"), &settings)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .chain(gateway_subcommand(&settings, None))
+            .chain(role_args(Helper::Provider, std::path::Path::new("/id.key"), &settings).into_iter().map(|a| a.to_string_lossy().into_owned()))
+            .chain(channel_args(&settings.channels, true))
+            .collect();
+        assert!(argv.iter().any(|a| a == "--channel-wallet"), "channels are on: {argv:?}");
+        for a in &argv {
+            assert!(!a.contains("SECRET") && !a.contains("rpc.example") && !a.contains("b.example") && a != "--channel-rpc", "an endpoint on the command line: {a}");
+        }
+        assert_eq!(channel_rpc_list(&settings.channels).as_deref(), Some("https://rpc.example/?api-key=SECRET,https://b.example/SECRET2"), "the whole list, for the file");
+        assert_eq!(channel_rpc_list(&ChannelSettings { enabled: false, ..settings.channels.clone() }), None);
+        assert!(channel_args(&ChannelSettings { enabled: false, ..settings.channels.clone() }, false).is_empty());
+        // Fix round 3: the list goes in an owner-only file the agent reads, which its own reader
+        // takes (it refuses one others can read).
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_channel_rpc_file(dir.path(), "https://rpc.example/?api-key=SECRET,https://b.example/SECRET2").unwrap();
+        assert_eq!(file, dir.path().join(CHANNEL_RPC_FILE));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "https://rpc.example/?api-key=SECRET,https://b.example/SECRET2");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // spawn_role clears the variable for every role and never sets it: a role with channel flags
+        // is given the file's path instead.
+        let code = include_str!("main.rs");
+        let spawn = &code[code.find("\nfn spawn_role(").unwrap()..];
+        let spawn = &spawn[..spawn.find("\n}\n").unwrap()];
+        assert!(spawn.contains(".env_remove(CHANNEL_RPC_ENV)"));
+        assert!(!spawn.contains("cmd.env(CHANNEL_RPC_ENV"), "the list is never put in an agent's environment");
+        assert!(spawn.contains("cmd.arg(\"--channel-rpc-file\").arg(file)"));
+        // N13 (fix round 4): turning channels off deletes the file, and every spawn syncs it.
+        assert_eq!(sync_channel_rpc_file(dir.path(), &settings.channels).unwrap(), Some(file.clone()));
+        assert!(file.exists());
+        assert_eq!(sync_channel_rpc_file(dir.path(), &ChannelSettings { enabled: false, ..settings.channels.clone() }).unwrap(), None);
+        assert!(!file.exists(), "channels off: the endpoint file is gone");
+        assert_eq!(sync_channel_rpc_file(dir.path(), &ChannelSettings { wallet: String::new(), ..settings.channels.clone() }).unwrap(), None, "no wallet, nothing to delete: fine");
+        assert!(spawn.contains("sync_channel_rpc_file(&openhydra_dir(), &settings.channels)"));
+    }
+
+    /// B3: one state file per role and network; the older single file is split by network once
+    /// (each network's records, plus any that can't be read), and kept aside after.
+    #[test]
+    fn channel_state_files_are_per_network_and_the_older_file_is_split_once() {
+        use openhydra_agent::paychan::svm::{NETWORK_DEVNET, NETWORK_MAINNET};
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        assert_eq!(channel_state_path_in(d, false, "mainnet"), d.join("channels-gateway-mainnet.json"));
+        assert_eq!(channel_state_path_in(d, true, "devnet"), d.join("channels-provider-devnet.json"));
+        assert_eq!(channel_state_path_in(d, true, "anything else"), d.join("channels-provider-devnet.json"), "devnet unless mainnet, as the agent reads --channel-network");
+        // Each name passes the agent's own check for its network, and fails it for the other.
+        use openhydra_agent::paychan::seller::state_path_refusal;
+        assert!(state_path_refusal(&channel_state_path_in(d, false, "mainnet"), NETWORK_MAINNET).is_none());
+        assert!(state_path_refusal(&channel_state_path_in(d, false, "mainnet"), NETWORK_DEVNET).is_some());
+        assert!(state_path_refusal(&channel_state_path_in(d, true, "devnet"), NETWORK_DEVNET).is_none());
+
+        let rec = |net: &str, id: &str| serde_json::json!({ "seller": id, "requirements": { "network": net } });
+        let legacy = serde_json::json!({ "version": 1, "channels": [rec(NETWORK_MAINNET, "A"), rec(NETWORK_DEVNET, "B"), { "unreadable": true }] });
+        std::fs::write(legacy_channel_state_path(d, false), legacy.to_string()).unwrap();
+        split_legacy_channel_state(d, false).unwrap();
+        let read = |p: PathBuf| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let main = read(channel_state_path_in(d, false, "mainnet"));
+        let dev = read(channel_state_path_in(d, false, "devnet"));
+        assert_eq!(main["channels"], serde_json::json!([rec(NETWORK_MAINNET, "A"), { "unreadable": true }]));
+        assert_eq!(dev["channels"], serde_json::json!([rec(NETWORK_DEVNET, "B"), { "unreadable": true }]));
+        assert_eq!(main["version"], 1, "left as the older file was: the agent reads and relabels it");
+        assert!(!legacy_channel_state_path(d, false).exists(), "taken over");
+        assert_eq!(read(d.join("channels-gateway.json.before-networks")), legacy, "and kept beside, unchanged");
+        // A later run with no older file changes nothing.
+        let before = read(channel_state_path_in(d, false, "mainnet"));
+        split_legacy_channel_state(d, false).unwrap();
+        assert_eq!(read(channel_state_path_in(d, false, "mainnet")), before);
+        // A network with nothing of its own gets no file; the provider's file is its own.
+        let only_dev = serde_json::json!({ "version": 1, "channels": [rec(NETWORK_DEVNET, "C")] });
+        std::fs::write(legacy_channel_state_path(d, true), only_dev.to_string()).unwrap();
+        split_legacy_channel_state(d, true).unwrap();
+        assert!(!channel_state_path_in(d, true, "mainnet").exists());
+        assert_eq!(read(channel_state_path_in(d, true, "devnet"))["channels"], serde_json::json!([rec(NETWORK_DEVNET, "C")]));
+        // Not JSON: left alone (the agent refused it anyway), and nothing is made from it.
+        let odd = tempfile::tempdir().unwrap();
+        std::fs::write(legacy_channel_state_path(odd.path(), false), "not json").unwrap();
+        assert!(split_legacy_channel_state(odd.path(), false).is_err());
+        assert!(legacy_channel_state_path(odd.path(), false).exists());
+        // Nothing there: nothing to do.
+        split_legacy_channel_state(tempfile::tempdir().unwrap().path(), false).unwrap();
+    }
+
+    /// N7 (review 24 Dec): downgrade, then upgrade again. After the first split an older build (it
+    /// takes mainnet too) wrote the older single file again with new channels; the next split merges
+    /// them into the network files by channel (a record already there is kept, or replaced only by
+    /// one counted further), never overwrites the first backup, and keeps a third network's records
+    /// in both files.
+    #[test]
+    fn a_second_split_after_a_downgrade_merges_and_keeps_every_backup() {
+        use openhydra_agent::paychan::svm::{NETWORK_DEVNET, NETWORK_MAINNET};
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let read = |p: PathBuf| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let rec = |net: &str, seller: &str, salt: u64, signed: &str| serde_json::json!({ "seller": seller, "requirements": { "network": net }, "channelConfig": { "salt": salt }, "signed": signed });
+        // The first upgrade.
+        let first = serde_json::json!({ "version": 1, "channels": [rec(NETWORK_MAINNET, "A", 1, "500"), rec(NETWORK_DEVNET, "B", 2, "7")] });
+        std::fs::write(legacy_channel_state_path(d, false), first.to_string()).unwrap();
+        split_legacy_channel_state(d, false).unwrap();
+        // The older build, run again: new mainnet channels (C, and A's again with a count gone back,
+        // which mustn't win), one of a network this app doesn't know, an open being confirmed.
+        let third = "solana:SomeOtherNetwork";
+        let again = serde_json::json!({ "version": 1, "channels": [rec(NETWORK_MAINNET, "C", 3, "40"), rec(NETWORK_MAINNET, "A", 1, "100"), rec(third, "X", 9, "1")], "pending": [{ "seller": "D", "requirements": { "network": NETWORK_MAINNET } }] });
+        std::fs::write(legacy_channel_state_path(d, false), again.to_string()).unwrap();
+        split_legacy_channel_state(d, false).unwrap();
+        let main = read(channel_state_path_in(d, false, "mainnet"));
+        assert_eq!(main["channels"], serde_json::json!([rec(NETWORK_MAINNET, "A", 1, "500"), rec(NETWORK_MAINNET, "C", 3, "40"), rec(third, "X", 9, "1")]), "merged by channel; A's further count kept");
+        assert_eq!(main["pending"], serde_json::json!([{ "seller": "D", "requirements": { "network": NETWORK_MAINNET } }]));
+        let dev = read(channel_state_path_in(d, false, "devnet"));
+        assert_eq!(dev["channels"], serde_json::json!([rec(NETWORK_DEVNET, "B", 2, "7"), rec(third, "X", 9, "1")]), "the third network's record in both");
+        // Both backups, each as it was.
+        assert_eq!(read(d.join("channels-gateway.json.before-networks")), first);
+        assert_eq!(read(d.join("channels-gateway.json.before-networks-2")), again);
+        assert!(!legacy_channel_state_path(d, false).exists());
+        // A record counted further in the older file does win (a seller's charged total).
+        let paid = |charged: &str| serde_json::json!({ "requirements": { "network": NETWORK_DEVNET }, "channelConfig": { "salt": 5 }, "charged": charged });
+        std::fs::write(channel_state_path_in(d, true, "devnet"), serde_json::json!({ "version": 1, "network": NETWORK_DEVNET, "channels": [paid("10")] }).to_string()).unwrap();
+        std::fs::write(legacy_channel_state_path(d, true), serde_json::json!({ "version": 1, "channels": [paid("25")] }).to_string()).unwrap();
+        split_legacy_channel_state(d, true).unwrap();
+        let prov = read(channel_state_path_in(d, true, "devnet"));
+        assert_eq!((prov["channels"].clone(), prov["network"].clone()), (serde_json::json!([paid("25")]), serde_json::json!(NETWORK_DEVNET)));
+    }
+
+    /// B3: switching network while the network left still has channels on record is asked first,
+    /// naming what is open; nothing to say otherwise.
+    #[test]
+    fn switching_network_with_channels_on_record_is_asked_first() {
+        use openhydra_agent::paychan::svm::{NETWORK_DEVNET, NETWORK_MAINNET};
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let on = |network: &str| ChannelSettings { enabled: true, network: network.into(), ..ChannelSettings::default() };
+        assert_eq!(network_switch_words(&on("devnet"), &on("mainnet"), d), None, "nothing on record");
+        let rec = |net: &str| serde_json::json!({ "requirements": { "network": net } });
+        std::fs::write(channel_state_path_in(d, false, "devnet"), serde_json::json!({ "version": 2, "channels": [rec(NETWORK_DEVNET)], "pending": [rec(NETWORK_DEVNET)] }).to_string()).unwrap();
+        std::fs::write(channel_state_path_in(d, true, "devnet"), serde_json::json!({ "version": 1, "channels": [rec(NETWORK_DEVNET), rec(NETWORK_MAINNET), { "x": 1 }] }).to_string()).unwrap();
+        assert_eq!((open_channel_records(d, false, "devnet"), open_channel_records(d, true, "devnet")), (2, 1), "an open being confirmed counts; another network's and unreadable records don't");
+        assert_eq!(
+            network_switch_words(&on("devnet"), &on("mainnet"), d).unwrap(),
+            "This device still has 2 channels this device pays from and 1 channel paying this device on Solana devnet. They are kept, but while this device is on the other network it doesn't claim, pay out, or take back their money.\n\nClose them first, or switch back before their grace period runs out."
+        );
+        assert_eq!(network_switch_words(&on("devnet"), &on("devnet"), d), None, "the same network");
+        assert_eq!(network_switch_words(&ChannelSettings::default(), &on("mainnet"), d), None, "they were off: nothing looked after them anyway");
+        assert_eq!(network_switch_words(&on("mainnet"), &on("devnet"), d), None, "mainnet has nothing on record");
+    }
+
+    /// R8-8 (review 8): a channel the provider closed itself and the chain no longer shows, kept on
+    /// its desk for 6 hours (R7-1), isn't "on record" for these questions; one written off but still
+    /// on chain (sealed, its pay-out held: money still in it) is.
+    #[test]
+    fn kept_channels_gone_from_the_chain_arent_counted_on_record() {
+        use openhydra_agent::paychan::svm::NETWORK_DEVNET;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let rec = |extra: serde_json::Value| {
+            let mut r = serde_json::json!({ "requirements": { "network": NETWORK_DEVNET } });
+            r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            r
+        };
+        let channels = [rec(serde_json::json!({})), rec(serde_json::json!({ "writtenOff": true })), rec(serde_json::json!({ "writtenOff": true, "missingSinceMs": 1, "missingReads": 2 })), rec(serde_json::json!({ "missingSinceMs": 1 }))];
+        std::fs::write(channel_state_path_in(d, true, "devnet"), serde_json::json!({ "version": 1, "channels": channels }).to_string()).unwrap();
+        assert_eq!(open_channel_records(d, true, "devnet"), 3, "open, sealed with its pay-out held, and missing but not closed by it");
+        std::fs::write(channel_state_path_in(d, true, "devnet"), serde_json::json!({ "version": 1, "channels": [channels[2].clone()] }).to_string()).unwrap();
+        let on = |network: &str| ChannelSettings { enabled: true, network: network.into(), ..ChannelSettings::default() };
+        assert_eq!(network_switch_words(&on("devnet"), &on("mainnet"), d), None, "only a kept, gone channel: nothing to ask");
+    }
+
+    /// N8 (review 24 Dec): turning channels off, or another wallet on the same network, while
+    /// channels are on record is asked first, as a network switch is; and the deposit question names
+    /// the running gateway's network (refused when it isn't the one Settings say) and says "top up"
+    /// for a channel there already.
+    #[test]
+    fn turning_channels_off_or_another_wallet_with_channels_on_record_is_asked_first() {
+        use openhydra_agent::paychan::svm::NETWORK_DEVNET;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let on = |wallet: &str| ChannelSettings { enabled: true, network: "devnet".into(), wallet: wallet.into(), ..ChannelSettings::default() };
+        let off = ChannelSettings { enabled: false, ..on("/w1.json") };
+        assert_eq!(channel_change_words(&on("/w1.json"), &off, d), None, "nothing on record");
+        std::fs::write(channel_state_path_in(d, false, "devnet"), serde_json::json!({ "version": 2, "channels": [{ "requirements": { "network": NETWORK_DEVNET } }] }).to_string()).unwrap();
+        let (title, words, yes) = channel_change_words(&on("/w1.json"), &off, d).unwrap();
+        assert_eq!((title, yes), ("Turn payment channels off with channels open?", "Turn off anyway"));
+        assert_eq!(words, "This device still has 1 channel this device pays from on Solana devnet. While payment channels are off it doesn't claim, pay out, or take back their money.\n\nClose them first, or turn payment channels on again before their grace period runs out.");
+        let (title, words, yes) = channel_change_words(&on("/w1.json"), &on("/w2.json"), d).unwrap();
+        assert_eq!((title, yes), ("Change the wallet with channels open?", "Change anyway"));
+        assert!(words.starts_with("This device still has 1 channel this device pays from on Solana devnet, opened with the wallet in use now. Another wallet can't close them"), "{words}");
+        assert_eq!(channel_change_words(&on("/w1.json"), &on(" /w1.json "), d), None, "the same wallet");
+        assert_eq!(channel_change_words(&off, &on("/w2.json"), d), None, "switching on");
+        // The deposit question goes by the running gateway.
+        let listed = serde_json::json!({ "network": "mainnet", "channels": [{ "seller": "P" }] });
+        let err = deposit_context(&listed, "P", "devnet").unwrap_err();
+        assert_eq!(err, "The local API still runs on Solana mainnet, while Settings say Solana devnet: restart it (or save Settings again) before moving money.");
+        assert_eq!(deposit_context(&listed, "P", "mainnet").unwrap(), ("mainnet".to_string(), true), "a top-up");
+        assert_eq!(deposit_context(&listed, "Q", "mainnet").unwrap(), ("mainnet".to_string(), false), "an open");
+        assert_eq!(deposit_context(&serde_json::json!({ "channels": [] }), "Q", "devnet").unwrap(), ("devnet".to_string(), false), "an older gateway: Settings' network");
+        let top = deposit_words(2_000_000, "mainnet", "P", None, 1_110_075, true);
+        assert!(top.starts_with("Add 2.00 USDC (real money) from your wallet to your payment channel with the provider P?"), "{top}");
+    }
+
+    /// R9-2 (fix round 11): the prices the open dialog showed go to the gateway with the open, as the
+    /// page sent them; without them (a top-up, an older page) the body is as before.
+    #[test]
+    fn an_open_sends_the_gateway_the_prices_its_dialog_showed() {
+        let shown = serde_json::json!({ "qwen2.5:7b": { "input_micros": 150_000, "output_micros": 600_000 } });
+        assert_eq!(
+            deposit_body("P", "2.00", Some(shown.clone())),
+            serde_json::json!({ "provider": "P", "amount": "2.00", "shown_prices": shown })
+        );
+        assert_eq!(deposit_body("P", "1.00", None), serde_json::json!({ "provider": "P", "amount": "1.00" }));
+        assert_eq!(deposit_body("P", "1.00", Some(serde_json::Value::Null)), serde_json::json!({ "provider": "P", "amount": "1.00" }));
+    }
+
+    /// G3: the endpoint setting is a list, each one https or local; G7: at most 48 hours of grace
+    /// on mainnet during the beta. Checked before the wallet file is read.
+    #[test]
+    fn the_endpoint_setting_takes_a_list_and_mainnet_grace_is_capped() {
+        let base = ChannelSettings { enabled: true, wallet: "/nonexistent/openhydra-test-wallet.json".into(), ..ChannelSettings::default() };
+        let check = |rpc: &str, network: &str, grace: u64| validate_channel_settings(&ChannelSettings { rpc: rpc.into(), network: network.into(), grace_secs: grace, ..base.clone() });
+        for ok in ["https://a.example", "https://a.example, https://b.example/?api-key=SECRET", "https://a.example https://b.example", "http://127.0.0.1:8899,https://c.example"] {
+            assert!(check(ok, "devnet", 86_400).unwrap_err().starts_with("the wallet file:"), "{ok}: reaches the wallet check");
+        }
+        assert_eq!(check(" , ", "devnet", 86_400).unwrap_err(), "give at least one Solana endpoint");
+        // N11 (review 24 Dec): the host is what counts, not how the address starts.
+        for local in ["http://localhost:8899", "http://[::1]:8899/", "http://127.0.0.1"] {
+            assert!(check(local, "mainnet", 86_400).unwrap_err().starts_with("the wallet file:"), "{local}: local");
+        }
+        // R6 (review 24 Dec, third): a backslash ends the host, as a WHATWG parser reads it.
+        for outside in ["http://localhost.evil.com/x", "http://127.0.0.1.evil.com", "http://evil.com/?localhost", "http://evil.com\\@localhost/"] {
+            assert!(check(outside, "devnet", 86_400).unwrap_err().starts_with("each Solana endpoint must be an https:// address (or a local one): "), "{outside}: not local");
+        }
+        let bad = check("https://a.example,http://b.example/?api-key=SECRET", "devnet", 86_400).unwrap_err();
+        assert!(bad.starts_with("each Solana endpoint must be an https:// address (or a local one): "), "{bad}");
+        assert!(!bad.contains("SECRET"), "a key in an address isn't repeated: {bad}");
+        assert!(check("https://a.example", "mainnet", 172_800).unwrap_err().starts_with("the wallet file:"), "48 hours is allowed");
+        assert_eq!(check("https://a.example", "mainnet", 172_801).unwrap_err(), "on mainnet the grace period is at most 48 hours during the beta");
+        assert!(check("https://a.example", "devnet", 2_592_000).unwrap_err().starts_with("the wallet file:"), "devnet keeps its 30 days");
+    }
+
+    /// B4, G7, U8: the deposit question says how leaving on one's own works and what it takes, and
+    /// on mainnet the beta's caps; devnet says it is no real money and has no caps.
+    #[test]
+    fn the_deposit_question_says_the_grace_period_the_sol_to_leave_and_the_caps() {
+        let main = deposit_words(5_000_000, "mainnet", "12D3KooWEzegXr4qcjEW3WT", Some(86_400), 1_110_075, false);
+        assert_eq!(
+            main,
+            "Move 5.00 USDC (real money) from your wallet into a payment channel with the provider 12D3KooWEzegXr4qcjEW3WT?\n\nIt is spent only on that provider's answers, and what is left comes back when the channel closes.\n\nIf the provider stops answering, you can leave on your own: it takes the channel's grace period of 24 hours and about 0.0011 SOL from this wallet.\n\nPayment channels on mainnet are a beta with low limits: at most 10.00 USDC in one channel, 25.00 USDC across all your channels, and 0.50 USDC for one answer."
+        );
+        let dev = deposit_words(1_000_000, "devnet", "P", None, sol_to_leave_fallback(), false);
+        assert!(dev.starts_with("Move 1.00 USDC (devnet, no real money) from your wallet"), "{dev}");
+        assert!(dev.contains("it takes the channel's grace period and about 0.0011 SOL from this wallet."), "{dev}");
+        assert!(!dev.contains("beta"), "no caps on devnet by default: {dev}");
+        assert_eq!(sol_to_leave_fallback(), 329_600 + 754_475 + 26_000, "an empty account's rent, a token account's, two fees at the ceiling");
+        assert_eq!(serde_json::to_value(channel_limits("mainnet")).unwrap()["max_channel_deposit"], 10_000_000);
+        assert_eq!(serde_json::to_value(channel_limits("devnet")).unwrap()["max_channel_deposit"], serde_json::Value::Null);
+        for (secs, words) in [(900, "15 minutes"), (3_600, "1 hour"), (86_400, "24 hours"), (172_800, "48 hours"), (259_200, "3 days"), (5_400, "1.5 hours")] {
+            assert_eq!(grace_words(secs), words);
+        }
+    }
+
+    /// B1: leaving on one's own is asked with its figures; a 409 that carries a code is a state to
+    /// show (needs SOL, the grace period still running), not a failure; B6: a changed quote likewise.
+    #[test]
+    fn a_leave_is_asked_with_its_figures_and_its_409s_are_states() {
+        let leaving = serde_json::json!({ "phase": "open", "grace_secs": 86_400, "refund_at_least_micros": 995_900, "sol_needed_lamports": 1_110_075 });
+        assert_eq!(
+            leave_words("12D3KooWEzegXr4qcjEW3WT", &leaving),
+            "Ask the Solana network to close your channel with the provider 12D3KooWEzegXr4qcjEW3WT, without the provider?\n\nAfter the channel's grace period (24 hours), at least 0.9959 USDC comes back to your wallet. The app takes it back by itself while the local API runs. The provider can still claim what you've signed for until then.\n\nThis wallet needs about 0.0011 SOL for it: the network fees, and a small amount it must keep."
+        );
+        assert!(leave_words("P", &serde_json::Value::Null).contains("After the channel's grace period, what is left comes back"));
+        let short = serde_json::json!({ "error": "leaving on your own needs a little SOL: …", "code": "needs_sol", "leaving": { "sol_short_lamports": 5 } });
+        assert_eq!(leave_answer(409, short.clone()).unwrap(), short);
+        assert_eq!(leave_answer(502, serde_json::json!({ "error": "the chain can't be read" })).unwrap_err(), "the chain can't be read");
+        assert_eq!(leave_answer(409, serde_json::json!({ "error": "no code" })).unwrap_err(), "no code");
+        assert_eq!(leave_answer(200, serde_json::json!({ "closed": true })).unwrap()["closed"], true);
+        assert_eq!(accept_price_answer(409, serde_json::json!({ "error": "the provider's price for m is now 0.30 in, 0.90 out USDC per million tokens: accept that instead" })).unwrap()["quote_changed"], true);
+        assert_eq!(accept_price_answer(403, serde_json::json!({ "error": "set an API key" })).unwrap_err(), "set an API key");
+        assert_eq!(
+            accept_price_words("P", "qwen2.5:7b", 200_000, 800_000),
+            "Pay the provider P its new price for qwen2.5:7b?\n\nYour channel with it then pays 0.20 in / 0.80 out USDC per 1M tokens for that model."
+        );
+        assert!(provider_id("12D3KooWEzegXr4qcjEW3WT").is_ok());
+        for bad in ["", "a&b", "x/../y", "p?provider=q", &"a".repeat(129)] {
+            assert!(provider_id(bad).is_err(), "{bad}");
+        }
+    }
+
     /// The actual "an update stopped my sharing" guard: a settings.json written by an OLD version
     /// (no sharing/resume/version fields) must parse WITHOUT losing the fields it does have, and the
     /// new fields must default sanely — never a wipe.
@@ -14118,6 +15149,20 @@ mod tests {
         assert_eq!(ev[0]["usage"]["completion_tokens"], 3);
         let err = serde_json::json!({ "choices": [{ "delta": {}, "finish_reason": "error" }], "error": { "message": "provider overloaded", "type": "upstream_overloaded" } });
         assert_eq!(stream_events(&err)[0]["message"], "gateway 502 upstream_overloaded: provider overloaded");
+    }
+
+    /// Fix round 12 (P7-1): the gateway's comment ahead of a paid answer's text gives its receipt
+    /// number (the page reads a stopped answer's charge from it); any other line, a keep-alive or
+    /// `auto`'s next choice among them, gives none.
+    #[test]
+    fn a_paid_answers_receipt_number_is_read_from_the_gateways_comment() {
+        let hex = "ab".repeat(16);
+        for line in [format!(":{} {hex}", openhydra_agent::gateway::PAID_ANSWER_COMMENT), format!(": openhydra-paid-answer {}", hex.to_uppercase()), format!(": openhydra-paid-answer {hex}  ")] {
+            assert_eq!(paid_answer_of(&line), Some(hex.clone()), "{line:?}");
+        }
+        for line in ["", ":", ": openhydra/auto: next choice", &format!("data: openhydra-paid-answer {hex}"), &format!(": openhydra-paid-answer {}", &hex[..30]), &format!(": openhydra-paid-answer {}zz", &hex[..30]), &format!(": openhydra-paid-answer{hex}")] {
+            assert_eq!(paid_answer_of(line), None, "{line:?}");
+        }
     }
 
     #[test]

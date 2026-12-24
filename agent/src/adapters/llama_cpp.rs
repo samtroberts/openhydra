@@ -536,6 +536,13 @@ impl<H: HttpClient> EngineAdapter for LlamaCppAdapter<H> {
             on_delta,
         )
     }
+
+    /// Fix round 12 (P7-1): a stopped answer's prompt, counted over the same route
+    /// ([`super::openai::count_prompt_chat_completions`]). llama-server's `usage.prompt_tokens` is
+    /// the whole prompt (`n_prompt_tokens`), its cached part included.
+    fn count_prompt(&self, request: &InferenceRequest) -> Option<u64> {
+        super::openai::count_prompt_chat_completions(&self.http, &format!("{}/v1/chat/completions", self.base_url), request)
+    }
 }
 
 #[cfg(test)]

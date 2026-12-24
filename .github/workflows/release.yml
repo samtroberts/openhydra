@@ -402,20 +402,26 @@ jobs:
           retention-days: 7
           overwrite: true # a re-run of the job replaces its own
 
+  # N8: the payment-channel forced-exit chain tests on a mainnet-clone validator, beside the builds.
+  # No secrets (none are passed). publish-r2 waits for it and publishes nothing unless it passed.
+  paychan-chain:
+    uses: ./.github/workflows/paychan-chain.yml
+
   # Publish the platforms that built to Cloudflare R2 + write latest.json, then the GitHub Release.
   # Runs even when a platform's build failed (`always()`): the others still ship, and the failed
   # platform keeps its previous latest/ files and manifest entries (so latest/ never points at
   # missing files, and GitHub and R2 never disagree about what was released). Missing platforms are
   # flagged in the run summary.
   publish-r2:
-    needs: [desktop, checksums]
+    needs: [desktop, checksums, paychan-chain]
     permissions:
       contents: write # the GitHub Release
     outputs:
       skip_latest: ${{ steps.tree.outputs.skip_latest }}
     # A tag push publishes; a manual run only when asked (publish=true), whatever ref it starts from.
-    # Never without the checksums: install.sh refuses a release from 0.3.22 on that has none.
-    if: always() && !cancelled() && needs.checksums.result == 'success' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && inputs.publish))
+    # Never without the checksums: install.sh refuses a release from 0.3.22 on that has none. Never
+    # unless the forced-exit chain tests passed (N8).
+    if: always() && !cancelled() && needs.checksums.result == 'success' && needs.paychan-chain.result == 'success' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && inputs.publish))
     runs-on: ubuntu-22.04
     # One publish at a time: each reads the published manifests and writes them back merged.
     concurrency:
