@@ -176,12 +176,11 @@ test("switch on: a group's page, owner and member, every tab", async () => {
       await sleep(0); await sleep(0);
       for (const adv of [false, true]) {
         S.adv = adv;
-        for (const tab of ["members", "models", "rigs", "org", "settings"]) {
+        for (const tab of ["members", "models", "rigs", "settings"]) {
           S.groupTab = tab;
           const m = mainOf("groups");
           assertWhole(m, `group ${pk === OWN ? "owned" : "joined"} ${tab}${adv ? " (advanced)" : ""}`);
-          assert.doesNotMatch(m, /groupTab=org/, "no Organisation tab");
-          if (tab === "org") assert.equal(S.groupTab, "members", "Organisation falls back to Members");
+          assert.doesNotMatch(m, /groupTab=org|Organisation/, "no Organisation tab: that is a separate product");
         }
       }
     }

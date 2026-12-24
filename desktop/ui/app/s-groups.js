@@ -6,15 +6,14 @@
 // inviting by link, joining by link or by request code and pass, approving, denying and removing
 // devices, the group's model list, backup and restore, the locator key, deleting or leaving, rig
 // control, guests, renaming, a new secret or root key, the status line and the clock warning.
-// Planned (drawn, inert): the pass-lifetime and serve defaults, organisation mode and
-// the admin console preview.
+// Planned (drawn, inert): the pass-lifetime and serve defaults.
 import { html } from "../html.js";
 import { weightsMarks, weightsMark, localOf } from "./weights.js";
 import { call } from "../bridge.js";
 import { engines, snap } from "../state.js";
 import { displayModelName, isDecisionModel } from "../models.js";
 import { S, UI, defaults, go, render, toast, failToast, confirmAsk, isCancelled } from "./core.js";
-import { mname, ic, tech, planned, plannedInline, plannedScreen, plannedTag, pill, sw, swAct, chk, opt, seg, segAct, tabs, sel, inp, fld, setrow, copyIc, code, empty, note, mlogo, ava, barChart, plural, more, moreLine, moreP, moreNote, hidePlanned } from "./kit.js";
+import { mname, ic, tech, planned, plannedInline, pill, sw, swAct, chk, opt, seg, segAct, tabs, sel, inp, fld, setrow, copyIc, code, empty, note, mlogo, ava, plural, more, moreLine, moreP, moreNote } from "./kit.js";
 import { useButton } from "./s-models.js";
 import { sharing, device, boot, policyKnows } from "./live.js";
 
@@ -31,7 +30,7 @@ const freshApprove = (key = "") => ({ key, grant: "", lim: false, teams: "", mod
 const freshLimits = (key = "", m = null) => ({ key, teams: ((m && m.teams) || []).join(", "), models: ((m && m.models) || []).join(", "), busy: false });
 defaults({
   groupId: null, groupTab: "members", gc: { name: "", busy: false }, gi: freshInvite(), grMachine: "new", gr: { pass: "", busy: false }, gb: { p1: "", p2: "", busy: false },
-  ga: freshAdd(), gj: freshJoin(), gp: freshApprove(), gl: freshLimits(), rig: { provider: "", model: "", scope: "private", sent: "", msg: "" }, rigResult: "", adminTab: "fleet",
+  ga: freshAdd(), gj: freshJoin(), gp: freshApprove(), gl: freshLimits(), rig: { provider: "", model: "", scope: "private", sent: "", msg: "" }, rigResult: "",
   grpName: {}, grpBusy: false, grpTtl: "90", grpServe: true, grpRemoved: false,
 });
 
@@ -474,28 +473,17 @@ function settingsTab(g) {
     ${setrow(own ? "Delete this group" : "Leave this group", own ? "Destroys the group key on this device. Nobody can be added or renewed, and this device serves the group nothing." : "You lose access to its models. The owner can invite you again.", html`<button class="btn sm gh bad" data-act="groupDelete" data-arg="${pk}">${own ? "Delete group…" : "Leave group…"}</button>`, own ? "Passes already issued keep working between other members until they expire." : "")}</div>`;
 }
 
-// ── organisation mode (planned: the design, with example values) ──
-const ORG_WHY = "Organisation mode (company sign-in, approved models, allowances) isn't built yet. The values shown are examples.";
-function orgTab() {
-  return html`${plannedScreen(html`${note("info", "build", html`<b>Managed by your organisation.</b> Acme Labs set this app up through device management. Approved models only; the public network is switched off on this device.`)}
-    <div class="g2"><div class="panel pad col"><h3>Your sign-in</h3><div class="row nw">${ava("Asha Rao", "r")}<div class="grow"><b style="font-weight:500">asha@acme.example</b><div class="sm sub">Signed in with the company's identity provider. Your pass renews by itself.</div></div><button class="btn sm out">Sign out</button></div></div>
-    <div class="panel pad col"><h3>What your organisation set</h3><dl class="kv sm"><dt>Models</dt><dd>2 approved</dd><dt>Public network</dt><dd>Off</dd><dt>Your monthly allowance</dt><dd><div class="row nw tight"><div class="prog grow"><i style="width:38%"></i></div><span class="num">380k of 1M tokens</span></div></dd><dt>Chat text in audit</dt><dd>Not recorded</dd><dt>This laptop as a provider</dt><dd>Idle and plugged in only; you can opt out</dd></dl></div></div>`, ORG_WHY)}
-    <div class="panel pad row">${ic("build", "lg")}<div class="grow"><b>Admin console</b> ${plannedTag()}<div class="sm sub">${moreLine("groups.org.console", "For administrators: fleet, models, policy, people, usage and audit.", "It is a web page, not part of this app.", "the admin console")}</div></div><button class="btn sm out" data-act="modal" data-arg="admin">Preview it</button></div>`;
-}
-
 function groupDetail(g) {
-  // Organisation is planned as a whole: a build without Planned parts has no such tab, and shows Members in its place.
-  if (hidePlanned() && S.groupTab === "org") S.groupTab = "members";
   const own = isOwner(g), pk = g.swarm_public_key, t = S.groupTab;
-  const tb = [["members", "Members"], ["models", "Models"], ["rigs", "Devices and rigs"], ...(hidePlanned() ? [] : [["org", "Organisation", plannedTag()]]), ["settings", "Settings"]];
+  const tb = [["members", "Members"], ["models", "Models"], ["rigs", "Devices and rigs"], ["settings", "Settings"]];
   const about = own ? `You created this group on ${day(g.created_at)}.`
     : g.joining ? "You have asked to join this group."
     : g.credential_expires_at ? `Your place lasts until ${day(g.credential_expires_at)}.`
     : g.control_credential_expires_at ? `You may control this group's rigs until ${day(g.control_credential_expires_at)}.`
     : "You hold no pass for this group.";
-  const tab = t === "members" ? membersTab(g) : t === "models" ? modelsTab(g) : t === "rigs" ? rigsTab(g) : t === "org" ? orgTab() : settingsTab(g);
+  const tab = t === "members" ? membersTab(g) : t === "models" ? modelsTab(g) : t === "rigs" ? rigsTab(g) : settingsTab(g);
   return html`<div class="pg"><div class="ph"><div><div class="crumb"><button data-act="set" data-arg="groupId=null">Private groups</button>${ic("right", "sm")}<span>${nameOf(g)}</span></div><div class="row"><h2>${nameOf(g)}</h2>${pill(own ? "Owner" : "Member", own ? "br" : "")}${!own && g.stranded ? pill("Join again", "warn") : ""}</div><p class="sm">${about} ${tech(html`<span class="mono">swarm ${g.fingerprint}</span>`)}</p></div><span class="grow"></span>${own && !(t === "members" && !(g.members || []).length) ? html`<button class="btn pri sm" data-act="modal" data-arg="${"groupinvite|" + pk}">${ic("link")}Invite</button>` : ""}</div>
-    ${tabs("groupTab", tb)}${skewNote()}${t === "org" ? "" : statusLine(g)}${tab}</div>`;
+    ${tabs("groupTab", tb)}${skewNote()}${statusLine(g)}${tab}</div>`;
 }
 
 UI.screens.groups = () => { touch(); const g = G(S.groupId); return g ? groupDetail(g) : groupList(); };
@@ -736,28 +724,6 @@ UI.modals.rig = (id) => {
     f: html`<button class="btn sm gh" data-act="close">Close</button><span class="grow"></span><button class="btn sm pri" data-act="rigSend" data-arg="${pk}" ${dis(res === "busy")}>Send to rig</button>`,
   };
 };
-
-// The admin console is a planned web page: a preview with example values.
-const ADMIN = {
-  fleet: [["gpu-a1", "Engineering", "qwen3-coder:30b", 62, "Serving"], ["gpu-a2", "Engineering", "mistral-small:24b", 18, "Serving"], ["ws-design-04", "Workstations", "qwen3:8b", 0, "Idle, plugged in"], ["gpu-b1", "Batch", "llama3.3:70b", 91, "Draining"]],
-  models: [["qwen3-coder:30b", "Approved", "Engineering", "Internal code"], ["mistral-small:24b", "Approved", "All", "General"], ["llama3.3:70b", "Pending review", "Batch", "—"], ["dolphin-mistral:7b-abliterated", "Blocked", "—", "—"]],
-  people: [["Asha Rao", "Platform", 2, "380k"], ["Asha Menon", "Design", 1, "120k"], ["Dev Patel", "Engineering", 3, "910k"]],
-  audit: [["21:25", "dev.patel", "qwen3-coder:30b", "gpu-a1", 1840], ["21:24", "asha.menon", "mistral-small:24b", "gpu-a2", 212]],
-};
-function adminBody(t) {
-  if (t === "models") return html`<div class="tw"><table><thead><tr><th>Model</th><th>Approval</th><th>Pools</th><th>Data allowed</th></tr></thead><tbody>${ADMIN.models.map((r) => html`<tr><td class="mname">${r[0]}</td><td>${pill(r[1], r[1] === "Approved" ? "ok" : r[1] === "Blocked" ? "bad" : "warn")}</td><td>${r[2]}</td><td>${r[3]}</td></tr>`)}</tbody></table></div>`;
-  if (t === "policy") return html`<dl class="kv"><dt>Public network</dt><dd>Off for all devices</dd><dt>Interactive ahead of batch</dt><dd>On</dd><dt>Monthly allowance</dt><dd>1M tokens a person; teams can pool</dd><dt>Workstations as providers</dt><dd>Idle, plugged in, not in a call; owner may opt out</dd><dt>Prompt text in audit</dt><dd>Off</dd></dl>`;
-  if (t === "people") return html`<div class="tw"><table><thead><tr><th>Person</th><th>Team</th><th>Devices</th><th class="n">This month</th></tr></thead><tbody>${ADMIN.people.map((r) => html`<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td><td class="n">${r[3]}</td></tr>`)}</tbody></table></div><p class="sm sub">People are synced from the identity provider.</p>`;
-  if (t === "usage") return html`${barChart([[310, 420, 280, 510, 470, 120, 90], [90, 140, 60, 200, 150, 30, 10]], ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], { h: 150, stack: true, unit: "k" })}<div class="row"><span class="lgd"><i></i>Engineering</span><span class="lgd"><i style="background:var(--c2)"></i>Design</span></div>`;
-  if (t === "audit") return html`<div class="row"><div class="srch grow">${ic("search", "sm")}<input class="inp" placeholder="Search by person, model, node or time" aria-label="Search the audit log"></div></div><div class="tw"><table><thead><tr><th>When</th><th>Who</th><th>Model</th><th>Node</th><th class="n">Tokens</th></tr></thead><tbody>${ADMIN.audit.map((r) => html`<tr><td>${r[0]}</td><td>${r[1]}</td><td class="mname">${r[2]}</td><td class="mono">${r[3]}</td><td class="n">${r[4]}</td></tr>`)}</tbody></table></div>`;
-  return html`<div class="tw"><table><thead><tr><th>Node</th><th>Pool</th><th>Models</th><th class="n">Load</th><th>State</th><th></th></tr></thead><tbody>${ADMIN.fleet.map((r) => html`<tr><td class="mono">${r[0]}</td><td>${r[1]}</td><td class="mname">${r[2]}</td><td class="n"><div class="row nw tight"><div class="prog ${r[3] > 85 ? "warn" : ""}" style="width:60px"><i style="${"width:" + r[3] + "%"}"></i></div>${r[3]}%</div></td><td>${r[4]}</td><td class="act"><button class="btn sm out">Drain</button></td></tr>`)}</tbody></table></div>`;
-}
-UI.planned.modals.add("admin");
-UI.modals.admin = () => ({
-  t: "Admin console (web)", w: "xl", tag: plannedTag(),
-  b: html`<p class="sub">A preview of the paid console an organisation's administrators use in a browser. It is separate from this app, and it isn't built yet: every value here is an example.</p>${seg("adminTab", [["fleet", "Fleet"], ["models", "Models"], ["policy", "Policy"], ["people", "People"], ["usage", "Usage"], ["audit", "Audit"]])}${planned(html`<div class="panel pad">${adminBody(S.adminTab)}</div><p class="xs dim">Licence: 40 of 50 seats in use. Going over warns the administrator; it never stops serving.</p>`, "The admin console is planned: a preview with example values")}`,
-  f: html`<span class="grow"></span>${closeBtn()}`,
-});
 
 // ── actions ──
 function openGroup(pk, tab = "members") { S.groupId = pk; S.groupTab = tab; S.grpRemoved = false; S._scrollTop = true; }
