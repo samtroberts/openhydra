@@ -233,8 +233,11 @@ function offerNote(n) {
 }
 
 // ── the screen ──
-const GRID_ONE = "display:grid;grid-template-columns:minmax(0,1fr);height:100%";
-const GRID_TWO = "display:grid;grid-template-columns:minmax(0,1fr) 290px;height:100%";
+// One row, as tall as the room left under any banner (s-chat.css) and no taller: with an automatic
+// row a long thread stretched the chat instead of scrolling inside it, which pushed the question box
+// out of the window.
+const GRID_ONE = "display:grid;grid-template:minmax(0,1fr) / minmax(0,1fr);flex:1 1 0;min-height:0";
+const GRID_TWO = "display:grid;grid-template:minmax(0,1fr) / minmax(0,1fr) 290px;flex:1 1 0;min-height:0";
 UI.screens.chat = () => {
   const id = curChat || "", s = sessions[id];
   const th = s && Array.isArray(s.m) ? s.m : [];

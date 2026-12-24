@@ -1,5 +1,8 @@
 /* Styles only s-chat.js needs: the text of answers (markdown, code colours, media), the reply
    being streamed, and the notes around the composer. */
+/* The chat fills what a banner leaves of the main area (only the chat's has data-bottom). */
+.main[data-bottom]{display:flex;flex-direction:column}
+.main[data-bottom]>.banner{flex:none}
 .m.me>.bub{white-space:pre-wrap;overflow-wrap:anywhere}
 .m.me .mfiles{display:flex;flex-wrap:wrap;gap:4px 12px;margin-bottom:3px}
 .m.me .mfiles span{display:inline-flex;align-items:center;gap:4px}
@@ -20,7 +23,6 @@
 .tk-fn{color:var(--info)}
 .think summary{cursor:pointer;display:flex;align-items:center;gap:6px}
 .think .tb{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:4px}
-.livetxt{white-space:pre-wrap;overflow-wrap:anywhere}
 .media{margin:0 0 6px;max-width:100%}
 .media img,.media video{max-width:100%;height:auto;border-radius:11px;border:1px solid var(--line);display:block}
 .media audio{width:min(420px,100%);display:block}

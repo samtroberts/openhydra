@@ -6,7 +6,7 @@
 // A session is { t: title, m: messages }; a message is ["me", content, null, null, files, text] or
 // ["ai", answer, meta, reasoning] with meta { model, tok, claimed, tps, rtt, tier, where, at, note,
 // stopped }. That shape, and the file's { sessions, order, device, used }, are the older app's.
-import { html, setHTML } from "../html.js";
+import { html, setHTML, insertHTML } from "../html.js";
 import { call } from "../bridge.js";
 import { store } from "../storage.js";
 import { on } from "../bus.js";
@@ -14,6 +14,7 @@ import { state, snap, engines, sessions, sessionOrder, curChat, deviceName, used
 import { netModels, displayModelName, remoteProviders, localSharedModels } from "../models.js";
 import { AUTO_MODEL, pickerSelection, looksLikeAuto } from "../picker.js";
 import { splitThink } from "../text.js";
+import { LiveText } from "./livemd.js";
 import { fallbackToSend, shouldOfferFallback, fellBackNote, REASON } from "../cardfallback.js";
 import { rttSamples, tpsSamples, pushSample } from "../telemetry.js";
 import { trustByPeerModel, repKey } from "../econ.js";
@@ -251,21 +252,52 @@ function livePreview(text, reasoning) {
   if (sp.answer) return { text: sp.answer };
   return { status: sp.reasoning || reasoning ? "Thinking…" : "" };
 }
-export function liveMarkup(v) {
-  const waiting = (t) => html`${hopMini()}<span class="typing"><i></i><i></i><i></i></span> <span class="dim sm">${t}</span>`;
-  if (!v.started) return waiting(v.note || (v.reconnecting ? "Reconnecting to your group…" : v.slow ? "Waiting for the provider. The first request to a model can take up to 20 seconds while it loads…" : "Thinking…"));
+const waitingMarkup = (t) => html`${hopMini()}<span class="typing"><i></i><i></i><i></i></span> <span class="dim sm">${t}</span>`;
+/** The live reply: `{ wait }` markup while there is no text, else the answer's blocks (LiveText.read). */
+function liveParts(v) {
+  if (!v.started) return { wait: waitingMarkup(v.note || (v.reconnecting ? "Reconnecting to your group…" : v.slow ? "Waiting for the provider. The first request to a model can take up to 20 seconds while it loads…" : "Thinking…")) };
   const p = livePreview(v.text, v.reasoning);
-  return p.text ? html`<div class="livetxt">${p.text}</div>` : waiting(p.status || "Thinking…");
+  return p.text ? (v.live ||= new LiveText()).read(p.text) : { wait: waitingMarkup(p.status || "Thinking…") };
 }
+const wholeMarkup = (p) => p.wait || html`${p.done}<div class="livetail">${p.tail}</div>`;
+export const liveMarkup = (v) => wholeMarkup(liveParts(v));
+
+// Where the reader is in the thread while a reply streams: { v, top, end }. `end`: at the end, so
+// the thread follows the text. Scrolling up, however little, lets go of it; coming back to the end
+// takes it up again.
+let reader = null;
+/** Where the reader is now in `box`, after where they were (`was`, null at the start of a reply). */
+export function readerAt(box, was) {
+  const top = box.scrollTop, left = box.scrollHeight - top - box.clientHeight;
+  if (!was) return { top, end: left <= 160 };
+  if (top < was.top - 1) return { top, end: left <= 2 };
+  // Still following (a smaller window alone moves the end away), or scrolled back down to the end.
+  return { top, end: was.end || (top > was.top && left <= 40) };
+}
+const wasReader = (v) => (reader?.v === v ? reader : null);
+document.addEventListener("scroll", (e) => {
+  if (e.target?.id === "msgs" && chat.live && wasReader(chat.live)) reader = { v: chat.live, ...readerAt(e.target, reader) };
+}, { capture: true, passive: true });
+
 /** Draw the reply being streamed into its node, if its chat is on screen. */
 export function paintLive() {
   const v = chat.live; if (!v) return;
   const node = document.getElementById("live-reply");
   if (!node || curChat !== v.chat || S.screen !== "chat") return;
   const box = document.getElementById("msgs");
-  const near = !!box && box.scrollHeight - box.scrollTop - box.clientHeight < 140;
-  setHTML(node, liveMarkup(v));
-  if (near) box.scrollTop = box.scrollHeight;
+  const tail = node.querySelector(".livetail"), was = wasReader(v);
+  // A repaint of the screen empties the node, which moves the thread: the reader is where they were.
+  const redrawn = !!was && !node.firstChild;
+  const at = !box ? null : redrawn ? was : readerAt(box, was);
+  const p = liveParts(v);
+  if (tail && p.done && node.dataset.gen === String(p.gen)) {
+    for (let i = +node.dataset.n; i < p.done.length; i++) insertHTML(tail, "beforebegin", p.done[i]);
+    setHTML(tail, p.tail);
+  } else setHTML(node, wholeMarkup(p));
+  node.dataset.gen = String(p.gen ?? ""); node.dataset.n = String(p.done?.length ?? 0);
+  if (!box) return;
+  if (at.end) box.scrollTop = box.scrollHeight; else if (redrawn) box.scrollTop = at.top;
+  reader = { v, top: box.scrollTop, end: at.end };
 }
 // ── "Reconnecting to your group…" (fix plan G3) ──
 // A request for a private group's model waits (2 s at most) while the local API reads a group whose
@@ -305,9 +337,9 @@ export async function watchReconnect(view, model) {
 }
 
 /** Keep the thread at its end over the next repaint, if the reader is there now. */
-function stickIfNear() {
+function stickIfNear(view) {
   const box = document.getElementById("msgs");
-  if (!box || !(box.scrollHeight - box.scrollTop - box.clientHeight > 160)) S._toBottom = true;
+  if (!box || readerAt(box, view && wasReader(view)).end) S._toBottom = true;
 }
 // A repaint draws the node empty (its markup never changes while a reply streams): fill it again.
 UI.after.push(() => { paintLive(); if (chat.ask && S.modal?.name !== "cardfallback") chat.ask.done(false); });
@@ -469,8 +501,9 @@ export async function doSend(text, fresh, opts = {}) {
   try { await sendOne(text, fresh, opts); }
   catch (e) { console.error(e); failToast("That question couldn't be sent", e); }
   finally {
+    const view = chat.live;
     S.busy = false; S.streaming = false; S.stopping = false; S.livePaid = false; chat.live = null; chat.stream = null;
-    stickIfNear(); render();
+    stickIfNear(view); render();
   }
 }
 async function sendOne(text, fresh, opts) {
