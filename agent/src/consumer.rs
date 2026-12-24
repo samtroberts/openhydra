@@ -15249,18 +15249,19 @@ mod tests {
         let ms = std::time::Duration::from_millis;
         let started = std::time::Instant::now();
         let mut waits = Vec::new();
-        // A seller that holds each reply 150 ms (or the whole wait, when less is left).
-        let got = ask_again_while_confirming(ms(10), ms(400), ms(50), &mut |wait| {
+        // A seller that holds each reply 300 ms (or the whole wait, when less is left). Times are
+        // generous: a busy CI runner oversleeps by tens of milliseconds (24 Dec, macOS).
+        let got = ask_again_while_confirming(ms(10), ms(3000), ms(100), &mut |wait| {
             waits.push(wait);
-            std::thread::sleep(wait.min(ms(150)));
+            std::thread::sleep(wait.min(ms(300)));
             Ok(confirming())
         })
         .unwrap();
         let took = started.elapsed();
         assert_eq!(provider_reason_code(got.error_reason.as_deref().unwrap()).1, Some(code::CHANNEL_CONFIRMING), "its last answer");
-        assert!(took < ms(400 + 100), "the whole close within its time: {took:?} ({waits:?})");
-        assert!(waits[0] > ms(390) && waits[0] <= ms(400), "the first try may wait all of it: {waits:?}");
-        assert!(waits.windows(2).all(|w| w[1] < w[0]) && waits.iter().all(|w| *w >= ms(50)), "each try only what is left, and enough to answer in: {waits:?}");
+        assert!(took < ms(3000 + 500), "the whole close within its time: {took:?} ({waits:?})");
+        assert!(waits[0] > ms(2900) && waits[0] <= ms(3000), "the first try may wait all of it: {waits:?}");
+        assert!(waits.windows(2).all(|w| w[1] < w[0]) && waits.iter().all(|w| *w >= ms(100)), "each try only what is left, and enough to answer in: {waits:?}");
         assert!(waits.len() >= 2, "{waits:?}");
         // No try waits longer than an open's reply is waited for, however long the close may take.
         let mut first = None;
