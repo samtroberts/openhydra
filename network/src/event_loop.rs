@@ -6871,6 +6871,15 @@ fn held_bootstraps(state: &LoopState, now: std::time::Instant) -> Vec<PeerId> {
     state.hold.held(hold_count(state), &reserved, now)
 }
 
+/// Phase 3, option B (23 Dec 2026): tell the hold which bootstraps a sharing node holds or asks for a
+/// relay reservation on (none for a node that doesn't share), and how many it holds, before it decides
+/// a move: a home with a reservation stays on the bootstraps reserved on ([`crate::bootstrap_hold::BootstrapHold::set_reserved`]).
+fn sync_hold_reserved(state: &mut LoopState) {
+    let reserved: Vec<PeerId> = if state.reserving { state.relay_listeners.values().copied().collect() } else { Vec::new() };
+    let target = hold_count(state);
+    state.hold.set_reserved(&reserved, target);
+}
+
 /// Phase 3: the bootstraps in the order the node prefers them: the home, then the rest of this
 /// race's ranking, then the configured order. Without the rule, the configured order.
 fn hold_order(state: &LoopState) -> Vec<PeerId> {
@@ -6933,6 +6942,7 @@ fn drive_bootstrap_hold(swarm: &mut libp2p::Swarm<OpenHydraBehaviour>, state: &m
     }
     let now = std::time::Instant::now();
     let configured = crate::on_demand::distinct_bootstraps(&state.bootstrap_peers);
+    sync_hold_reserved(state);
     // A home with no connection and no dial to it for a few seconds (its connection ended in a way
     // not counted as losing it, an idle timeout say): move on, to it again if it is still nearest.
     match state.hold.home() {
@@ -8329,6 +8339,10 @@ fn handle_swarm_event(
         SwarmEvent::Behaviour(OpenHydraBehaviourEvent::Ping(ping_event)) => {
             if let Ok(rtt) = ping_event.result {
                 state.peer_rtts.record(&ping_event.peer.to_base58(), rtt);
+                // Option B (23 Dec): a bootstrap's round trips, for the re-measure's median.
+                if state.hold.enabled && state.bootstrap_peers.iter().any(|(b, _)| *b == ping_event.peer) {
+                    state.hold.record_rtt(ping_event.peer, rtt, std::time::Instant::now());
+                }
             }
             if ping_event.result.is_ok() {
                 state.relay_ping_failures.remove(&ping_event.connection);
@@ -8679,6 +8693,7 @@ fn handle_swarm_event(
                 if (state.hold.home().is_none_or(|h| h == peer_id) || !state.hold.enabled) && !tcp_restore {
                     state.clock_skew.check_soon(now);
                 }
+                sync_hold_reserved(state);
                 if state.hold.connected(peer_id, now) {
                     state.clock_skew.check_soon(now);
                     info!(%peer_id, ranked = ?state.hold.ranked(), "phase 3: home bootstrap");
@@ -9033,6 +9048,7 @@ fn handle_swarm_event(
                 state.relay_connected_at.remove(&peer_id);
                 // A round trip stands for a live path; with no connection left there is none.
                 state.peer_rtts.forget(&peer_id.to_base58());
+                state.hold.forget_rtt(&peer_id);
 
                 if closed_as_idle {
                     // Closed because nothing used it (`kad_idle`): not a lost peer. A peer that really

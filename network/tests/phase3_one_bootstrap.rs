@@ -208,8 +208,14 @@ fn a_rebuild_keeps_the_home_and_what_is_held() {
     let dir = tempfile::tempdir().unwrap();
     let (_boots, ids, ports) = bootstraps(dir.path(), 3, |_| Vec::new());
     let all: Vec<String> = (0..3).map(|i| addr(ports[i], ids[i])).collect();
+    let started = std::time::Instant::now();
     let consumer = node(dir.path(), "consumer", all.clone(), false);
     let provider = node(dir.path(), "provider", all, true);
+    // What is checked here is the rebuild, so the home and the held set are taken once the start-up
+    // race is over: its read of the first pings (12 s on) may move a consumer's home by design, and
+    // the extras close 20 s after they came up. Taken earlier (23 Dec, under load: the moment the
+    // first bootstrap alone was connected), a consumer's move at that read was blamed on the rebuild.
+    std::thread::sleep((started + Duration::from_secs(25)).saturating_duration_since(std::time::Instant::now()));
     let (c_on, c_home) = wait_for(60, "the consumer holds its home alone", || held(&consumer, &ids), |(on, h)| on.len() == 1 && h.is_some());
     let (p_on, p_home) = wait_for(60, "the provider holds two", || held(&provider, &ids), |(on, h)| on.len() == 2 && h.is_some());
     for (n, on, home) in [(&consumer, c_on, c_home), (&provider, p_on, p_home)] {

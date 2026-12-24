@@ -45,10 +45,21 @@
 //!   dials the others, compares ping round trips ([`BootstrapHold::remeasured`]) and moves only for
 //!   a clear gain, or back to its own pick in the region (so the users of a bootstrap that was down
 //!   return to it): never between two about as near.
+//! - **A sharing node's home stays on its reservations** (option B, owner's decision 23 Dec 2026):
+//!   while the home holds a relay reservation ([`BootstrapHold::set_reserved`]), a re-measure never
+//!   moves it to a bootstrap without one, nor does a bootstrap connecting once every reservation is
+//!   placed. Before, the start-up read moved a provider's home to a third bootstrap after one
+//!   loopback ping under load came out slower; the old home kept its reservation (so it stayed
+//!   needed) and the node held three bootstraps until its next re-measure, hours later
+//!   (`CI-FLAKES-1223.md` §2). Now the home moves
+//!   only when it fails (lost, or missing: the failover, which then prefers a bootstrap reserved on)
+//!   or when it is clearly worse than another bootstrap reserved on, judged on several round trips
+//!   ([`RESERVED_MOVE_FACTOR`], [`RESERVED_MOVE_MIN`], [`RTT_SAMPLES_MIN`]). The held set is then
+//!   the same bootstraps in another order: never more than designed.
 //!
 //! Only with two or more bootstraps: with one there is nothing to choose.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -99,6 +110,34 @@ pub const REMEASURE_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// connection comes up. Shorter than [`EXTRA_HOLD`], so the connections are still open.
 pub const REMEASURE_SETTLE: Duration = Duration::from_secs(12);
 
+/// Option B (23 Dec 2026): when a sharing node's home, which holds a relay reservation, counts as
+/// "clearly worse" than another bootstrap it holds a reservation on. Both must be met, on the median
+/// of each one's recent ping round trips ([`BootstrapHold::record_rtt`]):
+///
+/// - **At least [`RTT_SAMPLES_MIN`] samples on each side**, of the last [`RTT_SAMPLES_KEEP`] no older
+///   than [`RTT_SAMPLE_FRESH`]. The ping runs every 15 s on each connection, so the start-up read
+///   ([`REMEASURE_SETTLE`], 12 s) has one sample at most and never moves such a home; a scheduled
+///   re-measure hours later has five for the bootstraps held all along, which are exactly the ones
+///   reserved on. A median of three or more is not moved by one stalled ping (the 23 Dec failures:
+///   one loopback ping under load ≥ 20 ms beside others of 1–3 ms); of five, not by two.
+/// - **At least [`RESERVED_MOVE_FACTOR`] (2×) slower, and at least [`RESERVED_MOVE_MIN`] (50 ms)
+///   slower.** The 1.3× / 20 ms of [`GAIN_FACTOR`] / [`GAIN_MIN`] are about connect times and single
+///   pings; here the cost of staying is small, since both bootstraps are held anyway and only the
+///   home's own requests (registry, catalogue) take the longer path. Loopback (0.05–3 ms, tens of ms
+///   when the machine stalls), a LAN (1–10 ms) and two bootstraps in one region (a few to ~30 ms
+///   apart: London 10 ms against Frankfurt 25 ms in the 7 Dec review) stay under 50 ms; a home
+///   router's queueing under load slows every bootstrap alike, which the 2× ratio absorbs. What is
+///   left is a home in another region from the node (a failover's stand-in, or a node that moved):
+///   tens to hundreds of ms and several times slower, the case worth a move.
+pub const RESERVED_MOVE_FACTOR: f64 = 2.0;
+pub const RESERVED_MOVE_MIN: Duration = Duration::from_millis(50);
+/// How many ping round trips to each bootstrap are kept, how many a median needs, and how old one
+/// may be (see [`RESERVED_MOVE_FACTOR`]). 120 s holds the last eight pings at 15 s apart, so five is
+/// the limit in practice; a connection that closed has none (its path is gone).
+pub const RTT_SAMPLES_KEEP: usize = 5;
+pub const RTT_SAMPLES_MIN: usize = 3;
+pub const RTT_SAMPLE_FRESH: Duration = Duration::from_secs(120);
+
 /// The node's choice of bootstrap.
 #[derive(Debug, Default)]
 pub struct BootstrapHold {
@@ -131,6 +170,13 @@ pub struct BootstrapHold {
     /// nodes over its bootstraps ([`Self::set_spread`]). Empty: no spreading.
     me: Option<PeerId>,
     regions: HashMap<PeerId, String>,
+    /// The bootstraps a sharing node holds or asks for a relay reservation on, as the event loop
+    /// last told ([`Self::set_reserved`]); empty for a node that doesn't share. Option B (23 Dec).
+    reserved: Vec<PeerId>,
+    /// How many relays it reserves on (its target: [`Self::held`]'s `reserve_on`).
+    reserve_on: usize,
+    /// Recent ping round trips to each bootstrap, newest last ([`Self::record_rtt`]).
+    samples: HashMap<PeerId, VecDeque<(Duration, Instant)>>,
 }
 
 /// What losing a bootstrap's last connection meant.
@@ -191,6 +237,7 @@ impl BootstrapHold {
         self.full.retain(|b| self.avoid.contains_key(b));
         self.all_avoided_wait = Duration::ZERO;
         self.epoch = Some(now);
+        self.samples.retain(|b, _| still_connected.contains(b));
         self.rank.retain(|(b, _)| still_connected.contains(b));
         if !self.home.is_some_and(|h| still_connected.contains(&h)) {
             self.home = None;
@@ -209,6 +256,70 @@ impl BootstrapHold {
         self.failover_at = None;
         self.moving_to = None;
         self.dialing.clear();
+    }
+
+    /// Option B (23 Dec 2026): the bootstraps this node holds or asks for a relay reservation on, for
+    /// a sharing node (empty for one that doesn't share), and how many it reserves on (its target).
+    /// The event loop sets them before each decision (the hold's tick, a bootstrap connecting).
+    pub fn set_reserved(&mut self, reserved: &[PeerId], reserve_on: usize) {
+        self.reserve_on = reserve_on;
+        self.reserved.clear();
+        for b in reserved {
+            if !self.reserved.contains(b) {
+                self.reserved.push(*b);
+            }
+        }
+    }
+
+    /// Whether the home holds (or asked for) a relay reservation: then it moves only to another
+    /// bootstrap reserved on, and only when it fails or is clearly worse (option B).
+    pub fn home_reserved(&self) -> bool {
+        self.home.is_some_and(|h| self.reserved.contains(&h))
+    }
+
+    /// A ping round trip to bootstrap `b` (the event loop passes only bootstraps'). The last
+    /// [`RTT_SAMPLES_KEEP`] are kept.
+    pub fn record_rtt(&mut self, b: PeerId, rtt: Duration, now: Instant) {
+        if !self.enabled {
+            return;
+        }
+        let q = self.samples.entry(b).or_default();
+        q.push_back((rtt, now));
+        while q.len() > RTT_SAMPLES_KEEP {
+            q.pop_front();
+        }
+    }
+
+    /// Bootstrap `b`'s last connection closed: its round trips stand for a path that is gone.
+    pub fn forget_rtt(&mut self, b: &PeerId) {
+        self.samples.remove(b);
+    }
+
+    /// The median of `b`'s round trips no older than [`RTT_SAMPLE_FRESH`], when there are at least
+    /// [`RTT_SAMPLES_MIN`] (an even count takes the lower middle: the less eager to move).
+    pub fn median_rtt(&self, b: &PeerId, now: Instant) -> Option<Duration> {
+        let mut fresh: Vec<Duration> = self
+            .samples
+            .get(b)?
+            .iter()
+            .filter(|(_, at)| now.saturating_duration_since(*at) <= RTT_SAMPLE_FRESH)
+            .map(|(d, _)| *d)
+            .collect();
+        if fresh.len() < RTT_SAMPLES_MIN {
+            return None;
+        }
+        fresh.sort();
+        Some(fresh[(fresh.len() - 1) / 2])
+    }
+
+    /// Whether `home` is clearly worse than `other` (option B): both medians known
+    /// ([`Self::median_rtt`]), and the home's at least [`RESERVED_MOVE_FACTOR`] times and
+    /// [`RESERVED_MOVE_MIN`] slower.
+    pub fn clearly_worse(&self, home: PeerId, other: PeerId, now: Instant) -> bool {
+        match (self.median_rtt(&home, now), self.median_rtt(&other, now)) {
+            (Some(h), Some(o)) => h.as_secs_f64() >= o.as_secs_f64() * RESERVED_MOVE_FACTOR && h >= o + RESERVED_MOVE_MIN,
+            _ => false,
+        }
     }
 
     /// This rule dialled `b` (a move or a next relay): its failure passes it over.
@@ -254,6 +365,12 @@ impl BootstrapHold {
             && match self.home {
                 None => true,
                 Some(h) if h == b => false,
+                // Option B (23 Dec): once a sharing node's reservations are all asked for, the home
+                // among them, a bootstrap connecting without one (a remembered home, the region's
+                // pick, connecting late) doesn't take over: the old home would keep its reservation,
+                // and the node would hold one bootstrap more than designed. While reservations are
+                // still to be placed, the one connecting may get one: as before.
+                Some(_) if self.home_reserved() && self.reserved.len() >= self.reserve_on && !self.reserved.contains(&b) => false,
                 // Spreading: the home's region has bootstraps to spread over, so the one this node
                 // hashes to takes over. Whether a region-mate is clearly nearer is decided from ping
                 // round trips, as the re-measure decides it: the first read of the pings after the
@@ -349,7 +466,8 @@ impl BootstrapHold {
         }
     }
 
-    /// The bootstrap to move to: one connected already, in ranking order, else the first in ranking
+    /// The bootstrap to move to: one connected already, in ranking order (for a sharing node one it
+    /// holds a reservation on first, [`Self::set_reserved`]), else the first in ranking
     /// order then configured order that isn't passed over; when every one is, one still connected,
     /// else the one passed over for the shortest time.
     pub fn next_home(&self, configured: &[PeerId], now: Instant, connected: impl Fn(&PeerId) -> bool) -> Option<PeerId> {
@@ -360,8 +478,10 @@ impl BootstrapHold {
             }
         }
         let open: Vec<PeerId> = order.iter().copied().filter(|b| !self.avoided(b, now)).collect();
+        // Option B (23 Dec): a sharing node goes to a bootstrap it holds a reservation on first.
         open.iter()
-            .find(|b| connected(b))
+            .find(|b| connected(b) && self.reserved.contains(b))
+            .or_else(|| open.iter().find(|b| connected(b)))
             .or_else(|| open.first())
             .copied()
             // Every one passed over: one still connected, else the one whose pass ends first.
@@ -410,12 +530,30 @@ impl BootstrapHold {
     /// clearly nearer), when it is clearly nearer than the home, or when it is this node's pick in the
     /// home's own region and the home isn't clearly nearer (back from a failover). Never between two
     /// about as near otherwise, so nodes don't flap.
+    ///
+    /// Option B (23 Dec 2026): when the home holds a relay reservation ([`Self::home_reserved`]),
+    /// the ranking is re-ordered as above but the home moves only to another bootstrap reserved on,
+    /// measured now, that it is clearly worse than ([`Self::clearly_worse`]: medians of several
+    /// round trips, 2× and 50 ms); the nearest such by median. No spreading or return to the pick for
+    /// such a home: those would move it off its reservations, or between two about as near.
+    ///
+    /// For every node, a bootstrap with [`RTT_SAMPLES_MIN`] or more recent round trips is measured
+    /// by their median instead of the latest one (23 Dec); the 1.3× / 20 ms rule is otherwise as it was.
     pub fn remeasured(&mut self, rtts: &[(PeerId, Duration)], now: Instant) -> Option<PeerId> {
         let home = self.home?;
         if !self.enabled || self.moving_to.is_some() {
             return None;
         }
-        let mut measured: Vec<(PeerId, Duration)> = rtts.iter().copied().filter(|(b, _)| *b == home || !self.avoided(b, now)).collect();
+        // A bootstrap with several recent round trips (one held all along: the home, a sharing node's
+        // relays) is measured by their median, not by the latest ping alone (23 Dec): one stalled ping
+        // to the home made it look slower and moved it. One just dialled has a single ping, as before;
+        // a stall only makes it look slower, which never moves the home to it.
+        let mut measured: Vec<(PeerId, Duration)> = rtts
+            .iter()
+            .copied()
+            .filter(|(b, _)| *b == home || !self.avoided(b, now))
+            .map(|(b, d)| (b, self.median_rtt(&b, now).unwrap_or(d)))
+            .collect();
         measured.sort_by_key(|(b, d)| (*d, *b));
         measured.dedup_by_key(|(b, _)| *b);
         if !measured.iter().any(|(b, _)| *b == home) {
@@ -429,6 +567,18 @@ impl BootstrapHold {
             }
         }
         self.rank = rank;
+        if self.home_reserved() {
+            let target = measured
+                .iter()
+                .map(|(b, _)| *b)
+                .filter(|b| *b != home && self.reserved.contains(b) && self.clearly_worse(home, *b, now))
+                .min_by_key(|b| (self.median_rtt(b, now), *b))?;
+            self.home = Some(target);
+            self.home_since = Some(now);
+            self.remembered = Some(target);
+            self.failover_at = None;
+            return Some(target);
+        }
         let nearest = measured[0].0;
         let target = match self.region_pick(nearest, now) {
             Some(p) if measured.iter().any(|(b, _)| *b == p) && !self.clear_gain(nearest, p) => p,
@@ -1037,6 +1187,216 @@ mod tests {
         h.start_epoch(t0, &[]);
         h.connected(us, t0 + ms(20));
         assert_eq!(h.remeasured(&[(us, ms(100)), (eu[0], ms(90)), (eu[1], ms(95))], t0), None);
+    }
+
+    /// A provider's start: E, H, M connect in that order, reservations go on E and H, E is home.
+    fn option_b_setup(t0: Instant) -> (PeerId, PeerId, PeerId, BootstrapHold) {
+        let b = ids(3);
+        let (e, h_, m) = (b[0], b[1], b[2]);
+        let mut h = BootstrapHold::new(true, None);
+        h.start_epoch(t0, &[]);
+        h.connected(e, t0 + Duration::from_millis(1));
+        h.connected(h_, t0 + Duration::from_millis(2));
+        h.connected(m, t0 + Duration::from_millis(3));
+        h.set_reserved(&[e, h_], 2);
+        assert_eq!(h.home(), Some(e));
+        assert!(h.home_reserved());
+        (e, h_, m, h)
+    }
+
+    fn samples(h: &mut BootstrapHold, b: PeerId, ms: &[u64], at: Instant) {
+        for (i, d) in ms.iter().enumerate() {
+            h.record_rtt(b, Duration::from_millis(*d), at + Duration::from_secs(15 * i as u64));
+        }
+    }
+
+    /// CI-FLAKES-1223 §2 (option B, 23 Dec): the start-up read under load found the home E one ping
+    /// slower than M, which holds no reservation, and moved the home there; E's reservation kept it
+    /// needed, and the provider held three. A home reserved on never moves to a bootstrap without a
+    /// reservation, however much nearer, and the held set stays the two reserved on.
+    #[test]
+    fn option_b_a_reserved_home_never_moves_to_a_bootstrap_without_a_reservation() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let (e, h_, m, mut h) = option_b_setup(t0);
+        let reserved = [e, h_];
+        // The failing case: one ping each, E 25 ms (a stall), M 1 ms, H 2 ms.
+        assert_eq!(h.remeasured(&[(e, ms(25)), (h_, ms(2)), (m, ms(1))], t0 + REMEASURE_SETTLE), None);
+        assert_eq!(h.home(), Some(e));
+        assert_eq!(h.ranked(), vec![m, h_, e], "the ranking is still re-ordered");
+        assert_eq!(h.held(2, &reserved, t0 + REMEASURE_SETTLE), vec![e, h_]);
+        let now = t0 + EXTRA_HOLD + Duration::from_secs(1);
+        let up: Vec<(PeerId, Instant)> = [e, h_, m].iter().map(|p| (*p, t0)).collect();
+        assert_eq!(h.extras_to_close(&up, &h.held(2, &reserved, now), |p| reserved.contains(p), now), vec![m], "the third closes");
+        // Even with M clearly nearer on many round trips (a far home, M next door): not to M.
+        let later = t0 + Duration::from_secs(3600);
+        samples(&mut h, e, &[200, 210, 190, 205, 200], later);
+        samples(&mut h, m, &[5, 6, 5, 5, 6], later);
+        samples(&mut h, h_, &[180, 190, 185, 200, 190], later);
+        let read = later + Duration::from_secs(61);
+        assert_eq!(h.remeasured(&[(e, ms(200)), (h_, ms(190)), (m, ms(5))], read), None, "H is not clearly nearer, M holds no reservation");
+        assert_eq!(h.home(), Some(e));
+        // A bootstrap connecting (the remembered home, say) doesn't take over a reserved home either.
+        let mut r = BootstrapHold::new(true, Some(m));
+        r.start_epoch(t0, &[]);
+        r.connected(e, t0 + ms(1));
+        r.connected(h_, t0 + ms(2));
+        r.set_reserved(&reserved, 2);
+        assert!(!r.connected(m, t0 + ms(3)), "remembered, about as near, but both reservations are placed, the home's among them");
+        assert_eq!(r.home(), Some(e));
+        // With a reservation still to place (the one connecting may get it): as before.
+        let mut r = BootstrapHold::new(true, Some(m));
+        r.start_epoch(t0, &[]);
+        r.connected(e, t0 + ms(1));
+        r.set_reserved(&[e], 2);
+        assert!(r.connected(m, t0 + ms(3)));
+        // Before the reservations (the start-up race itself) the remembered home takes over as before.
+        let mut r = BootstrapHold::new(true, Some(m));
+        r.start_epoch(t0, &[]);
+        r.connected(e, t0 + ms(1));
+        assert!(r.connected(m, t0 + ms(3)));
+    }
+
+    /// Option B: a home that fails (lost, or missing) still moves, and a sharing node's move goes to
+    /// a bootstrap it holds a reservation on first, even one ranked after a nearer one connected.
+    #[test]
+    fn option_b_a_failed_home_still_moves_to_a_bootstrap_reserved_on() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let (e, h_, m, mut h) = option_b_setup(t0);
+        let all = [e, h_, m];
+        assert_eq!(h.remeasured(&[(e, ms(3)), (h_, ms(2)), (m, ms(1))], t0 + REMEASURE_SETTLE), None);
+        assert_eq!(h.ranked(), vec![m, h_, e]);
+        let now = t0 + Duration::from_secs(300);
+        assert_eq!(h.lost(e, now, Some(Duration::from_secs(300)), true, false), Lost::Home);
+        // E's reservation goes with its connection.
+        h.set_reserved(&[h_], 2);
+        assert_eq!(h.plan_move(&all, now, |p| *p == h_ || *p == m), Some(h_), "M is nearer and connected, H holds the reservation");
+        assert!(h.connected(h_, now));
+        // Without a reservation among the connected: the nearest connected, as before.
+        h.set_reserved(&[], 1);
+        assert_eq!(h.next_home(&all, now, |p| *p == h_ || *p == m), Some(m));
+        // A home missing (closed in a way not counted as lost) moves on too.
+        let (e, h_, _, mut h) = option_b_setup(t0);
+        h.home_missing(t0 + HOME_MISSING_FOR);
+        assert_eq!(h.home(), None);
+        assert_eq!(h.failover_at, Some(t0 + HOME_MISSING_FOR));
+        assert_eq!(h.next_home(&[e, h_], t0 + HOME_MISSING_FOR, |p| *p == h_), Some(h_));
+    }
+
+    /// Option B: a home clearly worse than another bootstrap reserved on (medians of several round
+    /// trips, 2× and 50 ms) moves there; the nearest such, never one without a reservation. The held
+    /// set is the same two in another order.
+    #[test]
+    fn option_b_a_clearly_worse_home_moves_only_to_a_bootstrap_reserved_on() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let (e, h_, m, mut h) = option_b_setup(t0);
+        let reserved = [e, h_];
+        let later = t0 + Duration::from_secs(3600);
+        samples(&mut h, e, &[150, 160, 140, 155, 150], later);
+        samples(&mut h, h_, &[20, 22, 21, 19, 20], later);
+        samples(&mut h, m, &[3, 3, 3, 3, 3], later);
+        let read = later + Duration::from_secs(61);
+        assert_eq!(h.median_rtt(&e, read), Some(ms(150)));
+        assert_eq!(h.remeasured(&[(e, ms(150)), (h_, ms(20)), (m, ms(3))], read), Some(h_), "to H, not to M (nearer, no reservation)");
+        assert_eq!(h.home(), Some(h_));
+        let mut held = h.held(2, &reserved, read);
+        held.sort();
+        let mut want = reserved.to_vec();
+        want.sort();
+        assert_eq!(held, want, "still the two reserved on");
+        // Now home on H, nothing reserved is clearly nearer: stays.
+        assert_eq!(h.remeasured(&[(e, ms(150)), (h_, ms(20)), (m, ms(3))], read), None);
+        // Not measured now (H not connected): nothing to move to.
+        let (e, h_, m, mut h) = option_b_setup(t0);
+        samples(&mut h, e, &[150, 160, 140], later);
+        samples(&mut h, h_, &[20, 22, 21], later);
+        assert_eq!(h.remeasured(&[(e, ms(150)), (m, ms(3))], later + Duration::from_secs(31)), None);
+        // At the margin: 2× but 40 ms (100 against 50 would pass; 80 against 40 doesn't).
+        let (e, h_, _, mut h) = option_b_setup(t0);
+        samples(&mut h, e, &[80, 80, 80], later);
+        samples(&mut h, h_, &[40, 40, 40], later);
+        assert!(!h.clearly_worse(e, h_, later + Duration::from_secs(31)), "2× but only 40 ms");
+        samples(&mut h, e, &[100, 100, 100], later + Duration::from_secs(45));
+        samples(&mut h, h_, &[50, 50, 50], later + Duration::from_secs(45));
+        assert!(h.clearly_worse(e, h_, later + Duration::from_secs(76)), "2× and 50 ms");
+        // 60 ms slower but only 1.6×: not clearly worse.
+        let (e, h_, _, mut h) = option_b_setup(t0);
+        samples(&mut h, e, &[160, 160, 160], later);
+        samples(&mut h, h_, &[100, 100, 100], later);
+        assert!(!h.clearly_worse(e, h_, later + Duration::from_secs(31)));
+    }
+
+    /// Option B: noise never moves a reserved home: one slow ping among several, the start-up read's
+    /// single ping, old round trips, or a connection that closed.
+    #[test]
+    fn option_b_one_slow_sample_never_moves_a_reserved_home() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        // Loopback under load: E 2 ms with one 80 ms stall (twice, of five), H 2 ms.
+        let (e, h_, m, mut h) = option_b_setup(t0);
+        samples(&mut h, e, &[2, 80, 2, 2, 90], t0);
+        samples(&mut h, h_, &[2, 2, 2, 2, 2], t0);
+        samples(&mut h, m, &[1, 1, 1, 1, 1], t0);
+        let read = t0 + Duration::from_secs(61);
+        assert_eq!(h.median_rtt(&e, read), Some(ms(2)));
+        assert_eq!(h.remeasured(&[(e, ms(90)), (h_, ms(2)), (m, ms(1))], read), None);
+        assert_eq!(h.home(), Some(e));
+        // The start-up read: one ping each, E far slower: too few to judge.
+        let (e, h_, m, mut h) = option_b_setup(t0);
+        h.record_rtt(e, ms(400), t0 + ms(5));
+        h.record_rtt(h_, ms(2), t0 + ms(5));
+        h.record_rtt(m, ms(1), t0 + ms(5));
+        assert_eq!(h.median_rtt(&e, t0 + REMEASURE_SETTLE), None);
+        assert_eq!(h.remeasured(&[(e, ms(400)), (h_, ms(2)), (m, ms(1))], t0 + REMEASURE_SETTLE), None);
+        // Two slow pings and a third: three samples, median slow, but H has two only: no.
+        h.record_rtt(e, ms(400), t0 + Duration::from_secs(15));
+        h.record_rtt(e, ms(400), t0 + Duration::from_secs(30));
+        h.record_rtt(h_, ms(2), t0 + Duration::from_secs(15));
+        assert_eq!(h.remeasured(&[(e, ms(400)), (h_, ms(2))], t0 + Duration::from_secs(31)), None);
+        // Old round trips don't count.
+        let (e, h_, _, mut h) = option_b_setup(t0);
+        samples(&mut h, e, &[300, 300, 300], t0);
+        samples(&mut h, h_, &[2, 2, 2], t0);
+        assert!(h.clearly_worse(e, h_, t0 + Duration::from_secs(31)));
+        assert!(!h.clearly_worse(e, h_, t0 + RTT_SAMPLE_FRESH + Duration::from_secs(31)), "stale");
+        // A closed connection's, or a new race's for one not still connected, neither.
+        h.forget_rtt(&h_);
+        assert!(!h.clearly_worse(e, h_, t0 + Duration::from_secs(31)));
+        samples(&mut h, h_, &[2, 2, 2], t0);
+        h.start_epoch(t0 + Duration::from_secs(40), &[e]);
+        assert_eq!(h.median_rtt(&h_, t0 + Duration::from_secs(41)), None);
+        assert!(h.median_rtt(&e, t0 + Duration::from_secs(41)).is_some());
+        // Only the last RTT_SAMPLES_KEEP are kept.
+        samples(&mut h, e, &[1, 1, 1, 1, 1, 1, 1], t0);
+        assert_eq!(h.samples[&e].len(), RTT_SAMPLES_KEEP);
+    }
+
+    /// Option B leaves a node without reservations (a consumer) as it was: one ping each, 1.3× and
+    /// 20 ms, moves its home.
+    #[test]
+    fn option_b_leaves_a_node_without_reservations_as_it_was() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let (e, h_, m, mut h) = option_b_setup(t0);
+        h.set_reserved(&[], 1);
+        assert_eq!(h.remeasured(&[(e, ms(25)), (h_, ms(2)), (m, ms(1))], t0 + REMEASURE_SETTLE), Some(m));
+        // A consumer's home held all along has several round trips: one stalled ping doesn't move it
+        // (the median is used); a bootstrap dialled for the re-measure has its single ping, as before.
+        let (e, h_, m, mut h) = option_b_setup(t0);
+        h.set_reserved(&[], 1);
+        samples(&mut h, e, &[2, 2, 2, 25], t0);
+        let read = t0 + Duration::from_secs(46);
+        assert_eq!(h.remeasured(&[(e, ms(25)), (h_, ms(2)), (m, ms(1))], read), None, "the home's median is 2 ms");
+        samples(&mut h, e, &[60, 60, 60, 60, 60], read);
+        assert_eq!(h.remeasured(&[(e, ms(60)), (h_, ms(2)), (m, ms(1))], read + Duration::from_secs(61)), Some(m), "slower on every ping: moves, as before");
+        // A sharing node whose home holds no reservation (its reservations elsewhere): as before too;
+        // the old home has no reservation keeping it, so it closes as an extra.
+        let (e, h_, m, mut h) = option_b_setup(t0);
+        h.set_reserved(&[h_, m], 2);
+        assert!(!h.home_reserved());
+        assert_eq!(h.remeasured(&[(e, ms(25)), (h_, ms(2)), (m, ms(1))], t0 + REMEASURE_SETTLE), Some(m));
     }
 
     #[test]
