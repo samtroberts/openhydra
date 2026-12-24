@@ -779,7 +779,7 @@ fn first_request_warnings_of(models: impl IntoIterator<Item = (String, crate::pr
         }
         if over_cap {
             out.push(format!(
-                "WARNING: payment channels: a request for {model} that sets no max_tokens is counted at {DEFAULT_RESERVE_TOKENS} output tokens, up to {} USDC at its prices, more than the {} USDC one answer may cost on mainnet during the beta: every buyer is refused such a request, whatever it has paid; buyers must set max_tokens, or lower its output price",
+                "WARNING: payment channels: a request for {model} that sets no max_tokens is counted at {DEFAULT_RESERVE_TOKENS} output tokens, up to {} USDC at its prices, more than the {} USDC one answer may cost on mainnet while payment channels are experimental: every buyer is refused such a request, whatever it has paid; buyers must set max_tokens, or lower its output price",
                 usdc(unbounded),
                 usdc(cap)
             ));
@@ -2899,7 +2899,7 @@ impl<A: EngineAdapter> Provider<A> {
         let max_output = req.max_tokens.map_or(DEFAULT_RESERVE_TOKENS, u64::from);
         let worst = price.charge(input_bound, max_output).unwrap_or(u64::MAX);
         if seller.requirements().network == crate::paychan::svm::NETWORK_MAINNET && worst > crate::paychan::buyer::MAINNET_MAX_ANSWER_CHARGE {
-            return Some(Err(over_cap_words(worst, crate::paychan::buyer::MAINNET_MAX_ANSWER_CHARGE, "one answer may cost during the beta")));
+            return Some(Err(over_cap_words(worst, crate::paychan::buyer::MAINNET_MAX_ANSWER_CHARGE, "one answer may cost on mainnet while payment channels are experimental")));
         }
         if let Some(cap) = terms.max_charge.filter(|cap| worst > *cap) {
             return Some(Err(over_cap_words(worst, cap, "this buyer pays for one answer")));
@@ -12288,7 +12288,7 @@ mod tests {
         // 50/50, the price cap: 2,070 in and 8,192 out is 0.1035 + 0.4096 = 0.5131.
         let w = first_request_warnings_of([("dear".to_string(), m((50_000_000, 50_000_000)))], 100_000, 1_000_000, true);
         assert_eq!(w.len(), 2, "{w:?}");
-        assert_eq!(w[1], "WARNING: payment channels: a request for dear that sets no max_tokens is counted at 8192 output tokens, up to 0.5131 USDC at its prices, more than the 0.50 USDC one answer may cost on mainnet during the beta: every buyer is refused such a request, whatever it has paid; buyers must set max_tokens, or lower its output price");
+        assert_eq!(w[1], "WARNING: payment channels: a request for dear that sets no max_tokens is counted at 8192 output tokens, up to 0.5131 USDC at its prices, more than the 0.50 USDC one answer may cost on mainnet while payment channels are experimental: every buyer is refused such a request, whatever it has paid; buyers must set max_tokens, or lower its output price");
         // Not on devnet (no such cap), and not at prices under it.
         assert_eq!(first_request_warnings_of([("dear".to_string(), m((50_000_000, 50_000_000)))], 100_000, 1_000_000, false).len(), 1);
         assert!(first_request_warnings_of([("cheap".to_string(), m((1_000_000, 8_000_000)))], 100_000, 1_000_000, true).is_empty());
@@ -12309,7 +12309,7 @@ mod tests {
         // 0.0621 + 0.49152 = 0.55362, over both the 0.10 and the 0.50.
         let price = m((30_000_000, 60_000_000));
         let w = first_request_warnings_of([("mid".to_string(), price)], 100_000, 1_000_000, true);
-        assert_eq!(w, vec!["WARNING: payment channels: a request for mid that sets no max_tokens is counted at 8192 output tokens, up to 0.55362 USDC at its prices, more than the 0.50 USDC one answer may cost on mainnet during the beta: every buyer is refused such a request, whatever it has paid; buyers must set max_tokens, or lower its output price".to_string()]);
+        assert_eq!(w, vec!["WARNING: payment channels: a request for mid that sets no max_tokens is counted at 8192 output tokens, up to 0.55362 USDC at its prices, more than the 0.50 USDC one answer may cost on mainnet while payment channels are experimental: every buyer is refused such a request, whatever it has paid; buyers must set max_tokens, or lower its output price".to_string()]);
         // What the provider does with it, as the line says: refused, not lowered.
         let (_dir, provider, peer, _config, _key) = channel_provider_with(StubAdapter, 10_000_000, None, ("30", "60"));
         let provider = provider.with_channel_max_unpaid_new(Some(crate::paychan::seller::DEFAULT_MAX_UNPAID_NEW));

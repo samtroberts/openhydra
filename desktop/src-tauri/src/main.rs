@@ -772,7 +772,7 @@ fn validate_channel_settings(c: &ChannelSettings) -> Result<(), String> {
     }
     // G7: during the Mainnet Beta a provider asking more than 48 hours of grace is refused at start.
     if c.network == "mainnet" && c.grace_secs > openhydra_agent::paychan::svm::MAINNET_BETA_MAX_GRACE_SECS {
-        return Err("on mainnet the grace period is at most 48 hours during the beta".into());
+        return Err("the grace period is at most 48 hours on mainnet while payment channels are experimental".into());
     }
     openhydra_agent::paychan::wallet::Wallet::load(std::path::Path::new(c.wallet.trim())).map_err(|e| format!("the wallet file: {e}"))?;
     if !c.pay_to.trim().is_empty() {
@@ -7474,8 +7474,9 @@ fn payment_words(msg: &str) -> String {
     if reason.starts_with("price changed: ") {
         return format!("The peer's price for this model has changed, so it didn't answer. Accept the new price in Wallet › Payment channels to use it. Details: {}", app_text::for_app_remote(reason));
     }
-    if reason.contains("above the beta's cap") {
-        return format!("The peer asks more for this model than payment channels allow during the beta, so this device doesn't pay it. Details: {}", app_text::for_app_remote(reason));
+    // "above the beta's cap": the agent's words before 25 Dec.
+    if reason.contains("above the cap of") || reason.contains("above the beta's cap") {
+        return format!("The peer asks more for this model than payment channels allow on mainnet while they are experimental, so this device doesn't pay it. Details: {}", app_text::for_app_remote(reason));
     }
     let lead = "The peer that shares this model asks a price for it. Open a payment channel with it, or top up yours, in Wallet › Payment channels.";
     if reason.is_empty() { lead.to_string() } else { format!("{lead} The peer said: {}", app_text::for_app_remote(reason)) }
@@ -11352,14 +11353,27 @@ fn channel_limits(network: &str) -> openhydra_agent::paychan::buyer::Limits {
     openhydra_agent::paychan::buyer::Limits::for_network(channel_network_id(network))
 }
 
-/// "Beta limits on mainnet: …" for the deposit question; "" on devnet (no caps by default).
+/// "Payment channels on mainnet are experimental, with low limits: …" for the switch-on and deposit
+/// questions (owner, 25 Dec: they say it is experimental); "" on devnet (no caps by default).
 fn limits_words(network: &str) -> String {
     let l = channel_limits(network);
     let f = openhydra_agent::prices::format_usdc;
-    match (l.max_channel_deposit, l.max_wallet_deposit, l.max_answer_charge) {
-        (Some(ch), Some(w), Some(a)) => format!("Payment channels on mainnet are a beta with low limits: at most {} USDC in one channel, {} USDC across all your channels, and {} USDC for one answer.", f(ch), f(w), f(a)),
-        _ => String::new(),
+    let (Some(ch), Some(w), Some(a)) = (l.max_channel_deposit, l.max_wallet_deposit, l.max_answer_charge) else {
+        return String::new();
+    };
+    let mut words = format!("Payment channels on mainnet are experimental, with low limits: at most {} USDC in one channel, {} USDC across all your channels, and {} USDC for one answer.", f(ch), f(w), f(a));
+    let rest: Vec<String> = [
+        l.max_price_per_mtok.map(|p| format!("a price may be at most {} USDC per 1M tokens", f(p))),
+        l.max_grace_secs.map(|g| format!("a grace period may be at most {}", grace_words(g))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !rest.is_empty() {
+        let rest = rest.join(", and ");
+        words.push_str(&format!(" A{}.", &rest[1..]));
     }
+    words
 }
 
 /// The channel wallet: its address and what it holds (lamports of SOL, and the network's USDC in
@@ -14219,8 +14233,10 @@ mod tests {
         assert!(!words.contains("The peer said"), "{words}");
         let none = payment_words("payment required: m had no price when the channel opened: accept its price (0.10 in, 0.10 out USDC per million tokens) first");
         assert!(none.starts_with("The peer's price for this model has changed"), "{none}");
-        let cap = payment_words("payment required: m's price (60.00 in, 60.00 out USDC per million tokens) is above the beta's cap of 50.00 USDC");
-        assert!(cap.starts_with("The peer asks more for this model than payment channels allow during the beta, so this device doesn't pay it. Details: m's price (60.00 in"), "{cap}");
+        let cap = payment_words("payment required: m's price (60.00 in, 60.00 out USDC per million tokens) is above the cap of 50.00 USDC on mainnet while payment channels are experimental");
+        assert!(cap.starts_with("The peer asks more for this model than payment channels allow on mainnet while they are experimental, so this device doesn't pay it. Details: m's price (60.00 in"), "{cap}");
+        let older = payment_words("payment required: m's price (60.00 in, 60.00 out USDC per million tokens) is above the beta's cap of 50.00 USDC");
+        assert!(older.starts_with("The peer asks more for this model than payment channels allow on mainnet while they are experimental, "), "an agent's older words: {older}");
     }
 
     /// P4-4 (devnet run, 24 Dec): the three channel questions (network switch, another wallet,
@@ -14505,7 +14521,7 @@ mod tests {
         assert!(bad.starts_with("each Solana endpoint must be an https:// address (or a local one): "), "{bad}");
         assert!(!bad.contains("SECRET"), "a key in an address isn't repeated: {bad}");
         assert!(check("https://a.example", "mainnet", 172_800).unwrap_err().starts_with("the wallet file:"), "48 hours is allowed");
-        assert_eq!(check("https://a.example", "mainnet", 172_801).unwrap_err(), "on mainnet the grace period is at most 48 hours during the beta");
+        assert_eq!(check("https://a.example", "mainnet", 172_801).unwrap_err(), "the grace period is at most 48 hours on mainnet while payment channels are experimental");
         assert!(check("https://a.example", "devnet", 2_592_000).unwrap_err().starts_with("the wallet file:"), "devnet keeps its 30 days");
     }
 
@@ -14516,18 +14532,21 @@ mod tests {
         let main = deposit_words(5_000_000, "mainnet", "12D3KooWEzegXr4qcjEW3WT", Some(86_400), 1_110_075, false);
         assert_eq!(
             main,
-            "Move 5.00 USDC (real money) from your wallet into a payment channel with the provider 12D3KooWEzegXr4qcjEW3WT?\n\nIt is spent only on that provider's answers, and what is left comes back when the channel closes.\n\nIf the provider stops answering, you can leave on your own: it takes the channel's grace period of 24 hours and about 0.0011 SOL from this wallet.\n\nPayment channels on mainnet are a beta with low limits: at most 10.00 USDC in one channel, 25.00 USDC across all your channels, and 0.50 USDC for one answer."
+            "Move 5.00 USDC (real money) from your wallet into a payment channel with the provider 12D3KooWEzegXr4qcjEW3WT?\n\nIt is spent only on that provider's answers, and what is left comes back when the channel closes.\n\nIf the provider stops answering, you can leave on your own: it takes the channel's grace period of 24 hours and about 0.0011 SOL from this wallet.\n\nPayment channels on mainnet are experimental, with low limits: at most 10.00 USDC in one channel, 25.00 USDC across all your channels, and 0.50 USDC for one answer. A price may be at most 50.00 USDC per 1M tokens, and a grace period may be at most 48 hours."
         );
         let dev = deposit_words(1_000_000, "devnet", "P", None, sol_to_leave_fallback(), false);
         assert!(dev.starts_with("Move 1.00 USDC (devnet, no real money) from your wallet"), "{dev}");
         assert!(dev.contains("it takes the channel's grace period and about 0.0011 SOL from this wallet."), "{dev}");
-        assert!(!dev.contains("beta"), "no caps on devnet by default: {dev}");
+        assert!(!dev.contains("beta") && !dev.contains("experimental") && !dev.contains("limits"), "no caps on devnet by default: {dev}");
         assert_eq!(sol_to_leave_fallback(), 329_600 + 754_475 + 26_000, "an empty account's rent, a token account's, two fees at the ceiling");
         assert_eq!(serde_json::to_value(channel_limits("mainnet")).unwrap()["max_channel_deposit"], 10_000_000);
         assert_eq!(serde_json::to_value(channel_limits("devnet")).unwrap()["max_channel_deposit"], serde_json::Value::Null);
         for (secs, words) in [(900, "15 minutes"), (3_600, "1 hour"), (86_400, "24 hours"), (172_800, "48 hours"), (259_200, "3 days"), (5_400, "1.5 hours")] {
             assert_eq!(grace_words(secs), words);
         }
+        // Owner, 25 Dec: the mainnet questions (switching on, and each deposit) say channels are experimental.
+        assert!(limits_words("mainnet").starts_with("Payment channels on mainnet are experimental, with low limits: "), "{}", limits_words("mainnet"));
+        assert_eq!(limits_words("devnet"), "", "devnet: no caps, no experimental paragraph in the question");
     }
 
     /// B1: leaving on one's own is asked with its figures; a 409 that carries a code is a state to

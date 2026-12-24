@@ -736,15 +736,26 @@ impl<P: Post> Buyer<P> {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// What a refusal over a cap adds about it: on mainnet the caps are the network's own, while
+    /// payment channels are experimental (owner, 25 Dec); elsewhere a limit is this node's own
+    /// setting, and nothing is added.
+    fn cap_scope(&self) -> &'static str {
+        if self.network == svm::NETWORK_MAINNET {
+            " on mainnet while payment channels are experimental"
+        } else {
+            ""
+        }
+    }
+
     /// B4: the caps on what a channel, and all of them, may hold.
     fn check_caps(&self, already_in_channel: u64, amount: u64) -> Result<(), String> {
         if let Some(max) = self.limits.max_channel_deposit {
             let after = already_in_channel.saturating_add(amount);
             if after > max {
                 return Err(if already_in_channel == 0 {
-                    format!("a channel may hold at most {} USDC during the beta; this deposit is {}", usdc(max), usdc(amount))
+                    format!("a channel may hold at most {} USDC{}; this deposit is {}", usdc(max), self.cap_scope(), usdc(amount))
                 } else {
-                    format!("a channel may hold at most {} USDC during the beta; it holds {} and this top-up would make it {}", usdc(max), usdc(already_in_channel), usdc(after))
+                    format!("a channel may hold at most {} USDC{}; it holds {} and this top-up would make it {}", usdc(max), self.cap_scope(), usdc(already_in_channel), usdc(after))
                 });
             }
         }
@@ -752,7 +763,7 @@ impl<P: Post> Buyer<P> {
             let held = self.held_in_all();
             let after = held.saturating_add(amount);
             if after > max {
-                return Err(format!("this wallet's channels may hold at most {} USDC together during the beta; they hold {} and this deposit would make it {}", usdc(max), usdc(held), usdc(after)));
+                return Err(format!("this wallet's channels may hold at most {} USDC together{}; they hold {} and this deposit would make it {}", usdc(max), self.cap_scope(), usdc(held), usdc(after)));
             }
         }
         Ok(())
@@ -868,9 +879,10 @@ impl<P: Post> Buyer<P> {
                 if let Some(max) = self.limits.max_grace_secs {
                     if u64::from(terms.withdraw_delay) > max {
                         return Err(format!(
-                            "that provider asks a grace period of {} hours before a buyer can leave on its own; the beta allows at most {} hours",
+                            "that provider asks a grace period of {} hours before a buyer can leave on its own; at most {} hours is allowed{}",
                             u64::from(terms.withdraw_delay).div_ceil(3_600),
-                            max / 3_600
+                            max / 3_600,
+                            self.cap_scope()
                         ));
                     }
                 }
@@ -878,7 +890,7 @@ impl<P: Post> Buyer<P> {
                     (Some(p), Some(max)) if !p.is_empty() => {
                         let within: BTreeMap<String, PinnedPrice> = p.into_iter().filter(|(_, v)| v.input_micros <= max && v.output_micros <= max).collect();
                         if within.is_empty() {
-                            return Err(format!("that provider's prices are above the beta's cap of {} USDC per million tokens", usdc(max)));
+                            return Err(format!("that provider's prices are above the cap of {} USDC per million tokens{}", usdc(max), self.cap_scope()));
                         }
                         Some(within)
                     }
@@ -1141,7 +1153,7 @@ impl<P: Post> Buyer<P> {
     pub fn price_refusal(&self, seller: &str, model: &str, price: PinnedPrice) -> Option<String> {
         if let Some(max) = self.limits.max_price_per_mtok {
             if price.input_micros > max || price.output_micros > max {
-                return Some(format!("{model}'s price ({} in, {} out USDC per million tokens) is above the beta's cap of {} USDC", usdc(price.input_micros), usdc(price.output_micros), usdc(max)));
+                return Some(format!("{model}'s price ({} in, {} out USDC per million tokens) is above the cap of {} USDC{}", usdc(price.input_micros), usdc(price.output_micros), usdc(max), self.cap_scope()));
             }
         }
         let o = self.channels.get(seller)?;
@@ -1178,7 +1190,7 @@ impl<P: Post> Buyer<P> {
     pub fn accept_price(&mut self, seller: &str, model: &str, price: PinnedPrice) -> Result<ChannelView, String> {
         if let Some(max) = self.limits.max_price_per_mtok {
             if price.input_micros > max || price.output_micros > max {
-                return Err(format!("that price is above the beta's cap of {} USDC per million tokens", usdc(max)));
+                return Err(format!("that price is above the cap of {} USDC per million tokens{}", usdc(max), self.cap_scope()));
             }
         }
         let o = self.channels.get_mut(seller).ok_or("no channel with that seller")?;

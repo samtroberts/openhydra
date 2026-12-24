@@ -14832,7 +14832,7 @@ mod tests {
         assert!(matches!(node.settle_paid(&p, 4, [7; 16]), PaidOutcome::Paid(_)), "0.4997 USDC is within it");
         let over = crate::prices::Quoted { price: crate::prices::Price { in_micros: 50_000_001, out_micros: 1 }, ..node.quote_of("P", "m").unwrap() };
         node.prices.lock().unwrap().get_mut("P").unwrap().1.insert("m".into(), over);
-        assert!(node.channel_price_refusal(&p).unwrap().contains("above the beta's cap"));
+        assert!(node.channel_price_refusal(&p).unwrap().contains("above the cap of 50.00 USDC on mainnet while payment channels are experimental"));
     }
 
     /// P3-1 (devnet run, 24 Dec): a provider that refuses a request because its price changed says
@@ -15579,7 +15579,7 @@ mod tests {
         pair.requote();
         pair.consumer.accept_price(&pair.provider_id, "priced", crate::paychan::buyer::PinnedPrice { input_micros: 50_000_000, output_micros: 50_000_000 }).unwrap();
         let long = "word ".repeat(2_400);
-        assert!(refused(pair.answer(83, &long, 64), "a request whose worst case is over the ceiling").contains("more than one answer may cost during the beta"));
+        assert!(refused(pair.answer(83, &long, 64), "a request whose worst case is over the ceiling").contains("more than one answer may cost on mainnet while payment channels are experimental"));
         assert_eq!(pair.consumer.channels().unwrap()[0].spent, first, "the spent figure didn't move");
         let shorter = "word ".repeat(1_500);
         pair.prompt.store(9_000, std::sync::atomic::Ordering::SeqCst);

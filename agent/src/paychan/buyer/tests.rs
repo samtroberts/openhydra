@@ -383,7 +383,7 @@ fn a_mainnet_open_over_the_channel_cap_is_refused_before_signing() {
     assert!(crate::paychan::pin::deposits_allowed(d.buyer.rpc.as_ref(), &d.network).is_allowed());
     let before = d.chain.0.lock().unwrap().calls.len();
     let err = d.buyer.deposit("S", &d.offer(), 10_000_001).err().expect("refused");
-    assert!(err.contains("at most 10.00 USDC"), "{err}");
+    assert_eq!(err, "a channel may hold at most 10.00 USDC on mainnet while payment channels are experimental; this deposit is 10.000001", "owner, 25 Dec: the words say experimental");
     assert_eq!(d.chain.0.lock().unwrap().calls.len(), before, "refused before anything is read, let alone signed");
     assert!(!d.file.exists() || d.saved()["pending"].as_array().unwrap().is_empty(), "no record of it");
     assert!(d.buyer.deposit("S", &d.offer(), 10_000_000).is_ok(), "exactly the cap is fine");
@@ -405,7 +405,7 @@ fn the_wallet_cap_counts_every_open_channel() {
     d.opened("A", 10_000_000);
     d.opened("B", 10_000_000);
     let err = d.buyer.deposit("C", &d.offer(), 5_000_001).err().expect("refused");
-    assert!(err.contains("at most 25.00 USDC together") && err.contains("25.000001"), "{err}");
+    assert!(err.contains("at most 25.00 USDC together on mainnet while payment channels are experimental;") && err.contains("25.000001"), "{err}");
     // A pending open counts too.
     let _pending = d.buyer.deposit("C", &d.offer(), 4_000_000).unwrap();
     assert!(d.buyer.deposit("D", &d.offer(), 1_000_001).err().unwrap().contains("together"));
@@ -422,7 +422,7 @@ fn devnet_has_no_cap_unless_set() {
     let limits = Limits { max_channel_deposit: Some(1_000_000), max_wallet_deposit: Some(2_000_000), ..Limits::default() };
     let mut d = Desk::new(svm::NETWORK_DEVNET);
     d.buyer = Desk::open(&d.chain, &d.file, svm::NETWORK_DEVNET).with_limits(limits);
-    assert!(d.buyer.deposit("S", &d.offer(), 1_000_001).err().unwrap().contains("at most 1.00 USDC"));
+    assert_eq!(d.buyer.deposit("S", &d.offer(), 1_000_001).err().unwrap(), "a channel may hold at most 1.00 USDC; this deposit is 1.000001", "a limit set on devnet is this node's own: nothing said of mainnet");
     // Mainnet's figures, made smaller or larger by the setting.
     let main = Limits::for_network(svm::NETWORK_MAINNET);
     assert_eq!((main.max_channel_deposit, main.max_wallet_deposit, main.max_answer_charge, main.max_price_per_mtok, main.max_grace_secs), (Some(10_000_000), Some(25_000_000), Some(500_000), Some(50_000_000), Some(172_800)));
@@ -475,9 +475,9 @@ fn a_channel_keeps_the_price_it_opened_at_and_a_rise_needs_consent() {
 fn a_mainnet_price_over_50_usdc_per_million_tokens_is_refused() {
     let mut d = Desk::new(svm::NETWORK_MAINNET);
     let over = BTreeMap::from([("m".to_string(), price(50_000_001, 1))]);
-    assert!(d.buyer.deposit_pinned("S", &d.offer(), 1_000_000, Some(over)).err().unwrap().contains("above the beta's cap of 50.00"));
+    assert!(d.buyer.deposit_pinned("S", &d.offer(), 1_000_000, Some(over)).err().unwrap().contains("above the cap of 50.00 USDC per million tokens on mainnet while payment channels are experimental"));
     d.opened("S", 1_000_000);
-    assert!(d.buyer.price_refusal("S", "m", price(1, 50_000_001)).unwrap().contains("above the beta's cap"));
+    assert_eq!(d.buyer.price_refusal("S", "m", price(1, 50_000_001)).unwrap(), "m's price (0.000001 in, 50.000001 out USDC per million tokens) is above the cap of 50.00 USDC on mainnet while payment channels are experimental");
     assert!(d.buyer.accept_price("S", "m", price(50_000_001, 1)).is_err());
     assert_eq!(d.buyer.price_refusal("S", "m", price(50_000_000, 50_000_000)), None, "the cap itself is fine (a channel saved without pins)");
     let mut dev = Desk::new(svm::NETWORK_DEVNET);

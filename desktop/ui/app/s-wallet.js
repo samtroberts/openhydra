@@ -26,7 +26,7 @@ import { S, UI, defaults, render, toast, failToast } from "./core.js";
 import { fmtUsdc } from "./prices.js";
 import { ic, tech, planned, plannedInline, plannedScreen, plannedTag, pill, swAct, optAct, inp, fld, setrow, note, empty, code, copyIc, copyBtn, tabs, segAct, barChart, mlogo, fmtN, plural, tabItems, moreP, moreNote, hidePlanned } from "./kit.js";
 import { wallet } from "./live.js";
-import { walletChannels, channelSettingsNow } from "./s-channels.js";
+import { walletChannels, channelSettingsNow, experimentalPill } from "./s-channels.js";
 
 // The chart's ranges: S.range value -> [the key ../stats.js takes, the words in the heading].
 const RANGES = { d: ["24h", "last 24 hours"], w: ["7d", "last 7 days"], m: ["30d", "last 30 days"] };
@@ -250,7 +250,7 @@ function walletPayouts() {
 UI.screens.wallet = () => {
   const t = S.walletTab;
   return html`<div class="pg"><div class="ph"><div><h2>Wallet and usage</h2><p>What you've used, what your device has given, and your balance.</p></div><span class="grow"></span>${hidePlanned() ? "" : html`<button class="btn out sm" data-act="set" data-arg="walletTab=buy">${ic("plus")}Add credits${plannedTag()}</button>`}</div>
- ${tabs("walletTab", tabItems(WALLET_TABS))}${t === "history" ? walletHistory() : t === "channels" ? walletChannels() : t === "buy" ? walletBuy() : t === "payouts" ? walletPayouts() : walletSummary()}</div>`;
+ ${tabs("walletTab", tabItems(WALLET_TABS, { channels: experimentalPill() }))}${t === "history" ? walletHistory() : t === "channels" ? walletChannels() : t === "buy" ? walletBuy() : t === "payouts" ? walletPayouts() : walletSummary()}</div>`;
 };
 
 // ── one transaction ──

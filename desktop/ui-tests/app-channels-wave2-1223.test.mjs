@@ -126,7 +126,7 @@ test("the open dialog says the grace period and the SOL to leave; on mainnet the
   let dlg = modal("chopen");
   assert.match(dlg, /If the provider stops answering, you can leave on your own: it takes the channel's grace period of 24 hours and about 0\.0011 SOL from this wallet \(SOL to leave\)\./);
   assert.match(dlg, /Leaving on your own is the fallback for when the provider doesn't answer or won't close the channel\./, "why, behind More");
-  assert.doesNotMatch(dlg, /Beta limits/, "devnet: no caps");
+  assert.doesNotMatch(dlg, /Limits: at most/, "devnet: no caps");
   mk.offerGrace = 172_800;
   await fresh();
   assert.match(modal("chopen"), /the channel's grace period of 48 hours/);
@@ -136,18 +136,18 @@ test("the open dialog says the grace period and the SOL to leave; on mainnet the
   mk.channels.network = "mainnet";
   await fresh();
   dlg = modal("chopen");
-  assert.match(dlg, /Beta limits: at most 10\.00 USDC in one channel, 25\.00 USDC across all your channels, and 0\.50 USDC for one answer\./);
+  assert.match(dlg, /Limits: at most 10\.00 USDC in one channel, 25\.00 USDC across all your channels, and 0\.50 USDC for one answer\. A price may be at most 50\.00 USDC per 1M tokens, and a grace period may be at most 48 hours\./);
   S.chOpenForm.amount = "12";
   await UI.acts.chOpen();
-  assert.equal(S.chOpenForm.err, "A channel may hold at most 10.00 USDC during the beta.");
+  assert.equal(S.chOpenForm.err, "A channel may hold at most 10.00 USDC on mainnet while payment channels are experimental.");
   assert.deepEqual(mk.payChannels, [], "nothing was asked");
   mk.payChannels = [row({ deposit: 8_000_000, remaining: 7_995_900 })];
   await fresh();
   modal("chopen", SELLER);
   S.chOpenForm.amount = "3";
   await UI.acts.chOpen();
-  assert.equal(S.chOpenForm.err, "A channel may hold at most 10.00 USDC during the beta. This one holds 8.00 USDC, so it takes at most 2.00 USDC more.");
-  assert.equal(C.capRefusal("other", 7_000_000, C.MAINNET_LIMITS, [row({ deposit: 10_000_000 }), row({ seller: "b", deposit: 9_000_000 })]), "Your channels may hold at most 25.00 USDC together during the beta. They hold 19.00 USDC, so at most 6.00 USDC more fits.");
+  assert.equal(S.chOpenForm.err, "A channel may hold at most 10.00 USDC on mainnet while payment channels are experimental. This one holds 8.00 USDC, so it takes at most 2.00 USDC more.");
+  assert.equal(C.capRefusal("other", 7_000_000, C.MAINNET_LIMITS, [row({ deposit: 10_000_000 }), row({ seller: "b", deposit: 9_000_000 })]), "Your channels may hold at most 25.00 USDC together on mainnet while payment channels are experimental. They hold 19.00 USDC, so at most 6.00 USDC more fits.");
   assert.equal(C.capRefusal("other", 5_000_000, {}, [row({ deposit: 100_000_000 })]), "", "no caps on devnet");
   mk.channels.network = "devnet";
   await fresh();
@@ -310,11 +310,11 @@ test("the endpoint setting takes a list; mainnet's public endpoint and a wallet 
   assert.equal(S.chForm.rpc, "https://api.mainnet-beta.solana.com", "no paid key ships: the public endpoint, warned about");
   assert.match(dlg, /The public Solana endpoint is shared and rate-limited, so channel transactions can fail or wait\. Put your own endpoint first: the others are tried in turn\./);
   assert.match(dlg, /Use a wallet kept for this, holding only what you mean to spend: its key is a plain file on this device\./);
-  assert.match(dlg, /Solana mainnet: real USDC, in a beta with low limits\./);
-  assert.match(dlg, /At most 48 during the beta\./);
+  assert.match(dlg, /Solana mainnet: real USDC\. Limits: at most 10\.00 USDC in one channel, 25\.00 USDC across all your channels, and 0\.50 USDC for one answer\. A price may be at most 50\.00 USDC per 1M tokens, and a grace period may be at most 48 hours\./);
+  assert.match(dlg, /At most 48 on mainnet while payment channels are experimental\./);
   S.chForm.grace_h = "72";
   assert.equal(C.formToSettings(S.chForm), null);
-  assert.equal(S.chForm.err, "On mainnet the grace period is at most 48 hours during the beta.");
+  assert.equal(S.chForm.err, "The grace period is at most 48 hours on mainnet while payment channels are experimental.");
   S.chForm.grace_h = "24"; S.chForm.rpc = " , ";
   assert.equal(C.formToSettings(S.chForm), null);
   assert.equal(S.chForm.err, "Give the address of a Solana endpoint.");
@@ -333,12 +333,12 @@ test("the endpoint setting takes a list; mainnet's public endpoint and a wallet 
   assert.doesNotMatch(draw(), /less than leaving a channel/);
 });
 
-test("mainnet reads as real USDC in a capped beta; devnet as the test network", async () => {
+test("mainnet reads as real USDC, experimental and capped; devnet as the test network", async () => {
   mk.channels = { ...mk.channels, network: "mainnet", rpc: "https://my.rpc.example" };
   await fresh();
   let page = draw();
-  assert.match(page, /<span class="pill warn" title="Solana mainnet\. Beta limits: at most 10\.00 USDC in one channel, 25\.00 USDC across all your channels, and 0\.50 USDC for one answer\.">Real USDC · beta<\/span>/);
-  assert.match(modal("chset"), />Real USDC \(beta\)</);
+  assert.match(page, /<span class="pill warn" title="Solana mainnet\. Limits: at most 10\.00 USDC in one channel, 25\.00 USDC across all your channels, and 0\.50 USDC for one answer\. A price may be at most 50\.00 USDC per 1M tokens, and a grace period may be at most 48 hours\.">Real USDC · x402 on Solana · experimental<\/span>/);
+  assert.match(modal("chset"), />Real USDC · x402 on Solana · experimental</);
   S.modal = null;
   mk.channels = { ...mk.channels, network: "devnet", rpc: "https://api.devnet.solana.com" };
   await fresh();

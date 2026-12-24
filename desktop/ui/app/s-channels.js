@@ -20,7 +20,7 @@ import { privateDeployment } from "./live.js";
 import { peerShort } from "../dom.js";
 import { S, UI, defaults, render, toast, failToast, confirmAsk, isCancelled } from "./core.js";
 import { ic, pill, fld, inp, sel, note, empty, copyIc, segAct, swAct, setrow, plural, moreLine, moreP } from "./kit.js";
-import { fmtUsdc, parseUsdc, priceWords, tokensFor, aboutTokens } from "./prices.js";
+import { fmtUsdc, parseUsdc, priceWords, tokensFor, aboutTokens, PRICE_UNIT } from "./prices.js";
 
 defaults({ chForm: {}, chOpenForm: { provider: "", amount: "" } });
 
@@ -199,22 +199,28 @@ export function limits() {
   if (wallet?.limits && typeof wallet.limits === "object") return wallet.limits;
   return settings?.network === "mainnet" ? MAINNET_LIMITS : {};
 }
-/** "Beta limits: at most 10.00 USDC in one channel, …"; "" with no caps (devnet). */
+/** "Limits: at most 10.00 USDC in one channel, … A price may be at most …"; "" with no caps (devnet). */
 export function limitsWords(l = limits()) {
   if (!(l.max_channel_deposit && l.max_wallet_deposit)) return "";
-  return `Beta limits: at most ${usdc(l.max_channel_deposit)} in one channel, ${usdc(l.max_wallet_deposit)} across all your channels${l.max_answer_charge ? `, and ${usdc(l.max_answer_charge)} for one answer` : ""}.`;
+  const first = `Limits: at most ${usdc(l.max_channel_deposit)} in one channel, ${usdc(l.max_wallet_deposit)} across all your channels${l.max_answer_charge ? `, and ${usdc(l.max_answer_charge)} for one answer` : ""}.`;
+  const price = l.max_price_per_mtok ? `a price may be at most ${fmtUsdc(l.max_price_per_mtok)} ${PRICE_UNIT}` : "";
+  const grace = l.max_grace_secs ? `a grace period may be at most ${graceWords(l.max_grace_secs)}` : "";
+  const second = [price, grace].filter(Boolean).join(", and ");
+  return second ? `${first} ${second[0].toUpperCase()}${second.slice(1)}.` : first;
 }
+/** Where the caps hold (owner, 25 Dec): the app has them on mainnet only. */
+const EXPERIMENTAL_SCOPE = "on mainnet while payment channels are experimental";
 /** Why a deposit of `micros` to `provider` would pass a cap; "" when it wouldn't (the agent checks again). */
 export function capRefusal(provider, micros, l = limits(), rows = mine || []) {
   const held = rows.find((c) => c.seller === provider)?.deposit || 0;
   const all = rows.reduce((n, c) => n + (Number(c.deposit) || 0), 0);
   if (l.max_channel_deposit && held + micros > l.max_channel_deposit) {
     const room = Math.max(0, l.max_channel_deposit - held);
-    return held ? `A channel may hold at most ${usdc(l.max_channel_deposit)} during the beta. This one holds ${usdc(held)}, so it takes ${room ? `at most ${usdc(room)} more` : "no more"}.` : `A channel may hold at most ${usdc(l.max_channel_deposit)} during the beta.`;
+    return held ? `A channel may hold at most ${usdc(l.max_channel_deposit)} ${EXPERIMENTAL_SCOPE}. This one holds ${usdc(held)}, so it takes ${room ? `at most ${usdc(room)} more` : "no more"}.` : `A channel may hold at most ${usdc(l.max_channel_deposit)} ${EXPERIMENTAL_SCOPE}.`;
   }
   if (l.max_wallet_deposit && all + micros > l.max_wallet_deposit) {
     const room = Math.max(0, l.max_wallet_deposit - all);
-    return `Your channels may hold at most ${usdc(l.max_wallet_deposit)} together during the beta. They hold ${usdc(all)}, so ${room ? `at most ${usdc(room)} more fits` : "no more fits"}.`;
+    return `Your channels may hold at most ${usdc(l.max_wallet_deposit)} together ${EXPERIMENTAL_SCOPE}. They hold ${usdc(all)}, so ${room ? `at most ${usdc(room)} more fits` : "no more fits"}.`;
   }
   return "";
 }
@@ -318,8 +324,12 @@ const updating = (part) => (reading[part] ? html`<span class="row tight sm sub n
 
 const usdc = (micros) => (micros == null ? "—" : fmtUsdc(micros) + " USDC");
 const sol = (lamports) => (lamports == null ? "—" : (lamports / 1e9).toFixed(4) + " SOL");
-// Mainnet is real USDC, in a capped beta; devnet is the test network (item 9).
-const netPill = (n) => (n === "mainnet" ? html`<span class="pill warn" title="${"Solana mainnet. " + (limitsWords() || "Payment channels on mainnet are a beta with low limits.")}">Real USDC · beta</span>` : pill("Test network: no real money", "ok"));
+// Mainnet is real USDC, experimental and capped; devnet is the test network (item 9; owner, 25 Dec).
+export const MAINNET_LABEL = "Real USDC · x402 on Solana · experimental";
+const netPill = (n) => (n === "mainnet" ? html`<span class="pill warn" title="${"Solana mainnet. " + (limitsWords() || "Payment channels on mainnet are experimental, with low limits.")}">${MAINNET_LABEL}</span>` : pill("Test network: no real money", "ok"));
+/** The tag on payment channels, on either network: on the Wallet's tab and in the open dialog (owner, 25 Dec).
+ * Not a Planned part, so a build without them (OH_HIDE_PLANNED=1) shows it too. */
+export const experimentalPill = () => html` <span class="pill warn" style="height:18px" title="Payment channels are experimental.">Experimental</span>`;
 
 // ── the tab ──
 export function walletChannels() {
@@ -348,6 +358,7 @@ function walletPanel() {
     ${w?.address ? html`<dl class="kv"><dt>Address</dt><dd><span class="mono">${w.address}</span> ${copyIc(w.address)}</dd><dt>USDC</dt><dd class="num">${usdc(w.usdc_micros)}</dd><dt>SOL</dt><dd class="num">${sol(w.lamports)} <span class="sm dim">for network fees</span></dd></dl>` : ""}
     ${w?.error ? note("warn", "warn", `The wallet couldn't be read from the network: ${w.error}`) : ""}${restart}
     ${lowSolWords(w) ? note("warn", "warn", lowSolWords(w)) : ""}
+    ${settings.network === "mainnet" && limitsWords() ? html`<span class="sm sub">${limitsWords()}</span>` : ""}
     ${usesPublicMainnet(settings.network, settings.rpc) ? note("warn", "warn", PUBLIC_ENDPOINT_WORDS) : ""}</div>`;
 }
 
@@ -432,14 +443,14 @@ UI.modals.chset = () => {
     t: "Payment channels", label: "Payment channel settings",
     b: html`<div class="col">
       ${setrow("Payment channels", "Pay for priced answers, and be paid for yours.", swAct(f.enabled, "chFormToggle", "", "Payment channels"))}
-      ${fld("Network", segAct("chnet", f.network, "chFormNet", [["devnet", "Test network"], ["mainnet", "Real USDC (beta)"]]), f.network === "mainnet" ? moreLine("channels.settings.beta", "Solana mainnet: real USDC, in a beta with low limits.", limitsWords(MAINNET_LIMITS) + " A provider may ask for at most 48 hours of grace.", "the beta's limits") : "Solana devnet: its USDC isn't real money.")}
+      ${fld("Network", segAct("chnet", f.network, "chFormNet", [["devnet", "Test network"], ["mainnet", MAINNET_LABEL]]), f.network === "mainnet" ? "Solana mainnet: real USDC. " + limitsWords(MAINNET_LIMITS) : "Solana devnet: its USDC isn't real money.")}
       ${fld("Solana endpoints", inp("chForm.rpc", "https://api.devnet.solana.com", { filter: true, label: "Solana endpoints" }), "The address of a Solana node the app reads and sends through. Several, separated by commas, are tried in turn.")}
       ${usesPublicMainnet(f.network, f.rpc) ? note("warn", "warn", PUBLIC_ENDPOINT_WORDS) : ""}
       ${fld("Wallet keypair file", inp("chForm.wallet", "/Users/you/.config/solana/id.json", { filter: true }), html`The file <span class="mono">solana-keygen new</span> writes. It stays on this device.`)}
       ${f.network === "mainnet" ? note("warn", "key", "Use a wallet kept for this, holding only what you mean to spend: its key is a plain file on this device.") : ""}
       <details><summary class="sm">Being paid</summary><div class="col" style="margin-top:8px">
         ${fld("Pay out to", inp("chForm.pay_to", "This wallet", { filter: true }), "Another Solana address of yours, or leave it empty.")}
-        <div class="g3">${fld("Smallest deposit (USDC)", inp("chForm.min_deposit", "1.00", { filter: true }), `You pay each channel's rent, ${rentWords()}. It comes back when the channel closes.`)}${fld("Claim at (USDC)", inp("chForm.claim_at", "0.10", { filter: true }), "Claims cost network fees.")}${fld("Grace period (hours)", inp("chForm.grace_h", "24", { filter: true }), f.network === "mainnet" ? "Your time to claim when someone leaves without you. At most 48 during the beta." : "Your time to claim when someone leaves without you.")}</div></div></details>
+        <div class="g3">${fld("Smallest deposit (USDC)", inp("chForm.min_deposit", "1.00", { filter: true }), `You pay each channel's rent, ${rentWords()}. It comes back when the channel closes.`)}${fld("Claim at (USDC)", inp("chForm.claim_at", "0.10", { filter: true }), "Claims cost network fees.")}${fld("Grace period (hours)", inp("chForm.grace_h", "24", { filter: true }), f.network === "mainnet" ? "Your time to claim when someone leaves without you. At most 48 on mainnet while payment channels are experimental." : "Your time to claim when someone leaves without you.")}</div></div></details>
       ${f.err ? note("warn", "warn", f.err) : ""}</div>`,
     f: html`<button class="btn sm gh" data-act="close">Cancel</button>${was ? html`<button class="btn sm out" data-act="chSave" data-arg="off" ${setBusy ? html`disabled` : ""}>Switch off</button>` : ""}<span class="grow"></span><button class="btn sm pri" data-act="chSave" ${setBusy ? html`disabled` : ""}>Save and restart</button>`,
   };
@@ -452,7 +463,7 @@ export function formToSettings(f, off = false) {
     if (!String(f.wallet || "").trim()) { f.err = "Give the wallet's keypair file."; return null; }
     if (parseUsdc(f.min_deposit) == null || parseUsdc(f.claim_at) == null) { f.err = "Write amounts as plain USDC, such as 1.00."; return null; }
     if (!(hours >= 0.25 && hours <= 720)) { f.err = "The grace period is 15 minutes to 30 days."; return null; }
-    if (f.network === "mainnet" && hours > 48) { f.err = "On mainnet the grace period is at most 48 hours during the beta."; return null; }
+    if (f.network === "mainnet" && hours > 48) { f.err = "The grace period is at most 48 hours on mainnet while payment channels are experimental."; return null; }
     if (!endpointList(f.rpc).length) { f.err = "Give the address of a Solana endpoint."; return null; }
   }
   return { enabled: !off && !!f.enabled, network: f.network === "mainnet" ? "mainnet" : "devnet", rpc: String(f.rpc || "").trim(), wallet: String(f.wallet || "").trim(), pay_to: String(f.pay_to || "").trim(), min_deposit: String(f.min_deposit || "1.00").trim(), claim_at: String(f.claim_at || "0.10").trim(), grace_secs: Math.round((hours || 24) * 3600) };
@@ -505,7 +516,7 @@ UI.modals.chopen = (seller) => {
   f.shown = !topUp && o ? shownPrices(o) : null;
   const est = openEstimate(o, parseUsdc(f.amount) || min || 5_000_000);
   return {
-    t: topUp ? "Top up a channel" : "Open a payment channel", label: "Open a payment channel",
+    t: topUp ? "Top up a channel" : "Open a payment channel", label: "Open a payment channel", tag: experimentalPill(),
     b: html`<div class="col">
       ${fld("Provider", seller ? html`<span class="mono">${seller}</span>` : sel("chOpenForm.provider", choices, { label: "Provider" }), o ? rateLines(o) : "")}
       ${fld("Amount (USDC)", inp("chOpenForm.amount", min ? fmtUsdc(min) : topMin ? fmtUsdc(topMin) : "5.00", { filter: true, autofocus: true, enter: "chOpen" }), min ? `It opens channels with at least ${usdc(min)}.` : topMin ? `Added to what the channel holds. This provider takes top-ups of at least ${usdc(topMin)}.` : "Added to what the channel holds.")}
