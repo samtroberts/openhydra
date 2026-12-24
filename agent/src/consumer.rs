@@ -3245,6 +3245,11 @@ fn ask_again_while_confirming(
             return Ok(answer);
         }
         std::thread::sleep(every);
+        // The sleep can run long on a busy machine (CI, 24 Dec: a 10 ms sleep left a 37 ms try where
+        // 50 was the least): no try is started with less than `min_try` left, whatever the sleep took.
+        if until.saturating_duration_since(std::time::Instant::now()) < min_try {
+            return Ok(answer);
+        }
     }
 }
 /// B2: how long more an open whose answer didn't confirm it is looked for on chain before the
