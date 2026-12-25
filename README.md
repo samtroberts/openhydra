@@ -55,22 +55,21 @@ openhydra provide          # share the models your engine serves
 ## How it works
 
 ```text
-        YOUR COMPUTER                                 A PEER'S COMPUTER
-  ┌───────────────────────┐                      ┌──────────────────────────┐
-  │ Your tools            │                      │ Their engine             │
-  │ the app, Claude Code… │                      │ Ollama, vLLM, LM Studio… │
-  │          │            │                      │            ▲             │
-  │          ▼            │ direct and encrypted │            │             │
-  │ Gateway               │◀────────────────────▶│ Provider                 │
-  │ openhydra serve       │◀╌╌ or by a relay ╌╌╌▶│ openhydra provide        │
-  └───────────────────────┘                      └──────────────────────────┘
+    YOUR COMPUTER             A PEER'S COMPUTER
+┌────────────────────┐      ┌────────────────────┐
+│ Your app or tool   │      │ Their engine       │
+│         │          │      │         ▲          │
+│         ▼          │      │         │          │
+│ Gateway            │◀────▶│ Provider           │
+│ openhydra serve    │      │ openhydra provide  │
+└────────────────────┘      └────────────────────┘
 ```
 
-Both sides sign a receipt for every answer. A relay can't read what it carries.
+The connection is encrypted, and both sides sign a receipt for every answer.
 
 `openhydra serve` is a gateway on your computer. It finds peers that run the model you asked for, picks one by speed and load, and streams the answer back. `openhydra provide` is the other side: it offers your engine's models to peers. The app does both.
 
-Peers connect directly where they can, and through a relay where they can't. It is built in Rust on libp2p.
+Peers connect directly where they can. Where they can't, a relay passes the traffic on, and can't read it. It is all built in Rust on libp2p.
 
 ## Know before you use it
 
@@ -98,14 +97,14 @@ The [changelog](https://github.com/samtroberts/openhydra/wiki/Changelog) has the
 
 ```text
 openhydra/
-├── agent/        gateway, provider, engine adapters, and the command line
-├── network/      finding and reaching peers, on libp2p
-├── protocol/     model ids, routing, receipts, and checks
-├── desktop/      the app
-├── scorer/       optional: helps spot a swapped model
-├── engine-mlx/   optional: a built-in Mac engine
-├── ops/          bootstrap servers, relays, and monitoring
-└── benchmarks/   older results
+├── agent/       gateway, provider, and command line
+├── network/     finding and reaching peers
+├── protocol/    model ids, routing, and receipts
+├── desktop/     the app
+├── scorer/      optional: helps spot a swapped model
+├── engine-mlx/  optional: a built-in Mac engine
+├── ops/         servers, relays, and monitoring
+└── benchmarks/  older results
 ```
 
 The app uses `agent`, which uses `network` and `protocol`. For more, see [ARCHITECTURE.md](ARCHITECTURE.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
