@@ -20,13 +20,35 @@ set -euo pipefail
 : "${BOOTSTRAP_US_DOMAIN:?set BOOTSTRAP_US_DOMAIN}"
 : "${BOOTSTRAP_EU_DOMAIN:?set BOOTSTRAP_EU_DOMAIN}"
 : "${BOOTSTRAP_AP_DOMAIN:?set BOOTSTRAP_AP_DOMAIN}"
-# OPENHYDRA_REPO_URL is optional. When omitted the full project tree is
-# rsynced to /opt/openhydra on each node instead of git-cloned.
-USE_RSYNC=false
+# OPENHYDRA_REPO_URL is optional. When omitted, the files of the last commit are copied to
+# /opt/openhydra on each node instead of git-cloned.
+#
+# Only committed files are ever sent, straight from git and never from the folder on disk: a
+# checkout can hold keys, build output and notes that git ignores, and none of them may reach a
+# public server. An edit that isn't committed isn't sent either.
+REPO_ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)" \
+    || { echo "Run this from a git checkout of OpenHydra." >&2; exit 1; }
+COPY_TREE=false
 if [ -z "${OPENHYDRA_REPO_URL:-}" ]; then
-    USE_RSYNC=true
-    echo "OPENHYDRA_REPO_URL not set — will rsync project tree to nodes."
+    COPY_TREE=true
+    echo "OPENHYDRA_REPO_URL not set — will copy the last commit ($(git -C "$REPO_ROOT" rev-parse --short HEAD)) to the nodes."
 fi
+
+# send_commit <ip> <what> <folder on the node>: unpack one committed folder there ("HEAD" is all of it)
+send_commit() {
+    git -C "$REPO_ROOT" archive --format=tar "$2" \
+        | ssh -o StrictHostKeyChecking=accept-new root@"$1" "mkdir -p '$3' && tar -xf - --no-same-owner -C '$3'"
+}
+
+# send_to_all <what> <folder on the nodes>: to every node at once; stops the deploy if one fails
+send_to_all() {
+    local ip pids=()
+    for ip in "$BOOTSTRAP_US_IP" "$BOOTSTRAP_EU_IP" "$BOOTSTRAP_AP_IP"; do
+        send_commit "$ip" "$1" "$2" &
+        pids+=("$!")
+    done
+    for ip in "${pids[@]}"; do wait "$ip" || { echo "Copying to a node failed." >&2; exit 1; }; done
+}
 
 deploy_node() {
     local ip="$1"
@@ -43,30 +65,14 @@ deploy_node() {
 # We deliberately do NOT pre-populate /opt/openhydra because setup_nanode.sh
 # runs `git clone $REPO_URL /opt/openhydra`, which fails if the directory is
 # already non-empty.
-for IP in "$BOOTSTRAP_US_IP" "$BOOTSTRAP_EU_IP" "$BOOTSTRAP_AP_IP"; do
-    ssh -o StrictHostKeyChecking=accept-new root@"$IP" \
-        "mkdir -p /tmp/openhydra-bootstrap" &
-done
-wait
+send_to_all HEAD:ops/bootstrap /tmp/openhydra-bootstrap
 
-for IP in "$BOOTSTRAP_US_IP" "$BOOTSTRAP_EU_IP" "$BOOTSTRAP_AP_IP"; do
-    rsync -az ops/bootstrap/ root@"$IP":/tmp/openhydra-bootstrap/ &
-done
-wait
-
-# If no git URL was provided, rsync the full project tree directly.
+# If no git URL was provided, copy the committed files directly.
 # setup_nanode.sh will skip the git clone step when code is already present.
-if [ "$USE_RSYNC" = "true" ]; then
-    echo "Rsyncing project tree to /opt/openhydra on all nodes..."
-    REPO_ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null || echo "$(dirname "$0")/../..")"
-    for IP in "$BOOTSTRAP_US_IP" "$BOOTSTRAP_EU_IP" "$BOOTSTRAP_AP_IP"; do
-        rsync -az --exclude='.git' --exclude='.venv' --exclude='__pycache__' \
-            --exclude='*.pyc' --exclude='*.egg-info' --exclude='.pytest_cache' \
-            --exclude='models/' \
-            "$REPO_ROOT/" root@"$IP":/opt/openhydra/ &
-    done
-    wait
-    echo "Project tree synced."
+if [ "$COPY_TREE" = "true" ]; then
+    echo "Copying the committed files to /opt/openhydra on all nodes..."
+    send_to_all HEAD /opt/openhydra
+    echo "Files copied."
 fi
 
 # Run setup in parallel (each invocation clones the full repo, then the
