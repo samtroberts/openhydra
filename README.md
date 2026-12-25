@@ -7,6 +7,7 @@
   <a href="https://github.com/samtroberts/openhydra/releases/latest"><img src="https://img.shields.io/github/v/release/samtroberts/openhydra?color=1f403b" alt="Latest release"></a>
   <a href="https://github.com/samtroberts/openhydra/releases"><img src="https://img.shields.io/github/downloads/samtroberts/openhydra/total?label=GitHub%20downloads&color=1f403b" alt="Downloads from GitHub"></a>
   <a href="https://discord.gg/vNn3fWxAqP"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Join the Discord"></a>
+  <a href="https://github.com/samtroberts/openhydra/wiki"><img src="https://img.shields.io/badge/docs-wiki-1f403b" alt="Read the docs in the wiki"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-1f403b" alt="License: Apache 2.0"></a>
 </p>
 
