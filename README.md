@@ -54,16 +54,30 @@ openhydra provide          # share the models your engine serves
 
 ## How it works
 
+```text
+        YOUR COMPUTER                                 A PEER'S COMPUTER
+  ┌───────────────────────┐                      ┌──────────────────────────┐
+  │ Your tools            │                      │ Their engine             │
+  │ the app, Claude Code… │                      │ Ollama, vLLM, LM Studio… │
+  │          │            │                      │            ▲             │
+  │          ▼            │ direct and encrypted │            │             │
+  │ Gateway               │◀────────────────────▶│ Provider                 │
+  │ openhydra serve       │◀╌╌ or by a relay ╌╌╌▶│ openhydra provide        │
+  └───────────────────────┘                      └──────────────────────────┘
+```
+
+Both sides sign a receipt for every answer. A relay can't read what it carries.
+
 `openhydra serve` is a gateway on your computer. It finds peers that run the model you asked for, picks one by speed and load, and streams the answer back. `openhydra provide` is the other side: it offers your engine's models to peers. The app does both.
 
-Peers connect directly where they can, and through an encrypted relay where they can't. It is built in Rust on libp2p.
+Peers connect directly where they can, and through a relay where they can't. It is built in Rust on libp2p.
 
 ## Know before you use it
 
 - **The peer that answers can read your question,** because its engine has to. For anything private, use your own machines or a private group. Relays can't read it.
 - **Checks have limits.** OpenHydra recounts tokens, samples answers against other peers, and keeps a reputation for each one. It can't prove which model a peer ran, or that an answer is right.
 - **The command line may repeat some requests.** With `openhydra serve`, a request at temperature 0 to a public model may also go to up to three other peers, to compare answers. `--audit-replay off` stops it. The app has it off.
-- **Payments are experimental,** off by default, and at your own risk. They start on Solana's test network. Real USDC is limited to 10 USDC in a channel, 25 USDC across your channels, and 0.50 USDC for an answer. Don't use v0.4.0 with real USDC.
+- **Payments are experimental,** off by default, and at your own risk. They start on Solana's test network. Real USDC is limited to 10 USDC in a channel, 25 USDC across your channels, and 0.50 USDC for an answer.
 
 OpenHydra is experimental and comes with no warranty. See the [terms](https://openhydra.co/terms) and the [privacy policy](https://openhydra.co/privacy).
 
@@ -79,7 +93,22 @@ The [changelog](https://github.com/samtroberts/openhydra/wiki/Changelog) has the
 
 - **[The wiki](https://github.com/samtroberts/openhydra/wiki)** has the full docs: [the app](https://github.com/samtroberts/openhydra/wiki/The-screens), [the HTTP API](https://github.com/samtroberts/openhydra/wiki/HTTP-API), [sharing](https://github.com/samtroberts/openhydra/wiki/Share-a-model), [private deployments](https://github.com/samtroberts/openhydra/wiki/Private-deployments), [every command](https://github.com/samtroberts/openhydra/wiki/Commands-and-options), and [checking a download](https://github.com/samtroberts/openhydra/wiki/Install#by-hand-any-platform-including-windows).
 - **Build it yourself:** with [Rust](https://rustup.rs) 1.89 or newer and `protoc`, run `cargo build --release -p openhydra-agent`.
-- **Find your way around the code:** [ARCHITECTURE.md](ARCHITECTURE.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [KNOWN_ISSUES.md](KNOWN_ISSUES.md). The contracts in `onchain/` are drafts. The app doesn't use them.
+
+## Around the code
+
+```text
+openhydra/
+├── agent/        gateway, provider, engine adapters, and the command line
+├── network/      finding and reaching peers, on libp2p
+├── protocol/     model ids, routing, receipts, and checks
+├── desktop/      the app
+├── scorer/       optional: helps spot a swapped model
+├── engine-mlx/   optional: a built-in Mac engine
+├── ops/          bootstrap servers, relays, and monitoring
+└── benchmarks/   older results
+```
+
+The app uses `agent`, which uses `network` and `protocol`. For more, see [ARCHITECTURE.md](ARCHITECTURE.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
 ## Say hello
 
