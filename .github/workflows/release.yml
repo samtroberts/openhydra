@@ -498,6 +498,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
+          # The chain job's logs (its paychan-chain-logs artifact) are not part of the release:
+          # v0.4.1 published them by mistake, to the GitHub release and to R2's v0.4.1/.
+          rm -rf artifacts/paychan-chain-logs
           [ -d artifacts ] && find artifacts -type f -exec cp {} dist/ \;
           ls -la dist/
 
