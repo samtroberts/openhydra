@@ -26,8 +26,9 @@
 //!   [`SettlementClaim::eip712_digest`] ([`sign_evm_claim`]); the domain is the chain id and contract.
 //!
 //! A provider checks a claim against the receipt it co-signs ([`verify_claim`]) and keeps the latest
-//! per pair to submit. Pure: no I/O, no chain SDK. Nothing here moves value — the programs
-//! (`onchain/`) and their legal gates (non-custodial opinion, audit, geofencing) do.
+//! per pair to submit. Pure: no I/O, no chain SDK. Nothing here moves value. The draft programs that
+//! would have were removed on 26 Dec 2026, unaudited and never deployed; tag `v0.4.1` still has them
+//! (`onchain/`). Payment channels (the agent's `paychan`) don't use any of this.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use k256::ecdsa::{
@@ -640,7 +641,7 @@ mod tests {
     }
 
     /// CROSS-LANGUAGE GOLDEN (parity with the Anchor program's `settle_claim_preimage`, whose unit test
-    /// pins the identical bytes): claim format v6. Regenerate ONLY with a coordinated wire bump.
+    /// pinned the identical bytes; the program is in tag `v0.4.1`): claim format v6. Regenerate ONLY with a coordinated wire bump.
     #[test]
     fn solana_preimage_cross_language_golden() {
         let claim = SettlementClaim {
@@ -668,8 +669,8 @@ mod tests {
     }
 
     /// CROSS-LANGUAGE GOLDEN (parity with the Solidity `OpenHydraSettlement.digestOf`; the Foundry tests
-    /// `test_eip712_digest_matches_rust_golden` / `test_contract_digestOf_matches_rust_golden` pin the
-    /// identical bytes): claim format v6, EIP-712 domain version "2".
+    /// `test_eip712_digest_matches_rust_golden` / `test_contract_digestOf_matches_rust_golden` pinned the
+    /// identical bytes; both are in tag `v0.4.1`): claim format v6, EIP-712 domain version "2".
     #[test]
     fn eip712_digest_cross_language_golden() {
         let claim = SettlementClaim {
