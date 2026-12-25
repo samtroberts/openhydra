@@ -11,6 +11,8 @@
   <img src="https://img.shields.io/badge/platforms-macOS%20(Apple%20Silicon)%20%7C%20Linux%20x86--64%20%26%20arm64%20%7C%20Windows%20x64-lightgrey" alt="Platforms">
 </p>
 
+<p align="center"><img src=".github/media/demo.webp" width="880" alt="One minute with the OpenHydra app: a question to a model a peer runs, the answer, who answered and the signed receipt, a card shared as a link, the sharing schedule, a private group, and the network map"></p>
+
 - **Bring your own engine.** Ollama, LM Studio, llama.cpp, vLLM, SGLang, Exo or ComfyUI. OpenHydra
   doesn't run models itself; it shares the ones your engine already serves.
 - **One local endpoint.** OpenAI and Anthropic APIs on `http://127.0.0.1:16527`, wired into
@@ -73,8 +75,10 @@ Network flags (`--bootstrap`, `--identity`, `--public-relays`, `--punch-legacy` 
 in `openhydra --help`) go before the role: `openhydra --public-relays off serve`.
 
 Using the network costs nothing unless you turn on payment channels and use a peer that states
-a price: there is no token. Payment channels (x402 on Solana, the test network devnet by
-default, `mainnet` for real USDC) are opt-in, in the app's Wallet or with the `--channel-*` flags.
+a price: there is no token. Payment channels (x402 on Solana) are experimental and opt-in, in the
+app's Wallet or with the `--channel-*` flags. They use the test network, devnet, by default; `mainnet`
+is real USDC, with caps: 10 USDC in a channel, 25 USDC in all of a wallet's channels, 0.50 USDC for
+an answer. Keep amounts small, and don't use v0.4.0 with real USDC.
 A provider states prices with `--prices-file`; with payment channels on, it serves a priced model
 only to a gateway whose channel can pay for the answer. Serving gives your requests priority
 on other providers (give-to-get: a short delay for heavy consumers who don't serve, never a
@@ -158,6 +162,8 @@ doesn't start a gateway; run `openhydra serve` or the app first. In the app, the
 **Connect tools → Connect**. Disconnect gives back any setting Connect replaced, even after you've
 edited the file since.
 
+<p align="center"><img src=".github/media/connect.webp" width="560" alt="Connect tools in the app: Claude Code is connected with one press, then Codex"></p>
+
 Pick a network model with `--model <id>` (`openhydra connect claude --model qwen3-coder:30b`):
 picker tools (OpenCode, Pi, Continue) list every one you give; Claude Code and Codex use it as
 their model, and `launch` without `--model` leaves whatever model they're set to (`--model auto`
@@ -196,12 +202,16 @@ hour of the week to full, light (fewer requests at a time), only your devices an
 with rules that hold sharing on battery, while you are using this device, while it runs hot or
 during a call (where the system can tell), and a limit on the memory of models offered.
 
+<p align="center"><img src=".github/media/schedule.webp" width="560" alt="The sharing schedule: nights and weekends fill the week, then weekday evenings are painted as light sharing"></p>
+
 On the command line, `provide --schedule-file schedule.json` follows the same kind of schedule
 (`openhydra schedule validate` / `show` check one). Without it, sharing runs whenever the agent
 runs. `openhydra pause [--until 2h]` and `openhydra resume` pause and resume a running provider
 started with `--status-bind` and `OPENHYDRA_STATUS_TOKEN` (see `openhydra pause --help`).
 
 ## Private groups and private deployments
+
+<p align="center"><img src=".github/media/groups.webp" width="560" alt="A private group called Family: a new device asks to join, and the owner approves it"></p>
 
 - **Private groups** (swarms on the CLI). Create one, admit members by exchanging a copy-paste
   request and a signed credential (or an online invite), and set a model's "Who can use it" to
@@ -223,6 +233,9 @@ started with `--status-bind` and `OPENHYDRA_STATUS_TOKEN` (see `openhydra pause 
   For a public card, `card fallback` sets what happens when its provider is offline: `ask`,
   `same-version` (the default: another provider of the exact same version) or `never`.
   *Limit:* a model requested by name, without a card, is looked up on the public network.
+
+  <p align="center"><img src=".github/media/open-card.webp" width="560" alt="A .openhydra file is opened from the desktop: the app checks the card, adds the model, and starts a chat with it"></p>
+
 - **Private deployments.** `--public-relays off` (app: Settings → Network → "Use OpenHydra's
   public network" off) uses only bootstrap peers you list, and refuses OpenHydra's own network
   servers. (The desktop app still checks dl.openhydra.co for updates unless you turn off
@@ -255,6 +268,10 @@ What it doesn't check: that a provider doesn't read or log your prompt; that it 
 weights or quantization it claims (except through the opt-in log-prob check, on challenge
 requests); and whether answers are good. A low-reputation provider is ranked lower, not banned.
 
+In the app, **About this answer** shows who could read a request, how it got there and its receipt:
+
+<p align="center"><img src=".github/media/answer.webp" width="560" alt="About this answer: who could read the question, the direct route to the peer, and the receipt with both signatures"></p>
+
 ## Privacy
 
 - **The provider that serves your request reads it in plain text.** Don't send what you
@@ -286,6 +303,10 @@ requests); and whether answers are good. A low-reputation provider is ranked low
 Full policy: [openhydra.co/privacy](https://openhydra.co/privacy).
 
 ## Supported engines
+
+The app finds the engine you already run, or installs one for you:
+
+<p align="center"><img src=".github/media/engines.webp" width="560" alt="The Engines screen: Ollama is installed with a first model, then shows as running"></p>
 
 | `--engine-kind` | Engine | Default port | Detection |
 |---|---|---|---|
