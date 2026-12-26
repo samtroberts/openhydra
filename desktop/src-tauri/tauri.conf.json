@@ -42,7 +42,7 @@
       "icons/icon.ico"
     ],
     "externalBin": ["binaries/openhydra-agent", "binaries/openhydra-scorer"],
-    "resources": { "resources/THIRD_PARTY_NOTICES.txt": "THIRD_PARTY_NOTICES.txt" },
+    "resources": { "resources/THIRD_PARTY_NOTICES.txt": "THIRD_PARTY_NOTICES.txt", "../../LICENSE": "LICENSE", "../../NOTICE": "NOTICE" },
     "fileAssociations": [
       {
         "ext": ["openhydra"],

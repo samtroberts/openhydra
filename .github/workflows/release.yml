@@ -309,6 +309,9 @@ jobs:
             cp mlx-scorer-bin/openhydra-mlx-scorer "dist/openhydra-mlx-scorer-${{ matrix.triple }}"
           fi
           cp desktop/src-tauri/resources/THIRD_PARTY_NOTICES.txt "dist/THIRD_PARTY_NOTICES-${{ matrix.triple }}.txt"
+          # The project's own licence and copyright notice (Apache-2.0 asks redistributions to carry
+          # both); the same files from every platform, so the merged artifacts hold one of each.
+          cp LICENSE NOTICE dist/
           B=desktop/src-tauri/target/release/bundle
           find "$B" -name "*.dmg" -exec cp {} dist/ \; 2>/dev/null || true
           find "$B" -name "*.deb" -exec cp {} dist/ \; 2>/dev/null || true
@@ -366,7 +369,7 @@ jobs:
           for t in aarch64-apple-darwin x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-unknown-linux-gnu; do
             files=()
             for f in "openhydra-agent-$t" "openhydra-agent-$t.exe" "openhydra-scorer-$t" "openhydra-scorer-$t.exe" \
-                     "openhydra-mlx-scorer-$t" "THIRD_PARTY_NOTICES-$t.txt"; do
+                     "openhydra-mlx-scorer-$t" "THIRD_PARTY_NOTICES-$t.txt" LICENSE NOTICE; do
               [ -f "artifacts/$f" ] && files+=("$f")
             done
             [ ${#files[@]} -eq 0 ] && continue
@@ -606,6 +609,7 @@ jobs:
             (re.compile(r'^openhydra-scorer-[a-z0-9_-]+(\.exe)?$'),        None),
             (re.compile(r'^openhydra-mlx-scorer-aarch64-apple-darwin$'),   None),
             (re.compile(r'^THIRD_PARTY_NOTICES-[a-z0-9_-]+\.txt$'),        None),
+            (re.compile(r'^(LICENSE|NOTICE)$'),                            None),
             (re.compile(r'^SHA256SUMS-[a-z0-9_-]+(\.minisig)?$'),          None),
             (re.compile(r'\.dmg$'),                        'OpenHydra-macos-arm64.dmg'),
             (re.compile(r'\.msi$'),                        'OpenHydra-windows-x64.msi'),
